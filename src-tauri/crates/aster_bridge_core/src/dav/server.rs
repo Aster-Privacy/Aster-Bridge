@@ -18,11 +18,13 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use axum::body::Body;
-use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, Path, Request, State};
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRef, Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
 use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
@@ -39,7 +41,13 @@ use super::store::{
     collection_ctag, is_safe_uid, ContactEntry, ContactsStore, DeleteOutcome, Preconditions,
     PutOutcome,
 };
-use super::xml::{escape_xml, parse_propfind, parse_report, PropRequest, ReportRequest};
+use super::http_util::{
+    apply_response_headers, decode_segment, dav_error, empty_status, request_authority,
+};
+use super::xml::{
+    escape_xml, parse_propfind, parse_report, PropRequest, QName, ReportRequest,
+    CALENDARSERVER_NS, CARDDAV_NS, DAV_NS,
+};
 
 const ROOT_PATH: &str = "/";
 const PRINCIPAL_PATH: &str = "/principals/user/";
@@ -48,6 +56,11 @@ const BOOK_PATH: &str = "/addressbooks/user/contacts/";
 const WELL_KNOWN_PATH: &str = "/.well-known/carddav";
 const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESOURCE_SIZE: usize = 512 * 1024;
+const MAX_HEADER_COUNT: usize = 100;
+const MAX_HEADER_BYTES: usize = 16 * 1024;
+const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
+const CALENDARS_PREFIX: &str = "/calendars";
+const ADDRESSBOOKS_PREFIX: &str = "/addressbooks";
 const NAMESPACES: &str =
     r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/""#;
 
@@ -140,6 +153,7 @@ pub fn build_app(
         .route("/addressbooks/user/contacts", any(collection_handler))
         .route(BOOK_PATH, any(collection_handler))
         .route("/addressbooks/user/contacts/:name", any(card_handler))
+        .layer(middleware::from_fn(request_deadline))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(move |req, next| {
             request_guard(req, next, bind_port, use_https)
@@ -149,7 +163,53 @@ pub fn build_app(
             crate::shutdown::current(),
             crate::shutdown::hold_request,
         ))
+        .layer(middleware::map_response(with_response_headers))
         .with_state(state)
+}
+
+async fn with_response_headers(mut resp: Response) -> Response {
+    apply_response_headers(&mut resp);
+    resp
+}
+
+async fn request_deadline(req: Request, next: Next) -> Response {
+    match tokio::time::timeout(REQUEST_DEADLINE, next.run(req)).await {
+        Ok(resp) => resp,
+        Err(_) => {
+            tracing::info!("dav request deadline reached");
+            empty_status(StatusCode::SERVICE_UNAVAILABLE)
+        }
+    }
+}
+
+fn headers_too_large(headers: &HeaderMap) -> bool {
+    if headers.len() > MAX_HEADER_COUNT {
+        return true;
+    }
+    let total: usize = headers
+        .iter()
+        .map(|(name, value)| name.as_str().len() + value.as_bytes().len())
+        .sum();
+    total > MAX_HEADER_BYTES
+}
+
+fn under_prefix(path: &str, prefix: &str) -> bool {
+    path.strip_prefix(prefix)
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+fn content_type_allowed(method: &str, path: &str, content_type: &str) -> bool {
+    match method {
+        "PUT" if under_prefix(path, CALENDARS_PREFIX) => content_type == "text/calendar",
+        "PUT" if under_prefix(path, ADDRESSBOOKS_PREFIX) => {
+            matches!(content_type, "text/vcard" | "text/x-vcard" | "")
+        }
+        "PUT" => content_type.is_empty(),
+        "PROPFIND" | "REPORT" | "PROPPATCH" => {
+            matches!(content_type, "application/xml" | "text/xml" | "")
+        }
+        _ => true,
+    }
 }
 
 async fn loopback_only(req: Request, next: Next) -> Response {
@@ -160,33 +220,41 @@ async fn loopback_only(req: Request, next: Next) -> Response {
 }
 
 async fn request_guard(req: Request, next: Next, port: u16, use_https: bool) -> Response {
-    let host = req
-        .headers()
-        .get(header::HOST)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    if headers_too_large(req.headers()) {
+        return (
+            StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
+            "request headers too large",
+        )
+            .into_response();
+    }
+
+    let host = match request_authority(&req) {
+        Ok(Some(host)) => host,
+        Ok(None) => return (StatusCode::FORBIDDEN, "bad host").into_response(),
+        Err(status) => return (status, "bad host").into_response(),
+    };
     let policy = crate::network::current();
-    if !policy.host_allowed(host, port) {
+    if !policy.host_allowed(&host, port) {
         return (StatusCode::FORBIDDEN, "bad host").into_response();
     }
 
-    if let Some(origin) = req
-        .headers()
-        .get(header::ORIGIN)
-        .and_then(|v| v.to_str().ok())
-    {
+    let mut origins = req.headers().get_all(header::ORIGIN).iter();
+    if let Some(first) = origins.next() {
         let scheme = if use_https { "https" } else { "http" };
-        if !policy.origin_allowed(origin, scheme, port) {
+        let allowed = origins.next().is_none()
+            && first
+                .to_str()
+                .is_ok_and(|origin| policy.origin_allowed(origin, scheme, port));
+        if !allowed {
             return (StatusCode::FORBIDDEN, "bad origin").into_response();
         }
     }
 
-    if let Some(site) = req
-        .headers()
-        .get("sec-fetch-site")
-        .and_then(|v| v.to_str().ok())
-    {
-        if !site.eq_ignore_ascii_case("same-origin") && !site.eq_ignore_ascii_case("none") {
+    for site in req.headers().get_all("sec-fetch-site") {
+        let allowed = site.to_str().is_ok_and(|site| {
+            site.eq_ignore_ascii_case("same-origin") || site.eq_ignore_ascii_case("none")
+        });
+        if !allowed {
             return (StatusCode::FORBIDDEN, "cross-site request blocked").into_response();
         }
     }
@@ -203,14 +271,7 @@ async fn request_guard(req: Request, next: Next, port: u16, use_https: bool) -> 
         .to_lowercase();
 
     let method = req.method().as_str().to_uppercase();
-    let type_ok = match method.as_str() {
-        "PUT" => matches!(content_type.as_str(), "text/vcard" | "text/x-vcard" | ""),
-        "PROPFIND" | "REPORT" | "PROPPATCH" => {
-            matches!(content_type.as_str(), "application/xml" | "text/xml" | "")
-        }
-        _ => true,
-    };
-    if !type_ok {
+    if !content_type_allowed(&method, req.uri().path(), &content_type) {
         return (
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             "unsupported content type",
@@ -225,7 +286,7 @@ fn dav_headers() -> [(header::HeaderName, HeaderValue); 2] {
     [
         (
             header::HeaderName::from_static("dav"),
-            HeaderValue::from_static("1, 2, 3, addressbook"),
+            HeaderValue::from_static("1, 3, addressbook"),
         ),
         (
             header::HeaderName::from_static("allow"),
@@ -264,13 +325,47 @@ fn depth_of(headers: &HeaderMap) -> String {
         .to_lowercase()
 }
 
+fn infinite_depth_refused() -> Response {
+    dav_error(StatusCode::FORBIDDEN, "", "D:propfind-finite-depth")
+}
+
+fn prop_namespace(local: &str) -> &'static str {
+    match local {
+        "getctag" | "email-address-set" => CALENDARSERVER_NS,
+        "addressbook-home-set"
+        | "addressbook-description"
+        | "supported-address-data"
+        | "max-resource-size"
+        | "address-data" => CARDDAV_NS,
+        _ => DAV_NS,
+    }
+}
+
+fn namespace_prefix(ns: &str) -> Option<&'static str> {
+    match ns {
+        DAV_NS => Some("D"),
+        CARDDAV_NS => Some("C"),
+        CALENDARSERVER_NS => Some("CS"),
+        _ => None,
+    }
+}
+
+fn empty_prop_element(name: &QName) -> String {
+    let local = escape_xml(&name.local);
+    match namespace_prefix(&name.ns) {
+        Some(prefix) => format!("<{}:{}/>", prefix, local),
+        None if name.ns.is_empty() => format!("<{} xmlns=\"\"/>", local),
+        None => format!("<X:{} xmlns:X=\"{}\"/>", local, escape_xml(&name.ns)),
+    }
+}
+
 fn render_propstats(request: &PropRequest, available: &[(&str, String)]) -> String {
     let mut found = String::new();
     let mut missing = String::new();
 
     if request.propname {
-        for (name, _) in available {
-            found.push_str(&format!("<D:{}/>", name));
+        for (key, _) in available {
+            found.push_str(&empty_prop_element(&QName::new(prop_namespace(key), key)));
         }
     } else if request.allprop {
         for (_, xml) in available {
@@ -278,9 +373,12 @@ fn render_propstats(request: &PropRequest, available: &[(&str, String)]) -> Stri
         }
     } else {
         for name in &request.names {
-            match available.iter().find(|(key, _)| key == name) {
+            match available
+                .iter()
+                .find(|(key, _)| name.is(prop_namespace(key), key))
+            {
                 Some((_, xml)) => found.push_str(xml),
-                None => missing.push_str(&format!("<D:{}/>", escape_xml(name))),
+                None => missing.push_str(&empty_prop_element(name)),
             }
         }
     }
@@ -335,7 +433,7 @@ fn plain_collection_props(display_name: &str) -> Vec<(&'static str, String)> {
         ),
         ("current-user-principal", current_user_principal()),
         (
-            "principal-url",
+            "principal-URL",
             format!(
                 "<D:principal-URL><D:href>{}</D:href></D:principal-URL>",
                 PRINCIPAL_PATH
@@ -456,8 +554,12 @@ fn uid_from_href(href: &str) -> Option<String> {
         }
         None => path,
     };
-    let name = path.strip_prefix(BOOK_PATH)?;
-    let uid = name.strip_suffix(".vcf").unwrap_or(name);
+    uid_from_segment(path.strip_prefix(BOOK_PATH)?)
+}
+
+fn uid_from_segment(raw: &str) -> Option<String> {
+    let name = decode_segment(raw)?;
+    let uid = name.strip_suffix(".vcf").unwrap_or(&name);
     is_safe_uid(uid).then(|| uid.to_string())
 }
 
@@ -521,6 +623,9 @@ async fn read_body(req: Request) -> Result<String, Response> {
 
 async fn propfind_collection(state: DavState, path: String, req: Request) -> Response {
     let depth = depth_of(req.headers());
+    if depth == "infinity" {
+        return infinite_depth_refused();
+    }
     let body = match read_body(req).await {
         Ok(body) => body,
         Err(response) => return response,
@@ -554,7 +659,7 @@ async fn propfind_collection(state: DavState, path: String, req: Request) -> Res
                 for entry in &entries {
                     out.push_str(&response_block(
                         &card_href(&entry.uid),
-                        render_propstats(&props, &card_props(entry, props.wants("address-data"))),
+                        render_propstats(&props, &card_props(entry, props.wants(CARDDAV_NS, "address-data"))),
                     ));
                 }
             }
@@ -608,27 +713,31 @@ async fn report_addressbook(state: DavState, req: Request) -> Response {
     };
 
     match report {
-        ReportRequest::Query { props } => {
+        ReportRequest::Query { filtered: true, .. } => dav_error(
+            StatusCode::FORBIDDEN,
+            r#"xmlns:C="urn:ietf:params:xml:ns:carddav""#,
+            "C:supported-filter",
+        ),
+        ReportRequest::Query { props, .. } => {
             let mut out = String::new();
             for entry in &entries {
                 out.push_str(&response_block(
                     &card_href(&entry.uid),
-                    render_propstats(&props, &card_props(entry, props.wants("address-data"))),
+                    render_propstats(&props, &card_props(entry, props.wants(CARDDAV_NS, "address-data"))),
                 ));
             }
             multistatus(out)
         }
         ReportRequest::Multiget { props, hrefs } => {
+            let by_uid: HashMap<&str, &ContactEntry> =
+                entries.iter().map(|e| (e.uid.as_str(), e)).collect();
             let mut out = String::new();
             for href in hrefs {
-                let uid = uid_from_href(&href);
-                let entry = uid
-                    .as_ref()
-                    .and_then(|uid| entries.iter().find(|e| &e.uid == uid));
+                let entry = uid_from_href(&href).and_then(|uid| by_uid.get(uid.as_str()).copied());
                 match entry {
                     Some(entry) => out.push_str(&response_block(
                         &card_href(&entry.uid),
-                        render_propstats(&props, &card_props(entry, props.wants("address-data"))),
+                        render_propstats(&props, &card_props(entry, props.wants(CARDDAV_NS, "address-data"))),
                     )),
                     None => out.push_str(&format!(
                         "<D:response><D:href>{}</D:href><D:status>HTTP/1.1 404 Not Found</D:status></D:response>",
@@ -638,23 +747,29 @@ async fn report_addressbook(state: DavState, req: Request) -> Response {
             }
             multistatus(out)
         }
-        ReportRequest::Unsupported => (
-            StatusCode::FORBIDDEN,
-            [(
-                header::CONTENT_TYPE,
-                HeaderValue::from_static("application/xml; charset=utf-8"),
-            )],
-            format!(
-                "<?xml version=\"1.0\" encoding=\"utf-8\"?><D:error {}><D:supported-report/></D:error>",
-                NAMESPACES
-            ),
-        )
-            .into_response(),
+        ReportRequest::Unsupported => {
+            dav_error(StatusCode::FORBIDDEN, "", "D:supported-report")
+        }
+    }
+}
+
+fn store_error_kind(error: &crate::error::BridgeError) -> &'static str {
+    use crate::error::BridgeError;
+    match error {
+        BridgeError::Auth(_) => "auth",
+        BridgeError::Api(_) => "api",
+        BridgeError::Crypto(_) => "crypto",
+        BridgeError::Database(_) => "database",
+        BridgeError::Network(_) => "network",
+        BridgeError::Io(_) => "io",
+        BridgeError::PlanLimit(_) | BridgeError::PlanUpgradeRequired(_) => "plan",
+        BridgeError::ClientUpgradeRequired(_) => "client_upgrade",
+        _ => "other",
     }
 }
 
 fn store_error(error: crate::error::BridgeError) -> Response {
-    tracing::warn!("carddav store error: {}", error);
+    tracing::warn!(kind = store_error_kind(&error), "carddav store request failed");
     (
         StatusCode::SERVICE_UNAVAILABLE,
         "contacts are temporarily unavailable",
@@ -662,27 +777,50 @@ fn store_error(error: crate::error::BridgeError) -> Response {
         .into_response()
 }
 
-fn if_match_values(headers: &HeaderMap, name: &str) -> Option<Vec<String>> {
-    let raw = headers.get(name)?.to_str().ok()?;
-    Some(
-        raw.split(',')
-            .map(|v| v.trim().trim_start_matches("W/").trim().to_string())
-            .filter(|v| !v.is_empty())
-            .collect(),
-    )
+fn etag_values(headers: &HeaderMap, name: &str, weak: bool) -> Option<Vec<String>> {
+    let mut values = headers.get_all(name).iter().peekable();
+    values.peek()?;
+    let mut tags = Vec::new();
+    for value in values {
+        let Ok(raw) = value.to_str() else {
+            tags.push(String::new());
+            continue;
+        };
+        for tag in raw.split(',').map(str::trim).filter(|v| !v.is_empty()) {
+            let tag = if weak {
+                tag.strip_prefix("W/").unwrap_or(tag).trim()
+            } else {
+                tag
+            };
+            tags.push(tag.to_string());
+        }
+    }
+    Some(tags)
 }
 
 fn preconditions(headers: &HeaderMap) -> Preconditions {
     Preconditions {
-        if_match: if_match_values(headers, "if-match"),
-        if_none_match: if_match_values(headers, "if-none-match"),
+        if_match: etag_values(headers, "if-match", false),
+        if_none_match: etag_values(headers, "if-none-match", true),
     }
+}
+
+fn looks_like_vcard(body: &str) -> bool {
+    let trimmed = body.trim();
+    let starts = trimmed
+        .get(..11)
+        .is_some_and(|head| head.eq_ignore_ascii_case("BEGIN:VCARD"));
+    let ends = trimmed
+        .len()
+        .checked_sub(9)
+        .and_then(|start| trimmed.get(start..))
+        .is_some_and(|tail| tail.eq_ignore_ascii_case("END:VCARD"));
+    starts && ends
 }
 
 async fn card_handler(
     _account: AuthedAccount,
     State(state): State<DavState>,
-    Path(name): Path<String>,
     req: Request,
 ) -> Response {
     let method = req.method().clone();
@@ -691,10 +829,14 @@ async fn card_handler(
         return options_response();
     }
 
-    let uid = name.strip_suffix(".vcf").unwrap_or(&name).to_string();
-    if !is_safe_uid(&uid) {
+    let raw_name = req
+        .uri()
+        .path()
+        .strip_prefix(BOOK_PATH)
+        .unwrap_or_default();
+    let Some(uid) = uid_from_segment(raw_name) else {
         return (StatusCode::NOT_FOUND, "not found").into_response();
-    }
+    };
 
     if method.as_str().eq_ignore_ascii_case("PROPFIND") {
         let body = match read_body(req).await {
@@ -708,7 +850,7 @@ async fn card_handler(
         return match state.store.get(&uid).await {
             Ok(Some(entry)) => multistatus(response_block(
                 &card_href(&entry.uid),
-                render_propstats(&props, &card_props(&entry, props.wants("address-data"))),
+                render_propstats(&props, &card_props(&entry, props.wants(CARDDAV_NS, "address-data"))),
             )),
             Ok(None) => (StatusCode::NOT_FOUND, "not found").into_response(),
             Err(e) => store_error(e),
@@ -747,7 +889,7 @@ async fn card_handler(
             Err(response) => return response,
         };
 
-        if !body.contains("BEGIN:VCARD") {
+        if !looks_like_vcard(&body) {
             return (StatusCode::BAD_REQUEST, "not a vcard").into_response();
         }
 
@@ -796,7 +938,10 @@ mod tests {
 
     fn props(names: &[&str]) -> PropRequest {
         PropRequest {
-            names: names.iter().map(|n| n.to_string()).collect(),
+            names: names
+                .iter()
+                .map(|n| QName::new(prop_namespace(n), n))
+                .collect(),
             allprop: false,
             propname: false,
         }
@@ -869,7 +1014,12 @@ mod tests {
 
     #[test]
     fn a_missing_prop_name_cannot_inject_markup() {
-        let rendered = render_propstats(&props(&["<script>"]), &card_props(&sample_entry(), false));
+        let request = PropRequest {
+            names: vec![QName::new(DAV_NS, "<script>")],
+            allprop: false,
+            propname: false,
+        };
+        let rendered = render_propstats(&request, &card_props(&sample_entry(), false));
 
         assert!(rendered.contains("&lt;script&gt;"));
         assert!(!rendered.contains("<script>"));
@@ -917,24 +1067,210 @@ mod tests {
         assert_eq!(depth_of(&headers), "0");
         headers.insert("depth", HeaderValue::from_static("1"));
         assert_eq!(depth_of(&headers), "1");
+        headers.insert("depth", HeaderValue::from_static("Infinity"));
+        assert_eq!(depth_of(&headers), "infinity");
     }
 
     #[test]
-    fn conditional_headers_are_split_and_normalized() {
+    fn if_match_keeps_weak_tags_so_they_never_match() {
         let mut headers = HeaderMap::new();
         headers.insert("if-match", HeaderValue::from_static("W/\"a\", \"b\""));
 
         assert_eq!(
-            if_match_values(&headers, "if-match").unwrap(),
+            etag_values(&headers, "if-match", false).unwrap(),
+            vec!["W/\"a\"".to_string(), "\"b\"".to_string()]
+        );
+        assert!(etag_values(&headers, "if-none-match", true).is_none());
+    }
+
+    #[test]
+    fn if_none_match_compares_weakly_across_header_lines() {
+        let mut headers = HeaderMap::new();
+        headers.insert("if-none-match", HeaderValue::from_static("W/\"a\""));
+        headers.append("if-none-match", HeaderValue::from_static("\"b\""));
+
+        assert_eq!(
+            etag_values(&headers, "if-none-match", true).unwrap(),
             vec!["\"a\"".to_string(), "\"b\"".to_string()]
         );
-        assert!(if_match_values(&headers, "if-none-match").is_none());
+    }
+
+    #[test]
+    fn dav_header_does_not_advertise_locking() {
+        let headers = dav_headers();
+        let dav = headers[0].1.to_str().unwrap();
+        assert_eq!(dav, "1, 3, addressbook");
+        assert!(!dav.split(',').any(|class| class.trim() == "2"));
+    }
+
+    #[test]
+    fn a_missing_prop_keeps_its_own_namespace() {
+        let request = PropRequest {
+            names: vec![
+                QName::new("urn:other", "getetag"),
+                QName::new("", "bare"),
+                QName::new("urn:x\"y", "quoted"),
+            ],
+            allprop: false,
+            propname: false,
+        };
+        let rendered = render_propstats(&request, &card_props(&sample_entry(), false));
+
+        assert!(rendered.contains("<X:getetag xmlns:X=\"urn:other\"/>"));
+        assert!(rendered.contains("<bare xmlns=\"\"/>"));
+        assert!(rendered.contains("xmlns:X=\"urn:x&quot;y\""));
+        assert!(!rendered.contains("deadbeef"));
+    }
+
+    #[test]
+    fn a_dav_namespace_ctag_is_not_the_calendarserver_ctag() {
+        let request = PropRequest {
+            names: vec![
+                QName::new(DAV_NS, "getctag"),
+                QName::new(CALENDARSERVER_NS, "getctag"),
+            ],
+            allprop: false,
+            propname: false,
+        };
+        let rendered = render_propstats(&request, &addressbook_props("\"ctag\""));
+
+        assert!(rendered.contains("<CS:getctag>&quot;ctag&quot;</CS:getctag>"));
+        assert!(rendered.contains("<D:getctag/>"));
+        assert!(rendered.contains("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn propname_uses_each_property_namespace() {
+        let request = PropRequest {
+            names: Vec::new(),
+            allprop: false,
+            propname: true,
+        };
+        let rendered = render_propstats(&request, &addressbook_props("\"ctag\""));
+
+        assert!(rendered.contains("<CS:getctag/>"));
+        assert!(rendered.contains("<C:addressbook-description/>"));
+        assert!(rendered.contains("<D:displayname/>"));
+        assert!(!rendered.contains("<D:getctag/>"));
+    }
+
+    #[test]
+    fn principal_url_matches_its_exact_name() {
+        let rendered = render_propstats(&props(&["principal-URL"]), &principal_props("u@aster.test"));
+        assert!(rendered.contains("<D:principal-URL><D:href>/principals/user/</D:href>"));
+
+        let rendered = render_propstats(&props(&["principal-url"]), &principal_props("u@aster.test"));
+        assert!(rendered.contains("HTTP/1.1 404 Not Found"));
+    }
+
+    #[test]
+    fn hrefs_are_percent_decoded_once() {
+        assert_eq!(
+            uid_from_href("/addressbooks/user/contacts/a%40b.vcf").as_deref(),
+            Some("a@b")
+        );
+        assert_eq!(
+            uid_from_href("http://127.0.0.1:1080/addressbooks/user/contacts/a%40b.vcf?x=1").as_deref(),
+            Some("a@b")
+        );
+        assert!(uid_from_href("/addressbooks/user/contacts/a%2540b.vcf").is_none());
+        assert!(uid_from_href("/addressbooks/user/contacts/a%2Fb.vcf").is_none());
+        assert!(uid_from_href("/addressbooks/user/contacts/%2e%2e.vcf").is_none());
+        assert!(uid_from_href("/addressbooks/user/contacts/a%00b.vcf").is_none());
+        assert!(uid_from_href("/addressbooks/user/contacts/a%5Cb.vcf").is_none());
+        assert!(uid_from_href("/addressbooks/user/contacts/%C3%A9.vcf").is_none());
+        assert!(uid_from_href("/addressbooks/user/contacts/a/b.vcf").is_none());
+    }
+
+    #[test]
+    fn a_vcard_body_must_start_and_end_as_a_vcard() {
+        assert!(looks_like_vcard("BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\n"));
+        assert!(looks_like_vcard("\r\n  begin:vcard\nFN:A\nend:vcard\n\n"));
+        assert!(!looks_like_vcard("junk BEGIN:VCARD\r\nEND:VCARD\r\n"));
+        assert!(!looks_like_vcard("BEGIN:VCARD\r\nFN:A\r\nEND:VCARD\r\ntrailing"));
+        assert!(!looks_like_vcard("BEGIN:VCARD\r\nFN:A\r\n"));
+        assert!(!looks_like_vcard(""));
+        assert!(!looks_like_vcard("BEGIN:VCARD"));
+        assert!(!looks_like_vcard("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"));
+    }
+
+    #[test]
+    fn content_types_are_checked_by_method_and_path() {
+        let cases: &[(&str, &str, &str, bool)] = &[
+            ("PUT", "/calendars/user/default/a.ics", "text/calendar", true),
+            ("PUT", "/calendars/user/default/a.ics", "text/vcard", false),
+            ("PUT", "/calendars/user/default/a.ics", "", false),
+            ("PUT", "/calendars/user/default/a.ics", "application/xml", false),
+            ("PUT", "/calendars", "text/calendar", true),
+            ("PUT", "/addressbooks/user/contacts/a.vcf", "text/vcard", true),
+            ("PUT", "/addressbooks/user/contacts/a.vcf", "text/x-vcard", true),
+            ("PUT", "/addressbooks/user/contacts/a.vcf", "", true),
+            ("PUT", "/addressbooks/user/contacts/a.vcf", "text/calendar", false),
+            ("PUT", "/addressbooks/user/contacts/a.vcf", "text/plain", false),
+            ("PUT", "/calendarsx/a.ics", "text/calendar", false),
+            ("PUT", "/", "text/vcard", false),
+            ("PUT", "/", "", true),
+        ];
+        for (method, path, kind, expected) in cases {
+            assert_eq!(
+                content_type_allowed(method, path, kind),
+                *expected,
+                "{} {} {:?}",
+                method,
+                path,
+                kind
+            );
+        }
+        for method in ["PROPFIND", "REPORT", "PROPPATCH"] {
+            for path in ["/", "/addressbooks/user/contacts/", "/calendars/user/default/"] {
+                for kind in ["application/xml", "text/xml", ""] {
+                    assert!(content_type_allowed(method, path, kind), "{} {} {}", method, path, kind);
+                }
+                for kind in ["text/plain", "application/json", "text/calendar", "text/vcard"] {
+                    assert!(!content_type_allowed(method, path, kind), "{} {} {}", method, path, kind);
+                }
+            }
+        }
+        for method in ["GET", "HEAD", "DELETE", "OPTIONS"] {
+            assert!(content_type_allowed(method, "/calendars/user/default/a.ics", "text/plain"));
+            assert!(content_type_allowed(method, "/addressbooks/user/contacts/a.vcf", "text/plain"));
+        }
+    }
+
+    #[test]
+    fn header_size_limits_count_entries_and_bytes() {
+        let mut headers = HeaderMap::new();
+        for i in 0..MAX_HEADER_COUNT {
+            headers.insert(
+                header::HeaderName::from_bytes(format!("x-h{}", i).as_bytes()).unwrap(),
+                HeaderValue::from_static("v"),
+            );
+        }
+        assert!(!headers_too_large(&headers));
+        headers.insert("x-extra", HeaderValue::from_static("v"));
+        assert!(headers_too_large(&headers));
+
+        let mut headers = HeaderMap::new();
+        headers.insert("x-big", HeaderValue::from_str(&"a".repeat(MAX_HEADER_BYTES - 5)).unwrap());
+        assert!(!headers_too_large(&headers));
+        headers.insert("x-big", HeaderValue::from_str(&"a".repeat(MAX_HEADER_BYTES)).unwrap());
+        assert!(headers_too_large(&headers));
+    }
+
+    #[test]
+    fn store_errors_log_a_kind_without_server_text() {
+        let error = crate::error::BridgeError::Api("detail".to_string());
+        assert_eq!(store_error_kind(&error), "api");
+        let response = store_error(error);
+        assert_eq!(response.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 }
 
 #[cfg(test)]
 mod e2e_tests {
     use super::*;
+    use crate::dav::http_util::has_cors_header;
+    use axum::extract::Path;
     use crate::auth::session::Session;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
@@ -1711,6 +2047,406 @@ mod e2e_tests {
         let mut late = Vec::new();
         let _ = tokio::time::timeout(Duration::from_secs(2), stream.read_to_end(&mut late)).await;
         assert!(late.is_empty(), "the closed connection still answered a request");
+    }
+
+    #[tokio::test]
+    async fn an_infinite_depth_propfind_is_refused() {
+        let (base, auth, _rows, _dir) = start_dav().await;
+
+        let response = dav_request("PROPFIND", &format!("{}/addressbooks/user/contacts/", base), &auth)
+            .header("depth", "infinity")
+            .header("content-type", "application/xml")
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 403);
+        assert!(response.text().await.unwrap().contains("<D:propfind-finite-depth/>"));
+    }
+
+    #[tokio::test]
+    async fn a_filtered_addressbook_query_is_refused() {
+        let (base, auth, _rows, _dir) = start_dav().await;
+
+        let response = dav_request("REPORT", &format!("{}/addressbooks/user/contacts/", base), &auth)
+            .header("depth", "1")
+            .header("content-type", "application/xml")
+            .body(
+                r#"<C:addressbook-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+                    <D:prop><D:getetag/></D:prop>
+                    <C:filter><C:prop-filter name="FN"><C:text-match>Ada</C:text-match></C:prop-filter></C:filter>
+                  </C:addressbook-query>"#,
+            )
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 403);
+        assert!(response.text().await.unwrap().contains("<C:supported-filter/>"));
+    }
+
+    #[tokio::test]
+    async fn an_encoded_resource_name_is_decoded_once() {
+        let (base, auth, _rows, _dir) = start_dav().await;
+        let book_url = format!("{}/addressbooks/user/contacts/", base);
+
+        let created = dav_request("PUT", &format!("{}a%40b.vcf", book_url), &auth)
+            .header("content-type", "text/vcard")
+            .body(CARD.replace("ada-1", "a@b"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(created.status(), 201);
+
+        let fetched = dav_request("GET", &format!("{}a@b.vcf", book_url), &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(fetched.status(), 200);
+
+        let double = dav_request("GET", &format!("{}a%2540b.vcf", book_url), &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(double.status(), 404);
+
+        let report = dav_request("REPORT", &book_url, &auth)
+            .header("depth", "1")
+            .header("content-type", "application/xml")
+            .body(
+                r#"<C:addressbook-multiget xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav">
+                    <D:prop><C:address-data/></D:prop>
+                    <D:href>/addressbooks/user/contacts/a%40b.vcf</D:href>
+                  </C:addressbook-multiget>"#,
+            )
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(report.status(), 207);
+        assert!(report.text().await.unwrap().contains("FN:Ada Lovelace"));
+    }
+
+    #[tokio::test]
+    async fn a_weak_if_match_never_matches() {
+        let (base, auth, _rows, _dir) = start_dav().await;
+        let card_url = format!("{}/addressbooks/user/contacts/ada-1.vcf", base);
+
+        let created = dav_request("PUT", &card_url, &auth)
+            .header("content-type", "text/vcard")
+            .body(CARD)
+            .send()
+            .await
+            .unwrap();
+        let etag = created.headers()["etag"].to_str().unwrap().to_string();
+
+        let weak = dav_request("PUT", &card_url, &auth)
+            .header("content-type", "text/vcard")
+            .header("if-match", format!("W/{}", etag))
+            .body(CARD.replace("Ada Lovelace", "Ada B Lovelace"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(weak.status(), 412);
+
+        let weak_none = dav_request("PUT", &card_url, &auth)
+            .header("content-type", "text/vcard")
+            .header("if-none-match", format!("W/{}", etag))
+            .body(CARD.replace("Ada Lovelace", "Ada B Lovelace"))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(weak_none.status(), 412);
+    }
+
+    #[tokio::test]
+    async fn a_body_with_markup_around_a_vcard_is_refused() {
+        let (base, auth, rows, _dir) = start_dav().await;
+        let card_url = format!("{}/addressbooks/user/contacts/ada-1.vcf", base);
+
+        let response = dav_request("PUT", &card_url, &auth)
+            .header("content-type", "text/vcard")
+            .body(format!("<html>{}</html>", CARD))
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 400);
+        assert!(rows.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_card_put_with_another_content_type_is_refused() {
+        let (base, auth, rows, _dir) = start_dav().await;
+
+        let response = dav_request("PUT", &format!("{}/addressbooks/user/contacts/ada-1.vcf", base), &auth)
+            .header("content-type", "text/plain")
+            .body(CARD)
+            .send()
+            .await
+            .unwrap();
+
+        assert_eq!(response.status(), 415);
+        assert!(rows.lock().unwrap().is_empty());
+    }
+
+    async fn call_router(app: &Router, mut req: axum::http::Request<Body>) -> Response {
+        req.extensions_mut().insert(ConnectInfo(limit_test_peer()));
+        let mut app = app.clone();
+        match tower_service::Service::call(&mut app, req).await {
+            Ok(response) => response,
+            Err(never) => match never {},
+        }
+    }
+
+    fn propfind_with_host(host: Option<&str>) -> axum::http::Request<Body> {
+        let mut builder = axum::http::Request::builder().method("PROPFIND").uri("/");
+        if let Some(host) = host {
+            builder = builder.header(header::HOST, host);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn only_loopback_host_names_on_the_bound_port_pass() {
+        let (app, _dir) = limit_test_app();
+
+        for host in [
+            "127.0.0.1:41443",
+            "localhost:41443",
+            "LOCALHOST:41443",
+            "LocalHost:41443",
+            "[::1]:41443",
+        ] {
+            let response = call_router(&app, propfind_with_host(Some(host))).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{}", host);
+        }
+
+        for host in [
+            "evil.com",
+            "evil.com:41443",
+            "127.0.0.1.nip.io:41443",
+            "localhost.evil.com:41443",
+            "127.0.0.1:41443.evil.com",
+            "localhost.:41443",
+            "127.0.0.1.:41443",
+            "localhost",
+            "127.0.0.1",
+            "[::1]",
+            "127.0.0.1:1",
+            "localhost:41444",
+            "[::1]:1",
+            "[0:0:0:0:0:0:0:1]:41443",
+            "[::ffff:127.0.0.1]:41443",
+            "127.1:41443",
+            "2130706433:41443",
+            "0.0.0.0:41443",
+            "user@127.0.0.1:41443",
+        ] {
+            let response = call_router(&app, propfind_with_host(Some(host))).await;
+            assert!(
+                response.status() == StatusCode::FORBIDDEN || response.status() == StatusCode::BAD_REQUEST,
+                "{} gave {}",
+                host,
+                response.status()
+            );
+            assert_ne!(response.status(), StatusCode::UNAUTHORIZED, "{}", host);
+        }
+
+        let response = call_router(&app, propfind_with_host(None)).await;
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    }
+
+    #[tokio::test]
+    async fn the_request_authority_is_checked_with_the_host() {
+        let (app, _dir) = limit_test_app();
+
+        let absolute = axum::http::Request::builder()
+            .method("PROPFIND")
+            .uri("http://127.0.0.1:41443/")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call_router(&app, absolute).await.status(), StatusCode::UNAUTHORIZED);
+
+        let foreign = axum::http::Request::builder()
+            .method("PROPFIND")
+            .uri("http://evil.com:41443/")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call_router(&app, foreign).await.status(), StatusCode::FORBIDDEN);
+
+        let mismatched = axum::http::Request::builder()
+            .method("PROPFIND")
+            .uri("http://127.0.0.1:41443/")
+            .header(header::HOST, "localhost:41443")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call_router(&app, mismatched).await.status(), StatusCode::BAD_REQUEST);
+
+        let doubled = axum::http::Request::builder()
+            .method("PROPFIND")
+            .uri("/")
+            .header(header::HOST, "127.0.0.1:41443")
+            .header(header::HOST, "evil.com")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(call_router(&app, doubled).await.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn guarded_request(path: &str, headers: &[(&str, &str)]) -> axum::http::Request<Body> {
+        let mut builder = axum::http::Request::builder()
+            .method("PROPFIND")
+            .uri(path)
+            .header(header::HOST, "127.0.0.1:41443");
+        for (name, value) in headers {
+            builder = builder.header(*name, *value);
+        }
+        builder.body(Body::empty()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn browser_origins_and_fetch_sites_are_refused() {
+        let (app, _dir) = limit_test_app();
+
+        for path in ["/", "/calendars/user/default/", "/addressbooks/user/contacts/"] {
+            for origin in [
+                "http://evil.com",
+                "null",
+                "https://127.0.0.1:41443",
+                "http://127.0.0.1:41444",
+                "http://127.0.0.1:41443/x",
+                "http://localhost.:41443",
+            ] {
+                let response = call_router(&app, guarded_request(path, &[("origin", origin)])).await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{} {}", path, origin);
+            }
+
+            let response = call_router(
+                &app,
+                guarded_request(
+                    path,
+                    &[("origin", "http://127.0.0.1:41443"), ("origin", "http://127.0.0.1:41443")],
+                ),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{} two origins", path);
+
+            for site in ["cross-site", "same-site", "Cross-Site", ""] {
+                let response = call_router(&app, guarded_request(path, &[("sec-fetch-site", site)])).await;
+                assert_eq!(response.status(), StatusCode::FORBIDDEN, "{} {:?}", path, site);
+            }
+
+            let response = call_router(
+                &app,
+                guarded_request(path, &[("sec-fetch-site", "none"), ("sec-fetch-site", "cross-site")]),
+            )
+            .await;
+            assert_eq!(response.status(), StatusCode::FORBIDDEN, "{} mixed sites", path);
+        }
+
+        for headers in [
+            vec![("origin", "http://127.0.0.1:41443")],
+            vec![("origin", "http://localhost:41443")],
+            vec![("sec-fetch-site", "same-origin")],
+            vec![("sec-fetch-site", "none")],
+            vec![],
+        ] {
+            let response = call_router(&app, guarded_request("/", &headers)).await;
+            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{:?}", headers);
+        }
+    }
+
+    #[tokio::test]
+    async fn oversized_request_headers_are_refused() {
+        let (app, _dir) = limit_test_app();
+
+        let many: Vec<(String, String)> = (0..MAX_HEADER_COUNT + 1)
+            .map(|i| (format!("x-h{}", i), "v".to_string()))
+            .collect();
+        let borrowed: Vec<(&str, &str)> = many.iter().map(|(n, v)| (n.as_str(), v.as_str())).collect();
+        let response = call_router(&app, guarded_request("/", &borrowed)).await;
+        assert_eq!(response.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+
+        let big = "a".repeat(MAX_HEADER_BYTES + 1);
+        let response = call_router(&app, guarded_request("/", &[("x-big", big.as_str())])).await;
+        assert_eq!(response.status(), StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
+        assert_eq!(response.headers()["cache-control"], "no-store");
+    }
+
+    fn assert_safe_headers(response: &Response) {
+        let headers = response.headers();
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert_eq!(headers["referrer-policy"], "no-referrer");
+        assert!(!has_cors_header(headers));
+    }
+
+    #[tokio::test]
+    async fn every_response_carries_the_safe_headers() {
+        let (app, _dir) = limit_test_app();
+
+        let unauthorized = call_router(&app, guarded_request("/", &[])).await;
+        assert_eq!(unauthorized.status(), StatusCode::UNAUTHORIZED);
+        assert_safe_headers(&unauthorized);
+
+        let forbidden = call_router(&app, propfind_with_host(Some("evil.com"))).await;
+        assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
+        assert_safe_headers(&forbidden);
+
+        let unsupported = call_router(
+            &app,
+            axum::http::Request::builder()
+                .method("PUT")
+                .uri("/addressbooks/user/contacts/a.vcf")
+                .header(header::HOST, "127.0.0.1:41443")
+                .header(header::CONTENT_TYPE, "text/html")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(unsupported.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+        assert_safe_headers(&unsupported);
+
+        let preflight = call_router(
+            &app,
+            axum::http::Request::builder()
+                .method("OPTIONS")
+                .uri("/")
+                .header(header::HOST, "127.0.0.1:41443")
+                .header("origin", "http://evil.com")
+                .header("access-control-request-method", "PROPFIND")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(preflight.status(), StatusCode::FORBIDDEN);
+        assert_safe_headers(&preflight);
+    }
+
+    #[tokio::test]
+    async fn served_pages_carry_the_safe_headers() {
+        let (base, auth, _rows, _dir) = start_dav().await;
+
+        let response = dav_request("PROPFIND", &format!("{}/", base), &auth)
+            .header("depth", "0")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 207);
+        let headers = response.headers();
+        assert_eq!(headers["cache-control"], "no-store");
+        assert_eq!(headers["x-content-type-options"], "nosniff");
+        assert_eq!(headers["content-security-policy"], "default-src 'none'; sandbox");
+        assert!(headers.get("access-control-allow-origin").is_none());
+    }
+
+    #[tokio::test]
+    async fn the_unauthorized_challenge_names_utf8() {
+        let (app, _dir) = limit_test_app();
+        let response = call_router(&app, guarded_request("/", &[])).await;
+        let challenge = response.headers()["www-authenticate"].to_str().unwrap();
+        assert!(challenge.starts_with("Basic realm="));
+        assert!(challenge.contains("charset=\"UTF-8\""));
     }
 
     const LIMIT_TEST_PORT: u16 = 41443;

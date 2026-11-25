@@ -90,7 +90,7 @@ pub fn none_match_star(headers: &HeaderMap) -> bool {
         .any(|tag| tag == "*")
 }
 
-pub fn security_headers(resp: &mut Response) {
+pub fn apply_response_headers(resp: &mut Response) {
     let headers = resp.headers_mut();
     for name in CORS_HEADERS {
         headers.remove(name);
@@ -245,13 +245,13 @@ mod tests {
     }
 
     #[test]
-    fn security_headers_are_set_and_cors_is_removed() {
+    fn response_headers_are_set_and_cors_is_removed() {
         let mut resp = (StatusCode::UNAUTHORIZED, "").into_response();
         resp.headers_mut().insert(
             "access-control-allow-origin",
             HeaderValue::from_static("*"),
         );
-        security_headers(&mut resp);
+        apply_response_headers(&mut resp);
         let headers = resp.headers();
         assert_eq!(headers.get(header::CACHE_CONTROL).unwrap(), "no-store");
         assert_eq!(headers.get(header::X_CONTENT_TYPE_OPTIONS).unwrap(), "nosniff");
