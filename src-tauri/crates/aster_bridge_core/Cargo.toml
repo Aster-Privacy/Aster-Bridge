@@ -79,6 +79,8 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "=0.10.4", default-features = false }
+iana-time-zone = "=0.1.65"
 dirs = "5"
 whoami = { workspace = true }
 
