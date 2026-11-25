@@ -1,0 +1,771 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+use serde_json::{json, Map, Value};
+
+use super::tz::set_test_host;
+use super::*;
+
+fn object(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(o) => o,
+        _ => panic!("object expected"),
+    }
+}
+
+fn timed_blob() -> Map<String, Value> {
+    object(json!({
+        "id": "row-1",
+        "uid": "evt-1@example.com",
+        "title": "Team, sync; notes",
+        "description": "line one\nline two",
+        "location": "Room 1",
+        "starts_at": "2026-03-02T15:00:00.000Z",
+        "ends_at": "2026-03-02T16:00:00.000Z",
+        "is_all_day": false,
+        "status": "tentative",
+        "attendees": [
+            {"email": "ann@example.com", "display_name": "Ann, B", "response": "accepted", "is_organizer": true},
+            {"email": "bob@example.com", "display_name": null, "response": "needs_action", "is_organizer": false},
+            {"email": "BOB@example.com", "display_name": null, "response": "declined", "is_organizer": false}
+        ],
+        "tags": ["work", "Work", "home"],
+        "reminder_minutes": 30,
+        "availability": "free",
+        "visibility": "private",
+        "conference_url": "https://meet.example.com/abc",
+        "sequence": 3,
+        "organizer_email": "ann@example.com",
+        "recurrence": null,
+        "recurrence_exceptions": [],
+        "color": "#AABBCC",
+        "event_kind": "default"
+    }))
+}
+
+fn recurring_blob() -> Map<String, Value> {
+    object(json!({
+        "id": "row-2",
+        "uid": "series-1",
+        "title": "Standup",
+        "description": "",
+        "location": "",
+        "starts_at": "2026-03-02T08:00:00.000Z",
+        "ends_at": "2026-03-02T08:30:00.000Z",
+        "is_all_day": false,
+        "status": "confirmed",
+        "attendees": [],
+        "tags": [],
+        "reminder_minutes": null,
+        "availability": "busy",
+        "visibility": "default",
+        "conference_url": "",
+        "sequence": 0,
+        "organizer_email": null,
+        "recurrence": {
+            "frequency": "weekly",
+            "interval": 1,
+            "by_weekday": [1, 3],
+            "count": 10,
+            "until": null,
+            "time_zone": "Europe/Berlin"
+        },
+        "recurrence_exceptions": ["2026-03-04T08:00:00.000Z", "2026-03-09T08:00:00.000Z"]
+    }))
+}
+
+fn override_blob() -> Map<String, Value> {
+    let mut o = recurring_blob();
+    o.insert("id".into(), json!("row-3"));
+    o.insert("title".into(), json!("Standup moved"));
+    o.insert("starts_at".into(), json!("2026-03-09T10:00:00.000Z"));
+    o.insert("ends_at".into(), json!("2026-03-09T10:30:00.000Z"));
+    o.insert("recurrence".into(), Value::Null);
+    o.insert("recurrence_exceptions".into(), json!([]));
+    o.insert("recurrence_id".into(), json!("2026-03-09T08:00:00.000Z"));
+    o
+}
+
+fn wrap(inner: &str) -> String {
+    format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\n{inner}END:VCALENDAR\r\n")
+}
+
+fn event(inner: &str) -> String {
+    wrap(&format!(
+        "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z\r\nSUMMARY:x\r\n{inner}END:VEVENT\r\n"
+    ))
+}
+
+fn unfold(text: &str) -> String {
+    text.replace("\r\n ", "")
+}
+
+fn render_one(blob: &Map<String, Value>) -> String {
+    let rendered = render_resource(&[blob], None, &[(1_767_225_600_000, 1_767_312_000_000)]).expect("render");
+    rendered.to_string()
+}
+
+fn reimport(text: &str) -> Vec<Map<String, Value>> {
+    let resource = parse_resource(text.as_bytes()).expect("parse");
+    resource
+        .components
+        .iter()
+        .map(|c| merge_component(None, c).expect("merge"))
+        .collect()
+}
+
+#[test]
+fn timed_event_round_trips() {
+    let blob = timed_blob();
+    let text = render_one(&blob);
+    assert!(text.ends_with("END:VCALENDAR\r\n"));
+    assert!(text.split("\r\n").all(|l| l.len() <= 75));
+    let flat = unfold(&text);
+    assert!(flat.contains("SUMMARY:Team\\, sync\\; notes\r\n"));
+    assert!(flat.contains("DTSTART:20260302T150000Z\r\n"));
+    assert!(flat.contains("STATUS:TENTATIVE\r\n"));
+    assert!(flat.contains("TRANSP:TRANSPARENT\r\n"));
+    assert!(flat.contains("CLASS:PRIVATE\r\n"));
+    assert!(flat.contains("CONFERENCE;VALUE=URI:https://meet.example.com/abc\r\n"));
+    assert!(flat.contains("URL:https://meet.example.com/abc\r\n"));
+    assert!(flat.contains("ATTENDEE;CN=\"Ann, B\";PARTSTAT=ACCEPTED;ROLE=CHAIR:mailto:ann@example.com\r\n"));
+    assert!(flat.contains("CATEGORIES:work,home\r\n"));
+    assert!(flat.contains("TRIGGER:-PT30M\r\n"));
+    assert!(flat.contains("DTSTAMP:20260102T000000Z\r\n"));
+    assert!(flat.contains("CREATED:20260101T000000Z\r\n"));
+    assert_eq!(flat.matches("ATTENDEE").count(), 2);
+    let back = reimport(&text);
+    assert_eq!(back.len(), 1);
+    let merged = &back[0];
+    for key in [
+        "uid",
+        "title",
+        "description",
+        "location",
+        "starts_at",
+        "ends_at",
+        "is_all_day",
+        "status",
+        "reminder_minutes",
+        "availability",
+        "visibility",
+        "conference_url",
+        "sequence",
+        "organizer_email",
+        "color",
+        "event_kind",
+    ] {
+        let expected = match key {
+            "color" => json!("#aabbcc"),
+            _ => blob[key].clone(),
+        };
+        assert_eq!(merged[key], expected, "{key}");
+    }
+    assert_eq!(merged["tags"], json!(["work", "home"]));
+    assert_eq!(merged["attendees"][0]["email"], json!("ann@example.com"));
+    assert_eq!(merged["attendees"][0]["is_organizer"], json!(true));
+    assert_eq!(merged["attendees"][1]["response"], json!("needs_action"));
+    assert_eq!(render_one(merged), text);
+}
+
+#[test]
+fn rendering_is_deterministic() {
+    let blob = recurring_blob();
+    let first = render_resource(&[&blob], None, &[(1, 2)]).expect("render");
+    let second = render_resource(&[&blob], None, &[(1, 2)]).expect("render");
+    assert_eq!(*first, *second);
+}
+
+#[test]
+fn all_day_event_round_trips() {
+    let mut blob = timed_blob();
+    blob.insert("is_all_day".into(), json!(true));
+    blob.insert("starts_at".into(), json!("2026-05-01T00:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-05-02T23:59:59.999Z"));
+    let text = render_one(&blob);
+    let flat = unfold(&text);
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"));
+    assert!(flat.contains("DTEND;VALUE=DATE:20260503\r\n"));
+    let back = reimport(&text);
+    assert_eq!(back[0]["starts_at"], json!("2026-05-01T00:00:00.000Z"));
+    assert_eq!(back[0]["ends_at"], json!("2026-05-02T23:59:59.999Z"));
+    assert_eq!(back[0]["is_all_day"], json!(true));
+}
+
+#[test]
+fn all_day_dates_follow_host_zone() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let mut blob = timed_blob();
+    blob.insert("is_all_day".into(), json!(true));
+    blob.insert("starts_at".into(), json!("2026-05-01T04:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-05-02T03:59:59.999Z"));
+    let text = render_one(&blob);
+    let flat = unfold(&text);
+    set_test_host(None);
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"));
+    assert!(flat.contains("DTEND;VALUE=DATE:20260502\r\n"));
+}
+
+#[test]
+fn recurring_series_with_override_round_trips() {
+    let master = recurring_blob();
+    let moved = override_blob();
+    let text = render_resource(&[&moved, &master], None, &[(10, 20), (10, 20)])
+        .expect("render")
+        .to_string();
+    let flat = unfold(&text);
+    assert!(flat.contains("BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n"));
+    assert!(flat.contains("DTSTART;TZID=Europe/Berlin:20260302T090000\r\n"));
+    assert!(flat.contains("RRULE:"));
+    assert!(flat.contains("EXDATE;TZID=Europe/Berlin:20260304T090000\r\n"));
+    assert!(!flat.contains("20260309T090000\r\n"));
+    assert!(flat.contains("RECURRENCE-ID:20260309T080000Z\r\n"));
+    assert!(flat.contains("DTSTART;TZID=Europe/Berlin:20260309T110000\r\n"));
+    let master_at = flat.find("SUMMARY:Standup\r\n").expect("master");
+    let override_at = flat.find("SUMMARY:Standup moved\r\n").expect("override");
+    assert!(master_at < override_at);
+    let resource = parse_resource(text.as_bytes()).expect("parse");
+    assert_eq!(resource.uid, "series-1");
+    assert_eq!(resource.components.len(), 2);
+    let master_component = resource
+        .components
+        .iter()
+        .find(|c| c.recurrence_id.is_none())
+        .expect("master component");
+    let merged = merge_component(Some(&master), master_component).expect("merge");
+    assert_eq!(merged["recurrence"]["frequency"], json!("weekly"));
+    assert_eq!(merged["recurrence"]["count"], json!(10));
+    assert_eq!(merged["recurrence"]["time_zone"], json!("Europe/Berlin"));
+    assert_eq!(merged["recurrence"]["by_weekday"], json!([1, 3]));
+    assert_eq!(
+        merged["recurrence_exceptions"],
+        json!(["2026-03-04T08:00:00.000Z", "2026-03-09T08:00:00.000Z"])
+    );
+    let override_component = resource
+        .components
+        .iter()
+        .find(|c| c.recurrence_id.is_some())
+        .expect("override component");
+    let merged = merge_component(Some(&moved), override_component).expect("merge");
+    assert_eq!(merged["recurrence_id"], json!("2026-03-09T08:00:00.000Z"));
+    assert_eq!(merged["starts_at"], json!("2026-03-09T10:00:00.000Z"));
+    assert_eq!(merged["recurrence"], Value::Null);
+}
+
+#[test]
+fn extra_dates_render_as_rdate() {
+    let mut blob = recurring_blob();
+    blob["recurrence"]["extra_dates"] = json!(["2026-03-20T08:00:00.000Z"]);
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("RDATE;TZID=Europe/Berlin:20260320T090000\r\n"));
+    let back = reimport(&render_one(&blob));
+    assert_eq!(back[0]["recurrence"]["extra_dates"], json!(["2026-03-20T08:00:00.000Z"]));
+}
+
+#[test]
+fn unknown_properties_survive_a_round_trip() {
+    let text = wrap(concat!(
+        "X-WR-CALNAME:Mine\r\n",
+        "BEGIN:VEVENT\r\n",
+        "UID:keep-1\r\n",
+        "DTSTAMP:20260101T000000Z\r\n",
+        "DTSTART:20260301T100000Z\r\n",
+        "DTEND:20260301T110000Z\r\n",
+        "SUMMARY:Keep\r\n",
+        "X-CUSTOM;FOO=bar:value\r\n",
+        "ORGANIZER;CN=Org:mailto:org@example.com\r\n",
+        "ATTENDEE;CN=Pat;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:pat@example.com\r\n",
+        "BEGIN:VALARM\r\n",
+        "ACTION:DISPLAY\r\n",
+        "TRIGGER:-PT15M\r\n",
+        "DESCRIPTION:Keep\r\n",
+        "END:VALARM\r\n",
+        "BEGIN:VALARM\r\n",
+        "ACTION:AUDIO\r\n",
+        "TRIGGER:-PT5M\r\n",
+        "END:VALARM\r\n",
+        "END:VEVENT\r\n"
+    ));
+    let back = reimport(&text);
+    assert_eq!(back[0]["reminder_minutes"], json!(15));
+    assert_eq!(back[0]["attendees"][0]["response"], json!("tentative"));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(flat.contains("X-WR-CALNAME:Mine\r\n"));
+    assert!(flat.contains("X-CUSTOM;FOO=bar:value\r\n"));
+    assert!(flat.contains("ORGANIZER;CN=Org:mailto:org@example.com\r\n"));
+    assert!(flat.contains("ATTENDEE;CN=Pat;PARTSTAT=TENTATIVE;RSVP=TRUE:mailto:pat@example.com\r\n"));
+    assert!(flat.contains("BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n"));
+    assert_eq!(flat.matches("BEGIN:VALARM").count(), 2);
+    let again = reimport(&render_one(&back[0]));
+    assert_eq!(again[0]["ics_extra"], back[0]["ics_extra"]);
+}
+
+#[test]
+fn missing_aster_fields_keep_existing_values() {
+    let mut existing = timed_blob();
+    existing.insert("color".into(), json!("#112233"));
+    let component = parse_component(&event("")).expect("component");
+    let merged = merge_component(Some(&existing), &component).expect("merge");
+    assert_eq!(merged["color"], json!("#112233"));
+    assert_eq!(merged["uid"], json!("evt-1@example.com"));
+    assert_eq!(merged["id"], json!("row-1"));
+    assert_eq!(merged["description"], json!(""));
+    assert_eq!(merged["sequence"], json!(3));
+    assert_eq!(merged["status"], json!("confirmed"));
+    let fresh = merge_component(None, &component).expect("merge");
+    assert_eq!(fresh["color"], Value::Null);
+    assert_eq!(fresh["event_kind"], json!("default"));
+    assert_eq!(fresh["uid"], json!("u1"));
+}
+
+#[test]
+fn reminder_triggers_match_the_web_export() {
+    for (minutes, trigger) in [(0, "PT0S"), (45, "-PT45M"), (120, "-PT2H"), (2880, "-P2D"), (40_320, "-P28D")] {
+        let mut blob = timed_blob();
+        blob.insert("reminder_minutes".into(), json!(minutes));
+        let flat = unfold(&render_one(&blob));
+        assert!(flat.contains(&format!("TRIGGER:{trigger}\r\n")), "{minutes}");
+        let back = reimport(&render_one(&blob));
+        assert_eq!(back[0]["reminder_minutes"], json!(minutes));
+    }
+}
+
+#[test]
+fn uid_override_and_null_uid() {
+    let mut blob = timed_blob();
+    blob.insert("uid".into(), Value::Null);
+    assert_eq!(render_resource(&[&blob], None, &[]).err(), Some(IcsError::ValidCalendarData));
+    let text = render_resource(&[&blob], Some("row-1@aster.calendar"), &[]).expect("render");
+    assert!(text.contains("UID:row-1@aster.calendar\r\n"));
+    assert_eq!(render_resource(&[&blob], Some("bad;uid"), &[]).err(), Some(IcsError::ValidCalendarData));
+    assert_eq!(render_resource(&[], None, &[]).err(), Some(IcsError::ValidCalendarData));
+    let master = recurring_blob();
+    assert_eq!(
+        render_resource(&[&master, &master], None, &[]).err(),
+        Some(IcsError::ValidObjectResource)
+    );
+}
+
+#[test]
+fn invalid_extra_lines_are_dropped() {
+    let mut blob = timed_blob();
+    blob.insert(
+        "ics_extra".into(),
+        json!({
+            "v": 1,
+            "props": ["X-OK:1", "DTSTART:20200101T000000Z", "BAD LINE", "X-CTL:a\u{0001}b", "METHOD:REQUEST"],
+            "components": [
+                ["BEGIN:X-THING", "X-A:1", "END:X-THING"],
+                ["BEGIN:VEVENT", "UID:nested", "END:VEVENT"],
+                ["BEGIN:X-OPEN", "X-A:1"]
+            ],
+            "calendar_props": ["X-WR-CALNAME:Ok", "METHOD:PUBLISH", "VERSION:3.0"]
+        }),
+    );
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("X-OK:1\r\n"));
+    assert!(flat.contains("BEGIN:X-THING\r\nX-A:1\r\nEND:X-THING\r\n"));
+    assert!(flat.contains("X-WR-CALNAME:Ok\r\n"));
+    assert!(!flat.contains("DTSTART:20200101"));
+    assert!(!flat.contains("BAD LINE"));
+    assert!(!flat.contains("X-CTL"));
+    assert!(!flat.contains("METHOD"));
+    assert!(!flat.contains("UID:nested"));
+    assert!(!flat.contains("X-OPEN"));
+    assert!(!flat.contains("VERSION:3.0"));
+    assert!(parse_resource(flat.as_bytes()).is_ok());
+}
+
+#[test]
+fn index_reads_blob_metadata() {
+    let mut blob = timed_blob();
+    blob.insert("dav_name".into(), json!("evt-1.ics"));
+    blob.insert("trashed_at".into(), json!("2026-03-03T00:00:00.000Z"));
+    let entry = index(&blob).expect("index");
+    assert_eq!(entry.uid.as_deref(), Some("evt-1@example.com"));
+    assert_eq!(entry.dav_name.as_deref(), Some("evt-1.ics"));
+    assert!(entry.trashed);
+    assert!(!entry.recurring);
+    assert!(!entry.is_task);
+    let mut task = timed_blob();
+    task.insert("event_kind".into(), json!("task"));
+    task.insert("dav_name".into(), json!("../x.ics"));
+    let entry = index(&task).expect("index");
+    assert!(entry.is_task);
+    assert_eq!(entry.dav_name, None);
+    let entry = index(&recurring_blob()).expect("index");
+    assert!(entry.recurring);
+    let entry = index(&override_blob()).expect("index");
+    assert!(!entry.recurring);
+    assert_eq!(entry.recurrence_id.as_deref(), Some("2026-03-09T08:00:00.000Z"));
+    let mut broken = timed_blob();
+    broken.remove("starts_at");
+    assert_eq!(index(&broken).err(), Some(IcsError::ValidCalendarData));
+}
+
+#[test]
+fn dav_names() {
+    for good in ["a.ics", "evt-1@example.com.ics", "A_b+c~d.e.ics"] {
+        assert!(valid_dav_name(good), "{good}");
+    }
+    let long_stem = "a".repeat(256);
+    for bad in [
+        "",
+        ".ics",
+        ".hidden.ics",
+        "a.ICS",
+        "a",
+        "a b.ics",
+        "a/b.ics",
+        "../a.ics",
+        "a%20.ics",
+        "\u{e9}.ics",
+        long_stem.as_str(),
+    ] {
+        assert!(!valid_dav_name(bad), "{bad}");
+    }
+    assert!(valid_dav_name(&format!("{}.ics", "a".repeat(255))));
+    assert!(!valid_dav_name(&format!("{}.ics", "a".repeat(256))));
+}
+
+#[test]
+fn caps_are_enforced() {
+    let big = vec![b'a'; 524_289];
+    assert_eq!(parse_resource(&big).err(), Some(IcsError::MaxResourceSize));
+    let lines: String = (0..10_001).map(|i| format!("X-L:{i}\r\n")).collect();
+    assert_eq!(parse_resource(event(&lines).as_bytes()).err(), Some(IcsError::MaxResourceSize));
+    let attendees: String = (0..201)
+        .map(|i| format!("ATTENDEE:mailto:p{i}@example.com\r\n"))
+        .collect();
+    assert_eq!(parse_resource(event(&attendees).as_bytes()).err(), Some(IcsError::MaxAttendees));
+    let exdate_lines = |n: usize| -> String {
+        (0..n)
+            .map(|i| {
+                let year = 2026 + i / 336;
+                let month = 1 + (i % 336) / 28;
+                let day = 1 + i % 28;
+                format!("EXDATE:{year}{month:02}{day:02}T100000Z\r\n")
+            })
+            .collect()
+    };
+    let within = format!("RRULE:FREQ=DAILY\r\n{}", exdate_lines(500));
+    assert!(parse_resource(event(&within).as_bytes()).is_ok());
+    let beyond = format!("RRULE:FREQ=DAILY\r\n{}", exdate_lines(501));
+    assert!(parse_resource(event(&beyond).as_bytes()).is_err());
+    let alarms: String = (0..17)
+        .map(|_| "BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n")
+        .collect();
+    assert_eq!(parse_resource(event(&alarms).as_bytes()).err(), Some(IcsError::MaxResourceSize));
+    let method = wrap("METHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260301T100000Z\r\nEND:VEVENT\r\n");
+    assert!(parse_resource(method.as_bytes()).is_err());
+    let todo = wrap("BEGIN:VTODO\r\nUID:t\r\nEND:VTODO\r\n");
+    assert_eq!(parse_resource(todo.as_bytes()).err(), Some(IcsError::SupportedComponent));
+    assert_eq!(parse_component(&todo).err(), Some(IcsError::SupportedComponent));
+    let hourly = event("RRULE:FREQ=HOURLY\r\n");
+    assert!(parse_resource(hourly.as_bytes()).is_err());
+    let by_hour = event("RRULE:FREQ=DAILY;BYHOUR=9\r\n");
+    assert!(parse_resource(by_hour.as_bytes()).is_err());
+    let rdate_only = event("RDATE:20260305T100000Z\r\n");
+    assert_eq!(parse_resource(rdate_only.as_bytes()).err(), Some(IcsError::ValidObjectResource));
+    let early = event("").replace("DTSTART:20260301T100000Z", "DTSTART:18000301T100000Z");
+    assert!(parse_resource(early.as_bytes()).is_err());
+    let two_uids = wrap(concat!(
+        "BEGIN:VEVENT\r\nUID:a\r\nDTSTART:20260301T100000Z\r\nEND:VEVENT\r\n",
+        "BEGIN:VEVENT\r\nUID:b\r\nDTSTART:20260301T100000Z\r\nEND:VEVENT\r\n"
+    ));
+    assert_eq!(parse_resource(two_uids.as_bytes()).err(), Some(IcsError::ValidObjectResource));
+    let mut many = timed_blob();
+    let list: Vec<Value> = (0..300)
+        .map(|i| json!({"email": format!("p{i}@example.com"), "response": "accepted"}))
+        .collect();
+    many.insert("attendees".into(), Value::Array(list));
+    let flat = unfold(&render_one(&many));
+    assert_eq!(flat.matches("\r\nATTENDEE").count(), 200);
+}
+
+#[test]
+fn time_range_single_events() {
+    let blob = timed_blob();
+    let start = 1_772_463_600_000;
+    let end = 1_772_467_200_000;
+    assert!(overlaps(&[&blob], Some(start), Some(end)));
+    assert!(overlaps(&[&blob], None, None));
+    assert!(overlaps(&[&blob], Some(start - 1), Some(start + 1)));
+    assert!(!overlaps(&[&blob], Some(end), Some(end + 1000)));
+    assert!(!overlaps(&[&blob], Some(start - 1000), Some(start)));
+    assert!(overlaps(&[&blob], None, Some(start + 1)));
+    assert!(!overlaps(&[&blob], Some(end), None));
+    let mut point = timed_blob();
+    point.insert("ends_at".into(), json!("2026-03-02T15:00:00.000Z"));
+    assert!(overlaps(&[&point], Some(start), Some(start + 1)));
+    assert!(!overlaps(&[&point], Some(start - 1000), Some(start)));
+    let mut day = timed_blob();
+    day.insert("is_all_day".into(), json!(true));
+    day.insert("starts_at".into(), json!("2026-03-02T00:00:00.000Z"));
+    day.insert("ends_at".into(), json!("2026-03-02T23:59:59.999Z"));
+    let next_day = 1_772_496_000_000;
+    assert!(overlaps(&[&day], Some(next_day - 1), Some(next_day)));
+    assert!(!overlaps(&[&day], Some(next_day), Some(next_day + 1000)));
+}
+
+#[test]
+fn time_range_recurring_series() {
+    let master = recurring_blob();
+    let moved = override_blob();
+    let hour = 3_600_000;
+    let monday_march_16 = 1_773_648_000_000;
+    assert!(overlaps(&[&master], Some(monday_march_16), Some(monday_march_16 + hour)));
+    let wednesday_march_4 = 1_772_611_200_000;
+    assert!(!overlaps(&[&master], Some(wednesday_march_4), Some(wednesday_march_4 + hour)));
+    let monday_march_9 = 1_773_043_200_000;
+    assert!(!overlaps(&[&master, &moved], Some(monday_march_9), Some(monday_march_9 + hour)));
+    assert!(overlaps(&[&master, &moved], Some(monday_march_9 + 2 * hour), Some(monday_march_9 + 3 * hour)));
+    let next_year = 1_804_000_000_000;
+    assert!(!overlaps(&[&master], Some(next_year), Some(next_year + hour)));
+    let mut endless = recurring_blob();
+    endless["recurrence"]["count"] = Value::Null;
+    assert!(overlaps(&[&endless], Some(next_year), Some(next_year + 7 * 24 * hour)));
+    let mut daily = recurring_blob();
+    daily["recurrence"] = json!({"frequency": "daily", "interval": 1, "count": null, "until": null});
+    daily.insert("recurrence_exceptions".into(), json!([]));
+    assert!(overlaps(&[&daily], None, None));
+}
+
+#[test]
+fn text_matching() {
+    let blob = timed_blob();
+    assert!(text_match(&[&blob], "SUMMARY", "TEAM", MatchMode::Contains, false));
+    assert!(!text_match(&[&blob], "SUMMARY", "TEAM", MatchMode::Contains, true));
+    assert!(text_match(&[&blob], "summary", "team, sync; notes", MatchMode::Equals, false));
+    assert!(text_match(&[&blob], "LOCATION", "room", MatchMode::StartsWith, false));
+    assert!(text_match(&[&blob], "DESCRIPTION", "TWO", MatchMode::EndsWith, false));
+    assert!(text_match(&[&blob], "CATEGORIES", "home", MatchMode::Contains, false));
+    assert!(text_match(&[&blob], "UID", "evt-1@example.com", MatchMode::Equals, false));
+    assert!(!text_match(&[&blob], "X-OTHER", "a", MatchMode::Contains, false));
+    assert!(text_match(&[&blob], "X-OTHER", "a", MatchMode::Contains, true));
+}
+
+#[test]
+fn selection_filters_properties() {
+    let text = render_one(&timed_blob());
+    let selection = Selection {
+        name: "VCALENDAR".into(),
+        all_props: false,
+        props: vec![SelectedProp { name: "VERSION".into(), novalue: false }],
+        all_comps: false,
+        comps: vec![Selection {
+            name: "VEVENT".into(),
+            all_props: false,
+            props: vec![
+                SelectedProp { name: "UID".into(), novalue: false },
+                SelectedProp { name: "summary".into(), novalue: true },
+            ],
+            all_comps: false,
+            comps: Vec::new(),
+        }],
+    };
+    let out = select(&text, &selection).expect("select");
+    assert_eq!(
+        out.as_str(),
+        "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:evt-1@example.com\r\nSUMMARY:\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n"
+    );
+    let all = Selection {
+        name: "VCALENDAR".into(),
+        all_props: true,
+        all_comps: true,
+        ..Selection::default()
+    };
+    assert_eq!(select(&text, &all).expect("select").as_str(), text);
+    let other = Selection { name: "VTODO".into(), ..Selection::default() };
+    assert_eq!(select(&text, &other).expect("select").as_str(), "");
+}
+
+struct Rng(u64);
+
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, n: usize) -> usize {
+        (self.next() % n.max(1) as u64) as usize
+    }
+}
+
+fn exercise(bytes: &[u8]) {
+    let everything = Selection {
+        name: "VCALENDAR".into(),
+        all_props: true,
+        all_comps: true,
+        ..Selection::default()
+    };
+    if let Ok(resource) = parse_resource(bytes) {
+        let mut merged = Vec::new();
+        for component in &resource.components {
+            if let Ok(blob) = merge_component(None, component) {
+                let _ = index(&blob);
+                merged.push(blob);
+            }
+        }
+        let refs: Vec<&Map<String, Value>> = merged.iter().collect();
+        let _ = overlaps(&refs, Some(1_700_000_000_000), Some(1_900_000_000_000));
+        let _ = text_match(&refs, "SUMMARY", "a", MatchMode::Contains, false);
+        if let Ok(out) = render_resource(&refs, None, &[]) {
+            assert!(parse_resource(out.as_bytes()).is_ok());
+            let _ = select(&out, &everything);
+        }
+    }
+    let text = String::from_utf8_lossy(bytes);
+    let _ = parse_component(&text);
+    let _ = select(&text, &everything);
+}
+
+#[test]
+fn arbitrary_bytes_never_panic() {
+    let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
+    let alphabet: &[u8] = b"BEGIN:VCALENDAREVTUIDSTRZ0123456789;=,\":\r\n \t\\-TZIDRRULEFREQ";
+    for _ in 0..3_000 {
+        let len = rng.below(400);
+        let bytes: Vec<u8> = (0..len)
+            .map(|_| {
+                if rng.below(4) == 0 {
+                    rng.next() as u8
+                } else {
+                    alphabet[rng.below(alphabet.len())]
+                }
+            })
+            .collect();
+        exercise(&bytes);
+    }
+}
+
+#[test]
+fn mutated_documents_never_panic() {
+    let mut rng = Rng(0x2545_f491_4f6c_dd1d);
+    let master = recurring_blob();
+    let moved = override_blob();
+    let seeds = vec![
+        render_one(&timed_blob()).into_bytes(),
+        render_resource(&[&master, &moved], None, &[])
+            .expect("render")
+            .as_bytes()
+            .to_vec(),
+        event("RRULE:FREQ=MONTHLY;BYDAY=-1FR;BYSETPOS=1\r\nEXDATE:20260401T100000Z\r\n").into_bytes(),
+    ];
+    let tokens: &[&[u8]] = &[
+        b"\r\n",
+        b"\r\n ",
+        b";",
+        b":",
+        b"\"",
+        b"BEGIN:VEVENT\r\n",
+        b"END:VEVENT\r\n",
+        b"TZID=Europe/Berlin",
+        b"VALUE=DATE",
+        b"99991231",
+        b"RRULE:FREQ=YEARLY;COUNT=10000\r\n",
+        b"\xff\xfe",
+    ];
+    for _ in 0..1_500 {
+        let mut bytes = seeds[rng.below(seeds.len())].clone();
+        for _ in 0..1 + rng.below(6) {
+            let at = rng.below(bytes.len() + 1);
+            match rng.below(3) {
+                0 => {
+                    let token = tokens[rng.below(tokens.len())];
+                    bytes.splice(at..at, token.iter().copied());
+                }
+                1 => {
+                    let end = (at + rng.below(20)).min(bytes.len());
+                    bytes.drain(at..end);
+                }
+                _ => {
+                    if at < bytes.len() {
+                        bytes[at] = rng.next() as u8;
+                    }
+                }
+            }
+        }
+        exercise(&bytes);
+    }
+}
+
+#[test]
+fn rendered_blobs_with_hostile_values_stay_valid() {
+    let mut rng = Rng(0x1234_5678_9abc_def1);
+    let pieces = ["\r\n", ";", ",", ":", "\\", "\"", "\u{0}", "\u{7f}", "BEGIN:VEVENT", "\u{1f600}", "a", " "];
+    for _ in 0..300 {
+        let mut text = String::new();
+        for _ in 0..rng.below(40) {
+            text.push_str(pieces[rng.below(pieces.len())]);
+        }
+        let mut blob = timed_blob();
+        blob.insert("title".into(), json!(text.clone()));
+        blob.insert("location".into(), json!(text.clone()));
+        blob.insert("tags".into(), json!([text.clone()]));
+        blob.insert(
+            "attendees".into(),
+            json!([{"email": format!("x{text}@example.com"), "display_name": text.clone(), "response": "accepted"}]),
+        );
+        blob.insert("organizer_email".into(), json!(format!("o{text}@example.com")));
+        if let Ok(out) = render_resource(&[&blob], None, &[]) {
+            assert!(out.lines().all(|l| l.len() <= 76));
+            parse_resource(out.as_bytes()).expect("rendered output parses");
+        }
+    }
+}
+
+#[test]
+fn module_has_no_io_or_storage() {
+    let sources = [
+        include_str!("mod.rs"),
+        include_str!("civil.rs"),
+        include_str!("lexer.rs"),
+        include_str!("limits.rs"),
+        include_str!("mapping.rs"),
+        include_str!("merge.rs"),
+        include_str!("parse.rs"),
+        include_str!("rrule.rs"),
+        include_str!("select.rs"),
+        include_str!("timerange.rs"),
+        include_str!("tz.rs"),
+        include_str!("windows_zones.rs"),
+        include_str!("write.rs"),
+    ];
+    let banned = [
+        ["std", "::fs"].concat(),
+        ["temp", "file"].concat(),
+        ["rusq", "lite"].concat(),
+        ["tok", "io::"].concat(),
+        ["trac", "ing::"].concat(),
+        ["print", "ln!"].concat(),
+        ["unsafe", " "].concat(),
+    ];
+    for source in sources {
+        for word in &banned {
+            assert!(!source.contains(word.as_str()), "{word}");
+        }
+    }
+}
