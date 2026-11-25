@@ -40,6 +40,7 @@ fn dummy_hash() -> &'static str {
 }
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -100,8 +101,76 @@ const PASSWORD_CHARSET: &[u8] = b"abcdefghjkmnpqrstuvwxyz23456789";
 const PASSWORD_SEGMENT_LEN: usize = 4;
 const PASSWORD_SEGMENTS: usize = 4;
 
+const HASH_PERMITS: usize = 2;
+const HASH_WAIT: Duration = Duration::from_secs(5);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum VerifyOutcome {
+    Matched(String),
+    NoMatch,
+    Busy,
+}
+
+pub struct HashGate {
+    permits: Arc<tokio::sync::Semaphore>,
+    wait: Duration,
+    active: AtomicUsize,
+    peak: AtomicUsize,
+    runs: AtomicUsize,
+}
+
+impl HashGate {
+    pub fn new(permits: usize, wait: Duration) -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(permits)),
+            wait,
+            active: AtomicUsize::new(0),
+            peak: AtomicUsize::new(0),
+            runs: AtomicUsize::new(0),
+        }
+    }
+
+    fn shared() -> Arc<HashGate> {
+        static GATE: std::sync::OnceLock<Arc<HashGate>> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| Arc::new(HashGate::new(HASH_PERMITS, HASH_WAIT)))
+            .clone()
+    }
+
+    pub fn peak(&self) -> usize {
+        self.peak.load(Ordering::SeqCst)
+    }
+
+    pub fn runs(&self) -> usize {
+        self.runs.load(Ordering::SeqCst)
+    }
+
+    async fn run<T, F>(self: &Arc<Self>, work: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> T + Send + 'static,
+    {
+        let permit = tokio::time::timeout(self.wait, self.permits.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()?;
+        let gate = self.clone();
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let now = gate.active.fetch_add(1, Ordering::SeqCst) + 1;
+            gate.peak.fetch_max(now, Ordering::SeqCst);
+            gate.runs.fetch_add(1, Ordering::SeqCst);
+            let result = work();
+            gate.active.fetch_sub(1, Ordering::SeqCst);
+            result
+        })
+        .await
+        .ok()
+    }
+}
+
 pub struct AppPasswords {
     db: Arc<Database>,
+    gate: Arc<HashGate>,
 }
 
 #[allow(dead_code)]
@@ -172,7 +241,21 @@ pub fn generate_app_password() -> String {
 #[allow(dead_code)]
 impl AppPasswords {
     pub fn new(db: Arc<Database>) -> Self {
-        Self { db }
+        Self {
+            db,
+            gate: HashGate::shared(),
+        }
+    }
+
+    pub fn with_gate(db: Arc<Database>, gate: Arc<HashGate>) -> Self {
+        Self { db, gate }
+    }
+
+    fn detached(&self) -> AppPasswords {
+        AppPasswords {
+            db: self.db.clone(),
+            gate: self.gate.clone(),
+        }
     }
 
     pub fn store(&self, label: &str, password: &str) -> Result<String, String> {
@@ -242,29 +325,51 @@ impl AppPasswords {
     }
 
     pub async fn verify_and_id_async(&self, password: &str) -> Option<String> {
-        let db = self.db.clone();
+        let me = self.detached();
         let pw = password.to_string();
-        tokio::task::spawn_blocking(move || AppPasswords { db }.verify_and_id(&pw))
+        self.gate
+            .run(move || me.verify_and_id(&pw))
             .await
-            .ok()
             .flatten()
     }
 
     pub async fn verify_and_id_cached(&self, username: &str, password: &str) -> Option<String> {
+        match self.verify_outcome(username, password).await {
+            VerifyOutcome::Matched(id) => Some(id),
+            VerifyOutcome::NoMatch | VerifyOutcome::Busy => None,
+        }
+    }
+
+    pub async fn spend_verify(&self, password: &str) -> VerifyOutcome {
+        let Some(_held) = crate::shutdown::current().hold() else {
+            return VerifyOutcome::NoMatch;
+        };
+        let me = self.detached();
+        let pw = password.to_string();
+        match self.gate.run(move || me.verify_match(&pw).is_some()).await {
+            Some(_) => VerifyOutcome::NoMatch,
+            None => VerifyOutcome::Busy,
+        }
+    }
+
+    pub async fn verify_outcome(&self, username: &str, password: &str) -> VerifyOutcome {
         if !crate::auth::session::listeners_may_sign_in() {
-            return None;
+            return VerifyOutcome::NoMatch;
         }
         let key = verify_cache_key(username, password);
         if let Some(id) = self.cached_match(&key) {
-            return Some(id);
+            return VerifyOutcome::Matched(id);
         }
-        let db = self.db.clone();
+        let me = self.detached();
         let pw = password.to_string();
-        let _held = crate::shutdown::current().hold()?;
-        let (id, hash) = tokio::task::spawn_blocking(move || AppPasswords { db }.verify_match(&pw))
-            .await
-            .ok()
-            .flatten()?;
+        let Some(_held) = crate::shutdown::current().hold() else {
+            return VerifyOutcome::NoMatch;
+        };
+        let (id, hash) = match self.gate.run(move || me.verify_match(&pw)).await {
+            None => return VerifyOutcome::Busy,
+            Some(None) => return VerifyOutcome::NoMatch,
+            Some(Some(found)) => found,
+        };
         if let Ok(mut cache) = self.db.app_password_cache.matches.lock() {
             let now = Instant::now();
             if cache.len() >= VERIFY_CACHE_MAX {
@@ -277,7 +382,7 @@ impl AppPasswords {
             }
             cache.insert(key, CachedVerify { id: id.clone(), hash, at: now });
         }
-        Some(id)
+        VerifyOutcome::Matched(id)
     }
 
     fn cached_match(&self, key: &[u8; 32]) -> Option<String> {
@@ -633,5 +738,63 @@ mod tests {
         let id_b = ap.store("b", &pw_b).unwrap();
         assert_eq!(ap.verify_and_id(&pw_a), Some(id_a));
         assert_eq!(ap.verify_and_id(&pw_b), Some(id_b));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn sixty_four_bad_attempts_never_hash_more_than_two_at_once() {
+        let (_dir, db) = test_db();
+        let gate = Arc::new(HashGate::new(HASH_PERMITS, HASH_WAIT));
+        let ap = Arc::new(AppPasswords::with_gate(db, gate.clone()));
+        ap.store("real", &generate_app_password()).unwrap();
+        let mut tasks = Vec::new();
+        for n in 0..64 {
+            let ap = ap.clone();
+            tasks.push(tokio::spawn(async move {
+                ap.verify_outcome(&format!("user{}@aster.test", n), "wrong-wrong-wrong-x")
+                    .await
+            }));
+        }
+        let mut busy = 0;
+        for task in tasks {
+            match task.await.unwrap() {
+                VerifyOutcome::Matched(_) => panic!("a wrong password matched"),
+                VerifyOutcome::Busy => busy += 1,
+                VerifyOutcome::NoMatch => {}
+            }
+        }
+        assert!(gate.peak() <= HASH_PERMITS, "peak was {}", gate.peak());
+        assert!(gate.runs() >= 1);
+        assert_eq!(gate.runs() + busy, 64);
+    }
+
+    #[tokio::test]
+    async fn a_gate_with_no_free_permit_answers_busy_without_hashing() {
+        let (_dir, db) = test_db();
+        let gate = Arc::new(HashGate::new(0, Duration::from_millis(50)));
+        let ap = AppPasswords::with_gate(db, gate.clone());
+        let pw = generate_app_password();
+        ap.store("real", &pw).unwrap();
+        assert_eq!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Busy);
+        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(ap.spend_verify(&pw).await, VerifyOutcome::Busy);
+        assert_eq!(gate.runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn spend_verify_hashes_once_and_never_caches() {
+        let (_dir, db) = test_db();
+        let gate = Arc::new(HashGate::new(HASH_PERMITS, HASH_WAIT));
+        let ap = AppPasswords::with_gate(db, gate.clone());
+        let pw = generate_app_password();
+        ap.store("real", &pw).unwrap();
+        assert_eq!(ap.spend_verify(&pw).await, VerifyOutcome::NoMatch);
+        assert_eq!(gate.runs(), 1);
+        assert!(ap.db.app_password_cache.matches.lock().unwrap().is_empty());
+        assert_eq!(ap.verify_outcome("u@aster.test", "wrong-wrong-wrong-x").await, VerifyOutcome::NoMatch);
+        assert_eq!(gate.runs(), 2);
+        assert!(matches!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Matched(_)));
+        assert_eq!(gate.runs(), 3);
+        assert!(matches!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Matched(_)));
+        assert_eq!(gate.runs(), 3);
     }
 }
