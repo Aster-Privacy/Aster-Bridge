@@ -5,6 +5,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
+pub mod http_util;
 pub mod server;
 pub mod store;
 pub mod vcard;
