@@ -37,6 +37,7 @@ pub mod folder_ops;
 pub mod folders;
 pub mod guard;
 pub mod http_listener;
+pub mod ics;
 pub mod imap;
 pub mod jmap;
 pub mod message_render;
