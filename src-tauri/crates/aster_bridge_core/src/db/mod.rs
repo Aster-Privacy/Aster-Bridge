@@ -117,6 +117,70 @@ fn plaintext_backup_path(db_path: &Path) -> PathBuf {
     sibling_path(db_path, ".plain")
 }
 
+fn copied_backup_marker_path(db_path: &Path) -> PathBuf {
+    sibling_path(db_path, ".plain.copied")
+}
+
+fn mark_backup_copied(db_path: &Path) -> Result<(), String> {
+    let marker = copied_backup_marker_path(db_path);
+    std::fs::write(&marker, b"1").map_err(|e| e.to_string())?;
+    sync_file(&marker);
+    crate::atomic_file::sync_parent_dir(db_path);
+    Ok(())
+}
+
+fn clear_backup_copied_marker(db_path: &Path) {
+    let marker = copied_backup_marker_path(db_path);
+    if let Err(e) = std::fs::remove_file(&marker) {
+        if e.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!("could not remove {}: {}", marker.display(), e);
+        }
+    }
+}
+
+fn older_plaintext_copies(db_path: &Path) -> Vec<PathBuf> {
+    let (Some(dir), Some(live)) = (db_path.parent(), db_path.file_name().and_then(|n| n.to_str())) else {
+        return Vec::new();
+    };
+    let prefix = format!("{}.plain.", live);
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return Vec::new();
+    };
+    let mut bases: Vec<PathBuf> = entries
+        .filter_map(|e| e.ok())
+        .filter_map(|e| e.file_name().to_str().map(str::to_string))
+        .filter_map(|name| {
+            let rest = name.strip_prefix(&prefix)?;
+            let digits = DB_FILE_SUFFIXES
+                .iter()
+                .filter(|s| !s.is_empty())
+                .find_map(|s| rest.strip_suffix(s))
+                .unwrap_or(rest);
+            (!digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| dir.join(format!("{}{}", prefix, digits)))
+        })
+        .collect();
+    bases.sort();
+    bases.dedup();
+    bases
+}
+
+fn retire_copied_backup(db_path: &Path, shred: ShredFn<'_>) {
+    let backup = plaintext_backup_path(db_path);
+    let retired = shred(&backup).and_then(|()| {
+        older_plaintext_copies(db_path)
+            .iter()
+            .try_for_each(|older| shred(older))
+    });
+    match retired {
+        Ok(()) => clear_backup_copied_marker(db_path),
+        Err(e) => tracing::warn!(
+            "encrypted database is in place but the plaintext copy remains until the next start: {}",
+            e
+        ),
+    }
+}
+
 fn quote_identifier(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -186,6 +250,7 @@ fn sync_file(path: &Path) {
 }
 
 type RenameFn<'a> = &'a dyn Fn(&Path, &Path) -> std::io::Result<()>;
+type ShredFn<'a> = &'a dyn Fn(&Path) -> Result<(), String>;
 
 fn move_db_files(from: &Path, to: &Path, rename: RenameFn<'_>) -> std::io::Result<()> {
     for suffix in DB_FILE_SUFFIXES {
@@ -212,7 +277,7 @@ fn shred_db_files(db_path: &Path) -> Result<(), String> {
     if failed.is_empty() {
         Ok(())
     } else {
-        Err(format!("could not delete {}", failed.join(", ")))
+        Err(format!("could not remove {}", failed.join(", ")))
     }
 }
 
@@ -226,6 +291,15 @@ fn migrate_plaintext_with_rename(
     db_path: &Path,
     key: &[u8; 32],
     rename: RenameFn<'_>,
+) -> Result<(), String> {
+    migrate_plaintext_with_hooks(db_path, key, rename, &shred_db_files)
+}
+
+fn migrate_plaintext_with_hooks(
+    db_path: &Path,
+    key: &[u8; 32],
+    rename: RenameFn<'_>,
+    shred: ShredFn<'_>,
 ) -> Result<(), String> {
     let plaintext = Connection::open(db_path).map_err(|e| e.to_string())?;
     if !is_readable(&plaintext) {
@@ -262,6 +336,7 @@ fn migrate_plaintext_with_rename(
     }
 
     let backup = plaintext_backup_path(db_path);
+    clear_backup_copied_marker(db_path);
     if backup.exists() {
         let aside = sibling_path(db_path, &format!(".plain.{}", unix_millis()));
         if let Err(e) = move_db_files(&backup, &aside, rename) {
@@ -291,9 +366,10 @@ fn migrate_plaintext_with_rename(
     }
     crate::atomic_file::sync_parent_dir(db_path);
 
-    if let Err(e) = shred_db_files(&backup) {
-        tracing::warn!("encrypted database is in place but the plaintext copy remains: {}", e);
+    if let Err(e) = mark_backup_copied(db_path) {
+        tracing::warn!("could not record that the plaintext copy was moved over: {}", e);
     }
+    retire_copied_backup(db_path, shred);
     Ok(())
 }
 
@@ -315,7 +391,14 @@ fn restore_plaintext_backup(db_path: &Path) -> Result<(), String> {
 
 fn discard_copied_plaintext_backup(conn: &Connection, db_path: &Path) {
     let backup = plaintext_backup_path(db_path);
+    if copied_backup_marker_path(db_path).is_file() {
+        retire_copied_backup(db_path, &shred_db_files);
+        return;
+    }
     if !backup.is_file() {
+        if let Err(e) = shred_db_files(&backup) {
+            tracing::warn!("could not remove the plaintext journal files: {}", e);
+        }
         return;
     }
     let expected = match Connection::open(&backup) {
@@ -629,6 +712,7 @@ fn open_keyed(db_path: &Path, key: &[u8; 32]) -> Result<Connection, String> {
             if plaintext_is_readable(db_path) {
                 migrate_plaintext_to_encrypted(db_path, key)?;
             } else {
+                clear_backup_copied_marker(db_path);
                 quarantine_unreadable_db(db_path)?;
             }
         }
@@ -4699,6 +4783,169 @@ mod encryption_tests {
         assert_eq!(stored_value(&db, "cursor").as_deref(), Some("42"));
         drop(db);
         assert_eq!(plaintext_value(&backup, "extra").as_deref(), Some("1"));
+    }
+
+    #[test]
+    fn a_plaintext_copy_left_by_a_failed_removal_is_removed_on_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        seed_plaintext(&db_path);
+
+        let key = [17u8; 32];
+        let failing_shred = |_: &Path| Err("injected removal failure".to_string());
+        migrate_plaintext_with_hooks(
+            &db_path,
+            &key,
+            &|from: &Path, to: &Path| std::fs::rename(from, to),
+            &failing_shred,
+        )
+        .unwrap();
+        let backup = plaintext_backup_path(&db_path);
+        assert_eq!(plaintext_value(&backup, "cursor").as_deref(), Some("42"));
+        assert!(copied_backup_marker_path(&db_path).is_file());
+
+        let db = Database::open_with_key(dir.path(), &key).unwrap();
+        assert_eq!(stored_value(&db, "cursor").as_deref(), Some("42"));
+        assert!(!backup.exists());
+        drop(db);
+        assert!(migration_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn older_plaintext_copies_are_removed_with_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        seed_plaintext(&db_path);
+        seed_plaintext(&plaintext_backup_path(&db_path));
+        for suffix in ["", "-wal", "-shm"] {
+            std::fs::write(dir.path().join(format!("bridge.db.plain.123{}", suffix)), b"old rows").unwrap();
+        }
+        let unrelated = dir.path().join("bridge.db.plain.notes");
+        std::fs::write(&unrelated, b"keep").unwrap();
+
+        let key = [19u8; 32];
+        migrate_plaintext_with_hooks(
+            &db_path,
+            &key,
+            &|from: &Path, to: &Path| std::fs::rename(from, to),
+            &shred_db_files,
+        )
+        .unwrap();
+
+        assert!(!copied_backup_marker_path(&db_path).exists());
+        assert!(unrelated.is_file());
+        std::fs::remove_file(&unrelated).unwrap();
+        assert!(migration_leftovers(dir.path()).is_empty(), "{:?}", migration_leftovers(dir.path()));
+    }
+
+    #[test]
+    fn an_older_plaintext_copy_that_cannot_be_removed_keeps_the_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        std::fs::write(&db_path, b"").unwrap();
+        let older = dir.path().join("bridge.db.plain.456");
+        std::fs::write(&older, b"old rows").unwrap();
+        mark_backup_copied(&db_path).unwrap();
+
+        let shred_all_but_older = |p: &Path| {
+            if p == older.as_path() {
+                Err("injected removal failure".to_string())
+            } else {
+                shred_db_files(p)
+            }
+        };
+        retire_copied_backup(&db_path, &shred_all_but_older);
+        assert!(copied_backup_marker_path(&db_path).is_file());
+        assert!(older.is_file());
+
+        retire_copied_backup(&db_path, &shred_db_files);
+        assert!(!copied_backup_marker_path(&db_path).exists());
+        assert!(!older.exists());
+    }
+
+    #[test]
+    fn a_plaintext_copy_is_removed_after_the_encrypted_database_changes() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        seed_plaintext(&db_path);
+
+        let key = [18u8; 32];
+        let failing_shred = |_: &Path| Err("injected removal failure".to_string());
+        migrate_plaintext_with_hooks(
+            &db_path,
+            &key,
+            &|from: &Path, to: &Path| std::fs::rename(from, to),
+            &failing_shred,
+        )
+        .unwrap();
+        let encrypted = Connection::open(&db_path).unwrap();
+        apply_key(&encrypted, &key).unwrap();
+        encrypted
+            .execute_batch("INSERT INTO sync_state (key, value) VALUES ('later', '1');")
+            .unwrap();
+        drop(encrypted);
+        best_effort_overwrite(&plaintext_backup_path(&db_path));
+        std::fs::write(sibling_path(&plaintext_backup_path(&db_path), "-wal"), b"journal").unwrap();
+
+        let db = Database::open_with_key(dir.path(), &key).unwrap();
+        assert_eq!(stored_value(&db, "later").as_deref(), Some("1"));
+        drop(db);
+        assert!(migration_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_swap_leaves_no_copied_marker() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        seed_plaintext(&db_path);
+
+        let key = [19u8; 32];
+        let enc_path = db_path.with_extension("db.enc");
+        let failing_rename = |from: &Path, to: &Path| {
+            if from == enc_path.as_path() {
+                Err(std::io::Error::other("injected rename failure"))
+            } else {
+                std::fs::rename(from, to)
+            }
+        };
+        std::fs::write(copied_backup_marker_path(&db_path), b"1").unwrap();
+        assert!(migrate_plaintext_with_rename(&db_path, &key, &failing_rename).is_err());
+        assert!(!copied_backup_marker_path(&db_path).exists());
+        assert_eq!(plaintext_value(&db_path, "cursor").as_deref(), Some("42"));
+    }
+
+    #[test]
+    fn a_stray_plaintext_journal_without_its_database_is_removed() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        let key = [20u8; 32];
+        drop(Database::open_with_key(dir.path(), &key).unwrap());
+        std::fs::write(sibling_path(&plaintext_backup_path(&db_path), "-wal"), b"journal").unwrap();
+
+        drop(Database::open_with_key(dir.path(), &key).unwrap());
+        assert!(migration_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_unreadable_database_keeps_the_plaintext_copy_even_when_marked() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join("bridge.db");
+        seed_plaintext(&db_path);
+
+        let key = [21u8; 32];
+        let failing_shred = |_: &Path| Err("injected removal failure".to_string());
+        migrate_plaintext_with_hooks(
+            &db_path,
+            &key,
+            &|from: &Path, to: &Path| std::fs::rename(from, to),
+            &failing_shred,
+        )
+        .unwrap();
+
+        drop(Database::open_with_key(dir.path(), &[22u8; 32]).unwrap());
+        let backup = plaintext_backup_path(&db_path);
+        assert_eq!(plaintext_value(&backup, "cursor").as_deref(), Some("42"));
+        assert!(!copied_backup_marker_path(&db_path).exists());
     }
 
     #[test]
