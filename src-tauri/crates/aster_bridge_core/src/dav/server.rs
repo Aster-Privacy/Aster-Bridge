@@ -34,9 +34,13 @@ use tokio::sync::RwLock;
 
 use crate::api_client::ApiClient;
 use crate::auth::app_passwords::AppPasswords;
+use crate::calendar::codec_ics::IcsCodec;
+use crate::calendar::store::CalendarStore;
 use crate::auth::session::Session;
 use crate::jmap::auth::{AuthedAccount, JmapAuth};
 
+use super::caldav::xml::CALDAV_NS;
+use super::caldav::{ALLOW_HEADER, DAV_HEADER, WELL_KNOWN_CALDAV_PATH};
 use super::store::{
     collection_ctag, is_safe_uid, ContactEntry, ContactsStore, DeleteOutcome, Preconditions,
     PutOutcome,
@@ -54,7 +58,7 @@ const PRINCIPAL_PATH: &str = "/principals/user/";
 const HOME_PATH: &str = "/addressbooks/user/";
 const BOOK_PATH: &str = "/addressbooks/user/contacts/";
 const WELL_KNOWN_PATH: &str = "/.well-known/carddav";
-const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
+pub(crate) const MAX_BODY_BYTES: usize = 2 * 1024 * 1024;
 const MAX_RESOURCE_SIZE: usize = 512 * 1024;
 const MAX_HEADER_COUNT: usize = 100;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
@@ -62,7 +66,7 @@ const REQUEST_DEADLINE: Duration = Duration::from_secs(60);
 const CALENDARS_PREFIX: &str = "/calendars";
 const ADDRESSBOOKS_PREFIX: &str = "/addressbooks";
 const NAMESPACES: &str =
-    r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/""#;
+    r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:carddav" xmlns:CS="http://calendarserver.org/ns/" xmlns:CAL="urn:ietf:params:xml:ns:caldav""#;
 
 #[derive(Clone)]
 pub struct DavState {
@@ -70,6 +74,7 @@ pub struct DavState {
     pub auth: Arc<JmapAuth>,
     pub bind_port: u16,
     pub use_https: bool,
+    pub calendar: Option<Arc<CalendarStore>>,
 }
 
 impl FromRef<DavState> for Arc<JmapAuth> {
@@ -94,7 +99,7 @@ pub async fn run(
         let listener = crate::port_picker::bind_loopback_listener(addr)
             .await
             .map_err(|e| format!("bind {} failed: {}", sock_addr, e))?;
-        tracing::info!("CardDAV server listening on https://{}", sock_addr);
+        tracing::info!("CardDAV and CalDAV server listening on https://{}", sock_addr);
         return crate::http_listener::serve(listener, crate::conn_limit::Protocol::Dav, app, Some(cfg)).await;
     }
 
@@ -114,7 +119,7 @@ pub async fn serve(
     let sock_addr = listener.local_addr().map_err(|e| e.to_string())?;
     let app = build_app(session, client, passwords, sock_addr.port(), false);
 
-    tracing::info!("CardDAV server listening on http://{}", sock_addr);
+    tracing::info!("CardDAV and CalDAV server listening on http://{}", sock_addr);
 
     crate::http_listener::serve(listener, crate::conn_limit::Protocol::Dav, app, None).await
 }
@@ -125,6 +130,18 @@ pub fn build_app(
     passwords: Arc<AppPasswords>,
     bind_port: u16,
     use_https: bool,
+) -> Router {
+    let calendar = Arc::new(CalendarStore::new(client.clone(), session.clone(), Arc::new(IcsCodec)));
+    build_app_with_calendar(session, client, passwords, bind_port, use_https, Some(calendar))
+}
+
+pub(crate) fn build_app_with_calendar(
+    session: Arc<RwLock<Session>>,
+    client: Arc<ApiClient>,
+    passwords: Arc<AppPasswords>,
+    bind_port: u16,
+    use_https: bool,
+    calendar: Option<Arc<CalendarStore>>,
 ) -> Router {
     let auth = Arc::new(JmapAuth {
         passwords,
@@ -137,10 +154,12 @@ pub fn build_app(
         auth,
         bind_port,
         use_https,
+        calendar,
     };
 
-    Router::new()
+    let router = Router::new()
         .route(WELL_KNOWN_PATH, any(well_known))
+        .route(WELL_KNOWN_CALDAV_PATH, any(well_known))
         .route(ROOT_PATH, any(collection_handler))
         .route("/principals", any(collection_handler))
         .route("/principals/", any(collection_handler))
@@ -152,7 +171,9 @@ pub fn build_app(
         .route(HOME_PATH, any(collection_handler))
         .route("/addressbooks/user/contacts", any(collection_handler))
         .route(BOOK_PATH, any(collection_handler))
-        .route("/addressbooks/user/contacts/:name", any(card_handler))
+        .route("/addressbooks/user/contacts/:name", any(card_handler));
+
+    super::caldav::routes(router)
         .layer(middleware::from_fn(request_deadline))
         .layer(DefaultBodyLimit::max(MAX_BODY_BYTES))
         .layer(middleware::from_fn(move |req, next| {
@@ -286,13 +307,11 @@ fn dav_headers() -> [(header::HeaderName, HeaderValue); 2] {
     [
         (
             header::HeaderName::from_static("dav"),
-            HeaderValue::from_static("1, 3, addressbook"),
+            HeaderValue::from_static(DAV_HEADER),
         ),
         (
             header::HeaderName::from_static("allow"),
-            HeaderValue::from_static(
-                "OPTIONS, GET, HEAD, PUT, DELETE, PROPFIND, REPORT",
-            ),
+            HeaderValue::from_static(ALLOW_HEADER),
         ),
     ]
 }
@@ -337,6 +356,7 @@ fn prop_namespace(local: &str) -> &'static str {
         | "supported-address-data"
         | "max-resource-size"
         | "address-data" => CARDDAV_NS,
+        "calendar-home-set" | "calendar-user-address-set" => CALDAV_NS,
         _ => DAV_NS,
     }
 }
@@ -346,6 +366,7 @@ fn namespace_prefix(ns: &str) -> Option<&'static str> {
         DAV_NS => Some("D"),
         CARDDAV_NS => Some("C"),
         CALENDARSERVER_NS => Some("CS"),
+        CALDAV_NS => Some("CAL"),
         _ => None,
     }
 }
@@ -453,6 +474,13 @@ fn plain_collection_props(display_name: &str) -> Vec<(&'static str, String)> {
                 HOME_PATH
             ),
         ),
+        (
+            "calendar-home-set",
+            format!(
+                "<CAL:calendar-home-set><D:href>{}</D:href></CAL:calendar-home-set>",
+                super::caldav::paths::CALENDAR_HOME
+            ),
+        ),
         ("current-user-privilege-set", privilege_set()),
         (
             "supported-report-set",
@@ -461,8 +489,26 @@ fn plain_collection_props(display_name: &str) -> Vec<(&'static str, String)> {
     ]
 }
 
-fn principal_props(email: &str) -> Vec<(&'static str, String)> {
+fn principal_addresses(session: &Session) -> Vec<String> {
+    let mut out = vec![session.email.clone()];
+    for identity in session.send_identities.iter().filter(|i| i.enabled) {
+        if !out.iter().any(|a| a.eq_ignore_ascii_case(&identity.address)) {
+            out.push(identity.address.clone());
+        }
+    }
+    out
+}
+
+fn principal_props(email: &str, addresses: &[String]) -> Vec<(&'static str, String)> {
     let mut props = plain_collection_props(email);
+    let hrefs: String = addresses
+        .iter()
+        .map(|a| format!("<D:href>mailto:{}</D:href>", escape_xml(a)))
+        .collect();
+    props.push((
+        "calendar-user-address-set",
+        format!("<CAL:calendar-user-address-set>{}</CAL:calendar-user-address-set>", hrefs),
+    ));
     props[0] = (
         "resourcetype",
         "<D:resourcetype><D:principal/></D:resourcetype>".to_string(),
@@ -635,7 +681,10 @@ async fn propfind_collection(state: DavState, path: String, req: Request) -> Res
         Err(message) => return (StatusCode::BAD_REQUEST, message).into_response(),
     };
 
-    let email = state.auth.session.read().await.email.clone();
+    let (email, addresses) = {
+        let session = state.auth.session.read().await;
+        (session.email.clone(), principal_addresses(&session))
+    };
 
     let mut out = String::new();
 
@@ -643,7 +692,7 @@ async fn propfind_collection(state: DavState, path: String, req: Request) -> Res
         PRINCIPAL_PATH => {
             out.push_str(&response_block(
                 PRINCIPAL_PATH,
-                render_propstats(&props, &principal_props(&email)),
+                render_propstats(&props, &principal_props(&email, &addresses)),
             ));
         }
         BOOK_PATH => {
@@ -688,7 +737,7 @@ async fn propfind_collection(state: DavState, path: String, req: Request) -> Res
             if depth != "0" && other == ROOT_PATH {
                 out.push_str(&response_block(
                     PRINCIPAL_PATH,
-                    render_propstats(&props, &principal_props(&email)),
+                    render_propstats(&props, &principal_props(&email, &addresses)),
                 ));
             }
         }
@@ -798,7 +847,7 @@ fn etag_values(headers: &HeaderMap, name: &str, weak: bool) -> Option<Vec<String
     Some(tags)
 }
 
-fn preconditions(headers: &HeaderMap) -> Preconditions {
+pub(crate) fn preconditions(headers: &HeaderMap) -> Preconditions {
     Preconditions {
         if_match: etag_values(headers, "if-match", false),
         if_none_match: etag_values(headers, "if-none-match", true),
@@ -1054,7 +1103,7 @@ mod tests {
     fn principal_props_expose_the_addressbook_home_set() {
         let rendered = render_propstats(
             &props(&["addressbook-home-set", "resourcetype"]),
-            &principal_props("user@aster.test"),
+            &principal_props("user@aster.test", &[]),
         );
 
         assert!(rendered.contains("<C:addressbook-home-set><D:href>/addressbooks/user/</D:href>"));
@@ -1099,7 +1148,7 @@ mod tests {
     fn dav_header_does_not_advertise_locking() {
         let headers = dav_headers();
         let dav = headers[0].1.to_str().unwrap();
-        assert_eq!(dav, "1, 3, addressbook");
+        assert_eq!(dav, "1, 3, access-control, addressbook, calendar-access");
         assert!(!dav.split(',').any(|class| class.trim() == "2"));
     }
 
@@ -1156,10 +1205,10 @@ mod tests {
 
     #[test]
     fn principal_url_matches_its_exact_name() {
-        let rendered = render_propstats(&props(&["principal-URL"]), &principal_props("u@aster.test"));
+        let rendered = render_propstats(&props(&["principal-URL"]), &principal_props("u@aster.test", &[]));
         assert!(rendered.contains("<D:principal-URL><D:href>/principals/user/</D:href>"));
 
-        let rendered = render_propstats(&props(&["principal-url"]), &principal_props("u@aster.test"));
+        let rendered = render_propstats(&props(&["principal-url"]), &principal_props("u@aster.test", &[]));
         assert!(rendered.contains("HTTP/1.1 404 Not Found"));
     }
 
