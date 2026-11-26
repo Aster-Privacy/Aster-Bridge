@@ -870,6 +870,26 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
 }
 
 #[tokio::test]
+async fn a_put_to_an_unusable_name_is_refused_with_a_reason() {
+    let h = Harness::start().await;
+    for name in ["noext", "a%20b.ics", "Event.ICS", ".hidden.ics", "a%2Fb.ics"] {
+        let reply = h.put_ics(name, &simple("named-1", "Named"), &[]).await;
+        assert_eq!(reply.status, 403, "{}", name);
+        assert!(reply.body.contains("valid-calendar-object-resource"), "{}", name);
+        assert!(h.ops().is_empty(), "{}", name);
+        assert_eq!(h.get(name).await.status, 404, "{}", name);
+        assert_eq!(h.delete(name, &[]).await.status, 404, "{}", name);
+    }
+    let elsewhere = format!("/calendars/user/{}/noext", Uuid::new_v4());
+    let reply = h
+        .call("PUT", &elsewhere, &[("content-type", "text/calendar; charset=utf-8")], simple("named-2", "Named").into_bytes(), true)
+        .await;
+    assert_eq!(reply.status, 404);
+    assert!(h.ops().is_empty());
+    assert_eq!(h.put_ics("named-1.ics", &simple("named-1", "Named"), &[]).await.status, 201);
+}
+
+#[tokio::test]
 async fn thunderbird_sees_ctag_change_and_refetches() {
     let h = Harness::start().await;
     let before = h.calendar_tags().await;

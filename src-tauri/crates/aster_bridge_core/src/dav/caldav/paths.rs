@@ -93,6 +93,18 @@ pub fn parse_calendar_path(raw: &str) -> Option<CalPath> {
     }
 }
 
+pub fn unusable_object_name(raw: &str) -> Option<Uuid> {
+    if parse_calendar_path(raw).is_some() || raw.len() > MAX_PATH_BYTES || raw.ends_with('/') {
+        return None;
+    }
+    let rest = raw.strip_prefix(CALENDAR_HOME)?;
+    let (id, name) = rest.split_once('/')?;
+    if name.is_empty() || name.contains('/') {
+        return None;
+    }
+    parse_calendar_id(id)
+}
+
 fn strip_authority<'a>(href: &'a str, authority_ok: &dyn Fn(&str) -> bool) -> Option<&'a str> {
     let lower = href.get(..8).map(str::to_ascii_lowercase).unwrap_or_default();
     let rest = if lower.starts_with("https://") {
@@ -158,6 +170,32 @@ mod tests {
             parse_calendar_path(&format!("/calendars/user/{}/a%40b.ics", ID)),
             Some(CalPath::Object(id(), "a@b.ics".to_string()))
         );
+    }
+
+    #[test]
+    fn unusable_names_are_told_apart_from_missing_paths() {
+        for name in ["noext", "a%20b.ics", "Event.ICS", "caf%C3%A9.ics", ".hidden.ics", "a%2Fb.ics", "%2e%2e", "a%00.ics", "%ZZ.ics"] {
+            assert_eq!(
+                unusable_object_name(&format!("/calendars/user/{}/{}", ID, name)),
+                Some(id()),
+                "{}",
+                name
+            );
+        }
+        for raw in [
+            format!("/calendars/user/{}/event-1.ics", ID),
+            format!("/calendars/user/{}/", ID),
+            format!("/calendars/user/{}", ID),
+            format!("/calendars/user/{}/noext/", ID),
+            format!("/calendars/user/{}/a/b.ics", ID),
+            format!("/calendars/user/{}/", ID.to_ascii_uppercase()) + "noext",
+            "/calendars/user/not-a-uuid/noext".to_string(),
+            format!("/calendars/other/{}/noext", ID),
+            format!("/calendars/user/{}/{}", ID, "x".repeat(MAX_PATH_BYTES)),
+            "/calendars/user//noext".to_string(),
+        ] {
+            assert_eq!(unusable_object_name(&raw), None, "{}", raw);
+        }
     }
 
     #[test]

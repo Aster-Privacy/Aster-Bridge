@@ -29,7 +29,10 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::errors::{caldav_error, dav_precondition, store_error_response};
-use super::paths::{calendar_href, object_href, parse_calendar_path, parse_href_in_collection, CalPath, CALENDAR_HOME, CALENDARS_TOP};
+use super::paths::{
+    calendar_href, object_href, parse_calendar_path, parse_href_in_collection, unusable_object_name, CalPath, CALENDAR_HOME,
+    CALENDARS_TOP,
+};
 use super::props::{
     calendar_data_xml, calendar_props, empty_element, home_props, multistatus, multistatus_with_token, normalize_color,
     object_props, propstat, render_propstats, response_block, status_response, unavailable_propstats, wants_calendar_data,
@@ -154,10 +157,24 @@ pub async fn calendar_handler(_account: AuthedAccount, State(state): State<DavSt
     let kind = route_kind(path.as_ref());
     let resp = match (path, state.calendar.clone()) {
         (Some(path), Some(store)) => dispatch(&state, &store, path, req).await,
+        (None, Some(store)) if method == axum::http::Method::PUT => refuse_unusable_name(&store, req.uri().path()).await,
         _ => empty_status(StatusCode::NOT_FOUND),
     };
     tracing::debug!(route = kind, method = method.as_str(), status = resp.status().as_u16(), "caldav request");
     resp
+}
+
+async fn refuse_unusable_name(store: &CalendarStore, raw: &str) -> Response {
+    let Some(id) = unusable_object_name(raw) else {
+        return empty_status(StatusCode::NOT_FOUND);
+    };
+    let Ok(ring) = store.ready().await else {
+        return empty_status(StatusCode::NOT_FOUND);
+    };
+    if store.calendar(&ring, id).await.is_none() {
+        return empty_status(StatusCode::NOT_FOUND);
+    }
+    caldav_error(StatusCode::FORBIDDEN, "valid-calendar-object-resource")
 }
 
 async fn dispatch(state: &DavState, store: &CalendarStore, path: CalPath, req: Request) -> Response {
