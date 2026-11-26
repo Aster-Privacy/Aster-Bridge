@@ -1,0 +1,523 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+use base64::alphabet;
+use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+use base64::engine::DecodePaddingMode;
+use base64::Engine as _;
+use hkdf::Hkdf;
+use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
+use sha2::{Digest, Sha256};
+use subtle::ConstantTimeEq;
+use zeroize::{Zeroize, Zeroizing};
+
+use crate::api_client::ApiClient;
+use crate::auth::session::Session;
+use crate::crypto::account_key::{
+    derive_context_key, load_account_keyring, AccountKey, AccountKeyring, ACCOUNT_KEY_LEN,
+};
+use crate::crypto::vault::{decrypt_vault_with_iterations, VaultContents};
+use crate::error::{BridgeError, Result};
+
+pub const CALENDAR_CONTEXT: &str = "astermail-calendar-v2";
+pub const PQ_SECRET_BYTES: usize = 2400;
+pub const KEY_ID_BYTES: usize = 16;
+const PQ_SEED_BYTES: usize = 64;
+const SALT_PREFIX: &[u8] = b"astermail-calendar-v3-pq";
+const KEY_INFO: &[u8] = b"astermail-calendar-v3";
+const KEY_ID_PREFIX: &[u8] = b"astermail-calendar-v3-id";
+
+pub type KeyId = [u8; KEY_ID_BYTES];
+pub type PqSecret = Zeroizing<Vec<u8>>;
+pub type PqSalt = Zeroizing<[u8; 32]>;
+
+const FORGIVING: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new()
+        .with_decode_padding_mode(DecodePaddingMode::Indifferent)
+        .with_decode_allow_trailing_bits(true),
+);
+
+pub(crate) fn decode_forgiving(value: &str) -> Option<Zeroizing<Vec<u8>>> {
+    let mut cleaned: Zeroizing<Vec<u8>> = Zeroizing::new(
+        value
+            .bytes()
+            .filter(|c| !c.is_ascii_whitespace())
+            .collect(),
+    );
+    if cleaned.len() % 4 == 0 {
+        for _ in 0..2 {
+            if cleaned.last() == Some(&b'=') {
+                cleaned.pop();
+            }
+        }
+    }
+    if cleaned.len() % 4 == 1 {
+        return None;
+    }
+    if !cleaned
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || *c == b'+' || *c == b'/')
+    {
+        return None;
+    }
+    FORGIVING.decode(cleaned.as_slice()).ok().map(Zeroizing::new)
+}
+
+pub fn calendar_pq_secret(key_b64: Option<&str>, seed_b64: Option<&str>) -> Option<PqSecret> {
+    if let Some(key) = key_b64.filter(|k| !k.is_empty()) {
+        let bytes = decode_forgiving(key)?;
+        return (bytes.len() == PQ_SECRET_BYTES).then_some(bytes);
+    }
+    let seed = decode_forgiving(seed_b64.filter(|s| !s.is_empty())?)?;
+    if seed.len() != PQ_SEED_BYTES {
+        return None;
+    }
+    let mut d = ml_kem::array::Array::try_from(&seed[..32]).ok()?;
+    let mut z = ml_kem::array::Array::try_from(&seed[32..]).ok()?;
+    let (dk, _ek) = MlKem768::generate_deterministic(&d, &z);
+    d.as_mut_slice().zeroize();
+    z.as_mut_slice().zeroize();
+    let mut encoded = dk.as_bytes();
+    let out = Zeroizing::new(encoded.as_slice().to_vec());
+    encoded.as_mut_slice().zeroize();
+    (out.len() == PQ_SECRET_BYTES).then_some(out)
+}
+
+fn contains_secret_ct(secrets: &[PqSecret], candidate: &[u8]) -> bool {
+    let mut found = subtle::Choice::from(0u8);
+    for existing in secrets {
+        if existing.len() == candidate.len() {
+            found |= existing[..].ct_eq(candidate);
+        }
+    }
+    bool::from(found)
+}
+
+pub fn vault_pq_secrets(vault: &VaultContents) -> Vec<PqSecret> {
+    let top = calendar_pq_secret(
+        vault.ratchet_pq_identity_key.as_deref(),
+        vault.ratchet_pq_identity_seed.as_deref(),
+    );
+    let previous = vault.ratchet_previous_keys.iter().flatten().map(|set| {
+        calendar_pq_secret(
+            set.ratchet_pq_identity_key.as_deref(),
+            set.ratchet_pq_identity_seed.as_deref(),
+        )
+    });
+    let mut all: Vec<PqSecret> = Vec::new();
+    for secret in std::iter::once(top).chain(previous).flatten() {
+        if !contains_secret_ct(&all, &secret) {
+            all.push(secret);
+        }
+    }
+    all
+}
+
+pub fn calendar_pq_salt(pq_secret: &[u8]) -> Option<PqSalt> {
+    if pq_secret.len() != PQ_SECRET_BYTES {
+        return None;
+    }
+    let mut hasher = Sha256::new();
+    hasher.update(SALT_PREFIX);
+    hasher.update(pq_secret);
+    let mut digest = hasher.finalize();
+    let mut out = Zeroizing::new([0u8; 32]);
+    out.copy_from_slice(&digest);
+    digest.as_mut_slice().zeroize();
+    Some(out)
+}
+
+pub fn calendar_base_key(account_key: &[u8; ACCOUNT_KEY_LEN]) -> AccountKey {
+    derive_context_key(account_key, CALENDAR_CONTEXT)
+}
+
+pub struct V3Key {
+    id: KeyId,
+    key: Zeroizing<[u8; 32]>,
+}
+
+impl V3Key {
+    pub fn derive(base_raw: &[u8; 32], salt: &[u8; 32]) -> Self {
+        let hk = Hkdf::<Sha256>::new(Some(salt), base_raw);
+        let mut key = Zeroizing::new([0u8; 32]);
+        hk.expand(KEY_INFO, key.as_mut())
+            .expect("hkdf output of 32 bytes is always valid");
+        let mut hasher = Sha256::new();
+        hasher.update(KEY_ID_PREFIX);
+        hasher.update(&key[..]);
+        let mut digest = hasher.finalize();
+        let mut id = [0u8; KEY_ID_BYTES];
+        id.copy_from_slice(&digest[..KEY_ID_BYTES]);
+        digest.as_mut_slice().zeroize();
+        Self { id, key }
+    }
+
+    pub fn id(&self) -> &KeyId {
+        &self.id
+    }
+
+    pub(crate) fn key_bytes(&self) -> &[u8; 32] {
+        &self.key
+    }
+
+    fn duplicate(&self) -> Self {
+        Self {
+            id: self.id,
+            key: Zeroizing::new(*self.key),
+        }
+    }
+}
+
+pub struct CalendarKeyring {
+    v2_read: Vec<AccountKey>,
+    v2_write: Option<AccountKey>,
+    has_pq: bool,
+    v3_write: Option<V3Key>,
+    v3_read: Vec<V3Key>,
+}
+
+impl CalendarKeyring {
+    pub fn empty() -> Self {
+        Self {
+            v2_read: Vec::new(),
+            v2_write: None,
+            has_pq: false,
+            v3_write: None,
+            v3_read: Vec::new(),
+        }
+    }
+
+    pub fn build(accounts: &AccountKeyring, vault: &VaultContents) -> Self {
+        Self::from_parts(accounts, &vault_pq_secrets(vault))
+    }
+
+    pub fn from_parts(accounts: &AccountKeyring, pq_secrets: &[PqSecret]) -> Self {
+        let v2_read: Vec<AccountKey> = accounts.all.iter().map(|k| calendar_base_key(k)).collect();
+        let v2_write = accounts.current.as_ref().map(|k| calendar_base_key(k));
+        let salts: Vec<PqSalt> = pq_secrets
+            .iter()
+            .filter_map(|secret| calendar_pq_salt(secret))
+            .collect();
+        let has_pq = !salts.is_empty();
+        let v3_write = match (v2_write.as_ref(), salts.first()) {
+            (Some(base), Some(salt)) => Some(V3Key::derive(base, salt)),
+            _ => None,
+        };
+        let mut v3_read: Vec<V3Key> = Vec::new();
+        if let Some(write) = v3_write.as_ref() {
+            v3_read.push(write.duplicate());
+        }
+        for base in &v2_read {
+            for salt in &salts {
+                let derived = V3Key::derive(base, salt);
+                if !v3_read.iter().any(|k| k.id == derived.id) {
+                    v3_read.push(derived);
+                }
+            }
+        }
+        Self {
+            v2_read,
+            v2_write,
+            has_pq,
+            v3_write,
+            v3_read,
+        }
+    }
+
+    pub fn has_pq(&self) -> bool {
+        self.has_pq
+    }
+
+    pub fn v2_read_keys(&self) -> &[AccountKey] {
+        &self.v2_read
+    }
+
+    pub fn v2_write_key(&self) -> Option<&AccountKey> {
+        self.v2_write.as_ref()
+    }
+
+    pub fn v3_write_key(&self) -> Option<&V3Key> {
+        self.v3_write.as_ref()
+    }
+
+    pub fn v3_key(&self, id: &KeyId) -> Option<&V3Key> {
+        self.v3_read.iter().find(|k| k.id == *id)
+    }
+
+    pub fn v3_key_ids(&self) -> Vec<KeyId> {
+        self.v3_read.iter().map(|k| k.id).collect()
+    }
+
+    pub fn is_write_id(&self, id: &KeyId) -> bool {
+        self.v3_write.as_ref().is_some_and(|k| k.id == *id)
+    }
+
+    pub fn can_read(&self) -> bool {
+        !self.v2_read.is_empty()
+    }
+
+    pub fn can_write(&self) -> bool {
+        if self.has_pq {
+            self.v3_write.is_some()
+        } else {
+            self.v2_write.is_some()
+        }
+    }
+}
+
+pub async fn load_calendar_keyring(
+    client: &ApiClient,
+    session: &tokio::sync::RwLock<Session>,
+) -> Result<CalendarKeyring> {
+    let (token, passphrase) = {
+        let guard = session.read().await;
+        (
+            Zeroizing::new(guard.access_token.to_string()),
+            Zeroizing::new(guard.vault_passphrase.clone()),
+        )
+    };
+    let Some(record) = client.get_vault(&token).await? else {
+        return Ok(CalendarKeyring::empty());
+    };
+    let vault_passphrase = passphrase.clone();
+    let vault = tokio::task::spawn_blocking(move || {
+        decrypt_vault_with_iterations(
+            &record.encrypted_vault,
+            &record.vault_nonce,
+            &vault_passphrase,
+            record.vault_kdf_iterations,
+        )
+    })
+    .await
+    .map_err(|_| BridgeError::Crypto("vault task failed".to_string()))??;
+    let previous_keys = Zeroizing::new(vault.previous_keys.clone().unwrap_or_default());
+    let identity_key = Zeroizing::new(vault.identity_key.clone());
+    let accounts =
+        load_account_keyring(client, &token, &identity_key, &previous_keys, &passphrase).await;
+    tokio::task::spawn_blocking(move || CalendarKeyring::build(&accounts, &vault))
+        .await
+        .map_err(|_| BridgeError::Crypto("keyring task failed".to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use base64::engine::general_purpose::STANDARD;
+
+    fn hex(bytes: &[u8]) -> String {
+        bytes.iter().map(|b| format!("{:02x}", b)).collect()
+    }
+
+    fn seed(fill: u8) -> String {
+        STANDARD.encode([fill; 64])
+    }
+
+    fn expanded(fill: u8) -> String {
+        STANDARD.encode(calendar_pq_secret(None, Some(&seed(fill))).unwrap().as_slice())
+    }
+
+    fn vault_json(value: serde_json::Value) -> VaultContents {
+        let mut base = serde_json::json!({ "identity_key": "" });
+        for (k, v) in value.as_object().unwrap() {
+            base[k] = v.clone();
+        }
+        serde_json::from_value(base).unwrap()
+    }
+
+    fn ring(current: Option<[u8; 32]>, others: &[[u8; 32]]) -> AccountKeyring {
+        let mut all: Vec<AccountKey> = Vec::new();
+        if let Some(c) = current {
+            all.push(Zeroizing::new(c));
+        }
+        for o in others {
+            all.push(Zeroizing::new(*o));
+        }
+        AccountKeyring {
+            current: current.map(Zeroizing::new),
+            all,
+        }
+    }
+
+    #[test]
+    fn seed_expands_to_decapsulation_key() {
+        let secret = calendar_pq_secret(None, Some(&seed(7))).unwrap();
+        assert_eq!(secret.len(), PQ_SECRET_BYTES);
+        let again = calendar_pq_secret(None, Some(&seed(7))).unwrap();
+        assert_eq!(secret[..], again[..]);
+        let inbound =
+            crate::crypto::inbound::decode_pq_decap_key(None, Some(&seed(7))).unwrap();
+        assert_eq!(secret[..], inbound[..]);
+    }
+
+    #[test]
+    fn expanded_key_wins_over_seed() {
+        let key = expanded(1);
+        let secret = calendar_pq_secret(Some(&key), Some(&seed(2))).unwrap();
+        assert_eq!(STANDARD.encode(secret.as_slice()), key);
+    }
+
+    #[test]
+    fn wrong_length_key_never_falls_back_to_seed() {
+        let short = STANDARD.encode([3u8; 2399]);
+        assert!(calendar_pq_secret(Some(&short), Some(&seed(2))).is_none());
+        let long = STANDARD.encode([3u8; 2401]);
+        assert!(calendar_pq_secret(Some(&long), Some(&seed(2))).is_none());
+        assert!(calendar_pq_secret(Some("%%%not base64%%%"), Some(&seed(2))).is_none());
+        assert!(calendar_pq_secret(Some("   "), Some(&seed(2))).is_none());
+    }
+
+    #[test]
+    fn empty_key_string_uses_seed_like_web() {
+        assert!(calendar_pq_secret(Some(""), Some(&seed(2))).is_some());
+        assert!(calendar_pq_secret(Some(""), Some("")).is_none());
+        assert!(calendar_pq_secret(None, None).is_none());
+    }
+
+    #[test]
+    fn seed_of_wrong_length_gives_nothing() {
+        assert!(calendar_pq_secret(None, Some(&STANDARD.encode([1u8; 63]))).is_none());
+        assert!(calendar_pq_secret(None, Some(&STANDARD.encode([1u8; 65]))).is_none());
+        assert!(calendar_pq_secret(None, Some("@@@@")).is_none());
+    }
+
+    #[test]
+    fn forgiving_decoder_matches_atob_rules() {
+        assert_eq!(decode_forgiving("AQID").unwrap().as_slice(), &[1, 2, 3]);
+        assert_eq!(decode_forgiving("AQ").unwrap().as_slice(), &[1]);
+        assert_eq!(decode_forgiving("AQ==").unwrap().as_slice(), &[1]);
+        assert_eq!(decode_forgiving(" A Q\nI D\t").unwrap().as_slice(), &[1, 2, 3]);
+        assert_eq!(decode_forgiving("").unwrap().len(), 0);
+        assert!(decode_forgiving("A").is_none());
+        assert!(decode_forgiving("AQ-_").is_none());
+        assert!(decode_forgiving("AQ=").is_none());
+        assert!(decode_forgiving("AQ===").is_none());
+        assert!(decode_forgiving("A=Q=").is_none());
+        assert_eq!(decode_forgiving("AR==").unwrap().as_slice(), &[1]);
+    }
+
+    #[test]
+    fn vault_secrets_keep_order_and_dedupe() {
+        let vault = vault_json(serde_json::json!({
+            "ratchet_pq_identity_seed": seed(1),
+            "ratchet_previous_keys": [
+                { "ratchet_pq_identity_key": expanded(2) },
+                { "ratchet_pq_identity_seed": seed(1) },
+                { "ratchet_pq_identity_key": STANDARD.encode([9u8; 10]), "ratchet_pq_identity_seed": seed(4) },
+                { "ratchet_pq_identity_seed": seed(3) },
+                {}
+            ]
+        }));
+        let secrets = vault_pq_secrets(&vault);
+        assert_eq!(secrets.len(), 3);
+        assert_eq!(STANDARD.encode(secrets[0].as_slice()), expanded(1));
+        assert_eq!(STANDARD.encode(secrets[1].as_slice()), expanded(2));
+        assert_eq!(STANDARD.encode(secrets[2].as_slice()), expanded(3));
+    }
+
+    #[test]
+    fn salt_requires_exact_secret_length() {
+        assert!(calendar_pq_salt(&[0u8; 2399]).is_none());
+        assert!(calendar_pq_salt(&[0u8; 2400]).is_some());
+        assert!(calendar_pq_salt(&[]).is_none());
+    }
+
+    #[test]
+    fn keyring_without_pq_writes_v2_from_current() {
+        let ring = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[[2u8; 32]]), &[]);
+        assert!(!ring.has_pq());
+        assert!(ring.can_write());
+        assert!(ring.v3_write_key().is_none());
+        assert_eq!(ring.v2_read_keys().len(), 2);
+        assert_eq!(
+            ring.v2_write_key().unwrap()[..],
+            calendar_base_key(&[1u8; 32])[..]
+        );
+    }
+
+    #[test]
+    fn keyring_without_current_cannot_write() {
+        let secrets = vec![calendar_pq_secret(None, Some(&seed(1))).unwrap()];
+        let pq = CalendarKeyring::from_parts(&ring(None, &[[2u8; 32]]), &secrets);
+        assert!(pq.has_pq());
+        assert!(!pq.can_write());
+        assert!(pq.v3_write_key().is_none());
+        assert_eq!(pq.v3_key_ids().len(), 1);
+        let plain = CalendarKeyring::from_parts(&ring(None, &[[2u8; 32]]), &[]);
+        assert!(!plain.can_write());
+        assert!(plain.can_read());
+        let empty = CalendarKeyring::empty();
+        assert!(!empty.can_read());
+        assert!(!empty.can_write());
+    }
+
+    #[test]
+    fn keyring_crosses_every_base_with_every_salt() {
+        let secrets = vec![
+            calendar_pq_secret(None, Some(&seed(1))).unwrap(),
+            calendar_pq_secret(None, Some(&seed(2))).unwrap(),
+        ];
+        let accounts = ring(Some([1u8; 32]), &[[2u8; 32], [3u8; 32]]);
+        let ring = CalendarKeyring::from_parts(&accounts, &secrets);
+        assert_eq!(ring.v3_key_ids().len(), 6);
+        let write = ring.v3_write_key().unwrap();
+        let expected = V3Key::derive(
+            &calendar_base_key(&[1u8; 32]),
+            &calendar_pq_salt(&secrets[0]).unwrap(),
+        );
+        assert_eq!(write.id(), expected.id());
+        assert!(ring.is_write_id(expected.id()));
+        assert_eq!(ring.v3_key_ids()[0], *expected.id());
+        let other = V3Key::derive(
+            &calendar_base_key(&[3u8; 32]),
+            &calendar_pq_salt(&secrets[1]).unwrap(),
+        );
+        assert!(ring.v3_key(other.id()).is_some());
+        assert!(!ring.is_write_id(other.id()));
+        assert!(ring.v3_key(&[0u8; 16]).is_none());
+    }
+
+    #[test]
+    fn write_key_uses_first_previous_secret_when_top_level_lacks_one() {
+        let vault = vault_json(serde_json::json!({
+            "ratchet_pq_identity_key": STANDARD.encode([1u8; 12]),
+            "ratchet_pq_identity_seed": seed(5),
+            "ratchet_previous_keys": [ { "ratchet_pq_identity_seed": seed(6) } ]
+        }));
+        let ring = CalendarKeyring::build(&ring(Some([1u8; 32]), &[]), &vault);
+        let expected = V3Key::derive(
+            &calendar_base_key(&[1u8; 32]),
+            &calendar_pq_salt(&calendar_pq_secret(None, Some(&seed(6))).unwrap()).unwrap(),
+        );
+        assert_eq!(ring.v3_write_key().unwrap().id(), expected.id());
+        assert_eq!(ring.v3_key_ids().len(), 1);
+    }
+
+    #[test]
+    fn derived_key_id_is_prefix_hash_of_key() {
+        let key = V3Key::derive(&[4u8; 32], &[5u8; 32]);
+        let mut hasher = Sha256::new();
+        hasher.update(KEY_ID_PREFIX);
+        hasher.update(key.key_bytes());
+        assert_eq!(hex(key.id()), hex(&hasher.finalize()[..16]));
+        let other = V3Key::derive(&[4u8; 32], &[6u8; 32]);
+        assert_ne!(key.id(), other.id());
+    }
+}
