@@ -32,23 +32,26 @@ use super::errors::{caldav_error, dav_precondition, store_error_response};
 use super::paths::{calendar_href, object_href, parse_calendar_path, parse_href_in_collection, CalPath, CALENDAR_HOME, CALENDARS_TOP};
 use super::props::{
     calendar_data_xml, calendar_props, empty_element, home_props, multistatus, multistatus_with_token, normalize_color,
-    object_props, propstat, render_propstats, response_block, status_response, wants_calendar_data, wants_length,
+    object_props, propstat, render_propstats, response_block, status_response, unavailable_propstats, wants_calendar_data,
+    wants_length,
     STATUS_FAILED_DEPENDENCY, STATUS_FORBIDDEN, STATUS_INSUFFICIENT_STORAGE, STATUS_NOT_FOUND, STATUS_OK,
 };
 use super::report::{parse_report, QueryFilter, QueryKind, Report, ReportError};
-use super::xml::{parse_document, APPLE_ICAL_NS};
+use super::xml::{parse_document, APPLE_ICAL_NS, CALDAV_NS};
 use super::{ALLOW_HEADER, DAV_HEADER};
 use crate::calendar::cache::GroupEntry;
 use crate::calendar::codec::{BlobMap, DataSelection, TimeRange};
 use crate::calendar::keys::CalendarKeyring;
-use crate::calendar::store::{CalendarPatch, CalendarStore, CalendarView, StoreError, MAX_OBJECT_BYTES};
-use crate::dav::http_util::{empty_status, MAX_PROPS};
+use crate::calendar::store::{CalendarPatch, CalendarStore, CalendarView, StoreError, MAX_OBJECT_BYTES, UNREADABLE_RETRY_SECS};
+use crate::dav::http_util::{empty_status, MAX_PROPS, MAX_XML_TEXT};
 use crate::dav::server::{preconditions, DavState, MAX_BODY_BYTES};
 use crate::dav::xml::{parse_propfind, PropRequest, QName, DAV_NS};
 use crate::jmap::auth::AuthedAccount;
 
 pub const MAX_DISPLAY_NAME_CHARS: usize = 128;
-pub const SYNC_DEFAULT_LIMIT: usize = 10_000;
+pub const MAX_DESCRIPTION_CHARS: usize = 1024;
+pub const MAX_TIMEZONE_BYTES: usize = MAX_XML_TEXT;
+const MAX_ORDER_CHARS: usize = 12;
 const PREFILTER_MARGIN_MS: i64 = 86_400_000;
 const ICS_CONTENT_TYPE: &str = "text/calendar; charset=utf-8";
 
@@ -265,7 +268,12 @@ async fn propfind(store: &CalendarStore, path: CalPath, req: Request) -> Respons
                 return empty_status(StatusCode::NOT_FOUND);
             };
             let Some(rendered) = store.get(&ring, *id, name).await else {
-                return empty_status(StatusCode::NOT_FOUND);
+                if !store.contains(*id, name).await {
+                    return empty_status(StatusCode::NOT_FOUND);
+                }
+                tracing::warn!("caldav member could not be rendered");
+                out.push_str(&response_block(&object_href(*id, name), &unavailable_propstats(&props)));
+                return multistatus(&out);
             };
             out.push_str(&response_block(
                 &object_href(*id, name),
@@ -311,7 +319,8 @@ async fn object_response(ctx: &ReportContext<'_>, name: &str, etag: &str, no_ala
         ));
     }
     let Some(rendered) = ctx.store.get(ctx.ring, ctx.id, name).await else {
-        return Some(status_response(&href, STATUS_NOT_FOUND));
+        tracing::warn!("caldav member could not be rendered");
+        return Some(response_block(&href, &unavailable_propstats(ctx.props)));
     };
     if no_alarm && has_alarm(&rendered.ics) {
         return None;
@@ -408,7 +417,10 @@ async fn report(state: &DavState, store: &CalendarStore, id: Uuid, req: Request)
                 props: &props,
                 data: &data,
             };
-            let hits = query_hits(store, &ring, id, &filter).await;
+            let hits = match query_hits(store, &ring, id, &filter).await {
+                Ok(hits) => hits,
+                Err(error) => return store_error_response(error, Some(id)),
+            };
             let mut out = String::new();
             for (name, etag) in hits {
                 if let Some(block) = object_response(&ctx, &name, &etag, filter.no_alarm).await {
@@ -421,7 +433,6 @@ async fn report(state: &DavState, store: &CalendarStore, id: Uuid, req: Request)
             if matches!(depth.as_deref(), Some(d) if d != "0" && d != "1") {
                 return bad_request();
             }
-            let limit = limit.unwrap_or(SYNC_DEFAULT_LIMIT).max(1);
             let token = Some(token.as_str()).filter(|t| !t.trim().is_empty());
             let changes = match store.changes(id, token, limit).await {
                 Ok(changes) => changes,
@@ -456,17 +467,22 @@ async fn report(state: &DavState, store: &CalendarStore, id: Uuid, req: Request)
     }
 }
 
-async fn query_hits(store: &CalendarStore, ring: &CalendarKeyring, id: Uuid, filter: &QueryFilter) -> Vec<(String, String)> {
+async fn query_hits(
+    store: &CalendarStore,
+    ring: &Arc<CalendarKeyring>,
+    id: Uuid,
+    filter: &QueryFilter,
+) -> Result<Vec<(String, String)>, StoreError> {
     let codec = store.codec().clone();
     let range = filter.time_range;
+    let props = filter.props.clone();
     let wanted = move |group: &GroupEntry| range.as_ref().map_or(true, |r| prefilter(group, r));
-    let test = |blobs: &[&BlobMap]| {
-        range.as_ref().map_or(true, |r| codec.overlaps(blobs, r))
-            && filter.props.iter().all(|p| codec.text_match(blobs, p))
+    let test = move |blobs: &[&BlobMap]| {
+        range.as_ref().map_or(true, |r| codec.overlaps(blobs, r)) && props.iter().all(|p| codec.text_match(blobs, p))
     };
-    let mut hits = store.matching(ring, id, wanted, test).await;
+    let mut hits = store.matching(ring, id, wanted, test).await?;
     hits.sort();
-    hits
+    Ok(hits)
 }
 
 async fn get_object(store: &CalendarStore, id: Uuid, name: &str, head: bool) -> Response {
@@ -479,7 +495,16 @@ async fn get_object(store: &CalendarStore, id: Uuid, name: &str, head: bool) -> 
         return empty_status(StatusCode::NOT_FOUND);
     }
     let Some(rendered) = store.get(&ring, id, name).await else {
-        return empty_status(StatusCode::NOT_FOUND);
+        if !store.contains(id, name).await {
+            return empty_status(StatusCode::NOT_FOUND);
+        }
+        tracing::warn!("caldav member could not be rendered");
+        return store_error_response(
+            StoreError::Retry {
+                retry_after: Some(UNREADABLE_RETRY_SECS),
+            },
+            Some(id),
+        );
     };
     let length = rendered.ics.len();
     let body = if head { Body::empty() } else { Body::from(rendered.ics.to_string()) };
@@ -515,10 +540,43 @@ async fn put_object(store: &CalendarStore, id: Uuid, name: &str, req: Request) -
 enum PatchValue {
     Name(String),
     Color(String),
+    Ignored,
+}
+
+fn accepted_without_storage(name: &QName, value: &str) -> bool {
+    if name.is(APPLE_ICAL_NS, "calendar-order") {
+        let trimmed = value.trim();
+        return !trimmed.is_empty() && trimmed.len() <= MAX_ORDER_CHARS && trimmed.parse::<i64>().is_ok();
+    }
+    if name.is(CALDAV_NS, "calendar-description") {
+        return value.chars().count() <= MAX_DESCRIPTION_CHARS
+            && !value.chars().any(|c| c.is_control() && !matches!(c, '\n' | '\r' | '\t'));
+    }
+    if name.is(CALDAV_NS, "calendar-timezone") {
+        let trimmed = value.trim();
+        return value.len() <= MAX_TIMEZONE_BYTES
+            && !trimmed.contains('\0')
+            && trimmed.starts_with("BEGIN:VCALENDAR")
+            && trimmed.ends_with("END:VCALENDAR")
+            && trimmed.contains("BEGIN:VTIMEZONE");
+    }
+    false
+}
+
+fn removable_without_storage(name: &QName) -> bool {
+    name.is(DAV_NS, "displayname")
+        || name.is(APPLE_ICAL_NS, "calendar-order")
+        || name.is(CALDAV_NS, "calendar-description")
+        || name.is(CALDAV_NS, "calendar-timezone")
 }
 
 fn patch_value(name: &QName, value: Option<&str>) -> Option<PatchValue> {
-    let value = value?;
+    let Some(value) = value else {
+        return removable_without_storage(name).then_some(PatchValue::Ignored);
+    };
+    if accepted_without_storage(name, value) {
+        return Some(PatchValue::Ignored);
+    }
     if name.is(DAV_NS, "displayname") {
         let trimmed = value.trim();
         let count = trimmed.chars().count();
@@ -577,6 +635,7 @@ async fn proppatch(store: &CalendarStore, id: Uuid, req: Request) -> Response {
         match patch_value(name, value.as_deref()) {
             Some(PatchValue::Name(n)) => patch.name = Some(n),
             Some(PatchValue::Color(c)) => patch.color = Some(c),
+            Some(PatchValue::Ignored) => {}
             None => failed.push(name.clone()),
         }
     }
@@ -592,6 +651,10 @@ async fn proppatch(store: &CalendarStore, id: Uuid, req: Request) -> Response {
     }
     if items.is_empty() {
         return multistatus(&response_block(&href, &propstat("", STATUS_OK)));
+    }
+    if patch.name.is_none() && patch.color.is_none() {
+        let ok = element_list(items.iter().map(|(n, _)| n));
+        return multistatus(&response_block(&href, &propstat(&ok, STATUS_OK)));
     }
     match store.patch_calendar(id, &patch).await {
         Ok(()) => {
@@ -662,10 +725,52 @@ mod tests {
         assert!(patch_value(&name, Some("   ")).is_none());
         assert!(patch_value(&name, Some("a\u{0007}b")).is_none());
         assert!(patch_value(&name, Some(&"x".repeat(MAX_DISPLAY_NAME_CHARS + 1))).is_none());
-        assert!(patch_value(&name, None).is_none());
+        assert!(matches!(patch_value(&name, None), Some(PatchValue::Ignored)));
         assert!(matches!(patch_value(&color, Some("#ff8800cc")), Some(PatchValue::Color(c)) if c == "#FF8800"));
         assert!(patch_value(&color, Some("#f80")).is_none());
         assert!(patch_value(&color, Some("red")).is_none());
         assert!(patch_value(&QName::new(DAV_NS, "getetag"), Some("x")).is_none());
+        assert!(patch_value(&QName::new(DAV_NS, "getetag"), None).is_none());
+        assert!(patch_value(&color, None).is_none());
+        assert!(patch_value(&QName::new(DAV_NS, "resourcetype"), None).is_none());
+        assert!(patch_value(&QName::new(CALDAV_NS, "supported-calendar-component-set"), Some("VTODO")).is_none());
+    }
+
+    #[test]
+    fn client_only_calendar_properties_are_accepted_within_bounds() {
+        let order = QName::new(APPLE_ICAL_NS, "calendar-order");
+        let description = QName::new(CALDAV_NS, "calendar-description");
+        let zone = QName::new(CALDAV_NS, "calendar-timezone");
+        let ignored = |name: &QName, value: Option<&str>| matches!(patch_value(name, value), Some(PatchValue::Ignored));
+
+        assert!(ignored(&order, Some("3")));
+        assert!(ignored(&order, Some(" -42 ")));
+        assert!(ignored(&order, None));
+        assert!(!ignored(&order, Some("")));
+        assert!(!ignored(&order, Some("first")));
+        assert!(!ignored(&order, Some("1.5")));
+        assert!(!ignored(&order, Some(&"9".repeat(MAX_ORDER_CHARS + 1))));
+        assert!(!ignored(&order, Some("99999999999")));
+
+        assert!(ignored(&description, Some("")));
+        assert!(ignored(&description, Some("Team rota\nSecond line\twith tab")));
+        assert!(ignored(&description, Some(&"d".repeat(MAX_DESCRIPTION_CHARS))));
+        assert!(ignored(&description, None));
+        assert!(!ignored(&description, Some(&"d".repeat(MAX_DESCRIPTION_CHARS + 1))));
+        assert!(!ignored(&description, Some("bell\u{0007}")));
+        assert!(!ignored(&description, Some("nul\u{0000}")));
+
+        let vtimezone = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        assert!(ignored(&zone, Some(vtimezone)));
+        assert!(ignored(&zone, None));
+        assert!(!ignored(&zone, Some("Europe/Berlin")));
+        assert!(!ignored(&zone, Some("BEGIN:VCALENDAR\r\nEND:VCALENDAR")));
+        assert!(!ignored(&zone, Some(&vtimezone.replace("TZID", "TZ\0ID"))));
+        let padded = format!("{}{}", vtimezone, " ".repeat(MAX_TIMEZONE_BYTES));
+        assert!(!ignored(&zone, Some(&padded)));
+
+        let display = QName::new(DAV_NS, "displayname");
+        assert!(ignored(&display, None));
+        assert!(!ignored(&display, Some("Work")));
     }
 }

@@ -47,6 +47,8 @@ pub const MAX_RESOURCE_COMPONENTS: usize = 50;
 pub const DEFAULT_CALENDAR_NAME: &str = "Calendar";
 const UNAVAILABLE_RECHECK: Duration = Duration::from_secs(600);
 const KEY_RELOAD_INTERVAL: Duration = Duration::from_secs(600);
+pub const UNREADABLE_RETRY_SECS: u64 = 30;
+pub const MATCH_CHUNK_GROUPS: usize = 64;
 
 #[derive(Debug)]
 pub enum StoreError {
@@ -176,6 +178,20 @@ fn trash_stamp() -> String {
     chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true)
 }
 
+fn open_all(ring: &CalendarKeyring, rows: &[CachedRow]) -> Result<Vec<SecretBlob>, StoreError> {
+    rows.iter()
+        .map(|row| {
+            row.open(ring).map_err(|_| StoreError::Retry {
+                retry_after: Some(UNREADABLE_RETRY_SECS),
+            })
+        })
+        .collect()
+}
+
+fn stored_recurrence(row: &CachedRow) -> Option<&str> {
+    row.entry().and_then(|e| e.recurrence_id.as_deref())
+}
+
 fn same_content(a: &BlobMap, b: &BlobMap) -> bool {
     let left = a.iter().filter(|(key, _)| key.as_str() != REV_AT_KEY);
     let right_len = b.keys().filter(|key| key.as_str() != REV_AT_KEY).count();
@@ -198,6 +214,23 @@ pub struct CalendarStore {
     fixed: Option<Arc<CalendarKeyring>>,
     locks: StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     down_until: StdMutex<Option<Instant>>,
+}
+
+fn match_chunk<T>(ring: &CalendarKeyring, chunk: Vec<(String, String, Vec<CachedRow>)>, test: &T) -> Vec<(String, String)>
+where
+    T: Fn(&[&BlobMap]) -> bool + ?Sized,
+{
+    chunk
+        .into_iter()
+        .filter_map(|(href, etag, rows)| {
+            let opened: Result<Vec<SecretBlob>, _> = rows.iter().map(|row| row.open(ring)).collect();
+            let Ok(blobs) = opened else {
+                return Some((href, etag));
+            };
+            let refs: Vec<&BlobMap> = blobs.iter().map(|b| &**b).collect();
+            test(&refs).then_some((href, etag))
+        })
+        .collect()
 }
 
 impl CalendarStore {
@@ -231,6 +264,20 @@ impl CalendarStore {
 
     pub async fn mark_stale(&self) {
         self.sync.freshness.invalidate().await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn absorb_with(&self, ring: CalendarKeyring, rows: Vec<super::api::EventRow>) {
+        let rows: Vec<CachedRow> = rows.into_iter().filter_map(CachedRow::from_event).collect();
+        let _ = self
+            .sync
+            .apply_local(Arc::new(ring), self.codec.clone(), rows, Vec::new(), Vec::new())
+            .await;
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn forget_renders(&self) {
+        self.sync.cache.write().await.forget_renders();
     }
 
     pub async fn wipe(&self) {
@@ -278,6 +325,12 @@ impl CalendarStore {
         }
         match load_calendar_keyring(&self.client, &self.session).await {
             Ok(ring) => {
+                if let Some((cached, at)) = slot.as_mut() {
+                    if !ring.covers(cached) {
+                        *at = Instant::now();
+                        return Ok(cached.clone());
+                    }
+                }
                 let ring = Arc::new(ring);
                 *slot = Some((ring.clone(), Instant::now()));
                 Ok(ring)
@@ -378,6 +431,10 @@ impl CalendarStore {
         self.calendars(ring).await.into_iter().find(|view| view.id == calendar_id)
     }
 
+    pub async fn contains(&self, calendar_id: Uuid, href: &str) -> bool {
+        self.sync.cache.read().await.group(&calendar_id, href).is_some()
+    }
+
     pub async fn members(&self, calendar_id: Uuid) -> Vec<(String, String)> {
         let cache = self.sync.cache.read().await;
         cache
@@ -433,15 +490,21 @@ impl CalendarStore {
         })
     }
 
-    pub async fn matching<W, T>(&self, ring: &CalendarKeyring, calendar_id: Uuid, wanted: W, test: T) -> Vec<(String, String)>
+    pub async fn matching<W, T>(
+        &self,
+        ring: &Arc<CalendarKeyring>,
+        calendar_id: Uuid,
+        wanted: W,
+        test: T,
+    ) -> Result<Vec<(String, String)>, StoreError>
     where
         W: Fn(&GroupEntry) -> bool,
-        T: Fn(&[&BlobMap]) -> bool,
+        T: Fn(&[&BlobMap]) -> bool + Send + Sync + 'static,
     {
-        let jobs: Vec<(GroupEntry, Vec<CachedRow>)> = {
+        let jobs: Vec<(String, String, Vec<CachedRow>)> = {
             let cache = self.sync.cache.read().await;
             let Some(index) = cache.index(&calendar_id) else {
-                return Vec::new();
+                return Ok(Vec::new());
             };
             index
                 .groups
@@ -449,41 +512,55 @@ impl CalendarStore {
                 .filter(|group| wanted(group))
                 .map(|group| {
                     let rows = group.members.iter().filter_map(|id| cache.row(id).cloned()).collect();
-                    (group.clone(), rows)
+                    (group.href.clone(), group.etag.clone(), rows)
                 })
                 .collect()
         };
+        let test = Arc::new(test);
         let mut out = Vec::new();
-        for (group, rows) in jobs {
-            let opened: Result<Vec<SecretBlob>, _> = rows.iter().map(|row| row.open(ring)).collect();
-            let Ok(blobs) = opened else {
-                continue;
-            };
-            let refs: Vec<&BlobMap> = blobs.iter().map(|b| &**b).collect();
-            if test(&refs) {
-                out.push((group.href, group.etag));
-            }
+        let mut rest = jobs;
+        while !rest.is_empty() {
+            let tail = rest.split_off(rest.len().min(MATCH_CHUNK_GROUPS));
+            let chunk = std::mem::replace(&mut rest, tail);
+            let ring = ring.clone();
+            let test = test.clone();
+            let hits = tokio::task::spawn_blocking(move || match_chunk(&ring, chunk, test.as_ref()))
+                .await
+                .map_err(|_| StoreError::Retry {
+                    retry_after: Some(UNREADABLE_RETRY_SECS),
+                })?;
+            out.extend(hits);
         }
-        out
+        Ok(out)
     }
 
-    pub async fn changes(&self, calendar_id: Uuid, token: Option<&str>, limit: usize) -> Result<SyncChanges, StoreError> {
+    pub async fn changes(&self, calendar_id: Uuid, token: Option<&str>, limit: Option<usize>) -> Result<SyncChanges, StoreError> {
+        let limit = limit.map(|limit| limit.max(1));
         let cache = self.sync.cache.read().await;
         let index = cache.index(&calendar_id).ok_or(StoreError::NotFound)?;
         let current = format_sync_token(cache.epoch(), index.seq());
         let token = token.map(str::trim).filter(|t| !t.is_empty());
         let Some(token) = token else {
-            let all = cache
-                .changes_since(&calendar_id, None)
-                .map_err(|_| StoreError::InvalidToken)?;
-            if all.changed.len() > limit {
-                return Err(StoreError::TooMany);
-            }
+            let Some(limit) = limit.filter(|limit| index.groups.len() > *limit) else {
+                let all = cache
+                    .changes_since(&calendar_id, None)
+                    .map_err(|_| StoreError::InvalidToken)?;
+                return Ok(SyncChanges {
+                    token: all.token,
+                    changed: all.changed,
+                    removed: Vec::new(),
+                    truncated: false,
+                });
+            };
+            let page = cache
+                .first_page(&calendar_id, limit)
+                .map_err(|_| StoreError::InvalidToken)?
+                .ok_or(StoreError::TooMany)?;
             return Ok(SyncChanges {
-                token: all.token,
-                changed: all.changed,
+                token: page.token,
+                changed: page.changed,
                 removed: Vec::new(),
-                truncated: false,
+                truncated: true,
             });
         };
         let log = cache
@@ -498,9 +575,10 @@ impl CalendarStore {
         }
         let mut ordered: Vec<(u64, String)> = latest.into_iter().map(|(href, seq)| (seq, href)).collect();
         ordered.sort();
-        let truncated = ordered.len() > limit;
+        let cap = limit.unwrap_or(usize::MAX);
+        let truncated = ordered.len() > cap;
         let next = if truncated {
-            ordered.truncate(limit);
+            ordered.truncate(cap);
             ordered
                 .last()
                 .map(|(seq, _)| format_sync_token(cache.epoch(), *seq))
@@ -576,6 +654,13 @@ impl CalendarStore {
         })
     }
 
+    fn trash_op(ring: &CalendarKeyring, row: &CachedRow, blob: &BlobMap, stamp: &str, now: i64) -> Result<Pending, StoreError> {
+        let mut trashed = SecretBlob::new(blob.clone());
+        trashed.insert("trashed_at".to_string(), Value::from(stamp));
+        stamp_revision(&mut trashed, now, blob_revision(blob));
+        Self::update_op(ring, row, &trashed)
+    }
+
     fn create_op(ring: &CalendarKeyring, calendar_id: Uuid, blob: &BlobMap) -> Result<Pending, StoreError> {
         let id = Uuid::new_v4();
         let sealed = seal(ring, blob, &Binding::event(calendar_id, id), None)?;
@@ -640,23 +725,38 @@ impl CalendarStore {
             .map(|g| g.members.iter().filter_map(|id| cache.row(id).cloned()).collect())
             .unwrap_or_default();
         let uid_override = group.as_ref().and_then(|g| g.uid_override.clone());
+        let hidden: Vec<CachedRow> = if group.is_some() && uid_override.is_none() {
+            cache
+                .uid_rows(&calendar_id, uid)
+                .into_iter()
+                .filter(|row| stored_recurrence(row).is_some() && !existing.iter().any(|r| r.id == row.id))
+                .collect()
+        } else {
+            Vec::new()
+        };
         drop(cache);
+        let opened = open_all(ring, &existing)?;
+        let opened_hidden = open_all(ring, &hidden)?;
 
         let keep_name = name != derived_name(uid);
         let now = now_ms();
         let mut pending = Vec::new();
         let mut used: HashSet<Uuid> = HashSet::new();
         for component in components {
+            let incoming = component.recurrence_id.as_deref();
             let matched = existing
                 .iter()
-                .find(|row| !used.contains(&row.id) && row.entry().map(|e| &e.recurrence_id) == Some(&component.recurrence_id));
+                .zip(opened.iter())
+                .find(|(row, blob)| !used.contains(&row.id) && self.codec.same_recurrence(blob, incoming));
             match matched {
-                Some(row) => {
+                Some((row, blob)) => {
                     used.insert(row.id);
-                    let Ok(blob) = row.open(ring) else {
-                        continue;
-                    };
-                    let mut merged = SecretBlob::new(self.codec.merge(Some(&blob), component).map_err(StoreError::Codec)?);
+                    let mut merged = SecretBlob::new(self.codec.merge(Some(&**blob), component).map_err(StoreError::Codec)?);
+                    if incoming.is_some() {
+                        if let Some(stored) = blob.get("recurrence_id") {
+                            merged.insert("recurrence_id".to_string(), stored.clone());
+                        }
+                    }
                     if uid_override.is_some() {
                         match blob.get("uid") {
                             Some(stored) => {
@@ -670,10 +770,10 @@ impl CalendarStore {
                     if keep_name {
                         merged.insert("dav_name".to_string(), Value::from(name));
                     }
-                    if same_content(&merged, &blob) {
+                    if same_content(&merged, blob) {
                         continue;
                     }
-                    stamp_revision(&mut merged, now, blob_revision(&blob));
+                    stamp_revision(&mut merged, now, blob_revision(blob));
                     pending.push(Self::update_op(ring, row, &merged)?);
                 }
                 None => {
@@ -689,14 +789,23 @@ impl CalendarStore {
                 }
             }
         }
-        for row in existing.iter().filter(|row| !used.contains(&row.id)) {
-            pending.push(Pending {
-                op: BatchOp::Delete {
-                    event_id: row.id,
-                    expected_version: Some(row.version),
-                },
-                row: None,
-            });
+        let stamp = trash_stamp();
+        let mut dropped: Vec<&SecretBlob> = Vec::new();
+        for (row, blob) in existing.iter().zip(opened.iter()) {
+            if used.contains(&row.id) {
+                continue;
+            }
+            pending.push(Self::trash_op(ring, row, blob, &stamp, now)?);
+            dropped.push(blob);
+        }
+        for (row, blob) in hidden.iter().zip(opened_hidden.iter()) {
+            let id = stored_recurrence(row);
+            if dropped
+                .iter()
+                .any(|gone| gone.get("recurrence_id").is_some() && self.codec.same_recurrence(gone, id))
+            {
+                pending.push(Self::trash_op(ring, row, blob, &stamp, now)?);
+            }
         }
         if pending.len() > MAX_BATCH_OPERATIONS {
             return Err(StoreError::TooLarge);
@@ -777,38 +886,29 @@ impl CalendarStore {
                 }
                 rows
             };
+            if rows.is_empty() {
+                return Err(StoreError::NotFound);
+            }
+            if rows.len() > MAX_BATCH_OPERATIONS {
+                return Err(StoreError::TooLarge);
+            }
+            let opened = open_all(&ring, &rows)?;
             let stamp = trash_stamp();
             let now = now_ms();
-            let mut pending = Vec::new();
-            for row in &rows {
-                let Ok(blob) = row.open(&ring) else {
-                    continue;
-                };
-                let mut trashed = SecretBlob::new((*blob).clone());
-                trashed.insert("trashed_at".to_string(), Value::from(stamp.as_str()));
-                stamp_revision(&mut trashed, now, blob_revision(&blob));
-                pending.push(Self::update_op(&ring, row, &trashed)?);
-            }
-            if pending.is_empty() {
-                return Err(StoreError::NoWriteKey);
-            }
-            let mut conflict = false;
-            while !pending.is_empty() {
-                let rest = pending.split_off(pending.len().min(MAX_BATCH_OPERATIONS));
-                let chunk = std::mem::replace(&mut pending, rest);
-                let ops: Vec<BatchOp> = chunk.iter().map(|p| p.op.clone()).collect();
-                match self.send(&ops).await {
-                    Ok(results) => self.write_through(&ring, chunk, results).await,
-                    Err(StoreError::Conflict) => {
-                        conflict = true;
-                        break;
-                    }
-                    Err(error) => return Err(self.fail(error)),
+            let pending = rows
+                .iter()
+                .zip(opened.iter())
+                .map(|(row, blob)| Self::trash_op(&ring, row, blob, &stamp, now))
+                .collect::<Result<Vec<Pending>, StoreError>>()?;
+            let ops: Vec<BatchOp> = pending.iter().map(|p| p.op.clone()).collect();
+            match self.send(&ops).await {
+                Ok(results) => {
+                    self.write_through(&ring, pending, results).await;
+                    tracing::debug!(kind = "caldav_delete", rows = rows.len(), "calendar object moved to trash");
+                    return Ok(());
                 }
-            }
-            if !conflict {
-                tracing::debug!(kind = "caldav_delete", rows = rows.len(), "calendar object moved to trash");
-                return Ok(());
+                Err(StoreError::Conflict) => {}
+                Err(error) => return Err(self.fail(error)),
             }
             self.resync(&ring).await;
             if has_preconditions(pre) {

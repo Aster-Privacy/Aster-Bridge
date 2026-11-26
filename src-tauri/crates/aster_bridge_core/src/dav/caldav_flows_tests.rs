@@ -42,11 +42,12 @@ use crate::calendar::codec::{encode_payload, BlobMap, CalendarCodec};
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::crypto::{decrypt_blob, encrypt_blob, Binding};
 use crate::calendar::keys::CalendarKeyring;
-use crate::calendar::store::CalendarStore;
+use crate::calendar::store::{CalendarStore, MATCH_CHUNK_GROUPS};
 use crate::crypto::account_key::{AccountKey, AccountKeyring};
 use crate::dav::server::build_app_with_calendar;
 
 const KEY: [u8; 32] = [7u8; 32];
+const OTHER_KEY: [u8; 32] = [3u8; 32];
 const PASSWORD: &str = "abcd-efgh-ijkl-mnop";
 
 fn ring_with(current: [u8; 32]) -> CalendarKeyring {
@@ -239,6 +240,7 @@ async fn list_events(State(shared): State<Shared>, Query(query): Query<HashMap<S
 
 async fn batch_events(State(shared): State<Shared>, Json(body): Json<Value>) -> Response {
     let mut backend = shared.lock().unwrap();
+    backend.calls.push("batch".into());
     let ops = body
         .get("operations")
         .and_then(Value::as_array)
@@ -609,6 +611,79 @@ impl Harness {
     fn version(&self, id: Uuid) -> i64 {
         self.backend.lock().unwrap().events[&id].row.version
     }
+
+    fn seed(&self, blob: &BlobMap) -> Uuid {
+        let ring = ring_with(KEY);
+        let mut backend = self.backend.lock().unwrap();
+        let id = Uuid::new_v4();
+        let at = backend.tick();
+        let clock = backend.clock;
+        let row = sealed_event(&ring, self.cal, id, blob, &at);
+        backend.events.insert(id, StoredEvent { row, changed_at: clock });
+        id
+    }
+
+    fn reseal(&self, id: Uuid, blob: &BlobMap) {
+        let ring = ring_with(KEY);
+        let mut backend = self.backend.lock().unwrap();
+        let at = backend.tick();
+        let clock = backend.clock;
+        let previous = &backend.events[&id].row;
+        let version = previous.version + 1;
+        let created_at = previous.created_at.clone();
+        let mut row = sealed_event(&ring, self.cal, id, blob, &at);
+        row.version = version;
+        row.created_at = created_at;
+        backend.events.insert(id, StoredEvent { row, changed_at: clock });
+    }
+
+    fn rows_for(&self, uid: &str) -> Vec<(Uuid, Value)> {
+        let ids: Vec<Uuid> = {
+            let backend = self.backend.lock().unwrap();
+            backend
+                .events
+                .iter()
+                .filter(|(_, stored)| !stored.row.deleted)
+                .map(|(id, _)| *id)
+                .collect()
+        };
+        ids.into_iter()
+            .map(|id| (id, self.stored_blob(id)))
+            .filter(|(_, blob)| blob["uid"] == json!(uid))
+            .collect()
+    }
+}
+
+fn mixed_ring() -> CalendarKeyring {
+    let old: AccountKey = Zeroizing::new(KEY);
+    let new: AccountKey = Zeroizing::new(OTHER_KEY);
+    CalendarKeyring::from_parts(
+        &AccountKeyring {
+            current: Some(new.clone()),
+            all: vec![old, new],
+        },
+        &[],
+    )
+}
+
+fn series_with_override() -> String {
+    vcalendar(&format!(
+        "{}{}",
+        vevent(
+            "series-9",
+            "20261201T080000Z",
+            "20261201T083000Z",
+            "Standup",
+            "RRULE:FREQ=WEEKLY;COUNT=5\r\n"
+        ),
+        vevent(
+            "series-9",
+            "20261208T100000Z",
+            "20261208T103000Z",
+            "Standup moved",
+            "RECURRENCE-ID:20261208T080000Z\r\n"
+        )
+    ))
 }
 
 fn vcalendar(inner: &str) -> String {
@@ -731,6 +806,67 @@ async fn apple_calendar_discovers_and_creates_an_event() {
     assert_eq!(renamed.status, 207);
     assert!(renamed.body.contains("200 OK"));
     assert!(h.calls().iter().any(|call| call == "calendar update"));
+}
+
+fn propertyupdate(inner: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:propertyupdate xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:ICAL="http://apple.com/ns/ical/">{}</D:propertyupdate>"#,
+        inner
+    )
+}
+
+#[tokio::test]
+async fn client_only_calendar_properties_are_accepted_without_a_write() {
+    let h = Harness::start().await;
+    let zone = "BEGIN:VCALENDAR&#13;\nVERSION:2.0&#13;\nBEGIN:VTIMEZONE&#13;\nTZID:Europe/Berlin&#13;\nEND:VTIMEZONE&#13;\nEND:VCALENDAR&#13;\n";
+    let calls_before = h.calls().len();
+    let body = propertyupdate(&format!(
+        "<D:set><D:prop><ICAL:calendar-order>4</ICAL:calendar-order><C:calendar-description>Family</C:calendar-description><C:calendar-timezone>{zone}</C:calendar-timezone></D:prop></D:set><D:remove><D:prop><D:displayname/></D:prop></D:remove>"
+    ));
+    let reply = h.xml("PROPPATCH", &h.collection(), None, &body).await;
+    assert_eq!(reply.status, 207);
+    assert!(reply.body.contains("HTTP/1.1 200 OK"));
+    assert!(!reply.body.contains("403"));
+    assert!(reply.body.contains("calendar-order"));
+    assert!(reply.body.contains("calendar-timezone"));
+    assert!(!h.calls()[calls_before..].iter().any(|call| call == "calendar update"));
+
+    let mixed = propertyupdate(
+        "<D:set><D:prop><ICAL:calendar-order>2</ICAL:calendar-order><D:displayname>Renamed</D:displayname></D:prop></D:set>",
+    );
+    let reply = h.xml("PROPPATCH", &h.collection(), None, &mixed).await;
+    assert_eq!(reply.status, 207);
+    assert!(!reply.body.contains("403"));
+    assert!(h.calls().iter().any(|call| call == "calendar update"));
+
+    let protected = propertyupdate(
+        "<D:set><D:prop><ICAL:calendar-order>1</ICAL:calendar-order><D:getetag>\"forged\"</D:getetag></D:prop></D:set>",
+    );
+    let calls_before = h.calls().len();
+    let reply = h.xml("PROPPATCH", &h.collection(), None, &protected).await;
+    assert_eq!(reply.status, 207);
+    let forbidden = reply.body.split("<D:propstat>").find(|chunk| chunk.contains("403")).unwrap();
+    assert!(forbidden.contains("getetag"));
+    assert!(!forbidden.contains("calendar-order"));
+    assert!(reply.body.contains("424 Failed Dependency"));
+    assert!(!h.calls()[calls_before..].iter().any(|call| call == "calendar update"));
+
+    let bad_order = propertyupdate("<D:set><D:prop><ICAL:calendar-order>first</ICAL:calendar-order></D:prop></D:set>");
+    let reply = h.xml("PROPPATCH", &h.collection(), None, &bad_order).await;
+    assert_eq!(reply.status, 207);
+    assert!(reply.body.contains("403 Forbidden"));
+
+    let long = propertyupdate(&format!(
+        "<D:set><D:prop><C:calendar-description>{}</C:calendar-description></D:prop></D:set>",
+        "d".repeat(2000)
+    ));
+    let reply = h.xml("PROPPATCH", &h.collection(), None, &long).await;
+    assert_eq!(reply.status, 207);
+    assert!(reply.body.contains("403 Forbidden"));
+
+    let remove_color = propertyupdate("<D:remove><D:prop><ICAL:calendar-color/></D:prop></D:remove>");
+    let reply = h.xml("PROPPATCH", &h.collection(), None, &remove_color).await;
+    assert!(reply.body.contains("403 Forbidden"));
 }
 
 #[tokio::test]
@@ -908,8 +1044,12 @@ async fn recurring_override_is_created_and_removed() {
         .await;
     assert_eq!(reply.status, 204);
     let ops = h.ops();
-    assert_eq!(ops.iter().filter(|(kind, _)| kind == "delete").count(), 1);
-    assert_eq!(ops.iter().filter(|(kind, _)| kind == "create").count(), 0);
+    assert_eq!(ops.len(), 1);
+    assert_eq!(ops[0].0, "update");
+    let trashed = h.stored_blob(Uuid::parse_str(&ops[0].1).unwrap());
+    assert!(trashed["recurrence_id"].as_str().is_some());
+    assert!(trashed["trashed_at"].as_str().is_some_and(|stamp| !stamp.is_empty()));
+    assert_eq!(trashed["title"], json!("Standup moved"));
 
     let after = h.get("series-1.ics").await;
     assert_eq!(after.status, 200);
@@ -942,6 +1082,400 @@ async fn delete_moves_the_event_to_trash() {
         .await;
     assert!(listing.response_for(&h.object("web-2.ics")).is_none());
     assert!(listing.response_for(&h.object("web-1.ics")).is_some());
+}
+
+#[tokio::test]
+async fn writes_refuse_to_proceed_when_a_member_cannot_be_opened() {
+    let h = Harness::start().await;
+    assert_eq!(h.get("web-1.ics").await.status, 200);
+    let mut readable_master = web_event("split-1", "Split", "2026-12-01T09:00:00.000Z", "2026-12-01T10:00:00.000Z");
+    readable_master.insert(
+        "recurrence".into(),
+        json!({"frequency": "weekly", "interval": 1, "by_weekday": [2], "count": 4, "until": null, "time_zone": "UTC"}),
+    );
+    let mut sealed_override = web_event("split-1", "Split moved", "2026-12-08T11:00:00.000Z", "2026-12-08T12:00:00.000Z");
+    sealed_override.insert("recurrence_id".into(), json!("2026-12-08T09:00:00.000Z"));
+    let master_id = Uuid::new_v4();
+    let override_id = Uuid::new_v4();
+    let at = h.backend.lock().unwrap().now();
+    let rows = vec![
+        sealed_event(&ring_with(KEY), h.cal, master_id, &readable_master, &at),
+        sealed_event(&ring_with(OTHER_KEY), h.cal, override_id, &sealed_override, &at),
+    ];
+    h.store.absorb_with(mixed_ring(), rows).await;
+    let got = h.get("split-1.ics").await;
+    assert_eq!(got.status, 200);
+    assert!(got.body.contains("RECURRENCE-ID"));
+    let etag = got.header("etag").unwrap();
+    h.clear_ops();
+
+    let master_only = vcalendar(&vevent(
+        "split-1",
+        "20261201T090000Z",
+        "20261201T100000Z",
+        "Split renamed",
+        "RRULE:FREQ=WEEKLY;COUNT=4\r\n",
+    ));
+    let put = h
+        .put_ics("split-1.ics", &master_only, &[("if-match", etag.as_str())])
+        .await;
+    assert_eq!(put.status, 503);
+    assert!(put.header("retry-after").is_some());
+    assert!(h.ops().is_empty());
+
+    let unconditional = h.put_ics("split-1.ics", &master_only, &[]).await;
+    assert_eq!(unconditional.status, 503);
+    assert!(h.ops().is_empty());
+
+    let removed = h.delete("split-1.ics", &[("if-match", etag.as_str())]).await;
+    assert_eq!(removed.status, 503);
+    assert!(h.ops().is_empty());
+
+    let still = h.get("split-1.ics").await;
+    assert_eq!(still.status, 200);
+    assert_eq!(still.header("etag"), Some(etag));
+}
+
+#[tokio::test]
+async fn delete_of_an_oversized_series_changes_nothing() {
+    let h = Harness::start().await;
+    let mut master = web_event("huge-1", "Daily", "2026-12-01T09:00:00.000Z", "2026-12-01T09:30:00.000Z");
+    master.insert(
+        "recurrence".into(),
+        json!({"frequency": "daily", "interval": 1, "by_weekday": [], "count": 80, "until": null, "time_zone": "UTC"}),
+    );
+    h.seed(&master);
+    let first = DateTime::parse_from_rfc3339("2026-12-02T09:00:00Z").unwrap().with_timezone(&Utc);
+    for day in 0..50 {
+        let at = first + chrono::Duration::days(day);
+        let mut moved = web_event(
+            "huge-1",
+            "Daily moved",
+            &(at + chrono::Duration::hours(1)).to_rfc3339_opts(SecondsFormat::Millis, true),
+            &(at + chrono::Duration::minutes(90)).to_rfc3339_opts(SecondsFormat::Millis, true),
+        );
+        moved.insert("recurrence_id".into(), json!(at.to_rfc3339_opts(SecondsFormat::Millis, true)));
+        h.seed(&moved);
+    }
+    h.store.mark_stale().await;
+    assert_eq!(h.get("huge-1.ics").await.status, 200);
+    h.clear_ops();
+    let reply = h.delete("huge-1.ics", &[]).await;
+    assert_eq!(reply.status, 403);
+    assert!(h.ops().is_empty());
+    assert_eq!(h.get("huge-1.ics").await.status, 200);
+    let rows = h.rows_for("huge-1");
+    assert_eq!(rows.len(), 51);
+    assert!(rows.iter().all(|(_, blob)| blob.get("trashed_at").is_none()));
+}
+
+#[tokio::test]
+async fn overrides_match_by_instant_not_by_spelling() {
+    let h = Harness::start().await;
+    assert_eq!(h.put_ics("series-9.ics", &series_with_override(), &[]).await.status, 201);
+    let (override_id, mut stored) = h
+        .rows_for("series-9")
+        .into_iter()
+        .find(|(_, blob)| blob["recurrence_id"].is_string())
+        .unwrap();
+    stored["recurrence_id"] = json!("2026-12-08T08:00:00Z");
+    h.reseal(override_id, &as_map(stored));
+    h.store.mark_stale().await;
+    let got = h.get("series-9.ics").await;
+    assert_eq!(got.status, 200);
+    let etag = got.header("etag").unwrap();
+    h.clear_ops();
+
+    let edited = series_with_override().replace("SUMMARY:Standup moved", "SUMMARY:Standup moved again");
+    let reply = h.put_ics("series-9.ics", &edited, &[("if-match", etag.as_str())]).await;
+    assert_eq!(reply.status, 204);
+    assert_eq!(h.ops(), vec![("update".to_string(), override_id.to_string())]);
+    let after = h.stored_blob(override_id);
+    assert_eq!(after["recurrence_id"], json!("2026-12-08T08:00:00Z"));
+    assert_eq!(after["title"], json!("Standup moved again"));
+    assert!(after.get("trashed_at").is_none());
+    assert_eq!(h.rows_for("series-9").len(), 2);
+
+    let body = h.get("series-9.ics").await.body;
+    assert_eq!(body.matches("RECURRENCE-ID").count(), 1);
+    assert!(body.contains("SUMMARY:Standup moved again"));
+}
+
+#[tokio::test]
+async fn dropping_an_override_trashes_hidden_copies_too() {
+    let h = Harness::start().await;
+    assert_eq!(h.put_ics("series-9.ics", &series_with_override(), &[]).await.status, 201);
+    let (_, mut copy) = h
+        .rows_for("series-9")
+        .into_iter()
+        .find(|(_, blob)| blob["recurrence_id"].is_string())
+        .unwrap();
+    copy["title"] = json!("Stale copy");
+    let copy_id = h.seed(&as_map(copy));
+    h.store.mark_stale().await;
+    let got = h.get("series-9.ics").await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body.matches("RECURRENCE-ID").count(), 1);
+    let etag = got.header("etag").unwrap();
+    h.clear_ops();
+
+    let master_only = vcalendar(&vevent(
+        "series-9",
+        "20261201T080000Z",
+        "20261201T083000Z",
+        "Standup",
+        "RRULE:FREQ=WEEKLY;COUNT=5\r\n",
+    ));
+    let reply = h.put_ics("series-9.ics", &master_only, &[("if-match", etag.as_str())]).await;
+    assert_eq!(reply.status, 204);
+    let ops = h.ops();
+    assert_eq!(ops.len(), 2);
+    assert!(ops.iter().all(|(kind, _)| kind == "update"));
+    assert!(ops.iter().any(|(_, id)| *id == copy_id.to_string()));
+    let rows = h.rows_for("series-9");
+    assert_eq!(rows.len(), 3);
+    for (_, blob) in rows {
+        if blob["recurrence_id"].is_string() {
+            assert!(blob["trashed_at"].as_str().is_some_and(|stamp| !stamp.is_empty()));
+        } else {
+            assert!(blob.get("trashed_at").is_none());
+        }
+    }
+    let after = h.get("series-9.ics").await;
+    assert_eq!(after.status, 200);
+    assert!(!after.body.contains("RECURRENCE-ID"));
+    assert!(!after.body.contains("Stale copy"));
+}
+
+#[tokio::test]
+async fn delete_trashes_every_row_of_a_series_in_one_batch() {
+    let h = Harness::start().await;
+    assert_eq!(h.put_ics("series-9.ics", &series_with_override(), &[]).await.status, 201);
+    let (_, copy) = h
+        .rows_for("series-9")
+        .into_iter()
+        .find(|(_, blob)| blob["recurrence_id"].is_string())
+        .unwrap();
+    h.seed(&as_map(copy));
+    h.store.mark_stale().await;
+    assert_eq!(h.get("series-9.ics").await.status, 200);
+    h.clear_ops();
+    let batches_before = h.calls().iter().filter(|call| call.as_str() == "batch").count();
+    let reply = h.delete("series-9.ics", &[]).await;
+    assert_eq!(reply.status, 204);
+    let ops = h.ops();
+    assert_eq!(ops.len(), 3);
+    assert!(ops.iter().all(|(kind, _)| kind == "update"));
+    let batches_after = h.calls().iter().filter(|call| call.as_str() == "batch").count();
+    assert_eq!(batches_after - batches_before, 1);
+    let rows = h.rows_for("series-9");
+    assert_eq!(rows.len(), 3);
+    assert!(rows
+        .iter()
+        .all(|(_, blob)| blob["trashed_at"].as_str().is_some_and(|stamp| !stamp.is_empty())));
+    assert_eq!(h.get("series-9.ics").await.status, 404);
+}
+
+async fn seed_unrenderable(h: &Harness) {
+    let mut readable_master = web_event("split-1", "Split", "2026-12-01T09:00:00.000Z", "2026-12-01T10:00:00.000Z");
+    readable_master.insert(
+        "recurrence".into(),
+        json!({"frequency": "weekly", "interval": 1, "by_weekday": [2], "count": 4, "until": null, "time_zone": "UTC"}),
+    );
+    let mut sealed_override = web_event("split-1", "Split moved", "2026-12-08T11:00:00.000Z", "2026-12-08T12:00:00.000Z");
+    sealed_override.insert("recurrence_id".into(), json!("2026-12-08T09:00:00.000Z"));
+    let at = h.backend.lock().unwrap().now();
+    let rows = vec![
+        sealed_event(&ring_with(KEY), h.cal, Uuid::new_v4(), &readable_master, &at),
+        sealed_event(&ring_with(OTHER_KEY), h.cal, Uuid::new_v4(), &sealed_override, &at),
+    ];
+    h.store.absorb_with(mixed_ring(), rows).await;
+    h.store.forget_renders().await;
+}
+
+#[tokio::test]
+async fn an_unrenderable_member_is_reported_as_an_error_not_a_removal() {
+    let h = Harness::start().await;
+    assert_eq!(h.get("web-1.ics").await.status, 200);
+    seed_unrenderable(&h).await;
+    let split = h.object("split-1.ics");
+    let readable = h.object("web-1.ics");
+
+    let sync = h
+        .xml(
+            "REPORT",
+            &h.collection(),
+            Some("1"),
+            r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:sync-token/><D:sync-level>1</D:sync-level><D:prop><D:getetag/><C:calendar-data/></D:prop></D:sync-collection>"#,
+        )
+        .await;
+    assert_eq!(sync.status, 207);
+    let block = sync.response_for(&split).unwrap();
+    assert!(block.contains("HTTP/1.1 500 Internal Server Error"));
+    assert!(block.contains("<D:getetag/>"));
+    assert!(!block.contains("404"));
+    assert!(!block.contains("Split"));
+    assert!(!block.contains("BEGIN:VCALENDAR"));
+    let good = sync.response_for(&readable).unwrap();
+    assert!(good.contains("BEGIN:VCALENDAR"));
+    assert!(good.contains("HTTP/1.1 200 OK"));
+
+    let fetched = h.xml("REPORT", &h.collection(), Some("1"), &multiget(&[split.clone(), readable.clone()])).await;
+    assert_eq!(fetched.status, 207);
+    assert!(fetched.response_for(&split).unwrap().contains("HTTP/1.1 500 Internal Server Error"));
+    assert!(fetched.response_for(&readable).unwrap().contains("BEGIN:VCALENDAR"));
+
+    let query = h
+        .xml(
+            "REPORT",
+            &h.collection(),
+            Some("1"),
+            r#"<?xml version="1.0" encoding="utf-8"?><C:calendar-query xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav"><D:prop><C:calendar-data/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"/></C:comp-filter></C:filter></C:calendar-query>"#,
+        )
+        .await;
+    assert_eq!(query.status, 207);
+    let block = query.response_for(&split).unwrap();
+    assert!(block.contains("HTTP/1.1 500 Internal Server Error"));
+    assert!(query.response_for(&readable).unwrap().contains("BEGIN:VCALENDAR"));
+
+    let got = h.get("split-1.ics").await;
+    assert_eq!(got.status, 503);
+    assert!(got.header("retry-after").is_some());
+    assert!(!got.body.contains("Split"));
+
+    let one = h
+        .xml(
+            "PROPFIND",
+            &split,
+            Some("0"),
+            r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/><D:getcontentlength/></D:prop></D:propfind>"#,
+        )
+        .await;
+    assert_eq!(one.status, 207);
+    assert!(one.body.contains("HTTP/1.1 500 Internal Server Error"));
+
+    assert_eq!(h.get("missing-1.ics").await.status, 404);
+    let gone = h
+        .xml(
+            "PROPFIND",
+            &h.object("missing-1.ics"),
+            Some("0"),
+            r#"<?xml version="1.0" encoding="utf-8"?><D:propfind xmlns:D="DAV:"><D:prop><D:getetag/></D:prop></D:propfind>"#,
+        )
+        .await;
+    assert_eq!(gone.status, 404);
+    assert!(h.ops().is_empty() || h.ops().iter().all(|(kind, _)| kind != "delete"));
+}
+
+fn limited_sync(token: &str, limit: usize) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="utf-8"?><D:sync-collection xmlns:D="DAV:"><D:sync-token>{}</D:sync-token><D:sync-level>1</D:sync-level><D:limit><D:nresults>{}</D:nresults></D:limit><D:prop><D:getetag/></D:prop></D:sync-collection>"#,
+        token, limit
+    )
+}
+
+fn listed_objects(reply: &Reply, h: &Harness) -> Vec<String> {
+    let prefix = format!("<D:href>{}", h.object(""));
+    reply
+        .body
+        .split("<D:response>")
+        .skip(1)
+        .filter_map(|chunk| {
+            let start = chunk.find(&prefix)? + prefix.len();
+            let end = chunk[start..].find("</D:href>")? + start;
+            Some(chunk[start..end].to_string())
+        })
+        .filter(|name| !name.is_empty())
+        .collect()
+}
+
+#[tokio::test]
+async fn a_large_first_sync_is_paged_instead_of_refused() {
+    let h = Harness::start().await;
+    for n in 0..7 {
+        let name = format!("page-{n}");
+        assert_eq!(h.put_ics(&format!("{name}.ics"), &simple(&name, "Page"), &[]).await.status, 201);
+    }
+    let everything = h.sync("").await;
+    assert_eq!(everything.status, 207);
+    let mut all = listed_objects(&everything, &h);
+    all.sort();
+    assert_eq!(all.len(), 9);
+    assert!(everything.response_for(&h.collection()).is_none());
+    assert!(!everything.body.contains("507"));
+
+    let mut seen: Vec<String> = Vec::new();
+    let mut token = String::new();
+    let mut rounds = 0;
+    loop {
+        let page = h.xml("REPORT", &h.collection(), Some("1"), &limited_sync(&token, 3)).await;
+        assert_eq!(page.status, 207);
+        let names = listed_objects(&page, &h);
+        assert!(names.len() <= 3);
+        assert!(names.iter().all(|name| !seen.contains(name)));
+        seen.extend(names);
+        token = page.between("<D:sync-token>", "</D:sync-token>").unwrap();
+        let more = page
+            .response_for(&h.collection())
+            .is_some_and(|block| block.contains("HTTP/1.1 507 Insufficient Storage"));
+        if !more {
+            break;
+        }
+        rounds += 1;
+        assert!(rounds < 10);
+    }
+    assert!(rounds >= 2);
+    seen.sort();
+    assert_eq!(seen, all);
+
+    assert_eq!(h.put_ics("page-late.ics", &simple("page-late", "Late"), &[]).await.status, 201);
+    let delta = h.xml("REPORT", &h.collection(), Some("1"), &limited_sync(&token, 3)).await;
+    assert_eq!(delta.status, 207);
+    assert_eq!(listed_objects(&delta, &h), vec!["page-late.ics".to_string()]);
+
+    let zero = h.xml("REPORT", &h.collection(), Some("1"), &limited_sync("", 0)).await;
+    assert_eq!(zero.status, 400);
+    let huge = h.xml("REPORT", &h.collection(), Some("1"), &limited_sync("", 999_999_999)).await;
+    assert_eq!(huge.status, 207);
+    assert_eq!(listed_objects(&huge, &h).len(), 10);
+}
+
+#[tokio::test]
+async fn query_matching_runs_off_the_request_thread_and_covers_every_group() {
+    let h = Harness::start().await;
+    let total = MATCH_CHUNK_GROUPS * 2 + 5;
+    for n in 0..total {
+        let name = format!("bulk-{n}");
+        let title = if n % 2 == 0 { "Even" } else { "Odd" };
+        assert_eq!(h.put_ics(&format!("{name}.ics"), &simple(&name, title), &[]).await.status, 201);
+    }
+    seed_unrenderable(&h).await;
+    let ring = h.store.ready().await.unwrap();
+    let caller = std::thread::current().id();
+    let threads = Arc::new(StdMutex::new(std::collections::HashSet::new()));
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen_threads = threads.clone();
+    let seen_calls = calls.clone();
+    let hits = h
+        .store
+        .matching(&ring, h.cal, |_| true, move |blobs: &[&BlobMap]| {
+            seen_threads.lock().unwrap().insert(std::thread::current().id());
+            seen_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            blobs.iter().any(|blob| blob.get("title") == Some(&json!("Even")))
+        })
+        .await
+        .unwrap();
+    assert!(!threads.lock().unwrap().contains(&caller));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), total + 2);
+    let names: Vec<&str> = hits.iter().map(|(name, _)| name.as_str()).collect();
+    assert_eq!(names.iter().filter(|name| name.starts_with("bulk-")).count(), (total + 1) / 2);
+    assert!(names.contains(&"split-1.ics"));
+    assert!(!names.contains(&"web-1.ics"));
+
+    let none = h.store.matching(&ring, h.cal, |_| false, |_: &[&BlobMap]| true).await.unwrap();
+    assert!(none.is_empty());
+    let unknown = h.store.matching(&ring, Uuid::new_v4(), |_| true, |_: &[&BlobMap]| true).await.unwrap();
+    assert!(unknown.is_empty());
 }
 
 #[tokio::test]

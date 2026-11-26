@@ -37,6 +37,7 @@ pub const STATUS_NOT_FOUND: &str = "HTTP/1.1 404 Not Found";
 pub const STATUS_FORBIDDEN: &str = "HTTP/1.1 403 Forbidden";
 pub const STATUS_FAILED_DEPENDENCY: &str = "HTTP/1.1 424 Failed Dependency";
 pub const STATUS_INSUFFICIENT_STORAGE: &str = "HTTP/1.1 507 Insufficient Storage";
+pub const STATUS_SERVER_ERROR: &str = "HTTP/1.1 500 Internal Server Error";
 const NAMESPACES: &str = r#"xmlns:D="DAV:" xmlns:C="urn:ietf:params:xml:ns:caldav" xmlns:CS="http://calendarserver.org/ns/" xmlns:ICAL="http://apple.com/ns/ical/""#;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -115,6 +116,21 @@ pub fn render_propstats(request: &PropRequest, available: &[Prop]) -> String {
         out.push_str(&propstat("", STATUS_OK));
     }
     out
+}
+
+pub fn unavailable_propstats(request: &PropRequest) -> String {
+    let mut names: Vec<QName> = Vec::new();
+    if request.allprop || request.propname {
+        names.push(QName::new(DAV_NS, "getetag"));
+        names.push(QName::new(DAV_NS, "getcontentlength"));
+    }
+    for name in &request.names {
+        if !names.iter().any(|seen| seen.is(&name.ns, &name.local)) {
+            names.push(name.clone());
+        }
+    }
+    let inner: String = names.iter().map(empty_element).collect();
+    propstat(&inner, STATUS_SERVER_ERROR)
 }
 
 pub fn response_block(href: &str, propstats: &str) -> String {
@@ -428,5 +444,28 @@ mod tests {
     fn calendar_data_keeps_carriage_returns() {
         let xml = calendar_data_xml("BEGIN:VCALENDAR\r\nSUMMARY:a&b\r\n");
         assert_eq!(xml, "<C:calendar-data>BEGIN:VCALENDAR&#13;\nSUMMARY:a&amp;b&#13;\n</C:calendar-data>");
+    }
+
+    #[test]
+    fn an_unreadable_member_reports_server_error_without_an_etag() {
+        let wanted = named(&[(DAV_NS, "getetag"), (CALDAV_NS, "calendar-data"), (DAV_NS, "getetag")]);
+        let block = unavailable_propstats(&wanted);
+        assert_eq!(
+            block,
+            "<D:propstat><D:prop><D:getetag/><C:calendar-data/></D:prop><D:status>HTTP/1.1 500 Internal Server Error</D:status></D:propstat>"
+        );
+        assert!(!block.contains(STATUS_NOT_FOUND));
+        let everything = PropRequest {
+            names: vec![QName::new(CALDAV_NS, "calendar-data")],
+            allprop: true,
+            propname: false,
+        };
+        let block = unavailable_propstats(&everything);
+        assert!(block.contains("<D:getetag/><D:getcontentlength/><C:calendar-data/>"));
+        assert!(block.ends_with("<D:status>HTTP/1.1 500 Internal Server Error</D:status></D:propstat>"));
+        let odd = named(&[("urn:x&y", "a<b")]);
+        let block = unavailable_propstats(&odd);
+        assert!(block.contains("xmlns:X=\"urn:x&amp;y\""));
+        assert!(!block.contains("a<b"));
     }
 }

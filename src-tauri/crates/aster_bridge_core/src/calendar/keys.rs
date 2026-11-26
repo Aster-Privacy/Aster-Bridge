@@ -281,6 +281,19 @@ impl CalendarKeyring {
             self.v2_write.is_some()
         }
     }
+
+    pub fn covers(&self, older: &CalendarKeyring) -> bool {
+        let v2_kept = older.v2_read.iter().all(|old| {
+            self.v2_read
+                .iter()
+                .any(|key| bool::from(key.as_slice().ct_eq(old.as_slice())))
+        });
+        let v3_kept = older
+            .v3_read
+            .iter()
+            .all(|old| self.v3_read.iter().any(|key| key.id == old.id));
+        v2_kept && v3_kept && (self.has_pq || !older.has_pq)
+    }
 }
 
 pub async fn load_calendar_keyring(
@@ -508,6 +521,25 @@ mod tests {
         );
         assert_eq!(ring.v3_write_key().unwrap().id(), expected.id());
         assert_eq!(ring.v3_key_ids().len(), 1);
+    }
+
+    #[test]
+    fn a_ring_covers_only_rings_whose_keys_it_still_holds() {
+        let secrets = vec![calendar_pq_secret(None, Some(&seed(1))).unwrap()];
+        let full = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[[2u8; 32]]), &secrets);
+        let same = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[[2u8; 32]]), &secrets);
+        let grown = CalendarKeyring::from_parts(&ring(Some([9u8; 32]), &[[1u8; 32], [2u8; 32]]), &secrets);
+        let dropped_old = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[]), &secrets);
+        let dropped_pq = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[[2u8; 32]]), &[]);
+        let empty = CalendarKeyring::empty();
+        assert!(same.covers(&full));
+        assert!(grown.covers(&full));
+        assert!(!dropped_old.covers(&full));
+        assert!(!dropped_pq.covers(&full));
+        assert!(!empty.covers(&full));
+        assert!(full.covers(&empty));
+        assert!(empty.covers(&empty));
+        assert!(full.covers(&dropped_pq));
     }
 
     #[test]

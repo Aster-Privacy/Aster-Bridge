@@ -997,6 +997,11 @@ impl CalendarCache {
         self.lru.len()
     }
 
+    #[cfg(test)]
+    pub fn forget_renders(&mut self) {
+        self.lru = RenderLru::default();
+    }
+
     pub fn change_log(&self, calendar_id: &Uuid, token: &str) -> Result<Vec<(u64, String)>, TokenError> {
         let index = self.index.get(calendar_id).ok_or(TokenError::Invalid)?;
         let (epoch, seq) = parse_sync_token(token).ok_or(TokenError::Invalid)?;
@@ -1009,6 +1014,38 @@ impl CalendarCache {
             .filter(|entry| entry.seq > seq)
             .map(|entry| (entry.seq, entry.href.clone()))
             .collect())
+    }
+
+    pub fn first_page(&self, calendar_id: &Uuid, limit: usize) -> Result<Option<Changes>, TokenError> {
+        let index = self.index.get(calendar_id).ok_or(TokenError::Invalid)?;
+        let mut last: HashMap<&str, u64> = HashMap::with_capacity(index.log.len());
+        for entry in &index.log {
+            last.insert(entry.href.as_str(), entry.seq);
+        }
+        let floor = index.floor;
+        let mut ordered: Vec<(u64, &GroupEntry)> = index
+            .groups
+            .values()
+            .map(|group| {
+                let seq = last.get(group.href.as_str()).copied().filter(|seq| *seq > floor).unwrap_or(floor);
+                (seq, group)
+            })
+            .collect();
+        ordered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.href.cmp(&b.1.href)));
+        let settled = ordered.iter().take_while(|(seq, _)| *seq <= floor).count();
+        if settled > limit {
+            return Ok(None);
+        }
+        ordered.truncate(limit);
+        let cut = ordered.last().map(|(seq, _)| *seq).unwrap_or(floor);
+        Ok(Some(Changes {
+            token: format_sync_token(&self.epoch, cut),
+            changed: ordered
+                .into_iter()
+                .map(|(_, group)| (group.href.clone(), group.etag.clone()))
+                .collect(),
+            removed: Vec::new(),
+        }))
     }
 
     pub fn changes_since(&self, calendar_id: &Uuid, token: Option<&str>) -> Result<Changes, TokenError> {
@@ -2039,6 +2076,74 @@ mod tests {
         index.trim(1_000 + SYNC_LOG_MAX_AGE_MS + 10);
         assert_eq!(index.log.len(), 1);
         assert_eq!(index.floor, index.seq - 1);
+    }
+
+    fn hrefs(changes: &[(String, String)]) -> Vec<String> {
+        let mut out: Vec<String> = changes.iter().map(|(href, _)| href.clone()).collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn a_limited_first_page_continues_from_its_token() {
+        let ring = ring();
+        let rows = (1..=5u128)
+            .map(|n| sealed(&ring, id(n), 1, &at(n as u32), json!({"uid": format!("page-{n}")})))
+            .collect();
+        let mut cache = loaded(rows);
+        let all = cache.changes_since(&cal(), None).unwrap();
+        assert_eq!(all.changed.len(), 5);
+
+        let mut collected = Vec::new();
+        let mut page = cache.first_page(&cal(), 2).unwrap().unwrap();
+        assert_eq!(page.changed.len(), 2);
+        let mut rounds = 0;
+        loop {
+            collected.extend(page.changed.iter().cloned());
+            let next = cache.changes_since(&cal(), Some(&page.token)).unwrap();
+            if next.changed.is_empty() {
+                assert!(next.removed.is_empty());
+                break;
+            }
+            assert!(next.changed.iter().all(|(href, _)| !collected.iter().any(|(seen, _)| seen == href)));
+            page = next;
+            rounds += 1;
+            assert!(rounds < 5);
+        }
+        assert_eq!(hrefs(&collected), hrefs(&all.changed));
+
+        let whole = cache.first_page(&cal(), 5).unwrap().unwrap();
+        assert_eq!(hrefs(&whole.changed), hrefs(&all.changed));
+        assert!(cache.changes_since(&cal(), Some(&whole.token)).unwrap().changed.is_empty());
+        assert_eq!(cache.first_page(&id(77), 2), Err(TokenError::Invalid));
+    }
+
+    #[test]
+    fn a_first_page_never_splits_members_older_than_the_log() {
+        let ring = ring();
+        let rows = (1..=5u128)
+            .map(|n| sealed(&ring, id(n), 1, &at(n as u32), json!({"uid": format!("old-{n}")})))
+            .collect();
+        let mut cache = loaded(rows);
+        let all = hrefs(&cache.changes_since(&cal(), None).unwrap().changed);
+        let later = now_ms() + SYNC_LOG_MAX_AGE_MS + 60_000;
+        let index = cache.index.get_mut(&cal()).unwrap();
+        index.trim(later);
+        assert!(index.log.is_empty());
+        assert_eq!(cache.first_page(&cal(), 4), Ok(None));
+        assert_eq!(cache.first_page(&cal(), 1), Ok(None));
+        let page = cache.first_page(&cal(), 5).unwrap().unwrap();
+        assert_eq!(hrefs(&page.changed), all);
+        assert!(cache.changes_since(&cal(), Some(&page.token)).unwrap().changed.is_empty());
+
+        let index = cache.index.get_mut(&cal()).unwrap();
+        index.record(&all[2], Some("fresh"), later);
+        let page = cache.first_page(&cal(), 4).unwrap().unwrap();
+        assert_eq!(page.changed.len(), 4);
+        assert!(!page.changed.iter().any(|(href, _)| *href == all[2]));
+        let rest = cache.changes_since(&cal(), Some(&page.token)).unwrap();
+        assert_eq!(hrefs(&rest.changed), vec![all[2].clone()]);
+        assert_eq!(cache.first_page(&cal(), 3), Ok(None));
     }
 
     #[test]
