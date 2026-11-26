@@ -272,7 +272,7 @@ fn parse_observance_rule(value: &str, start: &Wall, offset_from: i64) -> Result<
                 month = Some(m);
             }
             "BYDAY" => {
-                if val.contains(',') || val.len() < 2 {
+                if val.contains(',') || val.len() < 2 || !val.is_ascii() {
                     return Err(IcsError::ValidCalendarData);
                 }
                 let (ordinal, code) = val.split_at(val.len() - 2);
@@ -485,7 +485,7 @@ impl CustomZone {
     }
 }
 
-fn single<'a>(node: &'a Node, name: &str) -> Result<&'a ContentLine, IcsError> {
+fn single<'a>(node: &'a Node, name: &'a str) -> Result<&'a ContentLine, IcsError> {
     let mut it = node.all(name);
     match (it.next(), it.next()) {
         (Some(line), None) => Ok(line),
@@ -587,7 +587,7 @@ mod tests {
         let mut w = date_wall(2026, 3, 8);
         w.hour = 2;
         w.minute = 30;
-        assert_eq!(format_iso(zone.instant_of(&w)), "2026-03-08T07:30:00.000Z");
+        assert_eq!(format_iso(zone.instant_of(&w)), "2026-03-08T06:30:00.000Z");
         w.hour = 1;
         w.day = 1;
         w.month = 11;

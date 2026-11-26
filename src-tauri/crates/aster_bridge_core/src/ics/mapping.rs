@@ -377,7 +377,7 @@ fn text_value(line: &ContentLine, max_units: usize) -> Result<String, IcsError> 
 
 pub(crate) fn parse_mailto(value: &str) -> Option<String> {
     let trimmed = value.trim();
-    if trimmed.len() < 7 || !trimmed[..7].eq_ignore_ascii_case("mailto:") {
+    if trimmed.len() < 7 || !trimmed.as_bytes()[..7].eq_ignore_ascii_case(b"mailto:") {
         return None;
     }
     let email = trimmed[7..].trim();

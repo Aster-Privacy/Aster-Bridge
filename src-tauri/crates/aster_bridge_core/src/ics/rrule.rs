@@ -352,7 +352,7 @@ fn parse_by_day(raw: &str) -> Result<(Vec<i64>, Vec<(i64, i64)>), IcsError> {
     let mut ordinals = Vec::new();
     for part in raw.split(',') {
         let part = part.trim();
-        if part.len() < 2 {
+        if part.len() < 2 || !part.is_ascii() {
             return Err(IcsError::ValidObjectResource);
         }
         let (prefix, code) = part.split_at(part.len() - 2);
@@ -584,10 +584,6 @@ impl Budget {
             self.spent = true;
         }
         !self.spent
-    }
-
-    pub(crate) fn is_spent(&self) -> bool {
-        self.spent
     }
 }
 
