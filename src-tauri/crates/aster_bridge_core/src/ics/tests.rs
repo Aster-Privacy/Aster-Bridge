@@ -643,6 +643,19 @@ fn exercise(bytes: &[u8]) {
 }
 
 #[test]
+fn multibyte_values_in_fixed_width_fields_are_rejected() {
+    let rule = event("RRULE:FREQ=WEEKLY;BYDAY=a\u{e9}b\r\n");
+    assert!(parse_resource(rule.as_bytes()).is_err());
+    exercise(rule.as_bytes());
+    let attendee = event("ATTENDEE:mailt\u{e9}ann@example.com\r\n");
+    exercise(attendee.as_bytes());
+    let zone = wrap(
+        "BEGIN:VTIMEZONE\r\nTZID:Custom\r\nBEGIN:STANDARD\r\nDTSTART:16011104T020000\r\nRRULE:FREQ=YEARLY;BYDAY=1\u{e9}U;BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;TZID=Custom:20260301T100000\r\nSUMMARY:x\r\nEND:VEVENT\r\n",
+    );
+    exercise(zone.as_bytes());
+}
+
+#[test]
 fn arbitrary_bytes_never_panic() {
     let mut rng = Rng(0x9e37_79b9_7f4a_7c15);
     let alphabet: &[u8] = b"BEGIN:VCALENDAREVTUIDSTRZ0123456789;=,\":\r\n \t\\-TZIDRRULEFREQ";
