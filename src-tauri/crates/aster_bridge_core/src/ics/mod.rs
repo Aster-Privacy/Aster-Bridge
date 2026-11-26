@@ -180,3 +180,7 @@ pub fn select(ics: &str, selection: &Selection) -> Result<Zeroizing<String>, Ics
 pub fn text_match(members: &[&Map<String, Value>], prop: &str, needle: &str, mode: MatchMode, negate: bool) -> bool {
     select::text_match(members, prop, needle, mode, negate)
 }
+
+pub fn prop_values(blob: &Map<String, Value>, prop: &str) -> Vec<String> {
+    select::values_of(blob, prop)
+}

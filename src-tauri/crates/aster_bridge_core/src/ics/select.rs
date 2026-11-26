@@ -72,7 +72,7 @@ pub(crate) fn select(ics: &str, selection: &Selection) -> Result<Zeroizing<Strin
     Ok(out)
 }
 
-fn values_of(blob: &Map<String, Value>, prop: &str) -> Vec<String> {
+pub(crate) fn values_of(blob: &Map<String, Value>, prop: &str) -> Vec<String> {
     match prop.to_ascii_uppercase().as_str() {
         "UID" => normalize_identifier(blob.get("uid")).into_iter().collect(),
         "SUMMARY" => vec![string_field(blob, "title").to_string()],

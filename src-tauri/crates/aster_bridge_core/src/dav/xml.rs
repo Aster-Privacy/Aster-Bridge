@@ -107,7 +107,7 @@ fn is_predefined_entity(name: &str) -> bool {
     false
 }
 
-fn reject_unknown_entities(body: &str) -> Result<(), String> {
+pub(crate) fn reject_unknown_entities(body: &str) -> Result<(), String> {
     let mut index = 0;
     while let Some(offset) = body[index..].find('&') {
         let start = index + offset + 1;
@@ -123,7 +123,7 @@ fn reject_unknown_entities(body: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn qualified(resolved: ResolveResult, start: &BytesStart) -> Result<QName, String> {
+pub(crate) fn qualified(resolved: ResolveResult, start: &BytesStart) -> Result<QName, String> {
     let ns = match resolved {
         ResolveResult::Bound(ns) => String::from_utf8(ns.0.to_vec())
             .map_err(|_| "namespace is not utf-8".to_string())?,
@@ -136,7 +136,7 @@ fn qualified(resolved: ResolveResult, start: &BytesStart) -> Result<QName, Strin
     Ok(QName { ns, local })
 }
 
-fn attribute_count(start: &BytesStart) -> Result<usize, String> {
+pub(crate) fn attribute_count(start: &BytesStart) -> Result<usize, String> {
     let mut count = 0;
     for attribute in start.attributes() {
         attribute.map_err(|_| "malformed attribute".to_string())?;
