@@ -2078,7 +2078,7 @@ mod tests {
         assert_eq!(index.floor, index.seq - 1);
     }
 
-    fn hrefs(changes: &[(String, String)]) -> Vec<String> {
+    fn change_hrefs(changes: &[(String, String)]) -> Vec<String> {
         let mut out: Vec<String> = changes.iter().map(|(href, _)| href.clone()).collect();
         out.sort();
         out
@@ -2110,10 +2110,10 @@ mod tests {
             rounds += 1;
             assert!(rounds < 5);
         }
-        assert_eq!(hrefs(&collected), hrefs(&all.changed));
+        assert_eq!(change_hrefs(&collected), change_hrefs(&all.changed));
 
         let whole = cache.first_page(&cal(), 5).unwrap().unwrap();
-        assert_eq!(hrefs(&whole.changed), hrefs(&all.changed));
+        assert_eq!(change_hrefs(&whole.changed), change_hrefs(&all.changed));
         assert!(cache.changes_since(&cal(), Some(&whole.token)).unwrap().changed.is_empty());
         assert_eq!(cache.first_page(&id(77), 2), Err(TokenError::Invalid));
     }
@@ -2125,7 +2125,7 @@ mod tests {
             .map(|n| sealed(&ring, id(n), 1, &at(n as u32), json!({"uid": format!("old-{n}")})))
             .collect();
         let mut cache = loaded(rows);
-        let all = hrefs(&cache.changes_since(&cal(), None).unwrap().changed);
+        let all = change_hrefs(&cache.changes_since(&cal(), None).unwrap().changed);
         let later = now_ms() + SYNC_LOG_MAX_AGE_MS + 60_000;
         let index = cache.index.get_mut(&cal()).unwrap();
         index.trim(later);
@@ -2133,7 +2133,7 @@ mod tests {
         assert_eq!(cache.first_page(&cal(), 4), Ok(None));
         assert_eq!(cache.first_page(&cal(), 1), Ok(None));
         let page = cache.first_page(&cal(), 5).unwrap().unwrap();
-        assert_eq!(hrefs(&page.changed), all);
+        assert_eq!(change_hrefs(&page.changed), all);
         assert!(cache.changes_since(&cal(), Some(&page.token)).unwrap().changed.is_empty());
 
         let index = cache.index.get_mut(&cal()).unwrap();
@@ -2142,7 +2142,7 @@ mod tests {
         assert_eq!(page.changed.len(), 4);
         assert!(!page.changed.iter().any(|(href, _)| *href == all[2]));
         let rest = cache.changes_since(&cal(), Some(&page.token)).unwrap();
-        assert_eq!(hrefs(&rest.changed), vec![all[2].clone()]);
+        assert_eq!(change_hrefs(&rest.changed), vec![all[2].clone()]);
         assert_eq!(cache.first_page(&cal(), 3), Ok(None));
     }
 
