@@ -34,7 +34,7 @@ use std::path::Path;
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret};
-use zeroize::{Zeroize, ZeroizeOnDrop};
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 type MlKemDecapKey = <MlKem768 as KemCore>::DecapsulationKey;
 type MlKemEncapKey = <MlKem768 as KemCore>::EncapsulationKey;
@@ -121,7 +121,8 @@ fn aead_open(wrap_key: &[u8; 32], magic: &[u8; 8], data: &[u8]) -> Result<Vec<u8
 fn wrap_key_load() -> Result<Option<[u8; 32]>, String> {
     match crate::secrets::get(KEYRING_WRAP_USER)? {
         Some(encoded) => {
-            let bytes = b64url_decode(&encoded)?;
+            let encoded = Zeroizing::new(encoded);
+            let bytes = Zeroizing::new(b64url_decode(&encoded)?);
             let key: [u8; 32] = bytes
                 .as_slice()
                 .try_into()
@@ -213,6 +214,135 @@ fn replace_with_verified(path: &Path, blob: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
+fn legacy_side_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().map(|n| n.to_os_string()).unwrap_or_default();
+    name.push(".legacy");
+    path.with_file_name(name)
+}
+
+fn wipe_file(path: &Path) -> Result<(), String> {
+    use std::io::Write as _;
+    if let Ok(meta) = std::fs::symlink_metadata(path) {
+        if meta.is_file() {
+            if let Ok(mut f) = std::fs::OpenOptions::new().write(true).open(path) {
+                let zeros = [0u8; 4096];
+                let mut remaining = meta.len();
+                let _ = (|| -> std::io::Result<()> {
+                    while remaining > 0 {
+                        let n = remaining.min(zeros.len() as u64) as usize;
+                        f.write_all(&zeros[..n])?;
+                        remaining -= n as u64;
+                    }
+                    f.sync_all()
+                })();
+            }
+        }
+    }
+    match std::fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!("remove {}: {}", path.display(), e)),
+    }
+}
+
+fn wipe_or_warn(path: &Path) {
+    if let Err(e) = wipe_file(path) {
+        tracing::warn!("could not remove an earlier unsealed copy: {}", e);
+    }
+}
+
+fn is_sealed_blob(data: &[u8]) -> bool {
+    data.len() >= 8 && (&data[..8] == MAGIC_PP || &data[..8] == MAGIC_ID)
+}
+
+fn decode_legacy(data: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+    if is_sealed_blob(data) {
+        return None;
+    }
+    let text = std::str::from_utf8(data).ok()?;
+    let bytes = Zeroizing::new(b64url_decode(text).ok()?);
+    (!bytes.is_empty()).then_some(bytes)
+}
+
+fn open_sealed_file(path: &Path, magic: &[u8; 8], wrap_key: &[u8; 32]) -> Option<Zeroizing<Vec<u8>>> {
+    let data = std::fs::read(path).ok()?;
+    aead_open(wrap_key, magic, &data).ok().map(Zeroizing::new)
+}
+
+fn settle_legacy_side_with(
+    path: &Path,
+    magic: &[u8; 8],
+    wrap_key: Option<[u8; 32]>,
+    held: Option<&[u8]>,
+) {
+    let side = legacy_side_path(path);
+    let Ok(raw) = std::fs::read(&side) else {
+        return;
+    };
+    let raw = Zeroizing::new(raw);
+    if !path.exists() {
+        if let Err(e) = std::fs::rename(&side, path) {
+            tracing::warn!("could not restore the earlier unsealed copy: {}", e);
+        }
+        return;
+    }
+    let Some(legacy) = decode_legacy(&raw) else {
+        let same_as_live = std::fs::read(path).ok().map(Zeroizing::new).is_some_and(|live| live.as_slice() == raw.as_slice());
+        if same_as_live {
+            let _ = std::fs::remove_file(&side);
+        } else {
+            wipe_or_warn(&side);
+        }
+        return;
+    };
+    let covered = held.is_some_and(|h| h == legacy.as_slice())
+        || wrap_key.is_some_and(|key| open_sealed_file(path, magic, &key).is_some());
+    if covered {
+        wipe_or_warn(&side);
+    } else {
+        tracing::warn!("keeping an earlier unsealed copy until the sealed copy reads back");
+    }
+}
+
+fn read_legacy_side(path: &Path) -> Option<Zeroizing<Vec<u8>>> {
+    let raw = Zeroizing::new(std::fs::read(legacy_side_path(path)).ok()?);
+    decode_legacy(&raw)
+}
+
+fn open_sealed_or_side(
+    path: &Path,
+    magic: &[u8; 8],
+    data: &[u8],
+    missing: &str,
+) -> Result<Zeroizing<Vec<u8>>, String> {
+    let opened = match wrap_key_load() {
+        Ok(Some(key)) => {
+            let key = Zeroizing::new(key);
+            aead_open(&key, magic, data).map(Zeroizing::new)
+        }
+        Ok(None) => Err(missing.to_string()),
+        Err(e) => Err(e),
+    };
+    match opened {
+        Ok(plaintext) => Ok(plaintext),
+        Err(e) => match read_legacy_side(path) {
+            Some(legacy) => {
+                tracing::warn!("sealed copy did not open, using the earlier unsealed copy: {}", e);
+                Ok(legacy)
+            }
+            None => Err(e),
+        },
+    }
+}
+
+fn settle_legacy_side(path: &Path, magic: &[u8; 8], held: Option<&[u8]>) {
+    if !legacy_side_path(path).exists() {
+        return;
+    }
+    let wrap_key = wrap_key_load().ok().flatten();
+    settle_legacy_side_with(path, magic, wrap_key, held);
+}
+
 fn reseal_with_keys(
     path: &Path,
     magic: &[u8; 8],
@@ -221,7 +351,29 @@ fn reseal_with_keys(
     reloaded_key: Option<[u8; 32]>,
 ) -> Result<(), String> {
     let blob = seal_verified(magic, plaintext, wrap_key, reloaded_key)?;
-    replace_with_verified(path, &blob)
+    let side = legacy_side_path(path);
+    let _ = std::fs::remove_file(&side);
+    let linked = path.is_file() && std::fs::hard_link(path, &side).is_ok();
+    if let Err(e) = replace_with_verified(path, &blob) {
+        if linked {
+            let _ = std::fs::remove_file(&side);
+        }
+        return Err(e);
+    }
+    if linked {
+        let reads_back = reloaded_key
+            .and_then(|key| open_sealed_file(path, magic, &key))
+            .is_some_and(|opened| opened.as_slice() == plaintext);
+        let side_is_legacy = std::fs::read(&side)
+            .ok()
+            .map(Zeroizing::new)
+            .and_then(|raw| decode_legacy(&raw))
+            .is_some_and(|legacy| legacy.as_slice() == plaintext);
+        if reads_back && side_is_legacy {
+            wipe_or_warn(&side);
+        }
+    }
+    Ok(())
 }
 
 fn reseal_legacy_file(path: &Path, magic: &[u8; 8], plaintext: &[u8]) -> Result<(), String> {
@@ -232,21 +384,25 @@ fn reseal_legacy_file(path: &Path, magic: &[u8; 8], plaintext: &[u8]) -> Result<
 
 fn load_stored(data_dir: &Path) -> Result<Option<StoredIdentity>, String> {
     let path = identity_file_path(data_dir);
+    settle_legacy_side(&path, MAGIC_ID, None);
     if !path.exists() {
         return Ok(None);
     }
-    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let data = Zeroizing::new(std::fs::read(&path).map_err(|e| e.to_string())?);
 
     if data.len() >= 8 && &data[..8] == MAGIC_ID {
-        let wrap_key = wrap_key_load()?
-            .ok_or_else(|| "identity locked: wrap key missing from keystore".to_string())?;
-        let plaintext = aead_open(&wrap_key, MAGIC_ID, &data)?;
+        let plaintext = open_sealed_or_side(
+            &path,
+            MAGIC_ID,
+            &data,
+            "identity locked: wrap key missing from keystore",
+        )?;
         let stored: StoredIdentity =
             serde_json::from_slice(&plaintext).map_err(|e| e.to_string())?;
         return Ok(Some(stored));
     }
 
-    let mut bytes = URL_SAFE_NO_PAD.decode(&data).map_err(|e| e.to_string())?;
+    let mut bytes = URL_SAFE_NO_PAD.decode(data.as_slice()).map_err(|e| e.to_string())?;
     let parsed = serde_json::from_slice::<StoredIdentity>(&bytes).map_err(|e| e.to_string());
     let stored = match parsed {
         Ok(stored) => stored,
@@ -697,12 +853,34 @@ fn keyring_delete() -> std::result::Result<(), String> {
     crate::secrets::delete(KEYRING_USER)
 }
 
+fn remove_passphrase_files(path: &Path) {
+    wipe_or_warn(&legacy_side_path(path));
+    wipe_or_warn(path);
+}
+
+fn retire_unsealed_passphrase(path: &Path, held: &[u8]) {
+    settle_legacy_side(path, MAGIC_PP, Some(held));
+    let Ok(data) = std::fs::read(path) else {
+        return;
+    };
+    let data = Zeroizing::new(data);
+    if is_sealed_blob(&data) {
+        return;
+    }
+    match decode_legacy(&data) {
+        Some(legacy) if legacy.as_slice() != held => {
+            if let Err(e) = reseal_legacy_file(path, MAGIC_PP, &legacy) {
+                tracing::warn!("could not re-seal an earlier passphrase file: {}", e);
+                restrict_legacy_file(path);
+            }
+        }
+        _ => wipe_or_warn(path),
+    }
+}
+
 pub fn store_passphrase(data_dir: &Path, passphrase: &[u8]) -> Result<(), String> {
     if keyring_store(passphrase).is_ok() && keyring_holds(passphrase) {
-        let path = passphrase_file_path(data_dir);
-        if path.exists() {
-            let _ = std::fs::remove_file(&path);
-        }
+        remove_passphrase_files(&passphrase_file_path(data_dir));
         return Ok(());
     }
 
@@ -713,28 +891,33 @@ pub fn store_passphrase(data_dir: &Path, passphrase: &[u8]) -> Result<(), String
 }
 
 pub fn load_passphrase(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
+    let path = passphrase_file_path(data_dir);
     if let Ok(Some(bytes)) = keyring_load() {
+        retire_unsealed_passphrase(&path, &bytes);
         return Ok(Some(bytes));
     }
 
-    let path = passphrase_file_path(data_dir);
+    settle_legacy_side(&path, MAGIC_PP, None);
     if !path.exists() {
         return Ok(None);
     }
-    let data = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let data = Zeroizing::new(std::fs::read(&path).map_err(|e| e.to_string())?);
 
     let was_sealed = data.len() >= 8 && &data[..8] == MAGIC_PP;
     let bytes = if was_sealed {
-        let wrap_key = wrap_key_load()?
-            .ok_or_else(|| "passphrase locked: wrap key missing from keystore".to_string())?;
-        aead_open(&wrap_key, MAGIC_PP, &data)?
+        open_sealed_or_side(
+            &path,
+            MAGIC_PP,
+            &data,
+            "passphrase locked: wrap key missing from keystore",
+        )?
     } else {
         let s = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
-        b64url_decode(s)?
+        Zeroizing::new(b64url_decode(s)?)
     };
 
     if keyring_store(&bytes).is_ok() && keyring_holds(&bytes) {
-        let _ = std::fs::remove_file(&path);
+        remove_passphrase_files(&path);
     } else if !was_sealed {
         if let Err(e) = reseal_legacy_file(&path, MAGIC_PP, &bytes) {
             tracing::warn!(
@@ -745,19 +928,17 @@ pub fn load_passphrase(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
         }
     }
 
-    Ok(Some(bytes))
+    Ok(Some(bytes.to_vec()))
 }
 
 pub fn clear_passphrase(data_dir: &Path) {
     let _ = keyring_delete();
-    let path = passphrase_file_path(data_dir);
-    if path.exists() {
-        let _ = std::fs::remove_file(&path);
-    }
+    remove_passphrase_files(&passphrase_file_path(data_dir));
 }
 
 pub fn clear_identity(data_dir: &Path) {
     let path = identity_file_path(data_dir);
+    wipe_or_warn(&legacy_side_path(&path));
     if path.exists() {
         let _ = std::fs::remove_file(&path);
     }
@@ -901,6 +1082,227 @@ pub(crate) mod tests {
 
         assert_eq!(std::fs::read(path.join("child")).unwrap(), b"legacy");
         assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_successful_reseal_overwrites_the_unsealed_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        let legacy = b64url(passphrase);
+        std::fs::write(&path, &legacy).unwrap();
+        let probe = dir.path().join("probe");
+        std::fs::hard_link(&path, &probe).unwrap();
+
+        let key = [26u8; 32];
+        reseal_with_keys(&path, MAGIC_PP, passphrase, &key, Some(key)).unwrap();
+
+        assert_eq!(aead_open(&key, MAGIC_PP, &std::fs::read(&path).unwrap()).unwrap(), passphrase);
+        let old_bytes = std::fs::read(&probe).unwrap();
+        assert_eq!(old_bytes.len(), legacy.len());
+        assert!(old_bytes.iter().all(|b| *b == 0));
+        assert!(!legacy_side_path(&path).exists());
+        assert!(temp_leftovers(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn a_failed_reseal_keeps_the_unsealed_file_and_no_side_copy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        let legacy = b64url(passphrase);
+        std::fs::write(&path, &legacy).unwrap();
+
+        assert!(reseal_with_keys(&path, MAGIC_PP, passphrase, &[27u8; 32], Some([28u8; 32])).is_err());
+
+        assert_eq!(std::fs::read(&path).unwrap(), legacy.as_bytes());
+        assert!(!legacy_side_path(&path).exists());
+    }
+
+    #[test]
+    fn a_side_copy_left_after_a_reseal_is_removed_on_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        let key = [29u8; 32];
+        std::fs::write(&path, aead_seal(&key, MAGIC_PP, passphrase).unwrap()).unwrap();
+        let side = legacy_side_path(&path);
+        std::fs::write(&side, b64url(passphrase)).unwrap();
+
+        settle_legacy_side_with(&path, MAGIC_PP, Some(key), None);
+
+        assert!(!side.exists());
+        assert_eq!(aead_open(&key, MAGIC_PP, &std::fs::read(&path).unwrap()).unwrap(), passphrase);
+    }
+
+    #[test]
+    fn a_side_copy_is_kept_while_the_sealed_copy_does_not_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        std::fs::write(&path, aead_seal(&[30u8; 32], MAGIC_PP, passphrase).unwrap()).unwrap();
+        let side = legacy_side_path(&path);
+        std::fs::write(&side, b64url(passphrase)).unwrap();
+
+        settle_legacy_side_with(&path, MAGIC_PP, Some([31u8; 32]), None);
+        assert_eq!(std::fs::read(&side).unwrap(), b64url(passphrase).as_bytes());
+        settle_legacy_side_with(&path, MAGIC_PP, None, None);
+        assert_eq!(std::fs::read(&side).unwrap(), b64url(passphrase).as_bytes());
+    }
+
+    #[test]
+    fn a_side_copy_without_its_live_file_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = identity_file_path(dir.path());
+        let json = br#"{"device_id":null}"#;
+        let side = legacy_side_path(&path);
+        std::fs::write(&side, b64url(json)).unwrap();
+
+        settle_legacy_side_with(&path, MAGIC_ID, None, None);
+
+        assert!(!side.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b64url(json).as_bytes());
+    }
+
+    #[test]
+    fn a_reseal_interrupted_before_the_swap_is_finished_on_the_next_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        std::fs::write(&path, b64url(passphrase)).unwrap();
+        let side = legacy_side_path(&path);
+        std::fs::hard_link(&path, &side).unwrap();
+
+        let key = [32u8; 32];
+        settle_legacy_side_with(&path, MAGIC_PP, Some(key), None);
+        assert_eq!(std::fs::read(&path).unwrap(), b64url(passphrase).as_bytes());
+
+        reseal_with_keys(&path, MAGIC_PP, passphrase, &key, Some(key)).unwrap();
+        assert!(!side.exists());
+        assert_eq!(aead_open(&key, MAGIC_PP, &std::fs::read(&path).unwrap()).unwrap(), passphrase);
+    }
+
+    #[tokio::test]
+    async fn a_plaintext_passphrase_file_beside_the_keystore_copy_is_removed() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        keyring_store(passphrase).unwrap();
+        std::fs::write(&path, b64url(passphrase)).unwrap();
+        std::fs::write(legacy_side_path(&path), b64url(passphrase)).unwrap();
+
+        assert_eq!(load_passphrase(dir.path()).unwrap().as_deref(), Some(&passphrase[..]));
+
+        assert!(!path.exists());
+        assert!(!legacy_side_path(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn a_different_plaintext_passphrase_file_is_sealed_not_dropped() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        keyring_store(b"current passphrase").unwrap();
+        std::fs::write(&path, b64url(b"older passphrase")).unwrap();
+
+        assert_eq!(
+            load_passphrase(dir.path()).unwrap().as_deref(),
+            Some(&b"current passphrase"[..])
+        );
+
+        let sealed = std::fs::read(&path).unwrap();
+        let key = wrap_key_load().unwrap().unwrap();
+        assert_eq!(aead_open(&key, MAGIC_PP, &sealed).unwrap(), b"older passphrase");
+        assert!(!legacy_side_path(&path).exists());
+    }
+
+    #[tokio::test]
+    async fn a_legacy_passphrase_file_moved_to_the_keystore_leaves_nothing_behind() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        std::fs::write(&path, b64url(passphrase)).unwrap();
+
+        assert_eq!(load_passphrase(dir.path()).unwrap().as_deref(), Some(&passphrase[..]));
+        assert!(keyring_holds(passphrase));
+        assert!(!path.exists());
+        assert!(!legacy_side_path(&path).exists());
+    }
+
+    #[test]
+    fn a_side_copy_of_any_format_without_its_live_file_is_restored() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let side = legacy_side_path(&path);
+        let sealed = aead_seal(&[33u8; 32], MAGIC_PP, b"correct horse battery staple").unwrap();
+        std::fs::write(&side, &sealed).unwrap();
+
+        settle_legacy_side_with(&path, MAGIC_PP, Some([34u8; 32]), None);
+        assert!(!side.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), sealed);
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::write(&side, b"not a key file").unwrap();
+        settle_legacy_side_with(&path, MAGIC_PP, None, None);
+        assert!(!side.exists());
+        assert_eq!(std::fs::read(&path).unwrap(), b"not a key file");
+    }
+
+    fn sample_stored_json() -> Vec<u8> {
+        let stored = StoredIdentity {
+            device_id: None,
+            ed25519_sk_bytes: [41u8; 32],
+            mlkem_sk_bytes: vec![42u8; 16],
+            mlkem_pk_bytes: vec![43u8; 16],
+            x25519_sk_bytes: [44u8; 32],
+        };
+        serde_json::to_vec(&stored).unwrap()
+    }
+
+    #[tokio::test]
+    async fn an_identity_without_its_wrap_key_loads_from_the_kept_side_copy() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = identity_file_path(dir.path());
+        let json = sample_stored_json();
+        std::fs::write(&path, aead_seal(&[40u8; 32], MAGIC_ID, &json).unwrap()).unwrap();
+        let side = legacy_side_path(&path);
+        std::fs::write(&side, b64url(&json)).unwrap();
+
+        let stored = load_stored(dir.path()).unwrap().unwrap();
+        assert_eq!(stored.ed25519_sk_bytes, [41u8; 32]);
+        assert_eq!(stored.x25519_sk_bytes, [44u8; 32]);
+        assert_eq!(std::fs::read(&side).unwrap(), b64url(&json).as_bytes());
+
+        std::fs::remove_file(&side).unwrap();
+        assert!(load_stored(dir.path()).is_err());
+    }
+
+    #[tokio::test]
+    async fn a_passphrase_without_its_wrap_key_loads_from_the_kept_side_copy() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        let passphrase = b"correct horse battery staple";
+        std::fs::write(&path, aead_seal(&[45u8; 32], MAGIC_PP, passphrase).unwrap()).unwrap();
+        std::fs::write(legacy_side_path(&path), b64url(passphrase)).unwrap();
+
+        assert_eq!(load_passphrase(dir.path()).unwrap().as_deref(), Some(&passphrase[..]));
+        assert!(keyring_holds(passphrase));
+    }
+
+    #[tokio::test]
+    async fn a_passphrase_without_its_wrap_key_or_a_side_copy_stays_locked() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let path = passphrase_file_path(dir.path());
+        std::fs::write(&path, aead_seal(&[46u8; 32], MAGIC_PP, b"secret").unwrap()).unwrap();
+
+        let err = load_passphrase(dir.path()).unwrap_err();
+        assert!(err.contains("wrap key missing"), "{}", err);
+        assert!(path.exists());
     }
 
     pub(crate) fn test_identity() -> DeviceIdentity {
