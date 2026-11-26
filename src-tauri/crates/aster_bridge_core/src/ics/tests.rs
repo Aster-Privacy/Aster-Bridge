@@ -210,6 +210,78 @@ fn all_day_event_round_trips() {
 }
 
 #[test]
+fn recurrence_ids_match_by_instant() {
+    let with = |id: Value, all_day: bool| object(json!({"recurrence_id": id, "is_all_day": all_day}));
+    let timed = with(json!("2026-12-01T09:00:00.123Z"), false);
+    assert!(recurrence_matches(&timed, Some("2026-12-01T09:00:00.000Z")));
+    assert!(recurrence_matches(&timed, Some("2026-12-01T09:00:00.999Z")));
+    assert!(!recurrence_matches(&timed, Some("2026-12-01T09:00:01.000Z")));
+    assert!(!recurrence_matches(&timed, Some("2026-12-02T09:00:00.000Z")));
+    assert!(!recurrence_matches(&timed, None));
+    assert!(!recurrence_matches(&timed, Some("not a date")));
+    assert!(!recurrence_matches(&timed, Some("")));
+    let plain = with(json!("2026-12-01T09:00:00Z"), false);
+    assert!(recurrence_matches(&plain, Some("2026-12-01T09:00:00.000Z")));
+    let master = object(json!({"is_all_day": false}));
+    assert!(recurrence_matches(&master, None));
+    assert!(recurrence_matches(&master, Some("  ")));
+    assert!(!recurrence_matches(&master, Some("2026-12-01T09:00:00.000Z")));
+    let blank = with(json!("   "), false);
+    assert!(recurrence_matches(&blank, None));
+    let garbage = with(json!("opaque-id"), false);
+    assert!(recurrence_matches(&garbage, Some("opaque-id")));
+    assert!(!recurrence_matches(&garbage, Some("other-id")));
+    let number = with(json!(42), false);
+    assert!(recurrence_matches(&number, None));
+    let timed_midnight = with(json!("2026-12-01T00:00:00.000Z"), false);
+    assert!(!recurrence_matches(&timed_midnight, Some("2026-12-01T18:00:00.000Z")));
+}
+
+#[test]
+fn all_day_recurrence_ids_match_by_host_date() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let web = object(json!({"recurrence_id": "2026-12-01T05:00:00.000Z", "is_all_day": true}));
+    let other_hour = object(json!({"recurrence_id": "2026-12-01T20:00:00.000Z", "is_all_day": true}));
+    let next_day = object(json!({"recurrence_id": "2026-12-02T05:00:00.000Z", "is_all_day": true}));
+    let midnight_utc = object(json!({"recurrence_id": "2026-12-01T00:00:00.000Z", "is_all_day": true}));
+    let host_midnight = "2026-12-01T05:00:00.000Z";
+    let results = (
+        recurrence_matches(&web, Some(host_midnight)),
+        recurrence_matches(&other_hour, Some(host_midnight)),
+        recurrence_matches(&next_day, Some(host_midnight)),
+        recurrence_matches(&midnight_utc, Some("2026-11-30T05:00:00.000Z")),
+        recurrence_matches(&midnight_utc, Some(host_midnight)),
+    );
+    set_test_host(None);
+    assert_eq!(results, (true, true, false, true, false));
+}
+
+#[test]
+fn rendered_all_day_recurrence_ids_round_trip_to_a_match() {
+    set_test_host(Some(chrono_tz::Asia::Tokyo));
+    let mut master = timed_blob();
+    master.insert("is_all_day".into(), json!(true));
+    master.insert("starts_at".into(), json!("2026-12-01T00:00:00.000Z"));
+    master.insert("ends_at".into(), json!("2026-12-01T23:59:59.999Z"));
+    master.insert("recurrence".into(), json!({"frequency": "daily", "interval": 1}));
+    let mut instance = master.clone();
+    instance.remove("recurrence");
+    instance.insert("recurrence_id".into(), json!("2026-12-03T00:00:00.000Z"));
+    instance.insert("starts_at".into(), json!("2026-12-03T00:00:00.000Z"));
+    instance.insert("ends_at".into(), json!("2026-12-03T23:59:59.999Z"));
+    instance.insert("title".into(), json!("moved"));
+    let text = render_resource(&[&master, &instance], None, &[]).map(|t| t.to_string());
+    let parsed = text.as_ref().ok().and_then(|t| parse_resource(t.as_bytes()).ok());
+    let incoming = parsed
+        .as_ref()
+        .and_then(|r| r.components.iter().find_map(|c| c.recurrence_id.clone()));
+    let matched = incoming.as_deref().map(|id| recurrence_matches(&instance, Some(id)));
+    set_test_host(None);
+    assert!(text.is_ok());
+    assert_eq!(matched, Some(true), "{incoming:?}");
+}
+
+#[test]
 fn all_day_dates_follow_host_zone() {
     set_test_host(Some(chrono_tz::America::New_York));
     let mut blob = timed_blob();

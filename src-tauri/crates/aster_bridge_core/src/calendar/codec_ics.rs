@@ -123,6 +123,10 @@ impl CalendarCodec for IcsCodec {
         }
     }
 
+    fn same_recurrence(&self, stored: &BlobMap, incoming: Option<&str>) -> bool {
+        ics::recurrence_matches(stored, incoming)
+    }
+
     fn text_match(&self, members: &[&BlobMap], filter: &PropTextFilter) -> bool {
         let name = prop_name(filter.prop);
         match &filter.test {

@@ -84,6 +84,26 @@ pub(crate) fn normalize_identifier(value: Option<&Value>) -> Option<String> {
     Some(truncate_units(trimmed, MAX_UID_BYTES))
 }
 
+pub(crate) fn recurrence_matches(stored: &Map<String, Value>, incoming: Option<&str>) -> bool {
+    let stored_id = normalize_identifier(stored.get("recurrence_id"));
+    let incoming = incoming.map(str::trim).filter(|id| !id.is_empty());
+    let (stored_id, incoming) = match (stored_id.as_deref(), incoming) {
+        (None, None) => return true,
+        (Some(a), Some(b)) => (a, b),
+        _ => return false,
+    };
+    if stored_id == incoming {
+        return true;
+    }
+    let (Some(stored_ms), Some(incoming_ms)) = (iso_to_ms(stored_id), iso_to_ms(incoming)) else {
+        return false;
+    };
+    if stored_ms.div_euclid(1_000) == incoming_ms.div_euclid(1_000) {
+        return true;
+    }
+    stored.get("is_all_day") == Some(&Value::Bool(true)) && Form::Date.value(stored_ms) == Form::Date.value(incoming_ms)
+}
+
 pub(crate) fn string_field<'a>(blob: &'a Map<String, Value>, key: &str) -> &'a str {
     blob.get(key).and_then(Value::as_str).unwrap_or("")
 }

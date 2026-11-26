@@ -236,6 +236,14 @@ pub trait CalendarCodec: Send + Sync + 'static {
     fn overlaps(&self, members: &[&BlobMap], range: &TimeRange) -> bool;
     fn select(&self, ics: &str, selection: &DataSelection) -> Result<Zeroizing<String>, CodecError>;
     fn text_match(&self, members: &[&BlobMap], filter: &PropTextFilter) -> bool;
+    fn same_recurrence(&self, stored: &BlobMap, incoming: Option<&str>) -> bool {
+        let stored = stored
+            .get("recurrence_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|id| !id.is_empty());
+        stored == incoming
+    }
 }
 
 fn wipe_value(value: &mut Value) {
