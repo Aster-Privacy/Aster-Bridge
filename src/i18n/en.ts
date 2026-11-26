@@ -81,7 +81,8 @@ const en = {
   section_carddav_disabled: "CardDAV Server (disabled)",
   field_carddav_protocol: "CardDAV (RFC 6352)",
   field_carddav_url: "Account URL",
-  carddav_hint: "To sync your contacts, add the account URL above as a CardDAV account in your contacts app. Your contacts are decrypted on this device only.",
+  field_caldav_url: "Calendar URL",
+  carddav_hint: "To sync your contacts, add the account URL above as a CardDAV account in your contacts app. To sync your calendars, add the calendar URL as a CalDAV account in your calendar app. Your contacts and events are decrypted on this device only.",
   section_pop3: "POP3 Server",
   field_none: "None",
 
