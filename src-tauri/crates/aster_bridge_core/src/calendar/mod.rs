@@ -23,3 +23,6 @@ pub mod cache;
 pub mod codec;
 pub mod crypto;
 pub mod keys;
+
+#[cfg(test)]
+mod vector_tests;
