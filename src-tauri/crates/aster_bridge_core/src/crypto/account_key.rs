@@ -22,6 +22,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use hkdf::Hkdf;
 use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::api_client::ApiClient;
@@ -117,6 +118,35 @@ pub fn open_token(
     parse_token_payload(&plaintext, &owners)
 }
 
+pub struct AccountKeyring {
+    pub current: Option<AccountKey>,
+    pub all: Vec<AccountKey>,
+}
+
+impl AccountKeyring {
+    pub fn empty() -> Self {
+        Self {
+            current: None,
+            all: Vec::new(),
+        }
+    }
+}
+
+pub(crate) fn contains_key_ct(keys: &[AccountKey], key: &[u8; ACCOUNT_KEY_LEN]) -> bool {
+    let mut found = subtle::Choice::from(0u8);
+    for existing in keys {
+        found |= existing[..].ct_eq(&key[..]);
+    }
+    bool::from(found)
+}
+
+fn own_key_pairs(identity_key: &str, previous_keys: &[String]) -> Vec<aster_crypto::KeyPair> {
+    std::iter::once(identity_key)
+        .chain(previous_keys.iter().map(String::as_str))
+        .filter_map(|armored| aster_crypto::import_secret_key(armored).ok())
+        .collect()
+}
+
 pub fn open_tokens(
     tokens: &[String],
     identity_key: &str,
@@ -127,19 +157,77 @@ pub fn open_tokens(
         Ok(p) => Zeroizing::new(p.to_string()),
         Err(_) => return Vec::new(),
     };
-    let own_keys: Vec<aster_crypto::KeyPair> = std::iter::once(identity_key)
-        .chain(previous_keys.iter().map(String::as_str))
-        .filter_map(|armored| aster_crypto::import_secret_key(armored).ok())
-        .collect();
+    let own_keys = own_key_pairs(identity_key, previous_keys);
     let mut opened: Vec<AccountKey> = Vec::new();
     for token in tokens {
         if let Some(key) = open_token(token, &own_keys, &passphrase) {
-            if !opened.iter().any(|k| k[..] == key[..]) {
+            if !contains_key_ct(&opened, &key) {
                 opened.push(key);
             }
         }
     }
     opened
+}
+
+pub fn open_keyring(
+    current_token: Option<&str>,
+    history_tokens: &[String],
+    identity_key: &str,
+    previous_keys: &[String],
+    passphrase: &[u8],
+) -> AccountKeyring {
+    let passphrase = match std::str::from_utf8(passphrase) {
+        Ok(p) => Zeroizing::new(p.to_string()),
+        Err(_) => return AccountKeyring::empty(),
+    };
+    let own_keys = own_key_pairs(identity_key, previous_keys);
+    let current = current_token.and_then(|token| open_token(token, &own_keys, &passphrase));
+    let mut all: Vec<AccountKey> = Vec::new();
+    if let Some(key) = current.as_ref() {
+        all.push(Zeroizing::new(**key));
+    }
+    for token in history_tokens {
+        if let Some(key) = open_token(token, &own_keys, &passphrase) {
+            if !contains_key_ct(&all, &key) {
+                all.push(key);
+            }
+        }
+    }
+    AccountKeyring { current, all }
+}
+
+pub async fn load_account_keyring(
+    client: &ApiClient,
+    access_token: &str,
+    identity_key: &str,
+    previous_keys: &[String],
+    passphrase: &[u8],
+) -> AccountKeyring {
+    let current = match client.get_account_key_token(access_token).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return AccountKeyring::empty(),
+        Err(e) => {
+            tracing::warn!("account key fetch failed: {}", e);
+            return AccountKeyring::empty();
+        }
+    };
+    let history: Vec<String> = client
+        .get_account_key_token_history(access_token)
+        .await
+        .unwrap_or_else(|e| {
+            tracing::warn!("account key history fetch failed: {}", e);
+            Vec::new()
+        })
+        .into_iter()
+        .map(|h| h.token)
+        .collect();
+    open_keyring(
+        Some(current.token.as_str()),
+        &history,
+        identity_key,
+        previous_keys,
+        passphrase,
+    )
 }
 
 pub async fn load_account_keys(
@@ -149,30 +237,14 @@ pub async fn load_account_keys(
     previous_keys: &[String],
     passphrase: &[u8],
 ) -> Vec<AccountKey> {
-    let current = match client.get_account_key_token(access_token).await {
-        Ok(Some(c)) => c,
-        Ok(None) => return Vec::new(),
-        Err(e) => {
-            tracing::warn!("account key fetch failed: {}", e);
-            return Vec::new();
-        }
-    };
-    let history = client
-        .get_account_key_token_history(access_token)
+    load_account_keyring(client, access_token, identity_key, previous_keys, passphrase)
         .await
-        .unwrap_or_else(|e| {
-            tracing::warn!("account key history fetch failed: {}", e);
-            Vec::new()
-        });
-    let tokens: Vec<String> = std::iter::once(current.token)
-        .chain(history.into_iter().map(|h| h.token))
-        .collect();
-    open_tokens(&tokens, identity_key, previous_keys, passphrase)
+        .all
 }
 
 pub fn merge_account_keys(existing: &mut Vec<AccountKey>, loaded: Vec<AccountKey>) {
     for key in loaded {
-        if !existing.iter().any(|k| k[..] == key[..]) {
+        if !contains_key_ct(existing, &key) {
             existing.push(key);
         }
     }
@@ -498,6 +570,71 @@ pub(crate) mod tests {
         let armored = owner.to_armored().unwrap();
         assert!(open_tokens(&tokens, &armored, &[], &[0xff, 0xfe]).is_empty());
         assert!(open_tokens(&tokens, "not a key", &[], PASSPHRASE.as_bytes()).is_empty());
+    }
+
+    #[test]
+    fn keyring_marks_current_only_when_current_token_opens() {
+        let current = keypair("current");
+        let previous = keypair("previous");
+        let current_key = test_account_key();
+        let old_key = [9u8; 32];
+        let current_token = seal(&payload(&current_key[..]), &current, &current, "");
+        let history = vec![
+            seal(&payload(&old_key), &previous, &previous, ""),
+            current_token.clone(),
+            seal(&payload(&old_key), &previous, &previous, ""),
+        ];
+        let identity = current.to_armored().unwrap();
+        let previous_keys = [previous.to_armored().unwrap()];
+        let ring = open_keyring(
+            Some(&current_token),
+            &history,
+            &identity,
+            &previous_keys,
+            PASSPHRASE.as_bytes(),
+        );
+        assert_eq!(ring.current.as_ref().unwrap()[..], current_key[..]);
+        assert_eq!(ring.all.len(), 2);
+        assert_eq!(ring.all[0][..], current_key[..]);
+        assert_eq!(ring.all[1][..], old_key[..]);
+
+        let foreign = keypair("foreign");
+        let forged = seal(&payload(&[5u8; 32]), &foreign, &current, "");
+        let ring = open_keyring(
+            Some(&forged),
+            &history,
+            &identity,
+            &previous_keys,
+            PASSPHRASE.as_bytes(),
+        );
+        assert!(ring.current.is_none());
+        assert_eq!(ring.all.len(), 2);
+        assert_eq!(ring.all[0][..], old_key[..]);
+
+        let ring = open_keyring(None, &[], &identity, &previous_keys, PASSPHRASE.as_bytes());
+        assert!(ring.current.is_none());
+        assert!(ring.all.is_empty());
+
+        let ring = open_keyring(
+            Some(&current_token),
+            &history,
+            &identity,
+            &previous_keys,
+            &[0xff],
+        );
+        assert!(ring.current.is_none());
+        assert!(ring.all.is_empty());
+    }
+
+    #[test]
+    fn constant_time_contains_matches_plain_comparison() {
+        let keys = vec![test_account_key(), Zeroizing::new([3u8; 32])];
+        assert!(contains_key_ct(&keys, &[3u8; 32]));
+        assert!(contains_key_ct(&keys, &test_account_key()));
+        let mut near = [3u8; 32];
+        near[31] = 4;
+        assert!(!contains_key_ct(&keys, &near));
+        assert!(!contains_key_ct(&[], &near));
     }
 
     #[test]
