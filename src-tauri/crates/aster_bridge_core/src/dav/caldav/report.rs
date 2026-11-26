@@ -72,6 +72,49 @@ pub enum Report {
 }
 
 const UNSUPPORTED_FILTER: ReportError = ReportError::Caldav("supported-filter");
+pub const MAX_TIMEZONE_ID_CHARS: usize = 64;
+
+fn valid_timezone_id(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_TIMEZONE_ID_CHARS
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'_' | b'-' | b'+' | b'.'))
+        && !value.split('/').any(|part| part.is_empty() || part == "." || part == "..")
+}
+
+fn valid_timezone_object(value: &str) -> bool {
+    let unfolded = value.replace("\r\n", "\n");
+    let lines: Vec<&str> = unfolded.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+    lines.first().is_some_and(|line| line.eq_ignore_ascii_case("BEGIN:VCALENDAR"))
+        && lines.last().is_some_and(|line| line.eq_ignore_ascii_case("END:VCALENDAR"))
+        && lines.iter().filter(|line| line.eq_ignore_ascii_case("BEGIN:VTIMEZONE")).count() == 1
+        && lines.iter().filter(|line| line.eq_ignore_ascii_case("END:VTIMEZONE")).count() == 1
+        && !value.contains('\0')
+        && !lines.iter().any(|line| {
+            let upper = line.to_ascii_uppercase();
+            upper.starts_with("BEGIN:VEVENT") || upper.starts_with("BEGIN:VTODO") || upper.starts_with("BEGIN:VJOURNAL")
+        })
+}
+
+fn check_query_timezone(root: &Node) -> Result<(), ReportError> {
+    let objects: Vec<&Node> = root.children_named(CALDAV_NS, "timezone").collect();
+    let ids: Vec<&Node> = root.children_named(CALDAV_NS, "timezone-id").collect();
+    if objects.len() + ids.len() > 1 {
+        return Err(ReportError::Bad);
+    }
+    if let Some(object) = objects.first() {
+        if !valid_timezone_object(&object.text) {
+            return Err(ReportError::Caldav("valid-calendar-data"));
+        }
+    }
+    if let Some(id) = ids.first() {
+        if !valid_timezone_id(id.trimmed_text()) {
+            return Err(ReportError::Caldav("valid-timezone"));
+        }
+    }
+    Ok(())
+}
 const UNSUPPORTED_DATA: ReportError = ReportError::Caldav("supported-calendar-data");
 
 pub fn parse_report(body: &str) -> Result<Report, ReportError> {
@@ -89,9 +132,7 @@ pub fn parse_report(body: &str) -> Result<Report, ReportError> {
     }
     if root.is_caldav("calendar-query") {
         let (props, data) = prop_request(&root)?;
-        if root.child(CALDAV_NS, "timezone").is_some() || root.child(CALDAV_NS, "timezone-id").is_some() {
-            return Err(UNSUPPORTED_FILTER);
-        }
+        check_query_timezone(&root)?;
         let filter = root.child(CALDAV_NS, "filter").ok_or(ReportError::Bad)?;
         return Ok(Report::Query {
             props,
@@ -431,6 +472,59 @@ mod tests {
         assert_eq!(filter_of(&todo).unwrap().kind, QueryKind::Nothing);
         let all = query(r#"<C:comp-filter name="VCALENDAR"/>"#);
         assert_eq!(filter_of(&all).unwrap().kind, QueryKind::All);
+    }
+
+    fn query_with(extra: &str) -> String {
+        format!(
+            r#"<?xml version="1.0"?><C:calendar-query {}><D:prop><D:getetag/></D:prop><C:filter><C:comp-filter name="VCALENDAR"><C:comp-filter name="VEVENT"><C:time-range start="20260101T000000Z" end="20260201T000000Z"/></C:comp-filter></C:comp-filter></C:filter>{}</C:calendar-query>"#,
+            NS, extra
+        )
+    }
+
+    #[test]
+    fn a_query_timezone_is_accepted_when_well_formed() {
+        let zone = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//Test//EN\r\nBEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\nBEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        let ok = filter_of(&query_with(&format!("<C:timezone>{}</C:timezone>", zone))).unwrap();
+        assert!(ok.time_range.is_some());
+        let lf = zone.replace("\r\n", "\n");
+        assert!(filter_of(&query_with(&format!("<C:timezone>{}</C:timezone>", lf))).is_ok());
+        for id in ["Europe/Berlin", "UTC", "America/Argentina/Buenos_Aires", "Etc/GMT+5", "America/Port-au-Prince"] {
+            assert!(filter_of(&query_with(&format!("<C:timezone-id> {} </C:timezone-id>", id))).is_ok(), "{}", id);
+        }
+    }
+
+    #[test]
+    fn a_malformed_query_timezone_is_refused() {
+        let zone = "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        let invalid_data = Err(ReportError::Caldav("valid-calendar-data"));
+        for bad in [
+            "",
+            "Europe/Berlin",
+            "BEGIN:VCALENDAR\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VTIMEZONE\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VTIMEZONE\r\nBEGIN:VTIMEZONE\r\nTZID:Y\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VTIMEZONE\r\nBEGIN:VEVENT\r\nUID:x\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n",
+            "BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\r\nEND:VCALENDAR\r\n",
+        ] {
+            assert_eq!(filter_of(&query_with(&format!("<C:timezone>{}</C:timezone>", bad))), invalid_data, "{:?}", bad);
+        }
+        let invalid_id = Err(ReportError::Caldav("valid-timezone"));
+        let long = "A".repeat(MAX_TIMEZONE_ID_CHARS + 1);
+        for bad in ["", "Europe/../etc", "/Berlin", "Europe//Berlin", "Europe Berlin", "<x>", long.as_str(), "Z\u{00FC}rich"] {
+            let body = query_with(&format!("<C:timezone-id>{}</C:timezone-id>", crate::dav::xml::escape_xml(bad)));
+            assert_eq!(filter_of(&body), invalid_id, "{:?}", bad);
+        }
+        let both = query_with(&format!("<C:timezone>{}</C:timezone><C:timezone-id>UTC</C:timezone-id>", zone));
+        assert_eq!(filter_of(&both), Err(ReportError::Bad));
+        let twice = query_with("<C:timezone-id>UTC</C:timezone-id><C:timezone-id>UTC</C:timezone-id>");
+        assert_eq!(filter_of(&twice), Err(ReportError::Bad));
+        assert!(!valid_timezone_id("Europe/Berlin\u{0007}"));
+        assert!(!valid_timezone_id("Europe/Berlin\n"));
+        assert!(!valid_timezone_id("./UTC"));
+        assert!(valid_timezone_id(&"A".repeat(MAX_TIMEZONE_ID_CHARS)));
+        assert!(!valid_timezone_object("BEGIN:VCALENDAR\r\nBEGIN:VTIMEZONE\r\nTZID:X\0\r\nEND:VTIMEZONE\r\nEND:VCALENDAR"));
+        let huge = query_with(&format!("<C:timezone>{}{}</C:timezone>", zone, "X".repeat(9000)));
+        assert!(filter_of(&huge).is_err());
     }
 
     #[test]
