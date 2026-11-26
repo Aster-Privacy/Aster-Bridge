@@ -685,6 +685,19 @@ impl CalendarCache {
             .unwrap_or(false)
     }
 
+    pub fn uid_rows(&self, calendar_id: &Uuid, uid: &str) -> Vec<CachedRow> {
+        self.rows
+            .values()
+            .filter(|row| {
+                row.calendar_id == *calendar_id
+                    && row
+                        .entry()
+                        .is_some_and(|e| !e.is_task && !e.trashed && e.uid.as_deref() == Some(uid))
+            })
+            .cloned()
+            .collect()
+    }
+
     pub fn ctag(&self, calendar_id: &Uuid) -> Option<String> {
         self.index.get(calendar_id).map(CalendarIndex::ctag)
     }
@@ -984,6 +997,20 @@ impl CalendarCache {
         self.lru.len()
     }
 
+    pub fn change_log(&self, calendar_id: &Uuid, token: &str) -> Result<Vec<(u64, String)>, TokenError> {
+        let index = self.index.get(calendar_id).ok_or(TokenError::Invalid)?;
+        let (epoch, seq) = parse_sync_token(token).ok_or(TokenError::Invalid)?;
+        if epoch != self.epoch || seq > index.seq || seq < index.floor {
+            return Err(TokenError::Invalid);
+        }
+        Ok(index
+            .log
+            .iter()
+            .filter(|entry| entry.seq > seq)
+            .map(|entry| (entry.seq, entry.href.clone()))
+            .collect())
+    }
+
     pub fn changes_since(&self, calendar_id: &Uuid, token: Option<&str>) -> Result<Changes, TokenError> {
         let index = self.index.get(calendar_id).ok_or(TokenError::Invalid)?;
         let current = format_sync_token(&self.epoch, index.seq);
@@ -1118,7 +1145,7 @@ impl Default for CalendarSync {
     }
 }
 
-async fn decode_chunked(
+pub async fn decode_chunked(
     ring: &Arc<CalendarKeyring>,
     codec: &Arc<dyn CalendarCodec>,
     rows: Vec<CachedRow>,
@@ -1142,7 +1169,7 @@ async fn decode_chunked(
     Ok(out)
 }
 
-async fn render_chunked(
+pub async fn render_chunked(
     ring: &Arc<CalendarKeyring>,
     codec: &Arc<dyn CalendarCodec>,
     jobs: Vec<RenderJob>,
@@ -1386,6 +1413,29 @@ impl CalendarSync {
             }
         }
         Err(SyncFailure::Retryable { retry_after: None })
+    }
+
+    pub async fn apply_local(
+        &self,
+        ring: Arc<CalendarKeyring>,
+        codec: Arc<dyn CalendarCodec>,
+        upserts: Vec<CachedRow>,
+        deletes: Vec<(Uuid, i64)>,
+        calendars: Vec<CachedCalendar>,
+    ) -> Result<(), SyncFailure> {
+        let _running = self.run.lock().await;
+        let decoded = decode_chunked(&ring, &codec, upserts).await?;
+        let mut cache = self.cache.write().await;
+        if !calendars.is_empty() {
+            cache.apply_calendars(calendars, &[]);
+        }
+        cache.apply_events(decoded, &deletes);
+        drop(cache);
+        let mut plan = self.cache.read().await.plan_reindex();
+        let jobs = std::mem::take(&mut plan.jobs);
+        let outcomes = render_chunked(&ring, &codec, jobs).await?;
+        self.cache.write().await.install_reindex(plan, outcomes, now_ms());
+        Ok(())
     }
 
     pub async fn retry_undecryptable(
@@ -2181,6 +2231,15 @@ mod tests {
             ("crypto", include_str!("crypto.rs")),
             ("keys", include_str!("keys.rs")),
             ("mod", include_str!("mod.rs")),
+            ("store", include_str!("store.rs")),
+            ("codec_ics", include_str!("codec_ics.rs")),
+            ("caldav_mod", include_str!("../dav/caldav/mod.rs")),
+            ("caldav_paths", include_str!("../dav/caldav/paths.rs")),
+            ("caldav_xml", include_str!("../dav/caldav/xml.rs")),
+            ("caldav_props", include_str!("../dav/caldav/props.rs")),
+            ("caldav_report", include_str!("../dav/caldav/report.rs")),
+            ("caldav_handlers", include_str!("../dav/caldav/handlers.rs")),
+            ("caldav_errors", include_str!("../dav/caldav/errors.rs")),
         ];
         for (name, source) in sources {
             for needle in needles {
