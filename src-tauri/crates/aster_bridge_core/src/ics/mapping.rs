@@ -31,7 +31,7 @@ use super::lexer::{parse_content_line, quote_param_value, split_text_list, unesc
 use super::limits::{
     DAY_MS, MAX_ASTER_FIELDS_BYTES, MAX_ATTENDEES, MAX_ATTENDEE_PARAMS_JSON_BYTES, MAX_CONFERENCE_URL_UNITS,
     MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS, MAX_EMAIL_UNITS, MAX_EXTRA_DATES, MAX_EXTRA_ENTRIES,
-    MAX_EXTRA_JSON_BYTES, MAX_EXTRA_LINE_BYTES, MAX_IMPORT_EXDATES, MAX_LOCATION_UNITS, MAX_OCCURRENCE_SPAN_MS,
+    MAX_BLOB_EXDATES, MAX_EXTRA_JSON_BYTES, MAX_EXTRA_LINE_BYTES, MAX_LOCATION_UNITS, MAX_OCCURRENCE_SPAN_MS,
     MAX_REMINDER_MINUTES, MAX_TAGS, MAX_TAG_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::parse::{parse_tree, Node};
@@ -929,7 +929,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             stamp_list(line, ctx, &mut extra_dates, MAX_EXTRA_DATES)?;
         }
         for line in &exdates {
-            stamp_list(line, ctx, &mut exceptions, MAX_IMPORT_EXDATES)?;
+            stamp_list(line, ctx, &mut exceptions, MAX_BLOB_EXDATES)?;
         }
         if let Some(line) = rrules.first() {
             let zone = if start.utc {

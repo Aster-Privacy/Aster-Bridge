@@ -44,7 +44,6 @@ pub(crate) const MAX_TAGS: usize = 12;
 pub(crate) const MAX_TAG_UNITS: usize = 32;
 pub(crate) const MAX_CONFERENCE_URL_UNITS: usize = 2_048;
 pub(crate) const MAX_REMINDER_MINUTES: i64 = 40_320;
-pub(crate) const MAX_IMPORT_EXDATES: usize = 500;
 pub(crate) const MAX_BLOB_EXDATES: usize = 730;
 pub(crate) const MAX_EXTRA_DATES: usize = 500;
 pub(crate) const MAX_EXTRA_ENTRIES: usize = 256;

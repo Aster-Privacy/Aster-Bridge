@@ -528,19 +528,23 @@ fn caps_are_enforced() {
         .collect();
     assert_eq!(parse_resource(event(&attendees).as_bytes()).err(), Some(IcsError::MaxAttendees));
     let exdate_lines = |n: usize| -> String {
-        (0..n)
+        let stamps: Vec<String> = (0..n)
             .map(|i| {
                 let year = 2026 + i / 336;
                 let month = 1 + (i % 336) / 28;
                 let day = 1 + i % 28;
-                format!("EXDATE:{year}{month:02}{day:02}T100000Z\r\n")
+                format!("{year}{month:02}{day:02}T100000Z")
             })
+            .collect();
+        stamps
+            .chunks(10)
+            .map(|chunk| format!("EXDATE:{}\r\n", chunk.join(",")))
             .collect()
     };
-    let within = format!("RRULE:FREQ=DAILY\r\n{}", exdate_lines(500));
+    let within = format!("RRULE:FREQ=DAILY\r\n{}", exdate_lines(730));
     assert!(parse_resource(event(&within).as_bytes()).is_ok());
-    let beyond = format!("RRULE:FREQ=DAILY\r\n{}", exdate_lines(501));
-    assert!(parse_resource(event(&beyond).as_bytes()).is_err());
+    let beyond = format!("RRULE:FREQ=DAILY\r\n{}", exdate_lines(731));
+    assert_eq!(parse_resource(event(&beyond).as_bytes()).err(), Some(IcsError::MaxInstances));
     let alarms: String = (0..17)
         .map(|_| "BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nEND:VALARM\r\n")
         .collect();
