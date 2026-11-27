@@ -11352,7 +11352,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
     async fn a_flood_of_web_sign_ins_leaves_imap_login_working() {
-        let web = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_secs(5)));
+        let web = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_millis(1)));
         let mail = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_secs(5)));
         let (addr, auth, task, _dir) = gated_server(web.clone(), mail.clone()).await;
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));

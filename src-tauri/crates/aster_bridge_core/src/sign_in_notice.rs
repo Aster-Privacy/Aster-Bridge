@@ -153,7 +153,8 @@ pub(crate) mod test_support {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
         let _ = db.seed_jmap_mailboxes();
-        let passwords = Arc::new(AppPasswords::new(db.clone()));
+        let lane = || Arc::new(crate::auth::app_passwords::HashGate::new(2, std::time::Duration::from_secs(5)));
+        let passwords = Arc::new(AppPasswords::with_gates(db.clone(), lane(), lane()));
         passwords.store("test", APP_PASSWORD).unwrap();
         crate::tls::install_default_crypto_provider();
         let (certs, key) = crate::tls::ensure_cert(dir.path()).unwrap();
