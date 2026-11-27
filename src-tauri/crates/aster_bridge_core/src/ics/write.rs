@@ -109,6 +109,14 @@ pub(crate) fn recurrence_matches(stored: &Map<String, Value>, incoming: Option<&
     stored.get("is_all_day") == Some(&Value::Bool(true)) && Form::Date.value(stored_ms) == Form::Date.value(incoming_ms)
 }
 
+pub(crate) fn occurrence_key(ms: i64, all_day: bool) -> String {
+    if all_day {
+        Form::Date.value(ms)
+    } else {
+        ms.div_euclid(1_000).to_string()
+    }
+}
+
 pub(crate) fn string_field<'a>(blob: &'a Map<String, Value>, key: &str) -> &'a str {
     blob.get(key).and_then(Value::as_str).unwrap_or("")
 }

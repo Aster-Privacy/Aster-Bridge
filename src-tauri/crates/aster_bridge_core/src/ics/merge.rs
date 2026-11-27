@@ -18,15 +18,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde_json::{Map, Value};
 
 use super::civil::format_iso;
 use super::limits::MAX_BLOB_EXDATES;
 use super::mapping::{aster_default, extra_to_json, single_event, vevent_fields, ASTER_KEYS};
-use super::rrule::{normalize_iso_list, rule_to_json};
-use super::write::{normalize_identifier, normalized_sequence};
+use super::rrule::{iso_to_ms, normalize_iso_list, rule_to_json};
+use super::write::{normalize_identifier, normalized_sequence, occurrence_key};
 use super::{Component, IcsError};
 
 fn previous_responses(existing: Option<&Map<String, Value>>) -> BTreeMap<String, (String, Value)> {
@@ -72,6 +72,38 @@ fn optional_string(value: Option<String>) -> Value {
     value.map(Value::from).unwrap_or(Value::Null)
 }
 
+fn kept_exceptions(existing: Option<&Map<String, Value>>, fresh: Vec<String>, all_day: bool) -> Vec<Value> {
+    let stored: Vec<&str> = existing
+        .and_then(|e| e.get("recurrence_exceptions"))
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let mut by_key: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, text) in stored.iter().enumerate().rev() {
+        if let Some(ms) = iso_to_ms(text) {
+            by_key.entry(occurrence_key(ms, all_day)).or_default().push(index);
+        }
+    }
+    let mut used = 0;
+    let mut out = Vec::with_capacity(fresh.len());
+    for value in fresh {
+        let hit = iso_to_ms(&value)
+            .and_then(|ms| by_key.get_mut(&occurrence_key(ms, all_day)))
+            .and_then(Vec::pop);
+        match hit {
+            Some(index) => {
+                used += 1;
+                out.push(Value::from(stored[index]));
+            }
+            None => out.push(Value::from(value)),
+        }
+    }
+    if used == stored.len() && out.len() == stored.len() {
+        return stored.into_iter().map(Value::from).collect();
+    }
+    out
+}
+
 pub(crate) fn merge_component(
     existing: Option<&Map<String, Value>>,
     component: &Component,
@@ -112,7 +144,7 @@ pub(crate) fn merge_component(
             let exceptions = normalize_iso_list(Some(&list), MAX_BLOB_EXDATES);
             blob.insert(
                 "recurrence_exceptions".into(),
-                Value::Array(exceptions.into_iter().map(Value::from).collect()),
+                Value::Array(kept_exceptions(existing, exceptions, fields.all_day)),
             );
         }
         None => {

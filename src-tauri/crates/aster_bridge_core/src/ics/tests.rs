@@ -1030,3 +1030,51 @@ fn rendered_spans_and_dates_stay_readable() {
     set_test_host(None);
     assert!(rendered >= 64, "{rendered}");
 }
+
+#[test]
+fn merge_keeps_stored_exception_text() {
+    let mut master = recurring_blob();
+    let stored = json!(["2026-03-09T08:00:00Z", "2026-03-04T08:00:00.000Z"]);
+    master.insert("recurrence_exceptions".into(), stored.clone());
+    let text = render_resource(&[&master], None, &[]).expect("render").to_string();
+    let resource = parse_resource(text.as_bytes()).expect("parse");
+    let merged = merge_component(Some(&master), &resource.components[0]).expect("merge");
+    assert_eq!(merged["recurrence_exceptions"], stored);
+
+    let added = text.replace("RRULE:", "EXDATE:20260311T080000Z\r\nRRULE:");
+    let resource = parse_resource(added.as_bytes()).expect("parse");
+    let merged = merge_component(Some(&master), &resource.components[0]).expect("merge");
+    assert_eq!(
+        merged["recurrence_exceptions"],
+        json!(["2026-03-04T08:00:00.000Z", "2026-03-09T08:00:00Z", "2026-03-11T08:00:00.000Z"])
+    );
+
+    let mut flat = text.clone();
+    for line in text.split("\r\n").filter(|l| l.starts_with("EXDATE")) {
+        flat = flat.replace(&format!("{line}\r\n"), "");
+    }
+    let resource = parse_resource(flat.as_bytes()).expect("parse");
+    let merged = merge_component(Some(&master), &resource.components[0]).expect("merge");
+    assert_eq!(merged["recurrence_exceptions"], json!([]));
+}
+
+#[test]
+fn merge_keeps_stored_all_day_exception_text() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let mut master = recurring_blob();
+    master.insert("is_all_day".into(), json!(true));
+    master.insert("starts_at".into(), json!("2026-03-02T05:00:00.000Z"));
+    master.insert("ends_at".into(), json!("2026-03-03T04:59:59.999Z"));
+    master.insert("recurrence".into(), json!({"frequency": "daily", "interval": 1}));
+    let stored = json!(["2026-03-04T17:00:00.000Z"]);
+    master.insert("recurrence_exceptions".into(), stored.clone());
+    let text = render_resource(&[&master], None, &[]).map(|t| t.to_string());
+    let merged = text
+        .as_ref()
+        .ok()
+        .and_then(|t| parse_resource(t.as_bytes()).ok())
+        .and_then(|r| merge_component(Some(&master), &r.components[0]).ok());
+    set_test_host(None);
+    assert!(text.is_ok());
+    assert_eq!(merged.map(|m| m["recurrence_exceptions"].clone()), Some(stored));
+}

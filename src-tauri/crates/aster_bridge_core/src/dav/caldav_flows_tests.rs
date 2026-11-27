@@ -1064,16 +1064,23 @@ async fn recurring_override_is_created_and_removed() {
         .await;
     assert_eq!(reply.status, 204);
     let ops = h.ops();
-    assert_eq!(ops.len(), 1);
-    assert_eq!(ops[0].0, "update");
-    let trashed = h.stored_blob(Uuid::parse_str(&ops[0].1).unwrap());
-    assert!(trashed["recurrence_id"].as_str().is_some());
+    assert_eq!(ops.len(), 2);
+    assert!(ops.iter().all(|(kind, _)| kind == "update"));
+    let blobs: Vec<_> = ops
+        .iter()
+        .map(|(_, id)| h.stored_blob(Uuid::parse_str(id).unwrap()))
+        .collect();
+    let trashed = blobs.iter().find(|blob| blob["recurrence_id"].is_string()).unwrap();
     assert!(trashed["trashed_at"].as_str().is_some_and(|stamp| !stamp.is_empty()));
     assert_eq!(trashed["title"], json!("Standup moved"));
+    let series = blobs.iter().find(|blob| !blob["recurrence_id"].is_string()).unwrap();
+    assert!(series.get("trashed_at").is_none());
+    assert_eq!(series["recurrence_exceptions"], json!([]));
 
     let after = h.get("series-1.ics").await;
     assert_eq!(after.status, 200);
     assert!(!after.body.contains("RECURRENCE-ID"));
+    assert!(!after.body.contains("EXDATE"));
     assert_ne!(after.header("etag"), Some(etag));
 }
 
@@ -1249,7 +1256,7 @@ async fn dropping_an_override_trashes_hidden_copies_too() {
     let reply = h.put_ics("series-9.ics", &master_only, &[("if-match", etag.as_str())]).await;
     assert_eq!(reply.status, 204);
     let ops = h.ops();
-    assert_eq!(ops.len(), 2);
+    assert_eq!(ops.len(), 3);
     assert!(ops.iter().all(|(kind, _)| kind == "update"));
     assert!(ops.iter().any(|(_, id)| *id == copy_id.to_string()));
     let rows = h.rows_for("series-9");
@@ -1259,11 +1266,13 @@ async fn dropping_an_override_trashes_hidden_copies_too() {
             assert!(blob["trashed_at"].as_str().is_some_and(|stamp| !stamp.is_empty()));
         } else {
             assert!(blob.get("trashed_at").is_none());
+            assert_eq!(blob["recurrence_exceptions"], json!([]));
         }
     }
     let after = h.get("series-9.ics").await;
     assert_eq!(after.status, 200);
     assert!(!after.body.contains("RECURRENCE-ID"));
+    assert!(!after.body.contains("EXDATE"));
     assert!(!after.body.contains("Stale copy"));
 }
 
