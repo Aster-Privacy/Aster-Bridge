@@ -34,7 +34,7 @@ use super::cache::{
 };
 use super::codec::{
     blob_revision, encode_payload, now_ms, stamp_revision, BlobMap, CalendarCodec, CodecError, ParsedComponent,
-    SecretBlob, REV_AT_KEY,
+    RowStamps, SecretBlob, REV_AT_KEY,
 };
 use super::crypto::{blob_format, encrypt_blob, Binding, CalendarCryptoError, EncryptedBlob};
 use super::keys::{load_calendar_keyring, CalendarKeyring};
@@ -742,6 +742,7 @@ impl CalendarStore {
         let now = now_ms();
         let mut pending = Vec::new();
         let mut used: HashSet<Uuid> = HashSet::new();
+        let mut kept: Vec<(SecretBlob, RowStamps)> = Vec::new();
         for component in components {
             let incoming = component.recurrence_id.as_deref();
             let matched = existing
@@ -771,10 +772,12 @@ impl CalendarStore {
                         merged.insert("dav_name".to_string(), Value::from(name));
                     }
                     if same_content(&merged, blob) {
+                        kept.push((merged, row.stamps()));
                         continue;
                     }
                     stamp_revision(&mut merged, now, blob_revision(blob));
                     pending.push(Self::update_op(ring, row, &merged)?);
+                    kept.push((merged, RowStamps { created_ms: row.stamps().created_ms, updated_ms: now }));
                 }
                 None => {
                     if uid_override.is_some() {
@@ -786,9 +789,15 @@ impl CalendarStore {
                     }
                     stamp_revision(&mut merged, now, 0);
                     pending.push(Self::create_op(ring, calendar_id, &merged)?);
+                    kept.push((merged, RowStamps { created_ms: now, updated_ms: now }));
                 }
             }
         }
+        let refs: Vec<&BlobMap> = kept.iter().map(|(blob, _)| &**blob).collect();
+        let stamps: Vec<RowStamps> = kept.iter().map(|(_, stamps)| *stamps).collect();
+        self.codec
+            .fits(&refs, uid_override.as_deref(), &stamps)
+            .map_err(StoreError::Codec)?;
         let stamp = trash_stamp();
         let mut dropped: Vec<&SecretBlob> = Vec::new();
         for (row, blob) in existing.iter().zip(opened.iter()) {

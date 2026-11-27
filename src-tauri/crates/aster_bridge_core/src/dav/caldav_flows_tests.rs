@@ -1547,6 +1547,57 @@ async fn sync_tokens_from_another_epoch_are_invalid() {
     assert_eq!(current.status, 207);
 }
 
+fn wide_series(uid: &str, attendees: usize) -> String {
+    let mut events = String::new();
+    for k in 0..50 {
+        events.push_str(&format!("BEGIN:VEVENT
+UID:{uid}
+DTSTAMP:20260101T000000Z
+"));
+        if k == 0 {
+            events.push_str("DTSTART:20260105T100000Z
+DTEND:20260105T110000Z
+RRULE:FREQ=DAILY
+");
+        } else {
+            events.push_str(&format!(
+                "RECURRENCE-ID:2026{:02}{:02}T100000Z
+DTSTART:2026{:02}{:02}T120000Z
+",
+                1 + k / 25,
+                1 + k % 25,
+                1 + k / 25,
+                1 + k % 25
+            ));
+        }
+        for a in 0..attendees {
+            events.push_str(&format!("ATTENDEE:mailto:a{a}@x.io
+"));
+        }
+        events.push_str("END:VEVENT
+");
+    }
+    vcalendar(&events)
+}
+
+#[tokio::test]
+async fn put_that_cannot_be_served_is_refused() {
+    let h = Harness::start().await;
+    let wide = h.put_ics("wide-1.ics", &wide_series("wide-1", 190), &[]).await;
+    assert_eq!(wide.status, 403);
+    assert!(wide.body.contains("max-resource-size"));
+    assert!(h.ops().is_empty());
+    assert_eq!(h.get("wide-1.ics").await.status, 404);
+
+    let fits = h.put_ics("wide-2.ics", &wide_series("wide-2", 150), &[]).await;
+    assert_eq!(fits.status, 201);
+    let got = h.get("wide-2.ics").await;
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body.matches("BEGIN:VEVENT").count(), 50);
+    let again = h.put_ics("wide-2.ics", &got.body, &[]).await;
+    assert!(again.status == 204 || again.status == 201, "status {}", again.status);
+}
+
 #[tokio::test]
 async fn oversize_and_malformed_bodies_are_refused() {
     let h = Harness::start().await;

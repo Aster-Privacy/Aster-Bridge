@@ -42,6 +42,7 @@ use super::mapping::{
     format_params, normalize_aster, safe_http_url, truncate_units, utf16_len, ASTER_FIELDS, CALENDAR_REGENERATED,
     REGENERATED_PROPS,
 };
+use super::parse::parse_tree;
 use super::rrule::{exception_key, iso_to_ms, normalize_iso_list, rule_from_blob, rule_to_rrule, Rule};
 use super::tz::{host_zone, render_vtimezone, valid_time_zone, Zone};
 use super::{IcsError, IndexEntry};
@@ -523,6 +524,7 @@ fn push_list(event: &mut Event, name: &str, form: Form, values: &[i64]) {
 }
 
 const RENDER_TEXT_STEPS: [usize; 5] = [MAX_TEXT_FIELD_UNITS, 8_192, 1_024, 128, 0];
+const WHOLE_TEXT_STEPS: [usize; 1] = [MAX_TEXT_FIELD_UNITS];
 
 fn render_event(
     out: &mut String,
@@ -675,6 +677,24 @@ pub(crate) fn render_resource(
     uid_override: Option<&str>,
     stamps: &[(i64, i64)],
 ) -> Result<Zeroizing<String>, IcsError> {
+    render_with_steps(members, uid_override, stamps, &RENDER_TEXT_STEPS, false)
+}
+
+pub(crate) fn check_resource(
+    members: &[&Map<String, Value>],
+    uid_override: Option<&str>,
+    stamps: &[(i64, i64)],
+) -> Result<(), IcsError> {
+    render_with_steps(members, uid_override, stamps, &WHOLE_TEXT_STEPS, true).map(|_| ())
+}
+
+fn render_with_steps(
+    members: &[&Map<String, Value>],
+    uid_override: Option<&str>,
+    stamps: &[(i64, i64)],
+    steps: &[usize],
+    strict: bool,
+) -> Result<Zeroizing<String>, IcsError> {
     if members.is_empty() {
         return Err(IcsError::ValidCalendarData);
     }
@@ -737,7 +757,7 @@ pub(crate) fn render_resource(
         }
     }
     let override_ms: Vec<i64> = overrides.iter().filter_map(|m| m.recurrence_ms).collect();
-    for text_units in RENDER_TEXT_STEPS {
+    for &text_units in steps {
         let mut out = Zeroizing::new(head.as_str().to_owned());
         if let Some(master) = &master {
             render_event(&mut out, &uid, master, None, &override_ms, text_units);
@@ -746,8 +766,11 @@ pub(crate) fn render_resource(
             render_event(&mut out, &uid, member, master_rule, &[], text_units);
         }
         push_folded(&mut out, "END:VCALENDAR");
-        if split_lines(out.as_bytes()).err() != Some(IcsError::MaxResourceSize) {
-            return Ok(out);
+        let checked = if strict { parse_tree(out.as_bytes()).map(|_| ()) } else { split_lines(out.as_bytes()).map(|_| ()) };
+        match checked {
+            Err(IcsError::MaxResourceSize) => continue,
+            Err(error) if strict => return Err(error),
+            _ => return Ok(out),
         }
     }
     Err(IcsError::MaxResourceSize)

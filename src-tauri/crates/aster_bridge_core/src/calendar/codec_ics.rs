@@ -91,6 +91,11 @@ impl CalendarCodec for IcsCodec {
         ics::render_resource(members, uid_override, &pairs).map_err(codec_error)
     }
 
+    fn fits(&self, members: &[&BlobMap], uid_override: Option<&str>, stamps: &[RowStamps]) -> Result<(), CodecError> {
+        let pairs: Vec<(i64, i64)> = stamps.iter().map(|s| (s.created_ms, s.updated_ms)).collect();
+        ics::check_resource(members, uid_override, &pairs).map_err(codec_error)
+    }
+
     fn parse(&self, body: &[u8]) -> Result<ParsedResource, CodecError> {
         let resource = ics::parse_resource(body).map_err(codec_error)?;
         Ok(ParsedResource {

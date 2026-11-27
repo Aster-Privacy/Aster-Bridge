@@ -157,6 +157,14 @@ pub fn render_resource(
     write::render_resource(members, uid_override, stamps)
 }
 
+pub fn check_resource(
+    members: &[&Map<String, Value>],
+    uid_override: Option<&str>,
+    stamps: &[(i64, i64)],
+) -> Result<(), IcsError> {
+    write::check_resource(members, uid_override, stamps)
+}
+
 pub fn parse_resource(body: &[u8]) -> Result<Resource, IcsError> {
     mapping::parse_resource(body)
 }

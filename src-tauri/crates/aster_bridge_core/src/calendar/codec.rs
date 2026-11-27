@@ -227,6 +227,9 @@ pub trait CalendarCodec: Send + Sync + 'static {
         uid_override: Option<&str>,
         stamps: &[RowStamps],
     ) -> Result<Zeroizing<String>, CodecError>;
+    fn fits(&self, members: &[&BlobMap], uid_override: Option<&str>, stamps: &[RowStamps]) -> Result<(), CodecError> {
+        self.render(members, uid_override, stamps).map(|_| ())
+    }
     fn parse(&self, body: &[u8]) -> Result<ParsedResource, CodecError>;
     fn merge(
         &self,
