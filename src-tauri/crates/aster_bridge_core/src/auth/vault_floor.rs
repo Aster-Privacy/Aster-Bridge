@@ -30,6 +30,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::auth::session::VaultKeyMaterial;
+use crate::crypto::vault::VaultContents;
 
 const FLOOR_DIR: &str = "vault_floor";
 const FLOOR_DOMAIN: &[u8] = b"aster-bridge-vault-floor-v1";
@@ -85,11 +86,13 @@ fn storage_key_id(b64: &str) -> Option<String> {
 
 impl VaultFloor {
     pub fn admits(&self, material: &VaultKeyMaterial) -> bool {
-        let identity_retired = identity_id(&material.identity_key).is_some_and(|id| self.retired.contains(&id));
-        let storage_retired = material
-            .data_kek
-            .as_deref()
-            .and_then(|key| storage_key_id(key))
+        self.admits_keys(&material.identity_key, material.data_kek.as_deref().map(String::as_str))
+    }
+
+    fn admits_keys(&self, identity_key: &str, data_kek: Option<&str>) -> bool {
+        let identity_retired = identity_id(identity_key).is_some_and(|id| self.retired.contains(&id));
+        let storage_retired = data_kek
+            .and_then(storage_key_id)
             .is_some_and(|id| self.retired.contains(&id));
         !identity_retired && !storage_retired
     }
@@ -160,6 +163,10 @@ fn with_floor<R>(user_id: &Uuid, f: impl FnOnce(&mut VaultFloor) -> R) -> Result
 
 pub fn check_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<bool, String> {
     with_floor(user_id, |floor| floor.admits(material))
+}
+
+pub fn check_vault_contents(user_id: &Uuid, vault: &VaultContents) -> Result<bool, String> {
+    with_floor(user_id, |floor| floor.admits_keys(&vault.identity_key, vault.data_kek.as_deref()))
 }
 
 pub fn admit_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> bool {

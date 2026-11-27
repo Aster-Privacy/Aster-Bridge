@@ -296,15 +296,64 @@ impl CalendarKeyring {
     }
 }
 
+fn session_pq_secrets(session: &Session) -> Vec<PqSecret> {
+    let mut all: Vec<PqSecret> = Vec::new();
+    for candidate in &session.inbound_keys {
+        let Some(key) = candidate.pq_decap_key.as_deref() else {
+            continue;
+        };
+        if key.len() == PQ_SECRET_BYTES && !contains_secret_ct(&all, key) {
+            all.push(Zeroizing::new(key.to_vec()));
+        }
+    }
+    all
+}
+
+fn merged_pq_secrets(vault: Vec<PqSecret>, session: Vec<PqSecret>) -> Vec<PqSecret> {
+    let mut all = vault;
+    for secret in session {
+        if !contains_secret_ct(&all, &secret) {
+            all.push(secret);
+        }
+    }
+    all
+}
+
+fn identity_keys(
+    session_identity: Option<&str>,
+    session_previous: &[String],
+    vault: &VaultContents,
+) -> (Zeroizing<String>, Zeroizing<Vec<String>>) {
+    let identity = session_identity
+        .filter(|k| !k.is_empty())
+        .unwrap_or(vault.identity_key.as_str())
+        .to_string();
+    let mut previous: Vec<String> = Vec::new();
+    for key in std::iter::once(&vault.identity_key)
+        .chain(session_previous.iter())
+        .chain(vault.previous_keys.iter().flatten())
+        .chain(vault.legacy_identity_keys.iter().flatten())
+    {
+        if !key.is_empty() && *key != identity && !previous.contains(key) {
+            previous.push(key.clone());
+        }
+    }
+    (Zeroizing::new(identity), Zeroizing::new(previous))
+}
+
 pub async fn load_calendar_keyring(
     client: &ApiClient,
     session: &tokio::sync::RwLock<Session>,
 ) -> Result<CalendarKeyring> {
-    let (token, passphrase) = {
+    let (user_id, token, passphrase, session_identity, session_previous, session_pq) = {
         let guard = session.read().await;
         (
+            guard.user_id,
             Zeroizing::new(guard.access_token.to_string()),
             Zeroizing::new(guard.vault_passphrase.clone()),
+            guard.identity_key.clone().map(Zeroizing::new),
+            guard.previous_keys.clone(),
+            session_pq_secrets(&guard),
         )
     };
     let Some(record) = client.get_vault(&token).await? else {
@@ -321,13 +370,28 @@ pub async fn load_calendar_keyring(
     })
     .await
     .map_err(|_| BridgeError::Crypto("vault task failed".to_string()))??;
-    let previous_keys = Zeroizing::new(vault.previous_keys.clone().unwrap_or_default());
-    let identity_key = Zeroizing::new(vault.identity_key.clone());
+    match crate::auth::vault_floor::check_vault_contents(&user_id, &vault) {
+        Ok(true) => {}
+        Ok(false) => {
+            return Err(BridgeError::Crypto(
+                crate::auth::session::EARLIER_VAULT.to_string(),
+            ))
+        }
+        Err(e) => return Err(BridgeError::Crypto(e)),
+    }
+    let (identity_key, previous_keys) = identity_keys(
+        session_identity.as_deref().map(String::as_str),
+        &session_previous,
+        &vault,
+    );
     let accounts =
         load_account_keyring(client, &token, &identity_key, &previous_keys, &passphrase).await;
-    tokio::task::spawn_blocking(move || CalendarKeyring::build(&accounts, &vault))
-        .await
-        .map_err(|_| BridgeError::Crypto("keyring task failed".to_string()))
+    tokio::task::spawn_blocking(move || {
+        let secrets = merged_pq_secrets(vault_pq_secrets(&vault), session_pq);
+        CalendarKeyring::from_parts(&accounts, &secrets)
+    })
+    .await
+    .map_err(|_| BridgeError::Crypto("keyring task failed".to_string()))
 }
 
 #[cfg(test)]
