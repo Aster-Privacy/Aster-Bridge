@@ -29,6 +29,7 @@ const AUTH_FAIL_STEP_MS: u64 = 200;
 const AUTH_FAIL_MAX_STEPS: u32 = 20;
 const PEER_FAIL_LIMIT: u32 = 10;
 const PEER_TABLE_MAX: usize = 4096;
+const PEER_SLOT_WAIT: Duration = Duration::from_secs(5);
 const BASIC_REALM: &str = r#"Basic realm="Aster Bridge", charset="UTF-8""#;
 
 fn auth_throttle() -> &'static Mutex<(u32, Instant)> {
@@ -77,48 +78,202 @@ fn failure_key(peer: IpAddr, user: &str, pass: &str) -> FailureKey {
     }
 }
 
-fn peer_failures() -> &'static Mutex<HashMap<FailureKey, (u32, Instant)>> {
-    static STATE: OnceLock<Mutex<HashMap<FailureKey, (u32, Instant)>>> = OnceLock::new();
+struct PeerEntry {
+    failures: u32,
+    in_flight: u32,
+    start: Instant,
+}
+
+impl PeerEntry {
+    fn fresh() -> Self {
+        Self {
+            failures: 0,
+            in_flight: 0,
+            start: Instant::now(),
+        }
+    }
+
+    fn roll_window(&mut self) {
+        if self.start.elapsed() > AUTH_FAIL_WINDOW {
+            self.failures = 0;
+            self.start = Instant::now();
+        }
+    }
+
+    fn idle(&self) -> bool {
+        self.failures == 0 && self.in_flight == 0
+    }
+}
+
+fn peer_failures() -> &'static Mutex<HashMap<FailureKey, PeerEntry>> {
+    static STATE: OnceLock<Mutex<HashMap<FailureKey, PeerEntry>>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn peer_settled() -> &'static tokio::sync::Notify {
+    static NOTIFY: OnceLock<tokio::sync::Notify> = OnceLock::new();
+    NOTIFY.get_or_init(tokio::sync::Notify::new)
+}
+
+fn peer_table() -> std::sync::MutexGuard<'static, HashMap<FailureKey, PeerEntry>> {
+    peer_failures().lock().unwrap_or_else(|e| e.into_inner())
+}
+
 fn peer_blocked(key: FailureKey) -> bool {
-    let mut table = peer_failures().lock().unwrap_or_else(|e| e.into_inner());
-    match table.get(&key) {
-        Some((_, start)) if start.elapsed() > AUTH_FAIL_WINDOW => {
-            table.remove(&key);
-            false
+    let mut table = peer_table();
+    let Some(entry) = table.get_mut(&key) else {
+        return false;
+    };
+    entry.roll_window();
+    if entry.idle() {
+        table.remove(&key);
+        return false;
+    }
+    entry.failures >= PEER_FAIL_LIMIT
+}
+
+fn make_room(table: &mut HashMap<FailureKey, PeerEntry>, key: FailureKey) -> bool {
+    if table.len() < PEER_TABLE_MAX || table.contains_key(&key) {
+        return true;
+    }
+    table.retain(|_, entry| entry.in_flight > 0 || entry.start.elapsed() <= AUTH_FAIL_WINDOW);
+    if table.len() < PEER_TABLE_MAX {
+        return true;
+    }
+    let oldest = table
+        .iter()
+        .filter(|(_, entry)| entry.in_flight == 0)
+        .min_by_key(|(_, entry)| entry.start)
+        .map(|(key, _)| *key);
+    match oldest {
+        Some(oldest) => {
+            table.remove(&oldest);
+            true
         }
-        Some((count, _)) => *count >= PEER_FAIL_LIMIT,
         None => false,
     }
 }
 
+#[cfg(test)]
 fn register_peer_failure(key: FailureKey) -> u32 {
-    let mut table = peer_failures().lock().unwrap_or_else(|e| e.into_inner());
-    if table.len() >= PEER_TABLE_MAX && !table.contains_key(&key) {
-        table.retain(|_, (_, start)| start.elapsed() <= AUTH_FAIL_WINDOW);
-        if table.len() >= PEER_TABLE_MAX {
-            let oldest = table
-                .iter()
-                .min_by_key(|(_, (_, start))| *start)
-                .map(|(key, _)| *key);
-            if let Some(oldest) = oldest {
-                table.remove(&oldest);
-            }
-        }
+    let mut table = peer_table();
+    if !make_room(&mut table, key) {
+        return PEER_FAIL_LIMIT;
     }
-    let entry = table.entry(key).or_insert((0, Instant::now()));
-    if entry.1.elapsed() > AUTH_FAIL_WINDOW {
-        *entry = (0, Instant::now());
-    }
-    entry.0 = entry.0.saturating_add(1);
-    entry.0
+    let entry = table.entry(key).or_insert_with(PeerEntry::fresh);
+    entry.roll_window();
+    entry.failures = entry.failures.saturating_add(1);
+    entry.failures
 }
 
 fn clear_peer_failures(key: FailureKey) {
-    let mut table = peer_failures().lock().unwrap_or_else(|e| e.into_inner());
-    table.remove(&key);
+    let mut table = peer_table();
+    if let Some(entry) = table.get_mut(&key) {
+        entry.failures = 0;
+        entry.start = Instant::now();
+        if entry.in_flight == 0 {
+            table.remove(&key);
+        }
+    }
+    drop(table);
+    peer_settled().notify_waiters();
+}
+
+enum Reservation {
+    Granted(AttemptSlot),
+    Blocked,
+    Wait,
+    Full,
+}
+
+fn try_reserve(key: FailureKey) -> Reservation {
+    let mut table = peer_table();
+    if !make_room(&mut table, key) {
+        return Reservation::Full;
+    }
+    let entry = table.entry(key).or_insert_with(PeerEntry::fresh);
+    entry.roll_window();
+    if entry.failures >= PEER_FAIL_LIMIT {
+        return Reservation::Blocked;
+    }
+    if entry.failures.saturating_add(entry.in_flight) >= PEER_FAIL_LIMIT {
+        return Reservation::Wait;
+    }
+    entry.in_flight += 1;
+    Reservation::Granted(AttemptSlot { key, settled: false })
+}
+
+async fn reserve_attempt(key: FailureKey) -> Result<AttemptSlot, Response> {
+    let deadline = tokio::time::Instant::now() + PEER_SLOT_WAIT;
+    loop {
+        let mut settled = std::pin::pin!(peer_settled().notified());
+        settled.as_mut().enable();
+        match try_reserve(key) {
+            Reservation::Granted(slot) => return Ok(slot),
+            Reservation::Blocked => return Err(too_many_failures()),
+            Reservation::Full => return Err(busy()),
+            Reservation::Wait => {
+                if tokio::time::timeout_at(deadline, settled).await.is_err() {
+                    return Err(busy());
+                }
+            }
+        }
+    }
+}
+
+enum Settle {
+    Matched,
+    Failed,
+    Released,
+}
+
+struct AttemptSlot {
+    key: FailureKey,
+    settled: bool,
+}
+
+impl AttemptSlot {
+    fn matched(mut self) {
+        self.settle(Settle::Matched);
+    }
+
+    fn failed(mut self) {
+        self.settle(Settle::Failed);
+    }
+
+    fn released(mut self) {
+        self.settle(Settle::Released);
+    }
+
+    fn settle(&mut self, how: Settle) {
+        if self.settled {
+            return;
+        }
+        self.settled = true;
+        let mut table = peer_table();
+        let entry = table.entry(self.key).or_insert_with(PeerEntry::fresh);
+        entry.in_flight = entry.in_flight.saturating_sub(1);
+        entry.roll_window();
+        match how {
+            Settle::Matched => {
+                entry.failures = 0;
+                entry.start = Instant::now();
+            }
+            Settle::Failed => entry.failures = entry.failures.saturating_add(1),
+            Settle::Released => {}
+        }
+        if entry.idle() {
+            table.remove(&self.key);
+        }
+        drop(table);
+        peer_settled().notify_waiters();
+    }
+}
+
+impl Drop for AttemptSlot {
+    fn drop(&mut self) {
+        self.settle(Settle::Failed);
+    }
 }
 
 fn basic_credentials(value: &str) -> Option<(String, String)> {
@@ -163,9 +318,9 @@ fn reset_auth_throttle() {
     *guard = (0, Instant::now());
 }
 
-async fn reject_credentials(key: Option<FailureKey>) -> Response {
-    if let Some(key) = key {
-        register_peer_failure(key);
+async fn reject_credentials(slot: Option<AttemptSlot>) -> Response {
+    if let Some(slot) = slot {
+        slot.failed();
     }
     let failures = register_auth_failure().await;
     tracing::info!(failures, "dav auth failed");
@@ -222,20 +377,32 @@ where
             let s = auth_state.session.read().await;
             (s.email.clone(), s.accepts_login_name(&user))
         };
+        let slot = match key {
+            Some(key) => Some(reserve_attempt(key).await?),
+            None => None,
+        };
         if !user_ok {
             if auth_state.passwords.spend_verify(&pass).await == VerifyOutcome::Busy {
+                if let Some(slot) = slot {
+                    slot.released();
+                }
                 return Err(busy());
             }
-            return Err(reject_credentials(key).await);
+            return Err(reject_credentials(slot).await);
         }
 
         let password_id = match auth_state.passwords.verify_outcome(&user, &pass).await {
             VerifyOutcome::Matched(id) => id,
-            VerifyOutcome::Busy => return Err(busy()),
-            VerifyOutcome::NoMatch => return Err(reject_credentials(key).await),
+            VerifyOutcome::Busy => {
+                if let Some(slot) = slot {
+                    slot.released();
+                }
+                return Err(busy());
+            }
+            VerifyOutcome::NoMatch => return Err(reject_credentials(slot).await),
         };
-        if let Some(key) = key {
-            clear_peer_failures(key);
+        if let Some(slot) = slot {
+            slot.matched();
         }
         if let Some(clock) = parts.extensions.get::<crate::conn_limit::PreAuthClock>() {
             clock.mark_signed_in();
@@ -371,7 +538,14 @@ mod tests {
         };
         {
             let mut table = peer_failures().lock().unwrap();
-            table.insert(peer, (PEER_FAIL_LIMIT, stale));
+            table.insert(
+                peer,
+                PeerEntry {
+                    failures: PEER_FAIL_LIMIT,
+                    in_flight: 0,
+                    start: stale,
+                },
+            );
         }
         assert!(!peer_blocked(peer));
         assert_eq!(register_peer_failure(peer), 1);
@@ -488,6 +662,82 @@ mod tests {
         reset_auth_throttle();
         let guard = auth_throttle().lock().unwrap();
         assert_eq!(guard.0, 0);
+    }
+
+    #[test]
+    fn attempts_in_flight_count_against_the_peer_limit() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let peer = FailureKey::Peer("10.9.9.21".parse().unwrap());
+        clear_peer_failures(peer);
+        let mut slots = Vec::new();
+        for _ in 0..PEER_FAIL_LIMIT {
+            match try_reserve(peer) {
+                Reservation::Granted(slot) => slots.push(slot),
+                _ => panic!("a slot under the limit was refused"),
+            }
+        }
+        assert!(matches!(try_reserve(peer), Reservation::Wait));
+        assert!(!peer_blocked(peer));
+        slots.pop().unwrap().released();
+        let slot = match try_reserve(peer) {
+            Reservation::Granted(slot) => slot,
+            _ => panic!("a released slot was not handed back"),
+        };
+        drop(slot);
+        for slot in slots.drain(..) {
+            slot.failed();
+        }
+        assert!(matches!(try_reserve(peer), Reservation::Blocked));
+        assert!(peer_blocked(peer));
+        clear_peer_failures(peer);
+        assert!(!peer_blocked(peer));
+    }
+
+    #[test]
+    fn a_match_clears_failures_without_losing_other_attempts() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let peer = FailureKey::Peer("10.9.9.22".parse().unwrap());
+        clear_peer_failures(peer);
+        for _ in 0..3 {
+            register_peer_failure(peer);
+        }
+        let first = match try_reserve(peer) {
+            Reservation::Granted(slot) => slot,
+            _ => panic!("a slot under the limit was refused"),
+        };
+        let second = match try_reserve(peer) {
+            Reservation::Granted(slot) => slot,
+            _ => panic!("a slot under the limit was refused"),
+        };
+        first.matched();
+        {
+            let table = peer_failures().lock().unwrap();
+            let entry = table.get(&peer).unwrap();
+            assert_eq!(entry.failures, 0);
+            assert_eq!(entry.in_flight, 1);
+        }
+        second.failed();
+        assert_eq!(peer_failures().lock().unwrap().get(&peer).unwrap().failures, 1);
+        clear_peer_failures(peer);
+        assert!(peer_failures().lock().unwrap().get(&peer).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_waiting_attempt_is_refused_once_the_others_fail() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let peer = FailureKey::Peer("10.9.9.23".parse().unwrap());
+        clear_peer_failures(peer);
+        let mut slots = Vec::new();
+        for _ in 0..PEER_FAIL_LIMIT {
+            slots.push(reserve_attempt(peer).await.ok().unwrap());
+        }
+        let waiter = tokio::spawn(async move { reserve_attempt(peer).await.err().map(|r| r.status()) });
+        tokio::task::yield_now().await;
+        for slot in slots.drain(..) {
+            slot.failed();
+        }
+        assert_eq!(waiter.await.unwrap(), Some(StatusCode::TOO_MANY_REQUESTS));
+        clear_peer_failures(peer);
     }
 
     async fn sign_in(auth: &Arc<JmapAuth>, peer: &str, user: &str, pass: &str) -> Result<String, StatusCode> {
