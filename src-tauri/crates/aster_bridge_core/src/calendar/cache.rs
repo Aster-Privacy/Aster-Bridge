@@ -32,7 +32,7 @@ use super::codec::{
     blob_revision, decode_calendar_payload, decode_event_payload, now_ms, BlobMap, CalendarCodec, IndexEntry,
     RowStamps, SecretBlob,
 };
-use super::crypto::{decrypt_blob, Binding, CalendarCryptoError};
+use super::crypto::{blob_format, decrypt_blob, Binding, CalendarCryptoError};
 use super::keys::CalendarKeyring;
 use crate::api_client::ApiClient;
 
@@ -49,6 +49,7 @@ const MAX_FULL_PAGES: usize = 400;
 const MAX_UID_NAME_LEN: usize = 200;
 const MAX_OBJECT_STEM_LEN: usize = 255;
 const MAX_OBJECT_NAME_LEN: usize = 260;
+const MAX_FLOORS: usize = 262_144;
 const ETAG_DOMAIN: &[u8] = b"aster-caldav-etag-v1\0";
 const CTAG_DOMAIN: &[u8] = b"aster-caldav-ctag-v1\0";
 
@@ -219,6 +220,8 @@ pub struct CachedCalendar {
     pub name: Option<Zeroizing<String>>,
     pub color: Option<String>,
     pub readable: bool,
+    pub format: Option<u8>,
+    pub revision: i64,
 }
 
 impl CachedCalendar {
@@ -230,16 +233,18 @@ impl CachedCalendar {
         let blob_nonce = row.blob_nonce?;
         let opened = decrypt_blob(ring, &encrypted_blob, &blob_nonce, &Binding::calendar(row.id))
             .ok()
-            .and_then(|opened| decode_calendar_payload(&opened.plaintext).ok());
-        let (name, color, readable) = match &opened {
-            Some(blob) => (
+            .and_then(|opened| Some((opened.format, decode_calendar_payload(&opened.plaintext).ok()?)));
+        let (name, color, readable, format, revision) = match &opened {
+            Some((format, blob)) => (
                 blob.get("name")
                     .and_then(|v| v.as_str())
                     .map(|v| Zeroizing::new(v.to_string())),
                 blob.get("color").and_then(|v| v.as_str()).map(str::to_string),
                 true,
+                Some(*format),
+                blob_revision(blob),
             ),
-            None => (None, None, false),
+            None => (None, None, false, None, 0),
         };
         Some(Self {
             id: row.id,
@@ -252,6 +257,8 @@ impl CachedCalendar {
             name,
             color,
             readable,
+            format,
+            revision,
         })
     }
 
@@ -587,6 +594,50 @@ pub struct ApplyStats {
     pub undecryptable: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Floor {
+    format: u8,
+    revision: i64,
+}
+
+#[derive(Default)]
+struct Floors(HashMap<Uuid, Floor>);
+
+impl Floors {
+    fn admits(&self, id: &Uuid, format: u8, revision: Option<i64>) -> bool {
+        match self.0.get(id) {
+            Some(floor) => format >= floor.format && revision.map_or(true, |r| r >= floor.revision),
+            None => true,
+        }
+    }
+
+    fn raise(&mut self, id: Uuid, format: u8, revision: Option<i64>) {
+        let floor = self.0.entry(id).or_insert(Floor {
+            format,
+            revision: i64::MIN,
+        });
+        floor.format = floor.format.max(format);
+        if let Some(revision) = revision {
+            floor.revision = floor.revision.max(revision);
+        }
+    }
+
+    fn prune<V>(&mut self, live: &HashMap<Uuid, V>) {
+        if self.0.len() > MAX_FLOORS {
+            self.0.retain(|id, _| live.contains_key(id));
+        }
+    }
+}
+
+fn event_trust(row: &CachedRow) -> Option<(u8, Option<i64>)> {
+    let revision = match &row.decode {
+        RowDecode::Indexed { revision, .. } => Some(*revision),
+        RowDecode::Unsupported => None,
+        RowDecode::Pending | RowDecode::Undecryptable => return None,
+    };
+    Some((blob_format(&row.encrypted_blob)?, revision))
+}
+
 pub struct CalendarCache {
     epoch: String,
     rows: HashMap<Uuid, CachedRow>,
@@ -597,6 +648,8 @@ pub struct CalendarCache {
     events_cursor: Option<SyncCursor>,
     calendars_cursor: Option<SyncCursor>,
     last_sync_ms: Option<i64>,
+    event_floors: Floors,
+    calendar_floors: Floors,
 }
 
 impl Default for CalendarCache {
@@ -617,11 +670,21 @@ impl CalendarCache {
             events_cursor: None,
             calendars_cursor: None,
             last_sync_ms: None,
+            event_floors: Floors::default(),
+            calendar_floors: Floors::default(),
         }
     }
 
     pub fn wipe(&mut self) {
         *self = Self::new();
+    }
+
+    pub fn rebuild(&mut self) {
+        let event_floors = std::mem::take(&mut self.event_floors);
+        let calendar_floors = std::mem::take(&mut self.calendar_floors);
+        *self = Self::new();
+        self.event_floors = event_floors;
+        self.calendar_floors = calendar_floors;
     }
 
     pub fn epoch(&self) -> &str {
@@ -769,6 +832,13 @@ impl CalendarCache {
                 stats.skipped += 1;
                 continue;
             }
+            if let Some(format) = calendar.format {
+                if !self.calendar_floors.admits(&calendar.id, format, Some(calendar.revision)) {
+                    stats.skipped += 1;
+                    continue;
+                }
+                self.calendar_floors.raise(calendar.id, format, Some(calendar.revision));
+            }
             if !calendar.readable {
                 stats.undecryptable += 1;
             }
@@ -777,6 +847,7 @@ impl CalendarCache {
             self.calendars.insert(calendar.id, calendar);
             stats.upserted += 1;
         }
+        self.calendar_floors.prune(&self.calendars);
         stats
     }
 
@@ -843,6 +914,15 @@ impl CalendarCache {
                     stats.skipped += 1;
                     continue;
                 }
+            }
+            if let Some((format, revision)) = event_trust(&row) {
+                if !self.event_floors.admits(&row.id, format, revision) {
+                    stats.skipped += 1;
+                    continue;
+                }
+                self.event_floors.raise(row.id, format, revision);
+            }
+            if let Some(local) = self.rows.get(&row.id) {
                 self.dirty.insert(local.calendar_id);
             }
             if row.decode == RowDecode::Undecryptable {
@@ -852,6 +932,7 @@ impl CalendarCache {
             self.rows.insert(row.id, row);
             stats.upserted += 1;
         }
+        self.event_floors.prune(&self.rows);
         stats
     }
 
@@ -1273,7 +1354,7 @@ impl CalendarSync {
         match self.pull(api, access_token, &ring, &codec, &mut report).await {
             Err(SyncFailure::Api(error)) if error.needs_rebuild() => {
                 tracing::debug!(kind = "calendar_sync", "delta refused, rebuilding");
-                self.cache.write().await.wipe();
+                self.cache.write().await.rebuild();
                 report = SyncReport {
                     rebuilt: true,
                     ..SyncReport::default()
@@ -2076,6 +2157,65 @@ mod tests {
         index.trim(1_000 + SYNC_LOG_MAX_AGE_MS + 10);
         assert_eq!(index.log.len(), 1);
         assert_eq!(index.floor, index.seq - 1);
+    }
+
+    fn calendar_at(ring: &CalendarKeyring, calendar: Uuid, version: i64, name: &str, rev_at: i64) -> CachedCalendar {
+        let plaintext = encode_payload(json!({"name": name, "color": "#00f", "rev_at": rev_at}).as_object().unwrap());
+        let blob = encrypt_blob(ring, &plaintext, &Binding::calendar(calendar), None).unwrap();
+        let row = CalendarRow {
+            encrypted_blob: Some(blob.encrypted_blob),
+            blob_nonce: Some(blob.blob_nonce),
+            ..calendar_row(ring, calendar, version)
+        };
+        CachedCalendar::from_row(ring, row).unwrap()
+    }
+
+    fn calendar_name(cache: &CalendarCache) -> String {
+        cache.calendar(&cal()).unwrap().name.as_deref().unwrap().to_string()
+    }
+
+    #[test]
+    fn an_older_calendar_revision_never_replaces_a_newer_one() {
+        let ring = ring();
+        let mut cache = CalendarCache::new();
+        cache.apply_calendars(vec![calendar_at(&ring, cal(), 2, "Current", 2_000)], &[]);
+        assert_eq!(cache.calendar(&cal()).unwrap().revision, 2_000);
+        let stats = cache.apply_calendars(vec![calendar_at(&ring, cal(), 3, "Stale", 1_000)], &[]);
+        assert_eq!((stats.upserted, stats.skipped), (0, 1));
+        assert_eq!(calendar_name(&cache), "Current");
+        cache.apply_calendars(vec![calendar_at(&ring, cal(), 4, "Same", 2_000)], &[]);
+        assert_eq!(calendar_name(&cache), "Same");
+        cache.apply_calendars(vec![], &[(cal(), 5)]);
+        assert!(cache.calendar(&cal()).is_none());
+        cache.rebuild();
+        let stats = cache.apply_calendars(vec![calendar_at(&ring, cal(), 6, "Stale", 1_000)], &[]);
+        assert_eq!(stats.skipped, 1);
+        assert!(cache.calendar(&cal()).is_none());
+        cache.apply_calendars(vec![calendar_at(&ring, cal(), 7, "Next", 2_500)], &[]);
+        assert_eq!(calendar_name(&cache), "Next");
+        cache.wipe();
+        cache.apply_calendars(vec![calendar_at(&ring, cal(), 1, "Fresh", 10)], &[]);
+        assert_eq!(calendar_name(&cache), "Fresh");
+    }
+
+    #[test]
+    fn an_older_event_revision_is_refused_after_a_delete_and_a_rebuild() {
+        let ring = ring();
+        let mut cache = loaded(vec![sealed(&ring, id(1), 2, &at(1), json!({"uid": "a", "rev_at": 5_000}))]);
+        let stats = apply(&mut cache, &ring, vec![sealed(&ring, id(1), 3, &at(1), json!({"uid": "a", "rev_at": 4_000}))]);
+        assert_eq!((stats.upserted, stats.skipped), (0, 1));
+        assert_eq!(cache.row(&id(1)).unwrap().version, 2);
+        apply(&mut cache, &ring, vec![tombstone(id(1), 4)]);
+        assert!(cache.row(&id(1)).is_none());
+        let stats = apply(&mut cache, &ring, vec![sealed(&ring, id(1), 5, &at(1), json!({"uid": "a", "rev_at": 4_000}))]);
+        assert_eq!(stats.skipped, 1);
+        assert!(cache.row(&id(1)).is_none());
+        cache.rebuild();
+        cache.apply_calendars(vec![CachedCalendar::from_row(&ring, calendar_row(&ring, cal(), 1)).unwrap()], &[]);
+        apply(&mut cache, &ring, vec![sealed(&ring, id(1), 6, &at(1), json!({"uid": "a", "rev_at": 4_000}))]);
+        assert!(cache.row(&id(1)).is_none());
+        apply(&mut cache, &ring, vec![sealed(&ring, id(1), 7, &at(1), json!({"uid": "a", "rev_at": 5_000}))]);
+        assert_eq!(cache.row(&id(1)).unwrap().version, 7);
     }
 
     fn change_hrefs(changes: &[(String, String)]) -> Vec<String> {

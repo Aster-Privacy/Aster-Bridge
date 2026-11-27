@@ -962,6 +962,7 @@ impl CalendarStore {
                 .map_err(api_error)
             {
                 Ok(result) => {
+                    let format = blob_format(&sealed.encrypted_blob);
                     let cached = CachedCalendar {
                         id: calendar_id,
                         version: result.version,
@@ -976,6 +977,8 @@ impl CalendarStore {
                             .map(|n| Zeroizing::new(n.to_string())),
                         color: next.get("color").and_then(Value::as_str).map(str::to_string),
                         readable: true,
+                        format,
+                        revision: blob_revision(&next),
                     };
                     let _ = self
                         .sync
