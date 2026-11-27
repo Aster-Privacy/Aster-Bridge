@@ -126,8 +126,12 @@ pub(crate) fn is_name_byte(b: u8) -> bool {
     b.is_ascii_alphanumeric() || b == b'-'
 }
 
+pub(crate) fn is_xml_noncharacter(c: char) -> bool {
+    matches!(c, '\u{fffe}' | '\u{ffff}')
+}
+
 pub(crate) fn has_bad_control(text: &str) -> bool {
-    text.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f)
+    text.bytes().any(|b| (b < 0x20 && b != b'\t') || b == 0x7f) || text.chars().any(is_xml_noncharacter)
 }
 
 pub(crate) fn parse_content_line(line: &str) -> Result<ContentLine, IcsError> {
@@ -238,7 +242,7 @@ pub(crate) fn unescape_text(value: &str) -> Result<String, IcsError> {
             }
         }
     }
-    if out.bytes().any(|b| (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f) {
+    if out.bytes().any(|b| (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f) || out.chars().any(is_xml_noncharacter) {
         out.zeroize();
         return Err(IcsError::ValidCalendarData);
     }
@@ -282,6 +286,7 @@ pub(crate) fn escape_text(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             c if (c as u32) < 0x20 && c != '\t' => {}
             '\u{7f}' => {}
+            c if is_xml_noncharacter(c) => {}
             c => out.push(c),
         }
     }
@@ -291,7 +296,7 @@ pub(crate) fn escape_text(value: &str) -> String {
 pub(crate) fn quote_param_value(value: &str) -> String {
     let cleaned: String = value
         .chars()
-        .filter(|c| *c != '"' && (*c as u32 >= 0x20 || *c == '\t') && *c != '\u{7f}')
+        .filter(|c| *c != '"' && (*c as u32 >= 0x20 || *c == '\t') && *c != '\u{7f}' && !is_xml_noncharacter(*c))
         .collect();
     if cleaned.contains([';', ',', ':']) {
         format!("\"{cleaned}\"")
@@ -303,7 +308,7 @@ pub(crate) fn quote_param_value(value: &str) -> String {
 pub(crate) fn push_folded(out: &mut String, line: &str) {
     let mut budget = FOLD_OCTETS;
     let mut used = 0;
-    for c in line.chars() {
+    for c in line.chars().filter(|c| !is_xml_noncharacter(*c)) {
         let width = c.len_utf8();
         if used + width > budget {
             out.push_str("\r\n ");
@@ -319,6 +324,22 @@ pub(crate) fn push_folded(out: &mut String, line: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xml_noncharacters_are_refused_on_input_and_dropped_on_output() {
+        for bad in ['\u{fffe}', '\u{ffff}'] {
+            let text = format!("a{bad}b");
+            assert!(has_bad_control(&text));
+            assert!(parse_content_line(&format!("SUMMARY:{text}")).is_err());
+            assert!(unescape_text(&text).is_err());
+            assert_eq!(escape_text(&text), "ab");
+            assert_eq!(quote_param_value(&text), "ab");
+            let mut out = String::new();
+            push_folded(&mut out, &format!("X-A:{text}"));
+            assert_eq!(out, "X-A:ab\r\n");
+        }
+        assert!(!has_bad_control("caf\u{e9} \u{fffd}\u{10000}"));
+    }
 
     #[test]
     fn unfolds_across_utf8_boundary() {

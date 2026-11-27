@@ -28,7 +28,10 @@ use zeroize::Zeroizing;
 use super::civil::{
     civil_from_days, date_wall, day_number, format_basic_date, format_basic_utc, format_basic_wall, wall_to_ms,
 };
-use super::lexer::{escape_text, has_bad_control, is_name_byte, parse_content_line, push_folded, quote_param_value, ContentLine};
+use super::lexer::{
+    escape_text, has_bad_control, is_name_byte, is_xml_noncharacter, parse_content_line, push_folded, quote_param_value,
+    ContentLine,
+};
 use super::limits::{
     DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES, MAX_NAME_BYTES,
     MAX_PROPS_PER_COMPONENT, MAX_REMINDER_MINUTES, MAX_TAGS, MAX_TAG_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_YEAR,
@@ -172,7 +175,9 @@ pub(crate) fn max_ms() -> i64 {
 }
 
 fn valid_uid(uid: &str) -> bool {
-    !uid.is_empty() && uid.len() <= MAX_UID_BYTES && !uid.chars().any(|c| c.is_control() || c == ';')
+    !uid.is_empty()
+        && uid.len() <= MAX_UID_BYTES
+        && !uid.chars().any(|c| c.is_control() || c == ';' || is_xml_noncharacter(c))
 }
 
 fn build_member<'a>(blob: &'a Map<String, Value>, stamps: Option<&(i64, i64)>) -> Result<Member<'a>, IcsError> {
