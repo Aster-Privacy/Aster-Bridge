@@ -30,7 +30,7 @@ use super::civil::{
     weekday_of_day, Wall,
 };
 use super::lexer::{push_folded, ContentLine};
-use super::limits::{DAY_MS, MAX_OUTPUT_OBSERVANCES, MAX_TZ_TRANSITIONS};
+use super::limits::{DAY_MS, MAX_OBSERVANCES, MAX_TZ_TRANSITIONS};
 use super::parse::Node;
 use super::windows_zones::WINDOWS_TO_IANA;
 use super::IcsError;
@@ -544,7 +544,7 @@ pub(crate) fn render_vtimezone(out: &mut String, tz: Tz, from_ms: i64, to_ms: i6
     let mut observances: Vec<(i64, i64, i64, bool, Option<String>)> =
         vec![(from_ms, state.0, state.0, state.1, state.2.clone())];
     let mut cursor = from_ms;
-    while cursor < to_ms && observances.len() < MAX_OUTPUT_OBSERVANCES {
+    while cursor < to_ms && observances.len() < MAX_OBSERVANCES {
         let next = cursor.saturating_add(step).min(to_ms);
         let probe = zone_state(tz, next);
         if probe.0 != state.0 || probe.1 != state.1 {
