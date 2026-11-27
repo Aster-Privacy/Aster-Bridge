@@ -50,6 +50,14 @@ const KEY_RELOAD_INTERVAL: Duration = Duration::from_secs(600);
 pub const UNREADABLE_RETRY_SECS: u64 = 30;
 pub const MATCH_CHUNK_GROUPS: usize = 64;
 
+fn match_lanes() -> &'static Arc<tokio::sync::Semaphore> {
+    static LANES: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
+    LANES.get_or_init(|| {
+        let cores = std::thread::available_parallelism().map_or(2, |n| n.get());
+        Arc::new(tokio::sync::Semaphore::new((cores / 2).max(1)))
+    })
+}
+
 #[derive(Debug)]
 pub enum StoreError {
     Unavailable,
@@ -522,11 +530,17 @@ impl CalendarStore {
             let chunk = std::mem::replace(&mut rest, tail);
             let ring = ring.clone();
             let test = test.clone();
-            let hits = tokio::task::spawn_blocking(move || match_chunk(&ring, chunk, test.as_ref()))
-                .await
-                .map_err(|_| StoreError::Retry {
-                    retry_after: Some(UNREADABLE_RETRY_SECS),
-                })?;
+            let lane = match_lanes().clone().acquire_owned().await.map_err(|_| StoreError::Retry {
+                retry_after: Some(UNREADABLE_RETRY_SECS),
+            })?;
+            let hits = tokio::task::spawn_blocking(move || {
+                let _lane = lane;
+                match_chunk(&ring, chunk, test.as_ref())
+            })
+            .await
+            .map_err(|_| StoreError::Retry {
+                retry_after: Some(UNREADABLE_RETRY_SECS),
+            })?;
             out.extend(hits);
         }
         Ok(out)
