@@ -858,3 +858,175 @@ fn module_has_no_io_or_storage() {
         }
     }
 }
+
+fn read_back(out: &str) -> Map<String, Value> {
+    let resource = parse_resource(out.as_bytes()).expect("read back");
+    let everything = Selection {
+        name: "VCALENDAR".into(),
+        all_props: true,
+        all_comps: true,
+        ..Selection::default()
+    };
+    assert!(select(out, &everything).is_ok());
+    merge_component(None, &resource.components[0]).expect("merge")
+}
+
+#[test]
+fn long_text_fields_read_back_whole() {
+    let mut blob = timed_blob();
+    blob.insert("title".into(), json!("t\u{e9}".repeat(1_000)));
+    blob.insert("description".into(), json!("d\u{e9},;\\n".repeat(5_000)));
+    blob.insert("location".into(), json!("l\u{1F600}".repeat(2_000)));
+    let out = render_resource(&[&blob], None, &[]).expect("render");
+    let merged = read_back(&out);
+    assert_eq!(merged.get("title"), blob.get("title"));
+    assert_eq!(merged.get("description"), blob.get("description"));
+    assert_eq!(merged.get("location"), blob.get("location"));
+}
+
+#[test]
+fn text_beyond_the_read_caps_is_clamped_on_render() {
+    let mut blob = timed_blob();
+    blob.insert("title".into(), json!("a".repeat(limits::MAX_TITLE_UNITS + 7)));
+    blob.insert("description".into(), json!(",".repeat(limits::MAX_DESCRIPTION_UNITS * 2)));
+    blob.insert("location".into(), json!(format!("a{}", "\u{1F600}".repeat(limits::MAX_LOCATION_UNITS))));
+    let out = render_resource(&[&blob], None, &[]).expect("render");
+    let merged = read_back(&out);
+    let units = |key: &str| merged.get(key).and_then(Value::as_str).map(|s| s.encode_utf16().count());
+    assert_eq!(units("title"), Some(limits::MAX_TITLE_UNITS));
+    assert_eq!(units("description"), Some(limits::MAX_DESCRIPTION_UNITS));
+    assert_eq!(units("location"), Some(limits::MAX_LOCATION_UNITS - 1));
+    assert!(out.lines().all(|l| l.len() <= 76));
+}
+
+#[test]
+fn long_attendee_names_are_clamped_on_render() {
+    for name in ["\u{e9}".repeat(9000), format!(";X-LONG={}", "q".repeat(2000)), "\u{1F600}".repeat(600)] {
+        let mut blob = timed_blob();
+        blob.insert(
+            "attendees".into(),
+            json!([{"email": "ann@example.com", "display_name": name, "response": "accepted"}]),
+        );
+        let out = render_resource(&[&blob], None, &[]).expect("render");
+        let merged = read_back(&out);
+        let attendees = merged.get("attendees").and_then(Value::as_array).expect("attendees");
+        assert_eq!(attendees.len(), 1);
+        let read = attendees[0].get("display_name").and_then(Value::as_str).expect("name");
+        assert!(!read.is_empty());
+        assert!(read.encode_utf16().count() <= limits::MAX_DISPLAY_NAME_UNITS, "{}", read.len());
+        assert!(name.starts_with(read), "{read}");
+    }
+}
+
+#[test]
+fn many_long_members_shrink_text_until_the_resource_reads_back() {
+    let mut master = recurring_blob();
+    let mut members = vec![];
+    for day in 0..12 {
+        let mut o = override_blob();
+        o.insert("recurrence_id".into(), json!(civil::format_iso(1_772_870_400_000 + day * limits::DAY_MS)));
+        o.insert("starts_at".into(), json!(civil::format_iso(1_772_877_600_000 + day * limits::DAY_MS)));
+        o.insert("ends_at".into(), json!(civil::format_iso(1_772_879_400_000 + day * limits::DAY_MS)));
+        members.push(o);
+    }
+    let long = |blob: &mut Map<String, Value>| {
+        blob.insert("title".into(), json!("a".repeat(70_000)));
+        blob.insert("description".into(), json!("\u{e9},".repeat(40_000)));
+        blob.insert("location".into(), json!("\u{1F600}".repeat(40_000)));
+    };
+    long(&mut master);
+    members.iter_mut().for_each(long);
+    let refs: Vec<&Map<String, Value>> = std::iter::once(&master).chain(members.iter()).collect();
+    let out = render_resource(&refs, None, &[]).expect("render");
+    assert!(out.len() <= limits::MAX_BODY_BYTES, "{}", out.len());
+    let resource = parse_resource(out.as_bytes()).expect("read back");
+    assert_eq!(resource.components.len(), 13);
+    let everything = Selection {
+        name: "VCALENDAR".into(),
+        all_props: true,
+        all_comps: true,
+        ..Selection::default()
+    };
+    assert!(select(&out, &everything).is_ok());
+    for component in &resource.components {
+        let merged = merge_component(None, component).expect("merge");
+        let title = merged.get("title").and_then(Value::as_str).unwrap_or("");
+        assert!(!title.is_empty() && title.chars().all(|c| c == 'a'), "{}", title.len());
+        assert!(title.len() < limits::MAX_TITLE_UNITS);
+    }
+    let single = render_resource(&[&master], None, &[]).expect("render one");
+    let merged = read_back(&single);
+    let units = |key: &str| merged.get(key).and_then(Value::as_str).map(|s| s.encode_utf16().count());
+    assert_eq!(units("title"), Some(limits::MAX_TITLE_UNITS));
+}
+
+#[test]
+fn a_resource_that_cannot_fit_is_refused_rather_than_served() {
+    let mut master = recurring_blob();
+    let mut members = vec![];
+    let attendees: Vec<Value> = (0..limits::MAX_ATTENDEES)
+        .map(|i| json!({"email": format!("{}{i}@example.com", "p".repeat(200)), "display_name": "n".repeat(120), "response": "accepted"}))
+        .collect();
+    for day in 0..40 {
+        let mut o = override_blob();
+        o.insert("recurrence_id".into(), json!(civil::format_iso(1_772_870_400_000 + day * limits::DAY_MS)));
+        o.insert("starts_at".into(), json!(civil::format_iso(1_772_877_600_000 + day * limits::DAY_MS)));
+        o.insert("ends_at".into(), json!(civil::format_iso(1_772_879_400_000 + day * limits::DAY_MS)));
+        o.insert("attendees".into(), Value::Array(attendees.clone()));
+        members.push(o);
+    }
+    master.insert("attendees".into(), Value::Array(attendees));
+    let refs: Vec<&Map<String, Value>> = std::iter::once(&master).chain(members.iter()).collect();
+    assert_eq!(render_resource(&refs, None, &[]).err(), Some(IcsError::MaxResourceSize));
+}
+
+#[test]
+fn every_written_exdate_reads_back() {
+    let mut blob = timed_blob();
+    blob.insert("recurrence".into(), json!({"frequency": "daily", "interval": 1}));
+    let days: Vec<Value> = (0..limits::MAX_BLOB_EXDATES as i64 + 40)
+        .map(|d| json!(civil::format_iso(1_772_463_600_000 + d * limits::DAY_MS)))
+        .collect();
+    blob.insert("recurrence_exceptions".into(), Value::Array(days));
+    let out = render_resource(&[&blob], None, &[]).expect("render");
+    let merged = read_back(&out);
+    let kept = merged.get("recurrence_exceptions").and_then(Value::as_array).map(Vec::len);
+    assert_eq!(kept, Some(limits::MAX_BLOB_EXDATES));
+}
+
+#[test]
+fn rendered_spans_and_dates_stay_readable() {
+    let hosts = [None, Some(chrono_tz::Pacific::Kiritimati), Some(chrono_tz::Pacific::Pago_Pago), Some(chrono_tz::America::New_York)];
+    let starts = ["2026-03-09T00:00:00.000Z", "2026-03-02T15:00:00.000Z", "1900-01-01T00:00:00.000Z", "1900-01-02T12:00:00.000Z", "2200-12-29T12:00:00.000Z", "2200-12-31T23:59:59.999Z"];
+    let ends = ["2026-03-09T00:00:00.000Z", "2028-06-01T00:00:00.000Z", "2200-12-31T23:59:59.999Z"];
+    let mut rendered = 0;
+    for host in hosts {
+        set_test_host(host);
+        for all_day in [false, true] {
+            for start in starts {
+                for end in ends {
+                    for recurring in [false, true] {
+                        let mut blob = timed_blob();
+                        blob.insert("is_all_day".into(), json!(all_day));
+                        blob.insert("starts_at".into(), json!(start));
+                        blob.insert("ends_at".into(), json!(end));
+                        blob.insert("recurrence_exceptions".into(), json!([start, end, "1899-12-31T00:00:00.000Z"]));
+                        if recurring {
+                            blob.insert("recurrence".into(), json!({"frequency": "yearly", "interval": 1, "until": "2300-01-01T00:00:00.000Z", "time_zone": "Pacific/Kiritimati"}));
+                        }
+                        let Ok(out) = render_resource(&[&blob], None, &[]) else { continue };
+                        rendered += 1;
+                        let back = parse_resource(out.as_bytes());
+                        assert!(back.is_ok(), "{host:?} {all_day} {start} {end} {recurring}: {:?}", back.err());
+                        let merged = read_back(&out);
+                        let span = |key: &str| merged.get(key).and_then(Value::as_str).and_then(rrule::iso_to_ms);
+                        let (Some(s), Some(e)) = (span("starts_at"), span("ends_at")) else { panic!("times") };
+                        assert!(e - s <= limits::MAX_OCCURRENCE_SPAN_MS);
+                    }
+                }
+            }
+        }
+    }
+    set_test_host(None);
+    assert!(rendered >= 64, "{rendered}");
+}

@@ -19,7 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 pub(crate) const MAX_BODY_BYTES: usize = 524_288;
-pub(crate) const MAX_LINE_BYTES: usize = 16_384;
+pub(crate) const MAX_LINE_BYTES: usize = 262_144;
 pub(crate) const MAX_LINES: usize = 10_000;
 pub(crate) const MAX_PROPS_PER_COMPONENT: usize = 512;
 pub(crate) const MAX_PARAMS: usize = 32;
@@ -34,9 +34,10 @@ pub(crate) const MAX_VALARMS: usize = 16;
 pub(crate) const MAX_TZ_TRANSITIONS: usize = 1_000;
 pub(crate) const MAX_OUTPUT_OBSERVANCES: usize = 128;
 pub(crate) const MAX_UID_BYTES: usize = 255;
-pub(crate) const MAX_TITLE_UNITS: usize = 500;
-pub(crate) const MAX_DESCRIPTION_UNITS: usize = 8_000;
-pub(crate) const MAX_LOCATION_UNITS: usize = 1_000;
+pub(crate) const MAX_TEXT_FIELD_UNITS: usize = 65_536;
+pub(crate) const MAX_TITLE_UNITS: usize = MAX_TEXT_FIELD_UNITS;
+pub(crate) const MAX_DESCRIPTION_UNITS: usize = MAX_TEXT_FIELD_UNITS;
+pub(crate) const MAX_LOCATION_UNITS: usize = MAX_TEXT_FIELD_UNITS;
 pub(crate) const MAX_DISPLAY_NAME_UNITS: usize = 128;
 pub(crate) const MAX_EMAIL_UNITS: usize = 254;
 pub(crate) const MAX_ATTENDEES: usize = 200;

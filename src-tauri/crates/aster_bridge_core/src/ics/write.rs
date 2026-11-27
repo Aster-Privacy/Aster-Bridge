@@ -30,12 +30,13 @@ use super::civil::{
 };
 use super::lexer::{
     escape_text, has_bad_control, is_name_byte, is_xml_noncharacter, parse_content_line, push_folded, quote_param_value,
-    ContentLine,
+    split_lines, ContentLine,
 };
 use super::limits::{
-    DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES, MAX_NAME_BYTES,
-    MAX_PROPS_PER_COMPONENT, MAX_REMINDER_MINUTES, MAX_TAGS, MAX_TAG_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_YEAR,
-    MIN_YEAR, PRODID,
+    DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS,
+    MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES,
+    MAX_LOCATION_UNITS, MAX_NAME_BYTES, MAX_OCCURRENCE_SPAN_MS, MAX_PROPS_PER_COMPONENT, MAX_REMINDER_MINUTES, MAX_TAGS,
+    MAX_TAG_UNITS, MAX_TEXT_FIELD_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::mapping::{
     format_params, normalize_aster, safe_http_url, truncate_units, utf16_len, ASTER_FIELDS, CALENDAR_REGENERATED,
@@ -174,6 +175,18 @@ pub(crate) fn max_ms() -> i64 {
     wall_to_ms(&date_wall(i64::from(MAX_YEAR) + 1, 1, 1)) - 1
 }
 
+pub(crate) fn render_floor_ms() -> i64 {
+    min_ms() + DAY_MS
+}
+
+pub(crate) fn render_ceiling_ms() -> i64 {
+    max_ms() - 2 * DAY_MS
+}
+
+fn renderable(ms: i64) -> bool {
+    (render_floor_ms()..=render_ceiling_ms()).contains(&ms)
+}
+
 fn valid_uid(uid: &str) -> bool {
     !uid.is_empty()
         && uid.len() <= MAX_UID_BYTES
@@ -182,10 +195,13 @@ fn valid_uid(uid: &str) -> bool {
 
 fn build_member<'a>(blob: &'a Map<String, Value>, stamps: Option<&(i64, i64)>) -> Result<Member<'a>, IcsError> {
     let starts_ms = instant(blob, "starts_at")?;
-    let ends_ms = instant(blob, "ends_at")?.max(starts_ms);
-    if starts_ms < min_ms() || ends_ms > max_ms() {
+    if !renderable(starts_ms) {
         return Err(IcsError::ValidCalendarData);
     }
+    let ends_ms = instant(blob, "ends_at")?
+        .max(starts_ms)
+        .min(starts_ms.saturating_add(MAX_OCCURRENCE_SPAN_MS))
+        .min(render_ceiling_ms());
     let fallback = blob
         .get("rev_at")
         .and_then(Value::as_f64)
@@ -194,7 +210,7 @@ fn build_member<'a>(blob: &'a Map<String, Value>, stamps: Option<&(i64, i64)>) -
         .unwrap_or(starts_ms);
     let (created_ms, updated_ms) = stamps.copied().unwrap_or((fallback, fallback));
     let recurrence_ms = match normalize_identifier(blob.get("recurrence_id")) {
-        Some(id) => Some(iso_to_ms(&id).ok_or(IcsError::ValidCalendarData)?),
+        Some(id) => Some(iso_to_ms(&id).filter(|ms| renderable(*ms)).ok_or(IcsError::ValidCalendarData)?),
         None => None,
     };
     Ok(Member {
@@ -265,9 +281,18 @@ fn all_day_end_exclusive(member: &Member) -> i64 {
     let start_day = day_number(sw.year, sw.month, sw.day);
     let raw_end = day_number(ew.year, ew.month, ew.day);
     let at_midnight = ew.hour == 0 && ew.minute == 0 && ew.second == 0 && ew.millisecond == 0;
-    let end_day = if at_midnight && raw_end > start_day { raw_end } else { raw_end.max(start_day) + 1 };
-    let (y, m, d) = civil_from_days(end_day);
-    host.instant_of(&date_wall(y, m, d))
+    let day_instant = |day: i64| {
+        let (y, m, d) = civil_from_days(day);
+        host.instant_of(&date_wall(y, m, d))
+    };
+    let start_ms = day_instant(start_day);
+    let longest = start_day + MAX_OCCURRENCE_SPAN_MS / DAY_MS;
+    let natural_end = if at_midnight && raw_end > start_day { raw_end } else { raw_end.max(start_day) + 1 };
+    let mut end_day = natural_end.min(longest);
+    while end_day > start_day + 1 && day_instant(end_day) - start_ms > MAX_OCCURRENCE_SPAN_MS {
+        end_day -= 1;
+    }
+    day_instant(end_day)
 }
 
 pub(crate) fn extra_object(blob: &Map<String, Value>) -> Option<&Map<String, Value>> {
@@ -497,7 +522,16 @@ fn push_list(event: &mut Event, name: &str, form: Form, values: &[i64]) {
     event.push(&format!("{name}{}:{}", form.params(), keys.join(",")));
 }
 
-fn render_event(out: &mut String, uid: &str, member: &Member, master_rule: Option<&Rule>, override_ms: &[i64]) {
+const RENDER_TEXT_STEPS: [usize; 5] = [MAX_TEXT_FIELD_UNITS, 8_192, 1_024, 128, 0];
+
+fn render_event(
+    out: &mut String,
+    uid: &str,
+    member: &Member,
+    master_rule: Option<&Rule>,
+    override_ms: &[i64],
+    text_units: usize,
+) {
     let blob = member.blob;
     let form = form_of(member, master_rule);
     let extra = extra_object(blob);
@@ -525,20 +559,21 @@ fn render_event(out: &mut String, uid: &str, member: &Member, master_rule: Optio
         let exdates: Vec<i64> = normalize_iso_list(blob.get("recurrence_exceptions"), MAX_BLOB_EXDATES)
             .iter()
             .filter_map(|e| iso_to_ms(e))
-            .filter(|ms| !skip.contains(&exception_key(*ms, member.all_day, &zone)))
+            .filter(|ms| renderable(*ms) && !skip.contains(&exception_key(*ms, member.all_day, &zone)))
             .collect();
         push_list(&mut event, "EXDATE", form, &exdates);
-        let rdates: Vec<i64> = rule.extra_dates.iter().filter_map(|e| iso_to_ms(e)).collect();
+        let rdates: Vec<i64> = rule.extra_dates.iter().filter_map(|e| iso_to_ms(e)).filter(|ms| renderable(*ms)).collect();
         push_list(&mut event, "RDATE", form, &rdates);
     }
-    event.push(&format!("SUMMARY:{}", escape_text(string_field(blob, "title"))));
-    let description = string_field(blob, "description");
+    let title = truncate_units(string_field(blob, "title"), MAX_TITLE_UNITS.min(text_units));
+    event.push(&format!("SUMMARY:{}", escape_text(&title)));
+    let description = truncate_units(string_field(blob, "description"), MAX_DESCRIPTION_UNITS.min(text_units));
     if !description.is_empty() {
-        event.push(&format!("DESCRIPTION:{}", escape_text(description)));
+        event.push(&format!("DESCRIPTION:{}", escape_text(&description)));
     }
-    let location = string_field(blob, "location");
+    let location = truncate_units(string_field(blob, "location"), MAX_LOCATION_UNITS.min(text_units));
     if !location.is_empty() {
-        event.push(&format!("LOCATION:{}", escape_text(location)));
+        event.push(&format!("LOCATION:{}", escape_text(&location)));
     }
     let status = match string_field(blob, "status") {
         "tentative" => "TENTATIVE",
@@ -581,7 +616,7 @@ fn render_event(out: &mut String, uid: &str, member: &Member, master_rule: Optio
         let name = o
             .get("display_name")
             .and_then(Value::as_str)
-            .map(|n| quote_param_value(n.trim()))
+            .map(|n| quote_param_value(&truncate_units(n.trim(), MAX_DISPLAY_NAME_UNITS)))
             .filter(|n| !n.is_empty() && n != "\"\"")
             .map(|n| format!(";CN={n}"))
             .unwrap_or_default();
@@ -611,7 +646,7 @@ fn render_event(out: &mut String, uid: &str, member: &Member, master_rule: Optio
     if let Some(minutes) = reminder_minutes(blob) {
         push_folded(out, "BEGIN:VALARM");
         push_folded(out, "ACTION:DISPLAY");
-        push_folded(out, &format!("DESCRIPTION:{}", escape_text(string_field(blob, "title"))));
+        push_folded(out, &format!("DESCRIPTION:{}", escape_text(&title)));
         push_folded(out, &format!("TRIGGER:{}", reminder_trigger(minutes)));
         push_folded(out, "END:VALARM");
         alarms = 1;
@@ -679,11 +714,11 @@ pub(crate) fn render_resource(
         }
     }
     zones.sort_by_key(|tz| tz.name());
-    let mut out = Zeroizing::new(String::new());
-    push_folded(&mut out, "BEGIN:VCALENDAR");
-    push_folded(&mut out, "VERSION:2.0");
-    push_folded(&mut out, &format!("PRODID:{PRODID}"));
-    push_folded(&mut out, "CALSCALE:GREGORIAN");
+    let mut head = Zeroizing::new(String::new());
+    push_folded(&mut head, "BEGIN:VCALENDAR");
+    push_folded(&mut head, "VERSION:2.0");
+    push_folded(&mut head, &format!("PRODID:{PRODID}"));
+    push_folded(&mut head, "CALSCALE:GREGORIAN");
     if let Some(master) = &master {
         for raw in extra_strings(extra_object(master.blob), "calendar_props") {
             let Some(line) = checked_line(raw) else {
@@ -692,22 +727,28 @@ pub(crate) fn render_resource(
             if CALENDAR_REGENERATED.contains(&line.name.as_str()) {
                 continue;
             }
-            push_folded(&mut out, raw);
+            push_folded(&mut head, raw);
         }
     }
     if !zones.is_empty() {
         let (from, to) = timezone_window(&all);
         for tz in &zones {
-            render_vtimezone(&mut out, *tz, from, to);
+            render_vtimezone(&mut head, *tz, from, to);
         }
     }
     let override_ms: Vec<i64> = overrides.iter().filter_map(|m| m.recurrence_ms).collect();
-    if let Some(master) = &master {
-        render_event(&mut out, &uid, master, None, &override_ms);
+    for text_units in RENDER_TEXT_STEPS {
+        let mut out = Zeroizing::new(head.as_str().to_owned());
+        if let Some(master) = &master {
+            render_event(&mut out, &uid, master, None, &override_ms, text_units);
+        }
+        for member in &overrides {
+            render_event(&mut out, &uid, member, master_rule, &[], text_units);
+        }
+        push_folded(&mut out, "END:VCALENDAR");
+        if split_lines(out.as_bytes()).err() != Some(IcsError::MaxResourceSize) {
+            return Ok(out);
+        }
     }
-    for member in &overrides {
-        render_event(&mut out, &uid, member, master_rule, &[]);
-    }
-    push_folded(&mut out, "END:VCALENDAR");
-    Ok(out)
+    Err(IcsError::MaxResourceSize)
 }

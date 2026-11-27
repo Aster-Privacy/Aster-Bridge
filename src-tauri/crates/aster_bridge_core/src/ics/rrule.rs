@@ -269,7 +269,7 @@ fn join_ints(values: &[i64]) -> String {
 }
 
 fn format_until(until: &str, all_day: bool) -> Option<String> {
-    let ms = iso_to_ms(until)?;
+    let ms = iso_to_ms(until)?.clamp(super::write::render_floor_ms(), super::write::render_ceiling_ms());
     if all_day {
         Some(format_basic_date(&host_zone().wall_of(ms)))
     } else {
