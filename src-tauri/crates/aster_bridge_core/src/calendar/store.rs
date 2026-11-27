@@ -325,12 +325,10 @@ impl CalendarStore {
         }
         match load_calendar_keyring(&self.client, &self.session).await {
             Ok(ring) => {
-                if let Some((cached, at)) = slot.as_mut() {
-                    if !ring.covers(cached) {
-                        *at = Instant::now();
-                        return Ok(cached.clone());
-                    }
-                }
+                let ring = match slot.as_ref() {
+                    Some((cached, _)) if !ring.covers(cached) => ring.keeping(cached),
+                    _ => ring,
+                };
                 let ring = Arc::new(ring);
                 *slot = Some((ring.clone(), Instant::now()));
                 Ok(ring)

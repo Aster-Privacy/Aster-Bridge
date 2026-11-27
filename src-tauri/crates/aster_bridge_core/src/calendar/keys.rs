@@ -282,6 +282,24 @@ impl CalendarKeyring {
         }
     }
 
+    pub fn keeping(mut self, older: &CalendarKeyring) -> Self {
+        for old in &older.v2_read {
+            if !self.v2_read.iter().any(|key| bool::from(key.as_slice().ct_eq(old.as_slice()))) {
+                self.v2_read.push(Zeroizing::new(**old));
+            }
+        }
+        for old in &older.v3_read {
+            if !self.v3_read.iter().any(|key| key.id == old.id) {
+                self.v3_read.push(old.duplicate());
+            }
+        }
+        if older.has_pq && !self.has_pq {
+            self.has_pq = true;
+            self.v3_write = older.v3_write.as_ref().map(V3Key::duplicate);
+        }
+        self
+    }
+
     pub fn covers(&self, older: &CalendarKeyring) -> bool {
         let v2_kept = older.v2_read.iter().all(|old| {
             self.v2_read
@@ -604,6 +622,24 @@ mod tests {
         assert!(full.covers(&empty));
         assert!(empty.covers(&empty));
         assert!(full.covers(&dropped_pq));
+    }
+
+    #[test]
+    fn a_reloaded_ring_adopts_new_keys_and_keeps_old_ones() {
+        let secrets = vec![calendar_pq_secret(None, Some(&seed(1))).unwrap()];
+        let older = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[[2u8; 32]]), &secrets);
+        let rotated = CalendarKeyring::from_parts(&ring(Some([9u8; 32]), &[[1u8; 32]]), &secrets);
+        let merged = rotated.keeping(&older);
+        assert!(merged.covers(&older));
+        assert_eq!(merged.v2_write_key().map(|k| **k), Some(*calendar_base_key(&[9u8; 32])));
+        assert_eq!(merged.v2_read_keys().len(), 3);
+        let fresh_write = CalendarKeyring::from_parts(&ring(Some([9u8; 32]), &[]), &secrets);
+        assert_eq!(merged.v3_write_key().unwrap().id(), fresh_write.v3_write_key().unwrap().id());
+
+        let lost_pq = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[[2u8; 32]]), &[]).keeping(&older);
+        assert!(lost_pq.has_pq());
+        assert!(lost_pq.can_write());
+        assert_eq!(lost_pq.v3_write_key().unwrap().id(), older.v3_write_key().unwrap().id());
     }
 
     #[test]
