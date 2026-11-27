@@ -563,7 +563,7 @@ enum PatchValue {
 fn accepted_without_storage(name: &QName, value: &str) -> bool {
     if name.is(APPLE_ICAL_NS, "calendar-order") {
         let trimmed = value.trim();
-        return !trimmed.is_empty() && trimmed.len() <= MAX_ORDER_CHARS && trimmed.parse::<i64>().is_ok();
+        return !trimmed.is_empty() && trimmed.len() <= MAX_ORDER_CHARS && trimmed.parse::<i32>().is_ok();
     }
     if name.is(CALDAV_NS, "calendar-description") {
         return value.chars().count() <= MAX_DESCRIPTION_CHARS
