@@ -136,6 +136,12 @@ impl HashGate {
             .clone()
     }
 
+    fn shared_mail() -> Arc<HashGate> {
+        static GATE: std::sync::OnceLock<Arc<HashGate>> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| Arc::new(HashGate::new(HASH_PERMITS, HASH_WAIT)))
+            .clone()
+    }
+
     pub fn peak(&self) -> usize {
         self.peak.load(Ordering::SeqCst)
     }
@@ -171,6 +177,7 @@ impl HashGate {
 pub struct AppPasswords {
     db: Arc<Database>,
     gate: Arc<HashGate>,
+    mail_gate: Arc<HashGate>,
 }
 
 #[allow(dead_code)]
@@ -244,17 +251,27 @@ impl AppPasswords {
         Self {
             db,
             gate: HashGate::shared(),
+            mail_gate: HashGate::shared_mail(),
         }
     }
 
     pub fn with_gate(db: Arc<Database>, gate: Arc<HashGate>) -> Self {
-        Self { db, gate }
+        Self {
+            db,
+            mail_gate: gate.clone(),
+            gate,
+        }
+    }
+
+    pub fn with_gates(db: Arc<Database>, gate: Arc<HashGate>, mail_gate: Arc<HashGate>) -> Self {
+        Self { db, gate, mail_gate }
     }
 
     fn detached(&self) -> AppPasswords {
         AppPasswords {
             db: self.db.clone(),
             gate: self.gate.clone(),
+            mail_gate: self.mail_gate.clone(),
         }
     }
 
@@ -333,11 +350,8 @@ impl AppPasswords {
             .flatten()
     }
 
-    pub async fn verify_and_id_cached(&self, username: &str, password: &str) -> Option<String> {
-        match self.verify_outcome(username, password).await {
-            VerifyOutcome::Matched(id) => Some(id),
-            VerifyOutcome::NoMatch | VerifyOutcome::Busy => None,
-        }
+    pub async fn verify_mail_outcome(&self, username: &str, password: &str) -> VerifyOutcome {
+        self.outcome_through(&self.mail_gate, username, password).await
     }
 
     pub async fn spend_verify(&self, password: &str) -> VerifyOutcome {
@@ -353,6 +367,10 @@ impl AppPasswords {
     }
 
     pub async fn verify_outcome(&self, username: &str, password: &str) -> VerifyOutcome {
+        self.outcome_through(&self.gate, username, password).await
+    }
+
+    async fn outcome_through(&self, gate: &Arc<HashGate>, username: &str, password: &str) -> VerifyOutcome {
         if !crate::auth::session::listeners_may_sign_in() {
             return VerifyOutcome::NoMatch;
         }
@@ -365,7 +383,7 @@ impl AppPasswords {
         let Some(_held) = crate::shutdown::current().hold() else {
             return VerifyOutcome::NoMatch;
         };
-        let (id, hash) = match self.gate.run(move || me.verify_match(&pw)).await {
+        let (id, hash) = match gate.run(move || me.verify_match(&pw)).await {
             None => return VerifyOutcome::Busy,
             Some(None) => return VerifyOutcome::NoMatch,
             Some(Some(found)) => found,
@@ -500,6 +518,14 @@ impl AppPasswords {
 mod tests {
     use super::*;
 
+    async fn matched(ap: &AppPasswords, username: &str, password: &str) -> Option<String> {
+        match ap.verify_mail_outcome(username, password).await {
+            VerifyOutcome::Matched(id) => Some(id),
+            VerifyOutcome::NoMatch => None,
+            VerifyOutcome::Busy => panic!("mail lane answered busy"),
+        }
+    }
+
     fn test_db() -> (tempfile::TempDir, Arc<Database>) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_with_key(dir.path(), &[42u8; 32]).unwrap());
@@ -631,11 +657,11 @@ mod tests {
         let ap = AppPasswords::new(db);
         let pw = generate_app_password();
         let id = ap.store("cached", &pw).unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, Some(id.clone()));
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, Some(id.clone()));
         let key = verify_cache_key("u@aster.test", &pw);
         assert!(ap.db.app_password_cache.matches.lock().unwrap().contains_key(&key));
-        assert_eq!(ap.verify_and_id_cached("U@Aster.Test", &pw).await, Some(id));
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", "wrong-wrong-wrong-x").await, None);
+        assert_eq!(matched(&ap, "U@Aster.Test", &pw).await, Some(id));
+        assert_eq!(matched(&ap, "u@aster.test", "wrong-wrong-wrong-x").await, None);
         assert!(!ap
             .db
             .app_password_cache
@@ -651,11 +677,11 @@ mod tests {
         let ap = AppPasswords::new(db);
         let pw = generate_app_password();
         let id = ap.store("held", &pw).unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, Some(id.clone()));
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, Some(id.clone()));
         crate::auth::session::FORCE_REJECTED.with(|forced| forced.set(true));
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, None);
         crate::auth::session::FORCE_REJECTED.with(|forced| forced.set(false));
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, Some(id));
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, Some(id));
     }
 
     #[tokio::test]
@@ -664,9 +690,9 @@ mod tests {
         let ap = AppPasswords::new(db);
         let pw = generate_app_password();
         let id = ap.store("revoked", &pw).unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, Some(id.clone()));
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, Some(id.clone()));
         ap.delete(&id).unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, None);
     }
 
     #[tokio::test]
@@ -676,9 +702,9 @@ mod tests {
         let managing = AppPasswords::new(db);
         let pw = generate_app_password();
         let id = managing.store("other-instance", &pw).unwrap();
-        assert_eq!(serving.verify_and_id_cached("u@aster.test", &pw).await, Some(id.clone()));
+        assert_eq!(matched(&serving, "u@aster.test", &pw).await, Some(id.clone()));
         managing.delete(&id).unwrap();
-        assert_eq!(serving.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(matched(&serving, "u@aster.test", &pw).await, None);
     }
 
     #[tokio::test]
@@ -687,13 +713,13 @@ mod tests {
         let ap = AppPasswords::new(db.clone());
         let pw = generate_app_password();
         let id = ap.store("raw-delete", &pw).unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, Some(id.clone()));
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, Some(id.clone()));
         db.with_conn(|conn| {
             conn.execute("DELETE FROM app_passwords WHERE id = ?1", rusqlite::params![id])?;
             Ok(())
         })
         .unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, None);
     }
 
     #[tokio::test]
@@ -702,7 +728,7 @@ mod tests {
         let ap = AppPasswords::new(db.clone());
         let pw = generate_app_password();
         let id = ap.store("signed-out", &pw).unwrap();
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, Some(id));
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, Some(id));
         db.clear_all_user_data().unwrap();
         assert!(!ap
             .db
@@ -711,7 +737,7 @@ mod tests {
             .lock()
             .unwrap()
             .contains_key(&verify_cache_key("u@aster.test", &pw)));
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(matched(&ap, "u@aster.test", &pw).await, None);
     }
 
     #[test]
@@ -775,7 +801,7 @@ mod tests {
         let pw = generate_app_password();
         ap.store("real", &pw).unwrap();
         assert_eq!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Busy);
-        assert_eq!(ap.verify_and_id_cached("u@aster.test", &pw).await, None);
+        assert_eq!(ap.verify_mail_outcome("u@aster.test", &pw).await, VerifyOutcome::Busy);
         assert_eq!(ap.spend_verify(&pw).await, VerifyOutcome::Busy);
         assert_eq!(gate.runs(), 0);
     }
@@ -796,5 +822,45 @@ mod tests {
         assert_eq!(gate.runs(), 3);
         assert!(matches!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Matched(_)));
         assert_eq!(gate.runs(), 3);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_saturated_web_lane_leaves_mail_sign_in_free() {
+        let (_dir, db) = test_db();
+        let web = Arc::new(HashGate::new(0, Duration::from_millis(50)));
+        let mail = Arc::new(HashGate::new(HASH_PERMITS, HASH_WAIT));
+        let ap = AppPasswords::with_gates(db, web.clone(), mail.clone());
+        let pw = generate_app_password();
+        let id = ap.store("real", &pw).unwrap();
+        assert_eq!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Busy);
+        assert_eq!(ap.spend_verify(&pw).await, VerifyOutcome::Busy);
+        assert_eq!(ap.verify_mail_outcome("u@aster.test", &pw).await, VerifyOutcome::Matched(id.clone()));
+        assert_eq!(web.runs(), 0);
+        assert_eq!(mail.runs(), 1);
+        assert_eq!(ap.verify_outcome("u@aster.test", &pw).await, VerifyOutcome::Matched(id));
+        assert_eq!(web.runs(), 0);
+    }
+
+    #[tokio::test]
+    async fn a_saturated_mail_lane_answers_busy_not_no_match() {
+        let (_dir, db) = test_db();
+        let web = Arc::new(HashGate::new(HASH_PERMITS, HASH_WAIT));
+        let mail = Arc::new(HashGate::new(0, Duration::from_millis(50)));
+        let ap = AppPasswords::with_gates(db, web.clone(), mail.clone());
+        let pw = generate_app_password();
+        ap.store("real", &pw).unwrap();
+        assert_eq!(ap.verify_mail_outcome("u@aster.test", &pw).await, VerifyOutcome::Busy);
+        assert_eq!(ap.verify_mail_outcome("u@aster.test", "wrong-wrong-wrong-x").await, VerifyOutcome::Busy);
+        assert_eq!(mail.runs(), 0);
+        assert_eq!(web.runs(), 0);
+    }
+
+    #[test]
+    fn default_lanes_are_separate_gates() {
+        let (_dir, db) = test_db();
+        let ap = AppPasswords::new(db);
+        assert!(!Arc::ptr_eq(&ap.gate, &ap.mail_gate));
+        assert!(Arc::ptr_eq(&ap.gate, &HashGate::shared()));
+        assert!(Arc::ptr_eq(&ap.mail_gate, &HashGate::shared_mail()));
     }
 }
