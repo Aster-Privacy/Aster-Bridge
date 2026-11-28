@@ -19,14 +19,14 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, ArrowRightStartOnRectangleIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
+import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, ArrowRightStartOnRectangleIcon, QuestionMarkCircleIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
 import i18next from "./i18n";
 import * as api from "@/api";
-import type { ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
+import type { BridgeServices, ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
 import {
   apply_preferences,
   normalize_preferences,
@@ -54,6 +54,9 @@ import { GuardPendingPanel } from "./guard_pending_panel";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
 import { HEX_COLOR, get_avatar_color, get_contrast_text, get_initials } from "@/lib/profile_palette";
+import { HeaderSearch } from "./header_search";
+import { SETTINGS_SEARCH_CLIENTS, app_password_entries, type SettingsSearchGroup } from "@/lib/settings_search";
+import { connection_card_state, latest_client_activity, service_lines, uptime_parts } from "@/lib/connection_status";
 import {
   Button,
   UpgradeBtn,
@@ -73,7 +76,10 @@ import {
   Popover,
   PopoverTrigger,
   PopoverContent,
+  PlanBadgeView,
+  plan_badge_tier,
 } from "@aster/ui";
+import { ACCOUNT_SETTINGS_URL, HELP_CENTER_URL, REPORT_BUG_URL, account_menu_greeting_key, account_menu_name, account_menu_plan_label_key } from "@/lib/account_menu";
 
 type SyncProgress = {
   folder: string;
@@ -632,9 +638,9 @@ function ChevronRightIcon() {
   );
 }
 
-function SettingsGroup({ title, description, hint, trailing, tone, children }: { title?: string; icon?: ReactNode; description?: ReactNode; hint?: ReactNode; trailing?: ReactNode; tone?: "default" | "danger" | "accent" | "warning" | "success"; children: ReactNode }) {
+function SettingsGroup({ title, description, hint, trailing, tone, search_group, children }: { title?: string; icon?: ReactNode; description?: ReactNode; hint?: ReactNode; trailing?: ReactNode; tone?: "default" | "danger" | "accent" | "warning" | "success"; search_group?: SettingsSearchGroup; children: ReactNode }) {
   return (
-    <IslandSection className="mb-6" description={description} divided footer={hint} title={title} tone={tone} trailing={trailing}>
+    <IslandSection className="mb-6" data-search-group={search_group} description={description} divided footer={hint} title={title} tone={tone} trailing={trailing}>
       {children}
     </IslandSection>
   );
@@ -648,29 +654,30 @@ function IslandBlockRow({ children, className = "" }: { children: ReactNode; cla
   );
 }
 
-function ServerCard({ title, hint, children }: { icon?: ReactNode; title: string; hint?: ReactNode; children: ReactNode }) {
+function ServerCard({ title, hint, search_group, children }: { icon?: ReactNode; title: string; hint?: ReactNode; search_group?: SettingsSearchGroup; children: ReactNode }) {
   return (
-    <IslandSection className="mb-6" divided footer={hint} title={title}>
+    <IslandSection className="mb-6" data-search-group={search_group} divided footer={hint} title={title}>
       {children}
     </IslandSection>
   );
 }
 
-function SettingRow({ icon, label, sublabel, danger, children }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; danger?: boolean; children?: ReactNode }) {
-  return <IslandRow description={sublabel} destructive={danger} icon={icon} label={label} trailing={children} />;
+function SettingRow({ icon, label, sublabel, danger, search_id, children }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; danger?: boolean; search_id?: string; children?: ReactNode }) {
+  return <IslandRow data-search-id={search_id} description={sublabel} destructive={danger} icon={icon} label={label} trailing={children} />;
 }
 
-function ActionRow({ icon, label, sublabel, on_click, disabled, right, danger }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; on_click: () => void; disabled?: boolean; right?: ReactNode; danger?: boolean }) {
-  return <IslandRow chevron={right === undefined} description={sublabel} destructive={danger} disabled={disabled} icon={icon} label={label} on_press={on_click} trailing={right} />;
+function ActionRow({ icon, label, sublabel, on_click, disabled, right, danger, search_id }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; on_click: () => void; disabled?: boolean; right?: ReactNode; danger?: boolean; search_id?: string }) {
+  return <IslandRow chevron={right === undefined} data-search-id={search_id} description={sublabel} destructive={danger} disabled={disabled} icon={icon} label={label} on_press={on_click} trailing={right} />;
 }
 
 function Toggle({ checked, disabled, on_click }: { checked: boolean; disabled?: boolean; on_click: () => void }) {
   return <Switch checked={checked} disabled={disabled} onCheckedChange={() => on_click()} />;
 }
 
-function InfoRow({ label, value, copy = true, mono = true, secret = false }: { label: string; value: string; copy?: boolean; mono?: boolean; secret?: boolean }) {
+function InfoRow({ label, value, copy = true, mono = true, secret = false, search_id }: { label: string; value: string; copy?: boolean; mono?: boolean; secret?: boolean; search_id?: string }) {
   return (
     <IslandRow
+      data-search-id={search_id}
       className="[&_.aster_island_row_text]:flex-none [&_.aster_island_row_trailing]:min-w-0 [&_.aster_island_row_trailing]:flex-1 [&_.aster_island_row_trailing]:justify-end"
       label={label}
       trailing={copy
@@ -728,21 +735,6 @@ function SetupRow({ label, value, hint, mono = true }: { label: string; value?: 
         : <span className="text-txt-tertiary text-xs italic text-right">{hint}</span>}
     </div>
   );
-}
-
-function UptimeCounter({ since }: { since: number }) {
-  const { t } = useTranslation();
-  const [, tick] = useState(0);
-  useEffect(() => {
-    const timer = setInterval(() => tick(n => n + 1), 30_000);
-    return () => clearInterval(timer);
-  }, []);
-  const ms = Date.now() - since;
-  const h = Math.floor(ms / 3_600_000);
-  const m = Math.floor((ms % 3_600_000) / 60_000);
-  if (h > 0) return <>{h}h {m}m</>;
-  if (m > 0) return <>{m}m</>;
-  return <>{t("time_just_now")}</>;
 }
 
 function UserAvatar({
@@ -1054,12 +1046,14 @@ function AccountMenu({
   display_name,
   profile_picture,
   profile_color,
+  plan_code,
   on_sign_out,
 }: {
   email: string | null;
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
+  plan_code: string | null;
   on_sign_out: () => void;
 }) {
   const { t } = useTranslation();
@@ -1068,12 +1062,24 @@ function AccountMenu({
   const [greeting, set_greeting] = useState("");
   const menu_ref = useRef<HTMLDivElement>(null);
   const pointer_close_ref = useRef(false);
-  const account_name = display_name || email?.split("@")[0] || "";
+  const account_name = account_menu_name(display_name, email);
+  const plan_tier = plan_badge_tier(plan_code);
+  const plan_label_key = account_menu_plan_label_key(plan_tier);
+  const plan_label = plan_label_key ? t(plan_label_key) : "";
+
+  const open_account_settings = () => {
+    set_show_menu(false);
+    api.open_url(ACCOUNT_SETTINGS_URL);
+  };
+
+  const open_menu_link = (url: string) => {
+    set_show_menu(false);
+    api.open_url(url);
+  };
 
   useEffect(() => {
     if (!show_menu) return;
-    const hour = new Date().getHours();
-    const key = hour < 5 ? "greeting_night" : hour < 12 ? "greeting_morning" : hour < 18 ? "greeting_afternoon" : "greeting_evening";
+    const key = account_menu_greeting_key(new Date().getHours());
     set_greeting(t("greeting_with_comma", { greeting: t(key) }));
   }, [show_menu, t]);
 
@@ -1094,7 +1100,7 @@ function AccountMenu({
             className="account_avatar_button flex flex-shrink-0 items-center justify-center w-9 h-9 rounded-full p-0 leading-none outline-none focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-color)]"
             type="button"
           >
-            <span className="account_avatar_ring inline-flex leading-none">
+            <span className={`account_avatar_ring inline-flex leading-none ${plan_tier ? "plan_ring" : ""}`}>
               <UserAvatar
                 email={email || ""}
                 profile_picture={profile_picture}
@@ -1135,12 +1141,20 @@ function AccountMenu({
                 <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
                   {greeting}
                 </span>
-                <span
-                  className="min-w-0 text-[15px] font-semibold leading-tight truncate"
-                  style={{ color: "var(--text-primary)" }}
-                  title={account_name}
-                >
-                  {account_name}
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="min-w-0 flex-1 text-[15px] font-semibold leading-tight truncate"
+                    style={{ color: "var(--text-primary)" }}
+                    title={account_name}
+                  >
+                    {account_name}
+                  </span>
+                  <PlanBadgeView
+                    aria_label={t("account_menu_plan_aria", { plan: plan_label })}
+                    label={plan_label}
+                    tier={plan_tier}
+                    title={t("account_menu_plan_title", { plan: plan_label })}
+                  />
                 </span>
                 <button
                   className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
@@ -1153,9 +1167,37 @@ function AccountMenu({
                 </button>
               </div>
             </div>
+
+            <button
+              className="account_menu_manage mt-3.5 w-full h-9 rounded-full text-[13px] font-medium transition-colors"
+              type="button"
+              onClick={open_account_settings}
+            >
+              {t("account_menu_account_settings")}
+            </button>
           </div>
 
           <div className="mt-2 flex flex-col gap-2">
+            <button
+              className="account_menu_tile"
+              type="button"
+              onClick={() => open_menu_link(HELP_CENTER_URL)}
+            >
+              <span className="account_menu_tile_icon">
+                <QuestionMarkCircleIcon className="w-[18px] h-[18px]" />
+              </span>
+              <span className="account_menu_tile_label">{t("help_center")}</span>
+            </button>
+            <button
+              className="account_menu_tile"
+              type="button"
+              onClick={() => open_menu_link(REPORT_BUG_URL)}
+            >
+              <span className="account_menu_tile_icon">
+                <ExclamationTriangleIcon className="w-[18px] h-[18px]" />
+              </span>
+              <span className="account_menu_tile_label">{t("report_bug")}</span>
+            </button>
             <button
               className="account_menu_tile"
               type="button"
@@ -1185,9 +1227,25 @@ function Wordmark() {
   const { t } = useTranslation();
 
   return (
-    <span className="flex min-w-0 items-center gap-2 select-none">
-      <img alt="" className="h-6 w-6 flex-shrink-0 object-contain" decoding="async" draggable={false} src="/mail_logo.webp" />
-      <span className="truncate text-[20px] font-medium leading-none tracking-[-0.01em] text-txt-primary">{t("app_name")}</span>
+    <span className="flex min-w-0 items-center select-none">
+      <img
+        alt={t("app_name")}
+        className="h-6 w-auto max-w-full object-contain object-left dark:hidden"
+        data-logo="wordmark_light"
+        decoding="async"
+        draggable={false}
+        src="/aster_bridge_logo_light.png"
+        srcSet="/aster_bridge_logo_light.png 1x, /aster_bridge_logo_light@2x.png 2x, /aster_bridge_logo_light@3x.png 3x"
+      />
+      <img
+        alt={t("app_name")}
+        className="h-6 w-auto max-w-full object-contain object-left hidden dark:block"
+        data-logo="wordmark_dark"
+        decoding="async"
+        draggable={false}
+        src="/aster_bridge_logo_dark.png"
+        srcSet="/aster_bridge_logo_dark.png 1x, /aster_bridge_logo_dark@2x.png 2x, /aster_bridge_logo_dark@3x.png 3x"
+      />
     </span>
   );
 }
@@ -1197,21 +1255,28 @@ function TopBar({
   display_name,
   profile_picture,
   profile_color,
+  plan_code,
   on_sign_out,
+  search,
 }: {
   email: string | null;
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
+  plan_code: string | null;
   on_sign_out: () => void;
+  search?: ReactNode;
 }) {
   return (
     <header
-      className="flex items-center h-14 pe-3 flex-shrink-0 select-none"
+      className="relative z-40 flex items-center h-14 pe-3 flex-shrink-0 select-none"
       style={{ backgroundColor: "var(--bg-secondary)" }}
     >
       <div className="flex items-center flex-shrink-0 w-64 ps-[22px] pe-2.5">
         <Wordmark />
+      </div>
+      <div className="flex flex-1 min-w-0 items-center ps-2">
+        {search}
       </div>
       <div className="flex items-center flex-shrink-0 ms-auto ps-2">
         <AccountMenu
@@ -1219,6 +1284,7 @@ function TopBar({
           display_name={display_name}
           profile_picture={profile_picture}
           profile_color={profile_color}
+          plan_code={plan_code}
           on_sign_out={on_sign_out}
         />
       </div>
@@ -1290,15 +1356,57 @@ function Sidebar({
   );
 }
 
-function PortConflictNotice({
-  conflict,
+function ConnectedFor({ since }: { since: number }) {
+  const { t } = useTranslation();
+  const [now, set_now] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => set_now(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const { hours, minutes } = uptime_parts(since, now);
+  if (hours === 0 && minutes === 0) return <>{t("status_card_connected_just_now")}</>;
+  const duration = hours > 0 ? t("status_card_duration_hours", { hours, minutes }) : t("status_card_duration_minutes", { minutes });
+  return <>{t("status_card_connected_for", { duration })}</>;
+}
+
+function ServiceStatus({ listening }: { listening: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-[13px] ${listening ? "text-txt-secondary" : "text-txt-muted"}`}>
+      <span
+        aria-hidden="true"
+        className="inline-block w-1.5 h-1.5 rounded-full flex-shrink-0"
+        style={{ backgroundColor: listening ? "var(--color-success)" : "var(--text-muted)" }}
+      />
+      {listening ? t("status_card_listening") : t("status_card_off")}
+    </span>
+  );
+}
+
+function ConnectionStatusCard({
+  conn_info,
+  bridge_running,
+  services,
+  connected_since,
+  port_conflict,
+  passwords,
+  on_toggle_bridge,
   on_use_alternate_ports,
 }: {
-  conflict: PortConflict;
+  conn_info: ConnectionInfo | null;
+  bridge_running: boolean;
+  services: BridgeServices;
+  connected_since: number | null;
+  port_conflict: PortConflict | null;
+  passwords: { last_used_at: number | null; last_client: string | null }[];
+  on_toggle_bridge: () => void;
   on_use_alternate_ports: () => Promise<void>;
 }) {
   const { t } = useTranslation();
   const [moving, set_moving] = useState(false);
+  const state = connection_card_state(bridge_running, port_conflict);
+  const lines = service_lines(conn_info, services);
+  const activity = latest_client_activity(passwords);
 
   const handle_use_alternate_ports = async () => {
     set_moving(true);
@@ -1309,30 +1417,80 @@ function PortConflictNotice({
     }
   };
 
+  const title = state === "connected"
+    ? t("status_card_connected_title")
+    : state === "error"
+      ? t("status_card_error_title")
+      : t("status_card_stopped_title");
+
+  const subtitle = state === "connected"
+    ? (connected_since ? <ConnectedFor since={connected_since} /> : t("connected"))
+    : state === "error" && port_conflict
+      ? (port_conflict.held_by_bridge
+          ? t("port_conflict_bridge_body", { port: port_conflict.port })
+          : t("port_conflict_body", { port: port_conflict.port, service: port_conflict.service }))
+      : t("status_card_stopped_body");
+
+  const icon_color = state === "connected" ? "var(--color-success)" : state === "error" ? "var(--color-danger)" : "var(--text-muted)";
+  const can_move_ports = state === "error" && port_conflict !== null && !port_conflict.held_by_bridge;
+
   return (
-    <div
-      role="alert"
-      className="aster_island flex items-start gap-3 px-[var(--aster-island-row-pad-x)] py-3.5 mb-6"
-    >
-      <ExclamationTriangleIcon className="w-5 h-5 flex-shrink-0 mt-0.5" style={{ color: "var(--color-danger)" }} />
-      <div className="min-w-0 flex-1">
-        <p className="text-[15px] font-medium text-txt-primary leading-tight">
-          {t("port_conflict_title", { port: conflict.port })}
-        </p>
-        <p className="text-[13px] text-txt-muted mt-1">
-          {conflict.held_by_bridge
-            ? t("port_conflict_bridge_body", { port: conflict.port })
-            : t("port_conflict_body", { port: conflict.port, service: conflict.service })}
-        </p>
-        {!conflict.held_by_bridge && (
-          <div className="flex justify-end mt-3">
-            <Button variant="depth" size="sm" disabled={moving} onClick={handle_use_alternate_ports}>
-              {moving ? t("saving") : t("port_conflict_use_other_ports")}
+    <IslandSection className="mb-6" data-search-group="connection" data-status-state={state} divided>
+      <IslandBlockRow>
+        <div className="flex items-start justify-between gap-4" role={state === "error" ? "alert" : "status"}>
+          <div className="flex items-start gap-3 min-w-0">
+            <span className="flex-shrink-0 mt-0.5" style={{ color: icon_color }}>
+              {state === "connected"
+                ? <SignalIcon className="w-5 h-5" />
+                : state === "error"
+                  ? <ExclamationTriangleIcon className="w-5 h-5" />
+                  : <SignalSlashIcon className="w-5 h-5" />}
+            </span>
+            <div className="min-w-0">
+              <p className="text-[15px] font-semibold text-txt-primary leading-tight">{title}</p>
+              {state === "error" && port_conflict && (
+                <p className="text-[13px] font-medium text-txt-secondary mt-1">{t("port_conflict_title", { port: port_conflict.port })}</p>
+              )}
+              <p className="text-[13px] text-txt-muted mt-1 leading-snug">{subtitle}</p>
+            </div>
+          </div>
+          <div className="flex flex-shrink-0 items-center gap-2">
+            {can_move_ports && (
+              <Button variant="depth" size="md" disabled={moving} onClick={handle_use_alternate_ports}>
+                {moving ? t("saving") : t("port_conflict_use_other_ports")}
+              </Button>
+            )}
+            <Button
+              variant={state === "connected" || can_move_ports ? "secondary" : "depth"}
+              size="md"
+              onClick={on_toggle_bridge}
+            >
+              {state === "connected" ? t("disconnect") : t("connect")}
             </Button>
           </div>
-        )}
-      </div>
-    </div>
+        </div>
+      </IslandBlockRow>
+      <IslandBlockRow>
+        <p className="text-[15px] text-txt-primary mb-2">{t("status_card_services")}</p>
+        <div className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2">
+          {lines.map((line) => (
+            <div key={line.name} className="contents" data-service={line.name}>
+              <span className="text-[13px] text-txt-secondary">{t(`status_card_service_${line.name}`)}</span>
+              <span className="text-[13px] text-txt-muted font-mono truncate">{line.address}</span>
+              <ServiceStatus listening={line.listening} />
+            </div>
+          ))}
+        </div>
+      </IslandBlockRow>
+      <IslandRow
+        label={t("status_card_last_client")}
+        value={activity
+          ? (activity.client
+              ? t("status_card_last_client_value", { client: activity.client, time: format_relative_time(activity.at) })
+              : format_relative_time(activity.at))
+          : t("status_card_no_client_yet")}
+      />
+    </IslandSection>
   );
 }
 
@@ -1399,6 +1557,8 @@ function ConfigPanel({
   profile_color,
   conn_info,
   bridge_running,
+  services,
+  passwords,
   on_toggle_bridge,
   connected_since,
   sync_progress,
@@ -1417,6 +1577,8 @@ function ConfigPanel({
   profile_color: string | null;
   conn_info: ConnectionInfo | null;
   bridge_running: boolean;
+  services: BridgeServices;
+  passwords: { last_used_at: number | null; last_client: string | null }[];
   on_toggle_bridge: () => void;
   connected_since: number | null;
   sync_progress: SyncProgress | null;
@@ -1470,42 +1632,16 @@ function ConfigPanel({
         </div>
       </div>
 
-      <div
-        className="aster_island flex items-center justify-between gap-4 px-[var(--aster-island-row-pad-x)] py-4 mb-6"
-        title={bridge_running
-          ? (connected_since
-              ? `${t("connected_since_label")} ${new Date(connected_since).toLocaleString()}. ${t("connected_tooltip_servers")}`
-              : t("connected_tooltip_servers"))
-          : t("not_connected_tooltip")}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <span
-            className="flex-shrink-0"
-            style={{ color: bridge_running ? "var(--accent-color)" : "var(--color-danger)" }}
-          >
-            {bridge_running
-              ? <SignalIcon className="w-5 h-5" />
-              : <SignalSlashIcon className="w-5 h-5" />}
-          </span>
-          <div className="min-w-0">
-            <p className="text-[15px] font-medium text-txt-primary leading-tight truncate">
-              {bridge_running ? t("connected") : t("not_connected")}
-            </p>
-            {bridge_running && connected_since && (
-              <p className="text-[13px] text-txt-muted leading-tight mt-0.5 tabular-nums">
-                <UptimeCounter since={connected_since} />
-              </p>
-            )}
-          </div>
-        </div>
-        <Button variant={bridge_running ? "secondary" : "depth"} size="md" className="flex-shrink-0" onClick={on_toggle_bridge}>
-          {bridge_running ? t("disconnect") : t("connect")}
-        </Button>
-      </div>
-
-      {!bridge_running && port_conflict && (
-        <PortConflictNotice conflict={port_conflict} on_use_alternate_ports={on_use_alternate_ports} />
-      )}
+      <ConnectionStatusCard
+        bridge_running={bridge_running}
+        conn_info={conn_info}
+        connected_since={connected_since}
+        on_toggle_bridge={on_toggle_bridge}
+        on_use_alternate_ports={on_use_alternate_ports}
+        passwords={passwords}
+        port_conflict={port_conflict}
+        services={services}
+      />
 
       {insecure_sign_in && (
         <InsecureSignInNotice attempt={insecure_sign_in} on_dismiss={on_dismiss_insecure_sign_in} />
@@ -1544,49 +1680,49 @@ function ConfigPanel({
       )}
 
       <div>
-        <ServerCard title={t("section_incoming")} icon={<InboxArrowDownIcon />}>
+        <ServerCard title={t("section_incoming")} icon={<InboxArrowDownIcon />} search_group="incoming">
           <InfoRow label={t("field_protocol")} value="IMAP" copy={false} />
-          <InfoRow label={t("field_hostname")} value={imap_host} />
-          <InfoRow label={t("field_port")} value={imap_port} />
-          <InfoRow label={t("field_connection_security")} value={imap_security} copy={false} mono={false} />
-          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={imap_implicit_tls_port} />}
-          <InfoRow label={t("field_auth_method")} value={t("field_normal_password")} copy={false} mono={false} />
-          <InfoRow label={t("field_username")} value={email_value} />
+          <InfoRow label={t("field_hostname")} value={imap_host} search_id="incoming_hostname" />
+          <InfoRow label={t("field_port")} value={imap_port} search_id="incoming_port" />
+          <InfoRow label={t("field_connection_security")} value={imap_security} copy={false} mono={false} search_id="incoming_security" />
+          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={imap_implicit_tls_port} search_id="incoming_implicit_tls_port" />}
+          <InfoRow label={t("field_auth_method")} value={t("field_normal_password")} copy={false} mono={false} search_id="incoming_auth_method" />
+          <InfoRow label={t("field_username")} value={email_value} search_id="incoming_username" />
         </ServerCard>
 
-        <ServerCard title={t("section_outgoing")} icon={<PaperAirplaneIcon />}>
-          <InfoRow label={t("field_hostname")} value={smtp_host} />
-          <InfoRow label={t("field_port")} value={smtp_port} />
-          <InfoRow label={t("field_connection_security")} value={smtp_security} copy={false} mono={false} />
-          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={smtp_implicit_tls_port} />}
+        <ServerCard title={t("section_outgoing")} icon={<PaperAirplaneIcon />} search_group="outgoing">
+          <InfoRow label={t("field_hostname")} value={smtp_host} search_id="outgoing_hostname" />
+          <InfoRow label={t("field_port")} value={smtp_port} search_id="outgoing_port" />
+          <InfoRow label={t("field_connection_security")} value={smtp_security} copy={false} mono={false} search_id="outgoing_security" />
+          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={smtp_implicit_tls_port} search_id="outgoing_implicit_tls_port" />}
         </ServerCard>
 
-        <ServerCard title={jmap_enabled ? t("section_jmap") : t("section_jmap_disabled")} icon={<GlobeAltIcon />} hint={t("jmap_hint")}>
+        <ServerCard title={jmap_enabled ? t("section_jmap") : t("section_jmap_disabled")} icon={<GlobeAltIcon />} hint={t("jmap_hint")} search_group="jmap">
           <InfoRow label={t("field_protocol")} value={t("field_jmap_protocol")} copy={false} mono={false} />
-          <InfoRow label={t("field_session_url")} value={jmap_url} />
-          <InfoRow label={t("field_hostname")} value={jmap_host} />
-          <InfoRow label={t("field_port")} value={jmap_port} />
+          <InfoRow label={t("field_session_url")} value={jmap_url} search_id="jmap_session_url" />
+          <InfoRow label={t("field_hostname")} value={jmap_host} search_id="jmap_hostname" />
+          <InfoRow label={t("field_port")} value={jmap_port} search_id="jmap_port" />
           <InfoRow label={t("field_authentication")} value={t("field_http_basic")} copy={false} mono={false} />
-          <InfoRow label={t("field_username")} value={email_value} />
+          <InfoRow label={t("field_username")} value={email_value} search_id="jmap_username" />
           <InfoRow label={t("field_password")} value={t("field_password_hint")} copy={false} mono={false} />
         </ServerCard>
 
-        <ServerCard title={carddav_enabled ? t("section_carddav") : t("section_carddav_disabled")} icon={<UserGroupIcon />} hint={t("carddav_hint")}>
+        <ServerCard title={carddav_enabled ? t("section_carddav") : t("section_carddav_disabled")} icon={<UserGroupIcon />} hint={t("carddav_hint")} search_group="carddav">
           <InfoRow label={t("field_protocol")} value={t("field_carddav_protocol")} copy={false} mono={false} />
-          <InfoRow label={t("field_carddav_url")} value={carddav_url} />
-          <InfoRow label={t("field_hostname")} value="127.0.0.1" />
-          <InfoRow label={t("field_port")} value={carddav_port} />
+          <InfoRow label={t("field_carddav_url")} value={carddav_url} search_id="carddav_url" />
+          <InfoRow label={t("field_hostname")} value="127.0.0.1" search_id="carddav_hostname" />
+          <InfoRow label={t("field_port")} value={carddav_port} search_id="carddav_port" />
           <InfoRow label={t("field_authentication")} value={t("field_http_basic")} copy={false} mono={false} />
-          <InfoRow label={t("field_username")} value={email_value} />
+          <InfoRow label={t("field_username")} value={email_value} search_id="carddav_username" />
           <InfoRow label={t("field_password")} value={t("field_password_hint")} copy={false} mono={false} />
         </ServerCard>
 
-        <ServerCard title={t("section_pop3")} icon={<ArrowDownTrayIcon />}>
-          <InfoRow label={t("field_hostname")} value={pop3_host} />
-          <InfoRow label={t("field_port")} value={pop3_port} />
-          <InfoRow label={t("field_connection_security")} value={t("field_none")} copy={false} mono={false} />
-          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={pop3s_port} />}
-          <InfoRow label={t("field_username")} value={email_value} />
+        <ServerCard title={t("section_pop3")} icon={<ArrowDownTrayIcon />} search_group="pop3">
+          <InfoRow label={t("field_hostname")} value={pop3_host} search_id="pop3_hostname" />
+          <InfoRow label={t("field_port")} value={pop3_port} search_id="pop3_port" />
+          <InfoRow label={t("field_connection_security")} value={t("field_none")} copy={false} mono={false} search_id="pop3_security" />
+          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={pop3s_port} search_id="pop3_implicit_tls_port" />}
+          <InfoRow label={t("field_username")} value={email_value} search_id="pop3_username" />
         </ServerCard>
 
         {tls_enabled && (
@@ -1612,10 +1748,11 @@ function TlsInfoBlock({
   const fingerprint = tls_info?.fingerprint_sha256 || t("tls_unavailable");
   const cert_path = tls_info?.cert_path || t("tls_unavailable");
   return (
-    <ServerCard title={t("section_tls")} icon={<LockClosedIcon />} hint={t("tls_hint")}>
+    <ServerCard title={t("section_tls")} icon={<LockClosedIcon />} hint={t("tls_hint")} search_group="tls">
       <InfoRow label={t("tls_status")} value={t("tls_enabled")} copy={false} mono={false} />
-      <InfoRow label={t("tls_cert_sha256")} value={fingerprint} copy={!!tls_info?.fingerprint_sha256} mono={!!tls_info?.fingerprint_sha256} />
+      <InfoRow label={t("tls_cert_sha256")} value={fingerprint} copy={!!tls_info?.fingerprint_sha256} mono={!!tls_info?.fingerprint_sha256} search_id="tls_fingerprint" />
       <IslandRow
+        data-search-id="tls_cert_path"
         description={<span className={tls_info?.cert_path ? "font-mono" : ""} title={cert_path}>{cert_path.split(/[/\\]/).pop() ?? cert_path}</span>}
         label={t("tls_cert_path")}
         trailing={tls_info?.cert_path ? (
@@ -1702,7 +1839,7 @@ function PasswordsPanel({
         </IslandSection>
       )}
 
-      <IslandSection className="mb-6" description={t("passwords_subtitle")} title={t("passwords_new_section")}>
+      <IslandSection className="mb-6" data-search-group="new_password" description={t("passwords_subtitle")} title={t("passwords_new_section")}>
         <IslandBlockRow>
           <div className="flex gap-2 items-stretch">
             <input
@@ -1732,7 +1869,7 @@ function PasswordsPanel({
         </IslandBlockRow>
       </IslandSection>
 
-      <IslandSection className="mb-6" divided title={t("passwords_saved_section")}>
+      <IslandSection className="mb-6" data-search-group="saved_passwords" divided title={t("passwords_saved_section")}>
         {passwords.length === 0 ? (
           <IslandEmpty description={t("no_passwords_hint")} title={t("no_passwords")} />
         ) : passwords.map((pw) => {
@@ -1744,6 +1881,7 @@ function PasswordsPanel({
           return (
             <IslandRow
               key={pw.id}
+              data-search-id={"app_password_" + pw.id}
               description={<span title={last_used_label}>{t("created_date", { date: format_date(pw.created_at) })} - {last_used_label}</span>}
               label={pw.label}
               trailing={<Button variant="secondary" size="sm" onClick={() => set_delete_target(pw)}>{t("delete")}</Button>}
@@ -1827,7 +1965,7 @@ function BuiltinTagsGroup() {
   };
 
   return (
-    <SettingsGroup title={t("section_builtin_tags")} icon={<TagIcon />} hint={t("builtin_tags_hint")}>
+    <SettingsGroup title={t("section_builtin_tags")} icon={<TagIcon />} hint={t("builtin_tags_hint")} search_group="builtin_tags">
       {data.slots.map((entry) => {
         const matched = label_name(entry.matched_token);
         const value = entry.mode === "label" && entry.chosen_token ? `label:${entry.chosen_token}` : entry.mode === "off" ? "off" : "auto";
@@ -1947,6 +2085,7 @@ function IdentitiesGroup() {
   return (
     <IslandSection
       className="mb-6"
+      data-search-group="send_addresses"
       divided
       footer={t("send_addresses_hint")}
       title={identities !== null ? `${t("section_send_addresses")} (${enabled.length})` : t("section_send_addresses")}
@@ -2371,20 +2510,20 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     <div className="p-6 mx-auto max-w-3xl">
       <h2 className="text-[20px] font-semibold text-txt-primary mb-6">{t("settings_title")}</h2>
 
-      <SettingsGroup title={t("section_general")} icon={<Cog6ToothIcon />}>
-        <SettingRow label={t("launch_on_startup")} sublabel={t("launch_on_startup_hint")}>
+      <SettingsGroup title={t("section_general")} icon={<Cog6ToothIcon />} search_group="general">
+        <SettingRow label={t("launch_on_startup")} search_id="launch_on_startup" sublabel={t("launch_on_startup_hint")}>
           <Toggle checked={autostart} disabled={autostart_loading} on_click={handle_toggle_autostart} />
         </SettingRow>
-        <SettingRow label={t("close_to_tray")} sublabel={t("close_to_tray_hint")}>
+        <SettingRow label={t("close_to_tray")} search_id="close_to_tray" sublabel={t("close_to_tray_hint")}>
           <Toggle checked={close_to_tray} disabled={autostart_loading} on_click={handle_toggle_close_to_tray} />
         </SettingRow>
-        <SettingRow label={t("run_in_background")} sublabel={t("run_in_background_hint")}>
+        <SettingRow label={t("run_in_background")} search_id="run_in_background" sublabel={t("run_in_background_hint")}>
           <Toggle checked={service_mode} disabled={service_mode_loading} on_click={handle_toggle_service_mode} />
         </SettingRow>
-        <SettingRow label={t("full_mail_history")} sublabel={t("full_mail_history_hint")}>
+        <SettingRow label={t("full_mail_history")} search_id="full_mail_history" sublabel={t("full_mail_history_hint")}>
           <Toggle checked={full_history} disabled={full_history_loading} on_click={handle_toggle_full_history} />
         </SettingRow>
-        <SettingRow label={t("require_post_quantum")} sublabel={t("require_post_quantum_hint")}>
+        <SettingRow label={t("require_post_quantum")} search_id="require_post_quantum" sublabel={t("require_post_quantum_hint")}>
           <Toggle checked={require_post_quantum} disabled={service_mode_loading} on_click={handle_toggle_require_post_quantum} />
         </SettingRow>
       </SettingsGroup>
@@ -2393,10 +2532,11 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
 
       <BuiltinTagsGroup />
 
-      <SettingsGroup title={t("section_email_client_setup")} icon={<EnvelopeIcon />}>
-        {["Thunderbird", "Outlook", "Apple Mail"].map((client) => (
+      <SettingsGroup title={t("section_email_client_setup")} icon={<EnvelopeIcon />} search_group="client_setup">
+        {SETTINGS_SEARCH_CLIENTS.map((client) => (
           <ActionRow
             key={client}
+            search_id={`setup_${client.toLowerCase().replace(/\s+/g, "_")}`}
             label={t("setup_with_client", { client })}
             on_click={() => set_setup_client(client)}
             icon={
@@ -2409,10 +2549,11 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         ))}
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_support")} icon={<LifebuoyIcon />}>
+      <SettingsGroup title={t("section_support")} icon={<LifebuoyIcon />} search_group="support">
         <ActionRow
+          search_id="help_center"
           label={t("help_center")}
-          on_click={() => api.open_url("https://astermail.org/help")}
+          on_click={() => api.open_url(HELP_CENTER_URL)}
           icon={
             <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12v-.008Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -2420,8 +2561,9 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           }
         />
         <ActionRow
+          search_id="report_bug"
           label={t("report_bug")}
-          on_click={() => api.open_url("https://astermail.org/issue")}
+          on_click={() => api.open_url(REPORT_BUG_URL)}
           icon={
             <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -2430,8 +2572,8 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         />
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_port_config")} icon={<ServerStackIcon />} hint={t("port_config_hint")}>
-        <SettingRow label={t("imap_port")}>
+      <SettingsGroup title={t("section_port_config")} icon={<ServerStackIcon />} hint={t("port_config_hint")} search_group="ports">
+        <SettingRow label={t("imap_port")} search_id="imap_port">
           <input
             type="text"
             inputMode="numeric"
@@ -2441,7 +2583,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
             className="bridge_field w-20 h-8 px-2.5 text-[14px] text-txt-primary text-center font-mono"
           />
         </SettingRow>
-        <SettingRow label={t("smtp_port")}>
+        <SettingRow label={t("smtp_port")} search_id="smtp_port">
           <input
             type="text"
             inputMode="numeric"
@@ -2461,7 +2603,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
       </SettingsGroup>
 
       {outbox_items.length > 0 && (
-        <SettingsGroup title={t("section_outbox")} icon={<PaperAirplaneIcon />} hint={t("auto_sync_note")}>
+        <SettingsGroup title={t("section_outbox")} icon={<PaperAirplaneIcon />} hint={t("auto_sync_note")} search_group="outbox">
           {outbox_items.map((item) => (
             <div key={item.id} className="flex items-start justify-between gap-3 px-[var(--aster-island-row-pad-x)] py-[var(--aster-island-row-pad-y)]">
               <div className="min-w-0 flex-1">
@@ -2495,13 +2637,13 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         </SettingsGroup>
       )}
 
-      <SettingsGroup title={t("section_diagnostics")} icon={<WrenchScrewdriverIcon />} hint={t("bundle_hint")}>
-        <SettingRow label={t("diagnostics_logs_label")} sublabel={t("diagnostics_logs_hint")}>
+      <SettingsGroup title={t("section_diagnostics")} icon={<WrenchScrewdriverIcon />} hint={t("bundle_hint")} search_group="diagnostics">
+        <SettingRow label={t("diagnostics_logs_label")} search_id="diagnostics_logs" sublabel={t("diagnostics_logs_hint")}>
           <Button variant="secondary" size="sm" onClick={handle_toggle_logs}>
             {logs_open ? t("hide") : t("show")}
           </Button>
         </SettingRow>
-        <SettingRow label={t("diagnostics_bundle_label")} sublabel={t("diagnostics_bundle_sub")}>
+        <SettingRow label={t("diagnostics_bundle_label")} search_id="diagnostics_bundle" sublabel={t("diagnostics_bundle_sub")}>
           <Button variant="secondary" size="sm" is_loading={copying_bundle} onClick={handle_copy_bundle}>
             <svg className={`w-3.5 h-3.5 ${copying_bundle ? "opacity-0" : ""}`} fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
               <rect height="13" rx="2" width="13" x="9" y="9" />
@@ -2533,7 +2675,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         )}
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_updates")} icon={<ArrowDownTrayIcon />}>
+      <SettingsGroup title={t("section_updates")} icon={<ArrowDownTrayIcon />} search_group="updates">
         {update_info && updates_supported() && (
           <div className="px-[var(--aster-island-row-pad-x)] py-3">
             <div className="rounded-[var(--aster-radius-item,12px)] bg-[var(--aster-field-bg)] p-3.5">
@@ -2547,7 +2689,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
             </div>
           </div>
         )}
-        <SettingRow label={t("updates_app_row")} sublabel={app_version ? `${t("app_version")} ${app_version}` : undefined}>
+        <SettingRow label={t("updates_app_row")} search_id="updates" sublabel={app_version ? `${t("app_version")} ${app_version}` : undefined}>
           {updates_supported() && (
             <Button variant="outline" size="sm" disabled={update_installing} is_loading={update_checking} onClick={handle_check_updates}>
               {t("update_check_now")}
@@ -2556,9 +2698,10 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         </SettingRow>
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_advanced")} icon={<AdjustmentsHorizontalIcon />}>
+      <SettingsGroup title={t("section_advanced")} icon={<AdjustmentsHorizontalIcon />} search_group="advanced">
         {data_dir && (
           <ActionRow
+            search_id="open_data_folder"
             label={t("open_data_folder")}
             sublabel={data_dir}
             on_click={() => api.open_data_directory()}
@@ -2570,6 +2713,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           />
         )}
         <SettingRow
+          search_id="repair_cache"
           label={t("repair_cache")}
           sublabel={t("repair_cache_sub")}
           icon={
@@ -2583,6 +2727,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           </Button>
         </SettingRow>
         <SettingRow
+          search_id="recipient_key"
           label={t("recipient_key")}
           sublabel={t("recipient_key_sub")}
           icon={
@@ -2597,6 +2742,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         </SettingRow>
         <SettingRow
           danger
+          search_id="reset_bridge"
           label={t("reset_bridge")}
           sublabel={t("reset_bridge_sub")}
           icon={
@@ -2819,7 +2965,7 @@ function PlanGateFull({ on_retry }: { on_retry: () => void }) {
 }
 
 function DashboardView({
-  email, display_name, profile_picture, profile_color, bridge_running, conn_info, passwords,
+  email, display_name, profile_picture, profile_color, plan_code, services, bridge_running, conn_info, passwords,
   on_toggle_bridge, on_generate_password, on_delete_password, on_sign_out, on_reset, on_retry_plan,
   has_bridge_access, plan_info_loaded, outbox_count, connected_since, sync_progress, is_online,
   import_progress, on_dismiss_import, port_conflict, on_use_alternate_ports,
@@ -2827,7 +2973,7 @@ function DashboardView({
   unverified_recipient_keys, on_dismiss_unverified_recipient_keys,
 }: {
   email: string | null; display_name: string | null; profile_picture: string | null;
-  profile_color: string | null; bridge_running: boolean; conn_info: ConnectionInfo | null;
+  profile_color: string | null; plan_code: string | null; services: BridgeServices; bridge_running: boolean; conn_info: ConnectionInfo | null;
   passwords: { id: string; label: string; created_at: string; last_used_at: number | null; last_client: string | null; use_count: number }[];
   on_toggle_bridge: () => void;
   on_generate_password: (label: string) => Promise<string | null>;
@@ -2853,6 +2999,13 @@ function DashboardView({
   const { t } = useTranslation();
   const show_upgrade_banner = plan_info_loaded && !has_bridge_access;
   const [active_tab, set_active_tab] = useState<Tab>("status");
+  const tls_enabled = conn_info?.tls_enabled ?? false;
+  const has_outbox = outbox_count > 0;
+  const search_available = useMemo(
+    () => ({ outbox: has_outbox, data_dir: true, tls: tls_enabled, bridge_access: !show_upgrade_banner }),
+    [has_outbox, tls_enabled, show_upgrade_banner],
+  );
+  const password_search_entries = useMemo(() => app_password_entries(passwords), [passwords]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -2881,7 +3034,9 @@ function DashboardView({
         display_name={display_name}
         profile_picture={profile_picture}
         profile_color={profile_color}
+        plan_code={plan_code}
         on_sign_out={on_sign_out}
+        search={<HeaderSearch available={search_available} extra_entries={password_search_entries} on_navigate={set_active_tab} />}
       />
       <div className="flex flex-1 min-h-0 overflow-hidden">
       <Sidebar
@@ -2904,13 +3059,13 @@ function DashboardView({
           style={{ backgroundColor: "var(--bg-primary)" }}
         >
           <div className="h-full overflow-y-auto">
-            <div className="mx-auto w-full max-w-5xl">
+            <div className="mx-auto w-full max-w-5xl" data-search-root>
             {show_upgrade_banner && active_tab !== "settings" ? (
               <PlanGateFull on_retry={on_retry_plan} />
             ) : (
               <>
                 {active_tab === "status" && (
-                  <ConfigPanel email={email} display_name={display_name} profile_picture={profile_picture} profile_color={profile_color} conn_info={conn_info} bridge_running={bridge_running} on_toggle_bridge={on_toggle_bridge} connected_since={connected_since} sync_progress={sync_progress} import_progress={import_progress} on_dismiss_import={on_dismiss_import} port_conflict={port_conflict} on_use_alternate_ports={on_use_alternate_ports} insecure_sign_in={insecure_sign_in} on_dismiss_insecure_sign_in={on_dismiss_insecure_sign_in} unverified_recipient_keys={unverified_recipient_keys} on_dismiss_unverified_recipient_keys={on_dismiss_unverified_recipient_keys} />
+                  <ConfigPanel email={email} display_name={display_name} profile_picture={profile_picture} profile_color={profile_color} conn_info={conn_info} bridge_running={bridge_running} services={services} passwords={passwords} on_toggle_bridge={on_toggle_bridge} connected_since={connected_since} sync_progress={sync_progress} import_progress={import_progress} on_dismiss_import={on_dismiss_import} port_conflict={port_conflict} on_use_alternate_ports={on_use_alternate_ports} insecure_sign_in={insecure_sign_in} on_dismiss_insecure_sign_in={on_dismiss_insecure_sign_in} unverified_recipient_keys={unverified_recipient_keys} on_dismiss_unverified_recipient_keys={on_dismiss_unverified_recipient_keys} />
                 )}
                 {active_tab === "passwords" && !plan_info_loaded && (
                   <div className="p-5 text-sm text-txt-muted text-center">{t("loading")}</div>
@@ -2940,6 +3095,8 @@ export function BridgeApp() {
   const [display_name, set_display_name] = useState<string | null>(null);
   const [profile_picture, set_profile_picture] = useState<string | null>(null);
   const [profile_color, set_profile_color] = useState<string | null>(null);
+  const [plan_code, set_plan_code] = useState<string | null>(null);
+  const [services, set_services] = useState<BridgeServices>(api.NO_BRIDGE_SERVICES);
   const [bridge_running, set_bridge_running] = useState(false);
   const [conn_info, set_conn_info] = useState<ConnectionInfo | null>(null);
   const [passwords, set_passwords] = useState<{ id: string; label: string; created_at: string; last_used_at: number | null; last_client: string | null; use_count: number }[]>([]);
@@ -3029,6 +3186,8 @@ export function BridgeApp() {
         set_profile_picture(state.profile_picture);
         set_profile_color(state.profile_color);
         set_bridge_running(state.running);
+        set_services(state.services);
+        set_plan_code(state.plan_code);
         set_passwords(state.passwords);
         set_has_bridge_access(state.has_bridge_access);
         set_plan_info_loaded(state.plan_info_loaded);
@@ -3235,6 +3394,8 @@ export function BridgeApp() {
     set_profile_picture(null);
     set_profile_color(null);
     set_bridge_running(false);
+    set_services(api.NO_BRIDGE_SERVICES);
+    set_plan_code(null);
     set_passwords([]);
     set_was_enrolled(false);
     set_has_bridge_access(false);
@@ -3382,7 +3543,7 @@ export function BridgeApp() {
     <>
       <DashboardView
         email={email} display_name={display_name} profile_picture={profile_picture}
-        profile_color={profile_color} bridge_running={bridge_running} conn_info={conn_info}
+        profile_color={profile_color} plan_code={plan_code} services={services} bridge_running={bridge_running} conn_info={conn_info}
         passwords={passwords} on_toggle_bridge={handle_toggle_bridge}
         on_generate_password={handle_generate_password} on_delete_password={handle_delete_password}
         on_sign_out={handle_sign_out} on_reset={handle_reset} on_retry_plan={load_state}
