@@ -1049,24 +1049,18 @@ function SidebarNavButton({
   );
 }
 
-function Sidebar({
+function AccountMenu({
   email,
   display_name,
   profile_picture,
   profile_color,
-  active_tab,
-  on_tab_change,
   on_sign_out,
-  outbox_count,
 }: {
   email: string | null;
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
-  active_tab: Tab;
-  on_tab_change: (tab: Tab) => void;
   on_sign_out: () => void;
-  outbox_count: number;
 }) {
   const { t } = useTranslation();
   const [show_menu, set_show_menu] = useState(false);
@@ -1092,104 +1086,162 @@ function Sidebar({
   };
 
   return (
+    <>
+      <Popover open={show_menu} onOpenChange={set_show_menu}>
+        <PopoverTrigger asChild>
+          <button
+            aria-label={t("account_menu")}
+            className="account_avatar_button flex flex-shrink-0 items-center justify-center w-9 h-9 rounded-full p-0 leading-none outline-none focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-color)]"
+            type="button"
+          >
+            <span className="account_avatar_ring inline-flex leading-none">
+              <UserAvatar
+                email={email || ""}
+                profile_picture={profile_picture}
+                profile_color={profile_color}
+                display_name={display_name}
+                size={32}
+              />
+            </span>
+          </button>
+        </PopoverTrigger>
+        <PopoverContent
+          ref={menu_ref}
+          align="end"
+          className="account_menu_surface w-[352px] max-w-[calc(100vw-24px)] p-2 rounded-[var(--aster-island-radius)] data-[state=closed]:animate-none data-[state=closed]:zoom-out-100 data-[state=closed]:slide-in-from-top-0"
+          sideOffset={8}
+          style={{ boxShadow: "0 18px 40px -12px rgba(0, 0, 0, 0.5), 0 4px 12px -4px rgba(0, 0, 0, 0.3)" }}
+          onCloseAutoFocus={(e) => {
+            if (pointer_close_ref.current) e.preventDefault();
+            pointer_close_ref.current = false;
+          }}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            pointer_close_ref.current = false;
+            menu_ref.current?.focus();
+          }}
+          onPointerDownOutside={() => { pointer_close_ref.current = true; }}
+        >
+          <div className="account_menu_card rounded-[18px] px-4 py-4">
+            <div className="flex items-center gap-3.5">
+              <UserAvatar
+                email={email || ""}
+                profile_picture={profile_picture}
+                profile_color={profile_color}
+                display_name={display_name}
+                size={48}
+              />
+              <div className="flex flex-col min-w-0 flex-1 gap-0.5">
+                <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
+                  {greeting}
+                </span>
+                <span
+                  className="min-w-0 text-[15px] font-semibold leading-tight truncate"
+                  style={{ color: "var(--text-primary)" }}
+                  title={account_name}
+                >
+                  {account_name}
+                </span>
+                <button
+                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
+                  style={{ color: "var(--text-muted)" }}
+                  title={t("copy_address")}
+                  type="button"
+                  onClick={copy_email}
+                >
+                  {email}
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="mt-2 flex flex-col gap-2">
+            <button
+              className="account_menu_tile"
+              type="button"
+              onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
+            >
+              <span className="account_menu_tile_icon">
+                <ArrowRightStartOnRectangleIcon className="w-[18px] h-[18px]" />
+              </span>
+              <span className="account_menu_tile_label">{t("sign_out")}</span>
+            </button>
+          </div>
+        </PopoverContent>
+      </Popover>
+      <Modal open={show_sign_out_modal} on_close={() => set_show_sign_out_modal(false)}>
+        <p className="text-base font-semibold text-txt-primary">{t("sign_out_title")}</p>
+        <ModalBody>{t("sign_out_body")}</ModalBody>
+        <ModalActions>
+          <Button variant="ghost" size="md" onClick={() => set_show_sign_out_modal(false)}>{t("cancel")}</Button>
+          <Button variant="destructive" size="md" onClick={() => { set_show_sign_out_modal(false); on_sign_out(); }}>{t("sign_out")}</Button>
+        </ModalActions>
+      </Modal>
+    </>
+  );
+}
+
+function Wordmark() {
+  const { t } = useTranslation();
+
+  return (
+    <span className="flex min-w-0 items-center gap-2 select-none">
+      <img alt="" className="h-6 w-6 flex-shrink-0 object-contain" decoding="async" draggable={false} src="/mail_logo.webp" />
+      <span className="truncate text-[20px] font-medium leading-none tracking-[-0.01em] text-txt-primary">{t("app_name")}</span>
+    </span>
+  );
+}
+
+function TopBar({
+  email,
+  display_name,
+  profile_picture,
+  profile_color,
+  on_sign_out,
+}: {
+  email: string | null;
+  display_name: string | null;
+  profile_picture: string | null;
+  profile_color: string | null;
+  on_sign_out: () => void;
+}) {
+  return (
+    <header
+      className="flex items-center h-14 pe-3 flex-shrink-0 select-none"
+      style={{ backgroundColor: "var(--bg-secondary)" }}
+    >
+      <div className="flex items-center flex-shrink-0 w-64 ps-[22px] pe-2.5">
+        <Wordmark />
+      </div>
+      <div className="flex items-center flex-shrink-0 ms-auto ps-2">
+        <AccountMenu
+          email={email}
+          display_name={display_name}
+          profile_picture={profile_picture}
+          profile_color={profile_color}
+          on_sign_out={on_sign_out}
+        />
+      </div>
+    </header>
+  );
+}
+
+function Sidebar({
+  active_tab,
+  on_tab_change,
+  outbox_count,
+}: {
+  active_tab: Tab;
+  on_tab_change: (tab: Tab) => void;
+  outbox_count: number;
+}) {
+  const { t } = useTranslation();
+
+  return (
     <aside
       className="flex h-full flex-col flex-shrink-0 w-64 min-w-64 max-w-64"
       style={{ backgroundColor: "var(--sidebar-bg)" }}
     >
-      <div className="px-3 pt-4 pb-2 flex items-center gap-3">
-        <div className="w-9 h-9 flex-shrink-0">
-          <img alt="" className="w-full h-full select-none rounded-[var(--aster-radius-item)]" decoding="async" draggable={false} src="/mail_logo.webp" />
-        </div>
-        <div className="flex flex-col items-start min-w-0 flex-1">
-          <span className="text-[15px] font-semibold text-txt-primary">{t("app_name")}</span>
-          <span className="text-[12px] truncate w-full text-start text-txt-muted">
-            {display_name || email || t("not_connected")}
-          </span>
-        </div>
-        <Popover open={show_menu} onOpenChange={set_show_menu}>
-          <PopoverTrigger asChild>
-            <button
-              aria-label={t("account_menu")}
-              className="account_avatar_button flex flex-shrink-0 items-center justify-center w-9 h-9 rounded-full p-0 leading-none outline-none focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-color)]"
-              type="button"
-            >
-              <span className="account_avatar_ring inline-flex leading-none">
-                <UserAvatar
-                  email={email || ""}
-                  profile_picture={profile_picture}
-                  profile_color={profile_color}
-                  display_name={display_name}
-                  size={32}
-                />
-              </span>
-            </button>
-          </PopoverTrigger>
-          <PopoverContent
-            ref={menu_ref}
-            align="start"
-            className="account_menu_surface w-[352px] max-w-[calc(100vw-24px)] p-2 rounded-[var(--aster-island-radius)] data-[state=closed]:animate-none data-[state=closed]:zoom-out-100 data-[state=closed]:slide-in-from-top-0"
-            sideOffset={8}
-            style={{ boxShadow: "0 18px 40px -12px rgba(0, 0, 0, 0.5), 0 4px 12px -4px rgba(0, 0, 0, 0.3)" }}
-            onCloseAutoFocus={(e) => {
-              if (pointer_close_ref.current) e.preventDefault();
-              pointer_close_ref.current = false;
-            }}
-            onOpenAutoFocus={(e) => {
-              e.preventDefault();
-              pointer_close_ref.current = false;
-              menu_ref.current?.focus();
-            }}
-            onPointerDownOutside={() => { pointer_close_ref.current = true; }}
-          >
-            <div className="account_menu_card rounded-[18px] px-4 py-4">
-              <div className="flex items-center gap-3.5">
-                <UserAvatar
-                  email={email || ""}
-                  profile_picture={profile_picture}
-                  profile_color={profile_color}
-                  display_name={display_name}
-                  size={48}
-                />
-                <div className="flex flex-col min-w-0 flex-1 gap-0.5">
-                  <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
-                    {greeting}
-                  </span>
-                  <span
-                    className="min-w-0 text-[15px] font-semibold leading-tight truncate"
-                    style={{ color: "var(--text-primary)" }}
-                    title={account_name}
-                  >
-                    {account_name}
-                  </span>
-                  <button
-                    className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
-                    style={{ color: "var(--text-muted)" }}
-                    title={t("copy_address")}
-                    type="button"
-                    onClick={copy_email}
-                  >
-                    {email}
-                  </button>
-                </div>
-              </div>
-            </div>
-
-            <div className="mt-2 flex flex-col gap-2">
-              <button
-                className="account_menu_tile"
-                type="button"
-                onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
-              >
-                <span className="account_menu_tile_icon">
-                  <ArrowRightStartOnRectangleIcon className="w-[18px] h-[18px]" />
-                </span>
-                <span className="account_menu_tile_label">{t("sign_out")}</span>
-              </button>
-            </div>
-          </PopoverContent>
-        </Popover>
-      </div>
-
       <nav className="flex-1 px-2.5 pt-0.5 pb-2 relative">
         <div
           className="sidebar-indicator absolute inset-x-2.5 rounded-[12px] pointer-events-none"
@@ -1203,7 +1255,7 @@ function Sidebar({
         <SidebarNavButton
           label={t("nav_configuration")}
           active={active_tab === "status"}
-          on_click={() => { set_show_menu(false); on_tab_change("status"); }}
+          on_click={() => on_tab_change("status")}
           icon={
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -1214,7 +1266,7 @@ function Sidebar({
         <SidebarNavButton
           label={t("nav_app_passwords")}
           active={active_tab === "passwords"}
-          on_click={() => { set_show_menu(false); on_tab_change("passwords"); }}
+          on_click={() => on_tab_change("passwords")}
           icon={
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -1224,7 +1276,7 @@ function Sidebar({
         <SidebarNavButton
           label={t("nav_settings")}
           active={active_tab === "settings"}
-          on_click={() => { set_show_menu(false); on_tab_change("settings"); }}
+          on_click={() => on_tab_change("settings")}
           badge={outbox_count}
           icon={
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
@@ -1234,14 +1286,6 @@ function Sidebar({
         />
       </nav>
 
-      <Modal open={show_sign_out_modal} on_close={() => set_show_sign_out_modal(false)}>
-        <p className="text-base font-semibold text-txt-primary">{t("sign_out_title")}</p>
-        <ModalBody>{t("sign_out_body")}</ModalBody>
-        <ModalActions>
-          <Button variant="ghost" size="md" onClick={() => set_show_sign_out_modal(false)}>{t("cancel")}</Button>
-          <Button variant="destructive" size="md" onClick={() => { set_show_sign_out_modal(false); on_sign_out(); }}>{t("sign_out")}</Button>
-        </ModalActions>
-      </Modal>
     </aside>
   );
 }
@@ -2831,18 +2875,21 @@ function DashboardView({
   }, []);
 
   return (
-    <div className="h-dvh w-screen flex overflow-hidden" style={{ backgroundColor: "var(--bg-secondary)" }}>
-      <Sidebar
+    <div className="h-dvh w-screen flex flex-col overflow-hidden" style={{ backgroundColor: "var(--bg-secondary)" }}>
+      <TopBar
         email={email}
         display_name={display_name}
         profile_picture={profile_picture}
         profile_color={profile_color}
+        on_sign_out={on_sign_out}
+      />
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <Sidebar
         active_tab={active_tab}
         on_tab_change={set_active_tab}
-        on_sign_out={on_sign_out}
         outbox_count={outbox_count}
       />
-      <div className="flex-1 p-2 min-h-0 min-w-0 flex flex-col overflow-hidden">
+      <div className="flex-1 px-2 pb-2 min-h-0 min-w-0 flex flex-col overflow-hidden">
         <SandboxBanner />
         {!is_online && (
           <div className="aster_island aster_island_tone_warning flex items-center gap-2 px-3 py-1.5 mb-1.5 text-[12px] font-medium text-txt-primary">
@@ -2879,6 +2926,7 @@ function DashboardView({
             </div>
           </div>
         </div>
+      </div>
       </div>
     </div>
   );
