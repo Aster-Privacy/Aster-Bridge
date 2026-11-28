@@ -408,10 +408,9 @@ fn no_published_recipient_key(address: &str) -> CliError {
 async fn fetch_recipient_key(
     client: &ApiClient,
     access_token: &str,
-    username: &str,
     address: &str,
 ) -> CliResult<Option<String>> {
-    recipient_trust::fetch_recipient_account_key(client, access_token, username, address)
+    recipient_trust::fetch_recipient_account_key(client, access_token, address)
         .await
         .map_err(|e| match e {
             BridgeError::Network(e) => network_error(&e.to_string()),
@@ -425,11 +424,10 @@ async fn fetch_recipient_key(
 pub async fn recipient_key_show(
     client: &ApiClient,
     access_token: &str,
-    username: &str,
     address: &str,
 ) -> CliResult<Value> {
     let address = recipient_address(address)?;
-    let key = fetch_recipient_key(client, access_token, username, &address).await?;
+    let key = fetch_recipient_key(client, access_token, &address).await?;
     let fingerprint = recipient_trust::key_fingerprint(key.as_deref())
         .ok_or_else(|| no_published_recipient_key(&address))?;
     Ok(json!({
@@ -443,13 +441,12 @@ pub async fn recipient_key_accept(
     state: &CliState,
     client: &ApiClient,
     access_token: &str,
-    username: &str,
     address: &str,
     fingerprint: &str,
 ) -> CliResult<Value> {
     let address = recipient_address(address)?;
     let account = state.account.as_ref().ok_or_else(CliError::not_signed_in)?;
-    let key = fetch_recipient_key(client, access_token, username, &address).await?;
+    let key = fetch_recipient_key(client, access_token, &address).await?;
     let outcome = recipient_trust::accept_recipient_key(
         db,
         &account.user_id,

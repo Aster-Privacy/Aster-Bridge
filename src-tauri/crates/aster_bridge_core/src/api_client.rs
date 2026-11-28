@@ -70,7 +70,13 @@ struct PublishedRatchetIdentity {
 #[derive(Debug, Deserialize)]
 struct PublishedRatchetIdentityHistory {
     #[serde(default)]
-    entries: Vec<PublishedRatchetIdentity>,
+    entries: Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
+}
+
+#[derive(Debug, Default)]
+pub struct PublishedRatchetIdentities {
+    pub current: Option<String>,
+    pub history: Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
 }
 
 fn urlencoding_path(segment: &str) -> String {
@@ -1326,7 +1332,7 @@ impl ApiClient {
         access_token: &str,
         username: &str,
         email: &str,
-    ) -> Result<Vec<String>> {
+    ) -> Result<PublishedRatchetIdentities> {
         let segment = urlencoding_path(username);
         let current: Option<PublishedRatchetIdentity> = self
             .find_directory_json(
@@ -1342,11 +1348,15 @@ impl ApiClient {
                 email,
             )
             .await?;
-        Ok(current
-            .into_iter()
-            .chain(history.into_iter().flat_map(|history| history.entries))
-            .map(|entry| entry.kem_identity_key)
-            .collect())
+        Ok(PublishedRatchetIdentities {
+            current: current.map(|entry| entry.kem_identity_key).filter(|key| !key.is_empty()),
+            history: history
+                .map(|history| history.entries)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| !entry.kem_identity_key.is_empty())
+                .collect(),
+        })
     }
 
     async fn find_directory_json<T: serde::de::DeserializeOwned>(

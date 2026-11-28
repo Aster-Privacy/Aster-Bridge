@@ -45,6 +45,7 @@ mod ecc_interop_tests;
 #[cfg(test)]
 mod rsa_interop_tests;
 pub mod sealed_details;
+pub mod sender_key_retirement;
 pub mod sent_copy;
 #[cfg(test)]
 mod storage_key_call_sites;
