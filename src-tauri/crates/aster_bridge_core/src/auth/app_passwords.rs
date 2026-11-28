@@ -22,6 +22,7 @@ use argon2::{Algorithm, Argon2, Params, PasswordHash, PasswordHasher, PasswordVe
 use argon2::password_hash::SaltString;
 use rand_core::OsRng;
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 fn argon2_pinned() -> Argon2<'static> {
     let params = Params::new(19_456, 2, 1, None).expect("argon2 params");
@@ -87,7 +88,7 @@ fn verify_cache_secret() -> &'static [u8; 32] {
 
 fn verify_cache_key(username: &str, password: &str) -> [u8; 32] {
     let user = username.to_ascii_lowercase();
-    let normalized = password.replace('-', "");
+    let normalized = Zeroizing::new(password.replace('-', ""));
     let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(verify_cache_secret())
         .expect("HMAC accepts any key length");
     mac.update(&(user.len() as u64).to_le_bytes());
@@ -303,7 +304,7 @@ impl AppPasswords {
     }
 
     fn verify_match(&self, password: &str) -> Option<(String, String)> {
-        let normalized = password.replace('-', "");
+        let normalized = Zeroizing::new(password.replace('-', ""));
         let rows: Vec<(String, String)> = self
             .db
             .with_conn(|conn| {
@@ -343,7 +344,7 @@ impl AppPasswords {
 
     pub async fn verify_and_id_async(&self, password: &str) -> Option<String> {
         let me = self.detached();
-        let pw = password.to_string();
+        let pw = Zeroizing::new(password.to_string());
         self.gate
             .run(move || me.verify_and_id(&pw))
             .await
@@ -359,7 +360,7 @@ impl AppPasswords {
             return VerifyOutcome::NoMatch;
         };
         let me = self.detached();
-        let pw = password.to_string();
+        let pw = Zeroizing::new(password.to_string());
         match self.gate.run(move || me.verify_match(&pw).is_some()).await {
             Some(_) => VerifyOutcome::NoMatch,
             None => VerifyOutcome::Busy,
@@ -379,7 +380,7 @@ impl AppPasswords {
             return VerifyOutcome::Matched(id);
         }
         let me = self.detached();
-        let pw = password.to_string();
+        let pw = Zeroizing::new(password.to_string());
         let Some(_held) = crate::shutdown::current().hold() else {
             return VerifyOutcome::NoMatch;
         };

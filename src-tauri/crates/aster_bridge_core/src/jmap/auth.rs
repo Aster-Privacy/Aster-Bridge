@@ -276,17 +276,19 @@ impl Drop for AttemptSlot {
     }
 }
 
-fn basic_credentials(value: &str) -> Option<(String, String)> {
+fn basic_credentials(value: &str) -> Option<(String, Zeroizing<String>)> {
     let (scheme, rest) = value.trim().split_once(' ')?;
     if !scheme.eq_ignore_ascii_case("basic") {
         return None;
     }
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(rest.trim())
-        .ok()?;
-    let decoded_str = String::from_utf8(decoded).ok()?;
+    let decoded = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD
+            .decode(rest.trim())
+            .ok()?,
+    );
+    let decoded_str = std::str::from_utf8(&decoded).ok()?;
     let (user, pass) = decoded_str.split_once(':')?;
-    Some((user.to_string(), pass.to_string()))
+    Some((user.to_string(), Zeroizing::new(pass.to_string())))
 }
 
 async fn register_auth_failure() -> u32 {
@@ -358,7 +360,7 @@ where
             .headers
             .get(header::AUTHORIZATION)
             .and_then(|v| v.to_str().ok())
-            .map(|s| s.to_string());
+            .map(|s| Zeroizing::new(s.to_string()));
 
         let Some(value) = header_value else {
             return Err(unauthorized());
@@ -367,7 +369,6 @@ where
         let Some((user, pass)) = basic_credentials(&value) else {
             return Err(unauthorized());
         };
-        let pass = Zeroizing::new(pass);
         let key = peer.map(|ip| failure_key(ip, &user, &pass));
         if key.is_some_and(|key| matches!(key, FailureKey::Local(_)) && peer_blocked(key)) {
             return Err(too_many_failures());
@@ -475,7 +476,7 @@ mod tests {
         let header = format!("Basic {}", raw);
         let (user, pass) = basic_credentials(&header).unwrap();
         assert_eq!(user, "user@x.com");
-        assert_eq!(pass, "secret-pw");
+        assert_eq!(*pass, "secret-pw");
     }
 
     #[test]
@@ -484,7 +485,7 @@ mod tests {
         for scheme in ["basic", "BASIC", "BaSiC"] {
             let (user, pass) = basic_credentials(&format!("{} {}", scheme, raw)).unwrap();
             assert_eq!(user, "user@x.com");
-            assert_eq!(pass, "pw:with:colons");
+            assert_eq!(*pass, "pw:with:colons");
         }
     }
 
