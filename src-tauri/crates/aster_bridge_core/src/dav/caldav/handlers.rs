@@ -336,6 +336,9 @@ async fn object_response(ctx: &ReportContext<'_>, name: &str, etag: &str, no_ala
         ));
     }
     let Some(rendered) = ctx.store.get(ctx.ring, ctx.id, name).await else {
+        if !ctx.store.contains(ctx.id, name).await {
+            return None;
+        }
         tracing::warn!("caldav member could not be rendered");
         return Some(response_block(&href, &unavailable_propstats(ctx.props)));
     };
@@ -467,9 +470,8 @@ async fn report(state: &DavState, store: &CalendarStore, id: Uuid, req: Request)
             changed.sort();
             let mut out = String::new();
             for (name, etag) in changed {
-                if let Some(block) = object_response(&ctx, &name, &etag, false).await {
-                    out.push_str(&block);
-                }
+                let block = object_response(&ctx, &name, &etag, false).await;
+                out.push_str(&block.unwrap_or_else(|| status_response(&object_href(id, &name), STATUS_NOT_FOUND)));
             }
             let mut removed = changes.removed;
             removed.sort();
