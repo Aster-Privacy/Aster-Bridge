@@ -1,4 +1,7 @@
-<img width="200" alt="Aster Bridge" src="bridge_logo.png" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="public/aster_bridge_logo_dark@3x.png" />
+  <img width="213" alt="Aster Bridge" src="public/aster_bridge_logo_light@3x.png" />
+</picture>
 
 # Aster Bridge
 

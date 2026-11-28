@@ -31,6 +31,7 @@ import {
   ExclamationTriangleIcon,
 } from "@heroicons/react/20/solid";
 import { Button } from "@aster/ui";
+import { BRIDGE_MARK_SRC } from "./bridge_wordmark";
 import {
   parse_release_notes,
   tokenize_release_note,
@@ -226,7 +227,7 @@ function ProgressRing({
           alt=""
           className="h-full w-full select-none"
           draggable={false}
-          src="/mail_logo.webp"
+          src={BRIDGE_MARK_SRC}
         />
       </motion.div>
       <AnimatePresence>

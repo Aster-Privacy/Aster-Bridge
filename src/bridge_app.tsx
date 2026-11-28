@@ -51,6 +51,7 @@ import { use_update_installer } from "./use_update_installer";
 import { writeText as clipboard_write_text, readText as clipboard_read_text } from "@tauri-apps/plugin-clipboard-manager";
 import { notify_native, should_notify_activation } from "@/notify";
 import { GuardPendingPanel } from "./guard_pending_panel";
+import { BridgeWordmark } from "./bridge_wordmark";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
 import { HEX_COLOR, get_avatar_color, get_contrast_text, get_initials } from "@/lib/profile_palette";
@@ -901,9 +902,8 @@ function SetupView({
     <div className="fixed inset-0 overflow-y-auto" style={{ backgroundColor: "var(--bg-secondary)" }}>
       <div className="min-h-full flex items-center justify-center px-4 py-8">
         <div className="flex flex-col items-center w-full max-w-sm px-4">
-          <div className="flex items-center gap-3">
-            <img alt="" className="w-12 h-12 select-none rounded-[var(--aster-radius-item)]" decoding="async" draggable={false} src="/mail_logo.webp" />
-            <span className="text-[26px] font-bold tracking-tight text-txt-primary">{t("app_name")}</span>
+          <div className="flex justify-center">
+            <BridgeWordmark size="lg" />
           </div>
 
           {state === "idle" && (
@@ -1226,33 +1226,6 @@ function AccountMenu({
   );
 }
 
-function Wordmark() {
-  const { t } = useTranslation();
-
-  return (
-    <span className="flex min-w-0 items-center select-none">
-      <img
-        alt={t("app_name")}
-        className="h-6 w-auto max-w-full object-contain object-left dark:hidden"
-        data-logo="wordmark_light"
-        decoding="async"
-        draggable={false}
-        src="/aster_bridge_logo_light.png"
-        srcSet="/aster_bridge_logo_light.png 1x, /aster_bridge_logo_light@2x.png 2x, /aster_bridge_logo_light@3x.png 3x"
-      />
-      <img
-        alt={t("app_name")}
-        className="h-6 w-auto max-w-full object-contain object-left hidden dark:block"
-        data-logo="wordmark_dark"
-        decoding="async"
-        draggable={false}
-        src="/aster_bridge_logo_dark.png"
-        srcSet="/aster_bridge_logo_dark.png 1x, /aster_bridge_logo_dark@2x.png 2x, /aster_bridge_logo_dark@3x.png 3x"
-      />
-    </span>
-  );
-}
-
 function TopBar({
   email,
   display_name,
@@ -1276,7 +1249,7 @@ function TopBar({
       style={{ backgroundColor: "var(--bg-secondary)" }}
     >
       <div className="flex items-center flex-shrink-0 w-64 ps-[22px] pe-2.5">
-        <Wordmark />
+        <BridgeWordmark />
       </div>
       <div className="flex flex-1 min-w-0 items-center ps-2">
         {search}
