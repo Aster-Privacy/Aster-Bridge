@@ -631,14 +631,6 @@ function CopyIconButton({ value }: { value: string }) {
   );
 }
 
-function ChevronRightIcon() {
-  return (
-    <svg className="w-4 h-4 flex-shrink-0 text-txt-muted opacity-60 group-hover:opacity-100" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-      <path d="M9 5l7 7-7 7" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
-  );
-}
-
 function SettingsGroup({ title, description, hint, trailing, tone, search_group, children }: { title?: string; icon?: ReactNode; description?: ReactNode; hint?: ReactNode; trailing?: ReactNode; tone?: "default" | "danger" | "accent" | "warning" | "success"; search_group?: SettingsSearchGroup; children: ReactNode }) {
   return (
     <IslandSection className="mb-6" data-search-group={search_group} description={description} divided footer={hint} title={title} tone={tone} trailing={trailing}>
@@ -936,7 +928,7 @@ function SetupView({
                     <CopyIcon />
                   </button>
                 </div>
-                <div className="grid grid-cols-8 gap-2 cursor-pointer" onClick={handle_copy_code}>
+                <div data-ripple className="grid grid-cols-8 gap-2 cursor-pointer" onClick={handle_copy_code}>
                   {code_chars.map((char, i) => (
                     <div key={i} className="relative overflow-hidden rounded-[var(--aster-radius-item)] py-2.5 text-center transition-colors bg-[var(--aster-field-bg)] hover:bg-[var(--aster-field-hover)]">
                       <span className="text-base font-mono font-bold text-txt-primary">{char}</span>

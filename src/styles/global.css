@@ -219,6 +219,19 @@ button.press_scale:active,
   box-shadow: 0 0 0 6px color-mix(in srgb, var(--text-primary) 9%, transparent);
 }
 
+.press_ripple {
+  position: fixed;
+  z-index: 2147483000;
+  pointer-events: none;
+  background-color: currentColor;
+  opacity: 0.14;
+  clip-path: circle(0px at 50% 50%);
+}
+
+.dark .press_ripple {
+  opacity: 0.2;
+}
+
 @keyframes panel-in {
   from {
     opacity: 0;
