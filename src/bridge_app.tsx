@@ -66,6 +66,11 @@ import {
   IslandEmpty,
   SettingNote,
   Switch,
+  Select,
+  SelectTrigger,
+  SelectValue,
+  SelectContent,
+  SelectItem,
 } from "@aster/ui";
 
 type SyncProgress = {
@@ -1794,22 +1799,21 @@ function BuiltinTagsGroup() {
             label={t("builtin_tag_slot", { slot: entry.slot })}
             sublabel={t("builtin_tag_default_name", { name: t(BUILTIN_TAG_DEFAULT_KEYS[entry.slot - 1] ?? "builtin_tag_later") })}
           >
-            <select
-              aria-label={t("builtin_tag_slot", { slot: entry.slot })}
-              value={value}
-              disabled={saving !== null}
-              onChange={(e) => void choose(entry.slot, e.target.value)}
-              className="bridge_field w-48 h-8 px-2 text-[13px] text-txt-primary"
-            >
-              <option value="auto">
-                {entry.mode === "auto" && matched ? t("builtin_tag_auto_matched", { label: matched }) : t("builtin_tag_auto")}
-              </option>
-              {data.labels.map((l) => (
-                <option key={l.tag_token} value={`label:${l.tag_token}`}>{l.name}</option>
-              ))}
-              <option value="create">{t("builtin_tag_new_label")}</option>
-              <option value="off">{t("builtin_tag_off")}</option>
-            </select>
+            <Select value={value} disabled={saving !== null} onValueChange={(v) => void choose(entry.slot, v)}>
+              <SelectTrigger aria-label={t("builtin_tag_slot", { slot: entry.slot })} className="w-auto max-w-[320px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                <SelectItem value="auto">
+                  {entry.mode === "auto" && matched ? t("builtin_tag_auto_matched", { label: matched }) : t("builtin_tag_auto")}
+                </SelectItem>
+                {data.labels.map((l) => (
+                  <SelectItem key={l.tag_token} value={`label:${l.tag_token}`}>{l.name}</SelectItem>
+                ))}
+                <SelectItem value="create">{t("builtin_tag_new_label")}</SelectItem>
+                <SelectItem value="off">{t("builtin_tag_off")}</SelectItem>
+              </SelectContent>
+            </Select>
           </SettingRow>
           {creating === entry.slot && (
             <form
