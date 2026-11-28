@@ -1940,8 +1940,16 @@ function IdentitiesGroup() {
               trailing={
                 <div className="flex items-center gap-2">
                   {is_primary ? (
-                    <span className="inline-flex items-center gap-1 text-[13px] text-txt-muted">
-                      <CheckIcon aria-hidden="true" className="w-3.5 h-3.5" />
+                    <span
+                      className="text-[10px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0"
+                      style={{
+                        color: "white",
+                        background:
+                          "linear-gradient(180deg, var(--accent-mix-w80, #629bf8) 0%, var(--accent-color) 50%, var(--accent-mix-b80, #2f68c5) 100%)",
+                        boxShadow:
+                          "0 1px 2px rgba(0,0,0,0.2), inset 0 1px 0 rgba(255,255,255,0.15)",
+                      }}
+                    >
                       {t("identity_default")}
                     </span>
                   ) : (
