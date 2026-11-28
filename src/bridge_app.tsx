@@ -23,7 +23,7 @@ import { useState, useEffect, useCallback, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
+import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, ArrowRightStartOnRectangleIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
 import i18next from "./i18n";
 import * as api from "@/api";
 import type { ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
@@ -38,7 +38,6 @@ import {
   on_toast_position_change,
   invalidate_preferences_sync,
   current_sync_generation,
-  accent_foreground_for,
 } from "@/lib/theme_sync";
 import {
   check_for_update,
@@ -54,7 +53,7 @@ import { notify_native, should_notify_activation } from "@/notify";
 import { GuardPendingPanel } from "./guard_pending_panel";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
-import { DEFAULT_PROFILE_COLOR, HEX_COLOR, profile_gradient_background } from "@/lib/profile_palette";
+import { HEX_COLOR, get_avatar_color, get_contrast_text, get_initials } from "@/lib/profile_palette";
 import {
   Button,
   UpgradeBtn,
@@ -71,6 +70,9 @@ import {
   SelectValue,
   SelectContent,
   SelectItem,
+  Popover,
+  PopoverTrigger,
+  PopoverContent,
 } from "@aster/ui";
 
 type SyncProgress = {
@@ -778,24 +780,18 @@ function UserAvatar({
     );
   }
 
-  const color = profile_color || DEFAULT_PROFILE_COLOR;
-  const logo_size = Math.round(size * 0.55);
+  const bg = profile_color && HEX_COLOR.test(profile_color) ? profile_color : get_avatar_color(email, display_name);
+  const initials = get_initials(display_name, email);
+  const font_size = Math.round(size * (initials.length > 1 ? 0.36 : 0.44));
 
   return (
     <div
-      className="rounded-full flex-shrink-0 flex items-center justify-center"
-      style={{ width: size, height: size, minWidth: size, minHeight: size, background: profile_gradient_background(color) }}
+      aria-label={display_name || email || undefined}
+      className="rounded-full flex-shrink-0 flex items-center justify-center select-none font-semibold"
+      role="img"
+      style={{ width: size, height: size, minWidth: size, minHeight: size, backgroundColor: bg, color: get_contrast_text(bg), fontSize: font_size, letterSpacing: initials.length > 1 ? "-0.02em" : undefined }}
     >
-      <img
-        alt={email}
-        draggable={false}
-        src="/aster.webp"
-        style={{
-          width: logo_size, height: logo_size,
-          filter: "brightness(0) invert(1)",
-          objectFit: "contain" as const, userSelect: "none" as const, pointerEvents: "none" as const,
-        }}
-      />
+      {initials}
     </div>
   );
 }
@@ -1058,7 +1054,6 @@ function Sidebar({
   display_name,
   profile_picture,
   profile_color,
-  bridge_running,
   active_tab,
   on_tab_change,
   on_sign_out,
@@ -1068,7 +1063,6 @@ function Sidebar({
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
-  bridge_running: boolean;
   active_tab: Tab;
   on_tab_change: (tab: Tab) => void;
   on_sign_out: () => void;
@@ -1077,119 +1071,123 @@ function Sidebar({
   const { t } = useTranslation();
   const [show_menu, set_show_menu] = useState(false);
   const [show_sign_out_modal, set_show_sign_out_modal] = useState(false);
+  const [greeting, set_greeting] = useState("");
   const menu_ref = useRef<HTMLDivElement>(null);
-  const trigger_ref = useRef<HTMLButtonElement>(null);
+  const pointer_close_ref = useRef(false);
+  const account_name = display_name || email?.split("@")[0] || "";
 
   useEffect(() => {
     if (!show_menu) return;
-    const handle_click_outside = (e: MouseEvent) => {
-      if (
-        menu_ref.current && !menu_ref.current.contains(e.target as Node) &&
-        trigger_ref.current && !trigger_ref.current.contains(e.target as Node)
-      ) {
-        set_show_menu(false);
-      }
-    };
-    document.addEventListener("mousedown", handle_click_outside);
-    return () => document.removeEventListener("mousedown", handle_click_outside);
-  }, [show_menu]);
+    const hour = new Date().getHours();
+    const key = hour < 5 ? "greeting_night" : hour < 12 ? "greeting_morning" : hour < 18 ? "greeting_afternoon" : "greeting_evening";
+    set_greeting(t("greeting_with_comma", { greeting: t(key) }));
+  }, [show_menu, t]);
+
+  const copy_email = () => {
+    if (!email) return;
+    navigator.clipboard.writeText(email).then(
+      () => show_toast(t("address_copied"), "success"),
+      () => show_toast(t("copy_failed"), "error"),
+    );
+  };
 
   return (
     <aside
       className="flex h-full flex-col flex-shrink-0 w-64 min-w-64 max-w-64"
       style={{ backgroundColor: "var(--sidebar-bg)" }}
     >
-      <div className="px-3 pt-4 pb-2 relative">
-        <button
-          ref={trigger_ref}
-          className="w-full flex items-center gap-3 group"
-          onClick={() => set_show_menu(!show_menu)}
-        >
-          <div className="w-9 h-9 flex-shrink-0">
-            <img alt="" className="w-full h-full select-none rounded-[var(--aster-radius-item)]" decoding="async" draggable={false} src="/mail_logo.webp" />
-          </div>
-          <div className="flex flex-col items-start min-w-0 flex-1">
-            <span className="text-[15px] font-semibold text-txt-primary">{t("app_name")}</span>
-            <span className="text-[12px] truncate w-full text-start text-txt-muted">
-              {display_name || email || t("not_connected")}
-            </span>
-          </div>
-          <svg
-            className={`h-4 w-4 flex-shrink-0 transition-transform duration-150 text-txt-muted ${show_menu ? "rotate-180" : ""}`}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            viewBox="0 0 24 24"
-          >
-            <path d="M19.5 8.25l-7.5 7.5-7.5-7.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-
-        {show_menu && (
-          <div
+      <div className="px-3 pt-4 pb-2 flex items-center gap-3">
+        <div className="w-9 h-9 flex-shrink-0">
+          <img alt="" className="w-full h-full select-none rounded-[var(--aster-radius-item)]" decoding="async" draggable={false} src="/mail_logo.webp" />
+        </div>
+        <div className="flex flex-col items-start min-w-0 flex-1">
+          <span className="text-[15px] font-semibold text-txt-primary">{t("app_name")}</span>
+          <span className="text-[12px] truncate w-full text-start text-txt-muted">
+            {display_name || email || t("not_connected")}
+          </span>
+        </div>
+        <Popover open={show_menu} onOpenChange={set_show_menu}>
+          <PopoverTrigger asChild>
+            <button
+              aria-label={t("account_menu")}
+              className="account_avatar_button flex flex-shrink-0 items-center justify-center w-9 h-9 rounded-full p-0 leading-none outline-none focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-color)]"
+              type="button"
+            >
+              <span className="account_avatar_ring inline-flex leading-none">
+                <UserAvatar
+                  email={email || ""}
+                  profile_picture={profile_picture}
+                  profile_color={profile_color}
+                  display_name={display_name}
+                  size={32}
+                />
+              </span>
+            </button>
+          </PopoverTrigger>
+          <PopoverContent
             ref={menu_ref}
-            className="aster_floating absolute inset-x-3 mt-2 overflow-hidden z-50 animate-dropdown-in"
+            align="start"
+            className="account_menu_surface w-[352px] max-w-[calc(100vw-24px)] p-2 rounded-[var(--aster-island-radius)] data-[state=closed]:animate-none data-[state=closed]:zoom-out-100 data-[state=closed]:slide-in-from-top-0"
+            sideOffset={8}
+            style={{ boxShadow: "0 18px 40px -12px rgba(0, 0, 0, 0.5), 0 4px 12px -4px rgba(0, 0, 0, 0.3)" }}
+            onCloseAutoFocus={(e) => {
+              if (pointer_close_ref.current) e.preventDefault();
+              pointer_close_ref.current = false;
+            }}
+            onOpenAutoFocus={(e) => {
+              e.preventDefault();
+              pointer_close_ref.current = false;
+              menu_ref.current?.focus();
+            }}
+            onPointerDownOutside={() => { pointer_close_ref.current = true; }}
           >
-            <div className="p-1.5 pb-0">
-              <button
-                className="w-full px-2.5 py-2 rounded-[var(--aster-radius-item)] text-start flex items-center gap-2.5 transition-colors hover:bg-[var(--aster-floating-hover)]"
-                onClick={() => {
-                  if (email) {
-                    navigator.clipboard.writeText(email).catch(() => {});
-                    show_toast(t("copied_to_clipboard"), "success");
-                  }
-                }}
-              >
-                <div className="relative">
-                  <UserAvatar
-                    email={email || ""}
-                    profile_picture={profile_picture}
-                    profile_color={profile_color}
-                    display_name={display_name}
-                    size={32}
-                  />
-                  {bridge_running && (
-                    <div
-                      className="absolute -bottom-0.5 -end-0.5 w-2.5 h-2.5 rounded-full border-2"
-                      style={{
-                        backgroundColor: "var(--color-success)",
-                        borderColor: "var(--dropdown-bg)",
-                      }}
-                    />
-                  )}
-                </div>
-                <div className="flex flex-col min-w-0 flex-1">
-                  <span className="text-[13px] font-medium truncate" style={{ color: "var(--text-primary)" }}>
-                    {display_name || email || ""}
+            <div className="account_menu_card rounded-[18px] px-4 py-4">
+              <div className="flex items-center gap-3.5">
+                <UserAvatar
+                  email={email || ""}
+                  profile_picture={profile_picture}
+                  profile_color={profile_color}
+                  display_name={display_name}
+                  size={48}
+                />
+                <div className="flex flex-col min-w-0 flex-1 gap-0.5">
+                  <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
+                    {greeting}
                   </span>
-                  <span className="text-[12px] truncate" style={{ color: "var(--text-muted)" }}>
+                  <span
+                    className="min-w-0 text-[15px] font-semibold leading-tight truncate"
+                    style={{ color: "var(--text-primary)" }}
+                    title={account_name}
+                  >
+                    {account_name}
+                  </span>
+                  <button
+                    className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
+                    style={{ color: "var(--text-muted)" }}
+                    title={t("copy_address")}
+                    type="button"
+                    onClick={copy_email}
+                  >
                     {email}
-                  </span>
+                  </button>
                 </div>
-                <svg className="w-3.5 h-3.5 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} style={{ color: "var(--text-muted)" }} viewBox="0 0 24 24">
-                  <rect height="13" rx="2" width="13" x="9" y="9" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </button>
+              </div>
             </div>
 
-            <div className="h-px my-1.5 mx-1.5" style={{ backgroundColor: "var(--aster-floating-divider)" }} />
-
-            <div className="p-1.5 pt-0 space-y-1">
-              <Button
-                size="sm"
-                variant="destructive"
-                className="w-full text-[12px]"
+            <div className="mt-2 flex flex-col gap-2">
+              <button
+                className="account_menu_tile"
+                type="button"
                 onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
               >
-                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
-                  <path d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15m3 0 3-3m0 0-3-3m3 3H9" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                {t("sign_out")}
-              </Button>
+                <span className="account_menu_tile_icon">
+                  <ArrowRightStartOnRectangleIcon className="w-[18px] h-[18px]" />
+                </span>
+                <span className="account_menu_tile_label">{t("sign_out")}</span>
+              </button>
             </div>
-          </div>
-        )}
+          </PopoverContent>
+        </Popover>
       </div>
 
       <nav className="flex-1 px-2.5 pt-0.5 pb-2 relative">
@@ -1411,21 +1409,17 @@ function ConfigPanel({
 
   const email_value = email || "-";
 
-  const avatar_letter = (display_name || email || "?")[0].toUpperCase();
-  const avatar_bg = profile_color && HEX_COLOR.test(profile_color) ? profile_color : DEFAULT_PROFILE_COLOR;
 
   return (
     <div className="p-6 mx-auto max-w-3xl">
       <div className="flex items-center gap-3 mb-6">
-        <div className="w-10 h-10 rounded-full flex-shrink-0 overflow-hidden">
-          {profile_picture ? (
-            <img src={profile_picture} className="w-full h-full object-cover" alt="" draggable={false} />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center font-semibold text-[15px]" style={{ backgroundColor: avatar_bg, color: accent_foreground_for(avatar_bg) }}>
-              {avatar_letter}
-            </div>
-          )}
-        </div>
+        <UserAvatar
+          email={email || ""}
+          profile_picture={profile_picture}
+          profile_color={profile_color}
+          display_name={display_name}
+          size={40}
+        />
         <div className="min-w-0 flex-1">
           <p className="text-[15px] font-semibold text-txt-primary truncate">{display_name || email?.split("@")[0] || "-"}</p>
           <p className="text-[13px] text-txt-muted truncate">{email_value}</p>
@@ -2835,7 +2829,6 @@ function DashboardView({
         display_name={display_name}
         profile_picture={profile_picture}
         profile_color={profile_color}
-        bridge_running={bridge_running}
         active_tab={active_tab}
         on_tab_change={set_active_tab}
         on_sign_out={on_sign_out}

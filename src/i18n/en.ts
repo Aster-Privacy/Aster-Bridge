@@ -19,6 +19,15 @@
 
 const en = {
   copied_to_clipboard: "Copied to clipboard",
+  address_copied: "Address copied to clipboard",
+  copy_failed: "Couldn't copy to the clipboard",
+  copy_address: "Copy address",
+  account_menu: "Your account",
+  greeting_morning: "Good morning",
+  greeting_afternoon: "Good afternoon",
+  greeting_evening: "Good evening",
+  greeting_night: "Late night",
+  greeting_with_comma: "{{greeting}},",
   copied: "Copied",
   failed_to_copy: "Failed to copy to clipboard",
   cancel: "Cancel",
