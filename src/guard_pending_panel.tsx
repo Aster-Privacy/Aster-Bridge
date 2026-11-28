@@ -79,7 +79,7 @@ export function GuardInfoButton() {
       <PopoverTrigger asChild>
         <button
           aria-label={t("guard_info_label")}
-          className="-m-1 inline-flex items-center justify-center p-1 rounded-full text-txt-muted hover:text-txt-secondary transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
+          className="press_scale -m-1 inline-flex items-center justify-center p-1 rounded-full text-txt-muted hover:text-txt-secondary transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-brand"
           type="button"
           onBlur={hide_soon}
           onClick={(event) => {

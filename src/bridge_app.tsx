@@ -141,7 +141,7 @@ function ImportPanel({ progress, on_dismiss }: { progress: ImportProgress; on_di
             {progress.duplicates > 0 && ` ${t("import_duplicates_skipped", { count: progress.duplicates })}`}
           </p>
         </div>
-        <button type="button" onClick={on_dismiss} className="flex-shrink-0 text-txt-muted hover:text-txt-primary" aria-label={t("import_dismiss")}>
+        <button type="button" onClick={on_dismiss} className="press_scale flex-shrink-0 p-1 -m-1 rounded-full text-txt-muted hover:text-txt-primary" aria-label={t("import_dismiss")}>
           <XMarkIcon className="w-4 h-4" />
         </button>
       </div>
@@ -467,7 +467,7 @@ function ToastContainer() {
               </span>
               <button
                 aria-label={i18next.t("dismiss")}
-                className="flex-shrink-0 text-txt-muted hover:text-txt-primary transition-colors p-1.5 -m-1.5"
+                className="press_scale flex-shrink-0 rounded-full text-txt-muted hover:text-txt-primary transition-colors p-1.5 -m-1.5"
                 onClick={() => dismiss_toast(toast.id)}
               >
                 <XMarkIcon className="w-3.5 h-3.5" />
@@ -597,7 +597,7 @@ function CopyValue({ value, mono = true, secret = false }: { value: string; mono
       onClick={on_copy}
       title={t("copy_to_clipboard")}
       aria-label={t("copy_to_clipboard")}
-      className="group ms-auto inline-flex items-center justify-end gap-1.5 max-w-full min-w-0 h-8 rounded-[var(--aster-radius-item)] px-2 cursor-pointer transition-colors hover:bg-[var(--aster-field-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-edge-primary"
+      className="press_layer group ms-auto inline-flex items-center justify-end gap-1.5 max-w-full min-w-0 h-8 rounded-[var(--aster-radius-item)] px-2 cursor-pointer transition-colors hover:bg-[var(--aster-field-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-edge-primary"
     >
       <span title={value} className={`truncate text-txt-primary ${mono ? "font-mono" : ""}`}>{value}</span>
       <span className="flex-shrink-0 text-txt-muted group-hover:text-txt-primary">
@@ -623,7 +623,7 @@ function CopyIconButton({ value }: { value: string }) {
       onClick={on_copy}
       title={t("copy_to_clipboard")}
       aria-label={t("copy_to_clipboard")}
-      className="inline-flex items-center justify-center w-8 h-8 rounded-full text-txt-muted transition-colors hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary"
+      className="press_scale inline-flex items-center justify-center w-8 h-8 rounded-full text-txt-muted transition-colors hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary"
     >
       <CopyIcon />
     </button>
@@ -914,7 +914,7 @@ function SetupView({
               </p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_get_started")}</Button>
               {can_go_back && (
-                <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>
+                <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>
                   {t("setup_back_to_dashboard")}
                 </button>
               )}
@@ -932,7 +932,7 @@ function SetupView({
               <div className="w-full mt-6">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-xs font-medium text-txt-muted">{t("setup_expires_in", { time: format_time(time_left) })}</span>
-                  <button type="button" aria-label={t("setup_copy_code")} className="p-1.5 rounded-[var(--aster-radius-item)] transition-colors hover:bg-[var(--aster-field-hover)] text-txt-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_code}>
+                  <button type="button" aria-label={t("setup_copy_code")} className="press_scale p-1.5 rounded-[var(--aster-radius-item)] transition-colors hover:bg-[var(--aster-field-hover)] text-txt-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_code}>
                     <CopyIcon />
                   </button>
                 </div>
@@ -955,7 +955,7 @@ function SetupView({
                 <Button className="flex-1" size="xl" variant="secondary" onClick={handle_copy_code}>{t("setup_copy_code")}</Button>
                 <Button className="flex-1" size="xl" variant="depth" onClick={() => api.open_url(LINK_DEVICE_URL)}>{t("setup_open_browser")}</Button>
               </div>
-              <button type="button" className="mt-4 flex items-center gap-1.5 rounded-[var(--aster-radius-item)] text-xs text-txt-muted hover:text-txt-tertiary transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_link}>
+              <button type="button" className="mt-4 flex items-center gap-1.5 rounded-[var(--aster-radius-item)] text-xs text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_link}>
                 <span className="underline underline-offset-2">{LINK_DEVICE_URL}</span>
                 <CopyIcon />
               </button>
@@ -964,7 +964,7 @@ function SetupView({
                 <span className="text-xs text-txt-muted">{t("setup_listening")}</span>
               </div>
               {can_go_back && (
-                <button className="mt-4 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("cancel")}</button>
+                <button className="mt-4 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("cancel")}</button>
               )}
             </>
           )}
@@ -974,7 +974,7 @@ function SetupView({
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("setup_expired_title")}</h1>
               <p className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("setup_expired_subtitle")}</p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_get_new_code")}</Button>
-              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
+              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
           )}
 
@@ -983,7 +983,7 @@ function SetupView({
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("guard_denied_title")}</h1>
               <p role="status" className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("guard_denied")}</p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_get_new_code")}</Button>
-              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
+              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
           )}
 
@@ -992,7 +992,7 @@ function SetupView({
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("setup_error_title")}</h1>
               <p className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("setup_error_subtitle")}</p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_try_again")}</Button>
-              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
+              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
           )}
         </div>
@@ -1024,6 +1024,9 @@ function SidebarNavButton({
         color: active ? "var(--text-primary)" : "var(--text-secondary)",
       }}
       onClick={on_click}
+      onPointerDown={(event) => {
+        if (event.button === 0 && !active) on_click();
+      }}
     >
       <span
         className="w-4 h-4 flex-shrink-0 flex items-center justify-center"
@@ -1157,7 +1160,7 @@ function AccountMenu({
                   />
                 </span>
                 <button
-                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
+                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
                   style={{ color: "var(--text-muted)" }}
                   title={t("copy_address")}
                   type="button"
@@ -1518,7 +1521,7 @@ function InsecureSignInNotice({
           })}
         </p>
       </div>
-      <button type="button" onClick={on_dismiss} className="flex-shrink-0 text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
+      <button type="button" onClick={on_dismiss} className="press_scale flex-shrink-0 p-1 -m-1 rounded-full text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
         <XMarkIcon className="w-4 h-4" />
       </button>
     </div>
@@ -1543,7 +1546,7 @@ function UnverifiedKeysNotice({
         <p className="text-[15px] font-medium text-txt-primary leading-tight">{t("unverified_keys_title")}</p>
         <p className="text-[13px] text-txt-muted mt-1">{t("unverified_keys_body", { count })}</p>
       </div>
-      <button type="button" onClick={on_dismiss} className="flex-shrink-0 text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
+      <button type="button" onClick={on_dismiss} className="press_scale flex-shrink-0 p-1 -m-1 rounded-full text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
         <XMarkIcon className="w-4 h-4" />
       </button>
     </div>
@@ -1826,7 +1829,7 @@ function PasswordsPanel({
       {generated_password && (
         <IslandSection className="mb-6" tone="accent" title={t("password_created_banner")} footer={t("password_copy_hint")}
           trailing={
-            <button type="button" className="h-7 w-7 flex items-center justify-center rounded-full text-txt-muted transition-colors duration-150 hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" aria-label={t("dismiss")} onClick={() => set_generated_password(null)}>
+            <button type="button" className="press_scale h-7 w-7 flex items-center justify-center rounded-full text-txt-muted transition-colors duration-150 hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" aria-label={t("dismiss")} onClick={() => set_generated_password(null)}>
               <XMarkIcon className="w-4 h-4" />
             </button>
           }
@@ -1859,7 +1862,7 @@ function PasswordsPanel({
               <button
                 key={s}
                 type="button"
-                className="text-[13px] h-7 px-3 rounded-full bg-[var(--aster-field-bg)] text-txt-secondary transition-colors hover:bg-[var(--aster-field-hover)] hover:text-txt-primary"
+                className="press_layer text-[13px] h-7 px-3 rounded-full bg-[var(--aster-field-bg)] text-txt-secondary transition-colors hover:bg-[var(--aster-field-hover)] hover:text-txt-primary"
                 onClick={() => set_new_password_label(s)}
               >
                 {s}
@@ -1980,14 +1983,14 @@ function BuiltinTagsGroup() {
                 <SelectValue />
               </SelectTrigger>
               <SelectContent align="end">
-                <SelectItem value="auto">
+                <SelectItem className="press_layer" value="auto">
                   {entry.mode === "auto" && matched ? t("builtin_tag_auto_matched", { label: matched }) : t("builtin_tag_auto")}
                 </SelectItem>
                 {data.labels.map((l) => (
-                  <SelectItem key={l.tag_token} value={`label:${l.tag_token}`}>{l.name}</SelectItem>
+                  <SelectItem className="press_layer" key={l.tag_token} value={`label:${l.tag_token}`}>{l.name}</SelectItem>
                 ))}
-                <SelectItem value="create">{t("builtin_tag_new_label")}</SelectItem>
-                <SelectItem value="off">{t("builtin_tag_off")}</SelectItem>
+                <SelectItem className="press_layer" value="create">{t("builtin_tag_new_label")}</SelectItem>
+                <SelectItem className="press_layer" value="off">{t("builtin_tag_off")}</SelectItem>
               </SelectContent>
             </Select>
           </SettingRow>
@@ -2955,7 +2958,7 @@ function PlanGateFull({ on_retry }: { on_retry: () => void }) {
         <button
           onClick={handle_retry}
           disabled={retrying}
-          className="text-xs text-txt-muted hover:text-txt-secondary transition-colors disabled:opacity-50"
+          className="text-xs text-txt-muted hover:text-txt-secondary active:opacity-70 transition-colors disabled:opacity-50"
         >
           {retrying ? t("checking") : t("plan_gate_retry")}
         </button>

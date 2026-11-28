@@ -169,7 +169,7 @@ export function HeaderSearch({
         {(query || panel_open) && (
           <button
             aria-label={query ? t("settings_search_clear") : t("settings_search_close")}
-            className="flex-shrink-0 p-1.5 rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-txt-primary transition-colors"
+            className="press_scale flex-shrink-0 p-1.5 rounded-full text-[var(--text-secondary)] hover:bg-[var(--bg-hover)] hover:text-txt-primary transition-colors"
             type="button"
             onClick={() => {
               if (query) {
@@ -214,7 +214,7 @@ export function HeaderSearch({
                 <li
                   key={hit.entry.id}
                   aria-selected={position === active}
-                  className={`flex items-center gap-3 mx-1.5 px-3 py-2 rounded-xl cursor-pointer transition-colors ${position === active ? "bg-[var(--bg-hover)]" : ""}`}
+                  className={`press_layer flex items-center gap-3 mx-1.5 px-3 py-2 rounded-xl cursor-pointer transition-colors ${position === active ? "bg-[var(--bg-hover)]" : ""}`}
                   data-search-result={hit.entry.id}
                   id={`${list_id}-${hit.entry.id}`}
                   role="option"

@@ -168,6 +168,57 @@ input[type="number"] {
   will-change: transform, opacity;
 }
 
+.sidebar-nav-btn:active,
+.account_menu_tile:active,
+.press_layer:active:not(:disabled),
+.aster_btn_secondary:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_outline:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_ghost:active:not(:disabled):not([aria-disabled="true"]) {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--text-primary) 8%, transparent),
+    color-mix(in srgb, var(--text-primary) 8%, transparent)
+  );
+}
+
+.dark .sidebar-nav-btn:active,
+.dark .account_menu_tile:active,
+.dark .press_layer:active:not(:disabled),
+.dark .aster_btn_secondary:active:not(:disabled):not([aria-disabled="true"]),
+.dark .aster_btn_outline:active:not(:disabled):not([aria-disabled="true"]),
+.dark .aster_btn_ghost:active:not(:disabled):not([aria-disabled="true"]) {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--text-primary) 9%, transparent),
+    color-mix(in srgb, var(--text-primary) 9%, transparent)
+  );
+}
+
+.aster_btn_primary:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_destructive:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_depth:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_depth_destructive:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_upgrade:active:not(:disabled):not([aria-disabled="true"]) {
+  filter: brightness(0.9);
+}
+
+button.press_scale:active,
+.aster_modal_close:active {
+  background-color: rgb(0 0 0 / 0.12) !important;
+  opacity: 0.75;
+}
+
+.dark button.press_scale:active,
+.dark .aster_modal_close:active {
+  background-color: rgb(255 255 255 / 0.18) !important;
+}
+
+.aster_switch:active:not(:has(.aster_switch_input:disabled)) .aster_switch_track {
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--text-primary) 8%, transparent);
+}
+
+.dark .aster_switch:active:not(:has(.aster_switch_input:disabled)) .aster_switch_track {
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--text-primary) 9%, transparent);
+}
+
 @keyframes panel-in {
   from {
     opacity: 0;

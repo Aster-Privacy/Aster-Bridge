@@ -531,7 +531,7 @@ export function UpdateCard({
         {can_dismiss && (
           <button
             aria-label={t("dismiss")}
-            className="-me-1 flex h-7 w-7 flex-shrink-0 items-center justify-center self-start rounded-lg text-txt-muted transition-colors hover:bg-surf-hover hover:text-txt-primary"
+            className="press_scale -me-1 flex h-7 w-7 flex-shrink-0 items-center justify-center self-start rounded-lg text-txt-muted transition-colors hover:bg-surf-hover hover:text-txt-primary"
             type="button"
             onClick={on_dismiss}
           >
@@ -595,7 +595,7 @@ export function UpdateCard({
                 <button
                   aria-controls={notes_id}
                   aria-expanded={notes_open}
-                  className="-ms-1.5 flex h-8 items-center gap-1 rounded-lg px-1.5 text-[12.5px] font-medium text-txt-secondary transition-colors hover:bg-surf-hover hover:text-txt-primary"
+                  className="press_layer -ms-1.5 flex h-8 items-center gap-1 rounded-lg px-1.5 text-[12.5px] font-medium text-txt-secondary transition-colors hover:bg-surf-hover hover:text-txt-primary"
                   type="button"
                   onClick={() => set_notes_open((open) => !open)}
                 >
