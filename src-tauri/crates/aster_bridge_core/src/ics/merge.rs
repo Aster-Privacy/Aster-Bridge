@@ -111,6 +111,9 @@ pub(crate) fn merge_component(
     let (event, ctx) = single_event(&component.body)?;
     let fields = vevent_fields(&event, &ctx)?;
     let mut blob = existing.cloned().unwrap_or_default();
+    let stored_ms = |key: &str| existing.and_then(|e| e.get(key)).and_then(Value::as_str).and_then(iso_to_ms);
+    let same_start = stored_ms("starts_at").is_some_and(|ms| (ms - fields.starts_ms).abs() < 1_000);
+    let same_end = stored_ms("ends_at").is_some_and(|ms| (ms - fields.ends_ms).abs() < 1_000);
     let previous = previous_responses(existing);
     if existing.is_none() || normalize_identifier(blob.get("uid")).is_none() {
         blob.insert("uid".into(), Value::from(fields.uid.clone()));
@@ -121,6 +124,20 @@ pub(crate) fn merge_component(
     blob.insert("starts_at".into(), Value::from(format_iso(fields.starts_ms)));
     blob.insert("ends_at".into(), Value::from(format_iso(fields.ends_ms)));
     blob.insert("is_all_day".into(), Value::Bool(fields.all_day));
+    for (key, zone, same) in [
+        ("start_time_zone", fields.start_zone, same_start),
+        ("end_time_zone", fields.end_zone, same_end),
+    ] {
+        match zone {
+            Some(name) => {
+                blob.insert(key.into(), Value::from(name));
+            }
+            None if same && !fields.all_day => {}
+            None => {
+                blob.remove(key);
+            }
+        }
+    }
     blob.insert("status".into(), Value::from(fields.status.unwrap_or("confirmed")));
     blob.insert(
         "attendees".into(),

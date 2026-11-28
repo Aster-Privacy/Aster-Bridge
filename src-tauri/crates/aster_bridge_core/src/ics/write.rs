@@ -263,23 +263,71 @@ impl Form {
     }
 }
 
-fn zone_name_of(rule: Option<&Rule>) -> Option<Tz> {
-    let name = rule?.time_zone.as_deref()?;
-    let tz = valid_time_zone(name)?;
+fn zone_form(name: Option<&str>) -> Option<Form> {
+    let tz = valid_time_zone(name?.trim())?;
     if tz == Tz::UTC {
-        None
+        Some(Form::Utc)
     } else {
-        Some(tz)
+        Some(Form::Zoned(tz))
     }
+}
+
+fn rule_form(rule: Option<&Rule>) -> Option<Form> {
+    zone_form(rule?.time_zone.as_deref())
+}
+
+fn blob_form(member: &Member, key: &str) -> Option<Form> {
+    zone_form(member.blob.get(key)?.as_str())
 }
 
 fn form_of(member: &Member, master_rule: Option<&Rule>) -> Form {
     if member.all_day {
         return Form::Date;
     }
-    match zone_name_of(member.rule.as_ref()).or_else(|| zone_name_of(master_rule)) {
-        Some(tz) => Form::Zoned(tz),
-        None => Form::Utc,
+    rule_form(member.rule.as_ref())
+        .or_else(|| blob_form(member, "start_time_zone"))
+        .or_else(|| rule_form(master_rule))
+        .unwrap_or(Form::Utc)
+}
+
+fn end_form_of(member: &Member, master_rule: Option<&Rule>) -> Form {
+    if member.all_day {
+        return Form::Date;
+    }
+    blob_form(member, "end_time_zone")
+        .or_else(|| rule_form(member.rule.as_ref()))
+        .or_else(|| rule_form(master_rule))
+        .unwrap_or(Form::Utc)
+}
+
+fn wall_shift(form: Form, ms: i64) -> i64 {
+    match form {
+        Form::Zoned(tz) => {
+            let zone = Zone::Named(tz);
+            zone.instant_of(&zone.wall_of(ms)) - ms
+        }
+        _ => 0,
+    }
+}
+
+fn event_forms(member: &Member, master_rule: Option<&Rule>) -> (Form, Form, i64) {
+    let zoned_start = form_of(member, master_rule);
+    let start = if member.rule.is_some() { zoned_start } else { exact_form(zoned_start, member.starts_ms) };
+    let end_ms = if member.all_day {
+        all_day_end_exclusive(member)
+    } else if member.rule.is_some() {
+        member.ends_ms.saturating_add(wall_shift(zoned_start, member.starts_ms))
+    } else {
+        member.ends_ms
+    };
+    (start, exact_form(end_form_of(member, master_rule), end_ms), end_ms)
+}
+
+fn exact_form(form: Form, ms: i64) -> Form {
+    if wall_shift(form, ms).abs() < 1_000 {
+        form
+    } else {
+        Form::Utc
     }
 }
 
@@ -543,7 +591,7 @@ fn render_event(
     text_units: usize,
 ) {
     let blob = member.blob;
-    let form = form_of(member, master_rule);
+    let (form, end_form, end_ms) = event_forms(member, master_rule);
     let extra = extra_object(blob);
     push_folded(out, "BEGIN:VEVENT");
     let mut event = Event { out, props: 0 };
@@ -553,8 +601,7 @@ fn render_event(
     event.push(&format!("LAST-MODIFIED:{}", stamp_text(member.updated_ms)));
     event.push(&format!("SEQUENCE:{}", normalized_sequence(blob)));
     event.push(&format!("DTSTART{}:{}", form.params(), form.value(member.starts_ms)));
-    let end_ms = if member.all_day { all_day_end_exclusive(member) } else { member.ends_ms };
-    event.push(&format!("DTEND{}:{}", form.params(), form.value(end_ms)));
+    event.push(&format!("DTEND{}:{}", end_form.params(), end_form.value(end_ms)));
     if let Some(ms) = member.recurrence_ms {
         let id_form = if member.all_day { Form::Date } else { Form::Utc };
         event.push(&format!("RECURRENCE-ID{}:{}", id_form.params(), id_form.value(ms)));
@@ -573,7 +620,8 @@ fn render_event(
             .collect();
         push_list(&mut event, "EXDATE", form, &exdates);
         let rdates: Vec<i64> = rule.extra_dates.iter().filter_map(|e| iso_to_ms(e)).filter(|ms| renderable(*ms)).collect();
-        push_list(&mut event, "RDATE", form, &rdates);
+        let rdate_form = if rdates.iter().any(|ms| wall_shift(form, *ms).abs() >= 1_000) { Form::Utc } else { form };
+        push_list(&mut event, "RDATE", rdate_form, &rdates);
     }
     let title = truncate_units(string_field(blob, "title"), MAX_TITLE_UNITS.min(text_units));
     event.push(&format!("SUMMARY:{}", escape_text(&title)));
@@ -735,9 +783,12 @@ fn render_with_steps(
     let all: Vec<&Member> = master.iter().chain(overrides.iter()).collect();
     let mut zones: Vec<Tz> = Vec::new();
     for member in &all {
-        if let Form::Zoned(tz) = form_of(member, master_rule) {
-            if !zones.contains(&tz) {
-                zones.push(tz);
+        let (start, end, _) = event_forms(member, master_rule);
+        for form in [start, end] {
+            if let Form::Zoned(tz) = form {
+                if !zones.contains(&tz) {
+                    zones.push(tz);
+                }
             }
         }
     }

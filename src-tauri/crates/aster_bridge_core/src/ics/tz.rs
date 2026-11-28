@@ -134,10 +134,15 @@ impl Zone {
     }
 
     pub(crate) fn instant_of(&self, wall: &Wall) -> i64 {
-        let wall_as_utc = wall_to_ms(wall);
-        let first = self.offset_ms(wall_as_utc);
-        let refined = self.offset_ms(wall_as_utc - first);
-        wall_as_utc - refined
+        let wall_ms = wall_to_ms(wall);
+        let before = self.offset_ms(wall_ms.saturating_sub(DAY_MS));
+        let after = self.offset_ms(wall_ms.saturating_add(DAY_MS));
+        let fits = |offset: i64| self.offset_ms(wall_ms.saturating_sub(offset)) == offset;
+        match (fits(before), fits(after)) {
+            (true, true) => wall_ms.saturating_sub(before.max(after)),
+            (false, true) => wall_ms.saturating_sub(after),
+            _ => wall_ms.saturating_sub(before),
+        }
     }
 
     pub(crate) fn name(&self) -> Option<&'static str> {
@@ -587,7 +592,7 @@ mod tests {
         let mut w = date_wall(2026, 3, 8);
         w.hour = 2;
         w.minute = 30;
-        assert_eq!(format_iso(zone.instant_of(&w)), "2026-03-08T06:30:00.000Z");
+        assert_eq!(format_iso(zone.instant_of(&w)), "2026-03-08T07:30:00.000Z");
         w.hour = 1;
         w.day = 1;
         w.month = 11;
@@ -595,6 +600,18 @@ mod tests {
         w.hour = 12;
         w.month = 7;
         assert_eq!(format_iso(zone.instant_of(&w)), "2026-07-01T16:30:00.000Z");
+        let berlin = Zone::Named(Tz::Europe__Berlin);
+        let mut b = date_wall(2026, 10, 25);
+        b.hour = 2;
+        b.minute = 30;
+        assert_eq!(format_iso(berlin.instant_of(&b)), "2026-10-25T00:30:00.000Z");
+        b.month = 3;
+        b.day = 29;
+        assert_eq!(format_iso(berlin.instant_of(&b)), "2026-03-29T01:30:00.000Z");
+        let tokyo = Zone::Named(Tz::Asia__Tokyo);
+        let mut t = date_wall(2026, 6, 1);
+        t.hour = 9;
+        assert_eq!(format_iso(tokyo.instant_of(&t)), "2026-06-01T00:00:00.000Z");
     }
 
     #[test]

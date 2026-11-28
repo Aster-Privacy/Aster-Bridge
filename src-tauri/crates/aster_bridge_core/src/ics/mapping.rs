@@ -97,6 +97,8 @@ pub(crate) struct Fields {
     pub starts_ms: i64,
     pub ends_ms: i64,
     pub all_day: bool,
+    pub start_zone: Option<String>,
+    pub end_zone: Option<String>,
     pub status: Option<&'static str>,
     pub attendees: Vec<Value>,
     pub tags: Vec<String>,
@@ -262,6 +264,14 @@ fn value_kind(line: &ContentLine) -> Result<Option<bool>, IcsError> {
         Some("DATE-TIME") => Ok(Some(false)),
         Some(_) => Err(IcsError::ValidCalendarData),
     }
+}
+
+fn stamp_zone_name(stamp: &Stamp) -> Option<String> {
+    if stamp.date || stamp.utc {
+        return None;
+    }
+    let zone = stamp.zone.clone().unwrap_or_else(host_zone);
+    zone.name().filter(|name| *name != Tz::UTC.name()).map(str::to_string)
 }
 
 pub(crate) fn parse_stamp(line: &ContentLine, ctx: &Ctx) -> Result<Stamp, IcsError> {
@@ -848,12 +858,15 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
     }
     let start = parse_stamp(dtstart, ctx)?;
     let all_day = start.date;
+    let start_zone = stamp_zone_name(&start);
+    let mut end_zone = start_zone.clone();
     let end_exclusive = match (dtend, duration) {
         (Some(line), _) => {
             let end = parse_stamp(line, ctx)?;
             if end.date != all_day {
                 return Err(IcsError::ValidCalendarData);
             }
+            end_zone = stamp_zone_name(&end);
             end.ms
         }
         (None, Some(line)) => {
@@ -944,7 +957,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
                 Some(Tz::UTC.name().to_string())
             } else {
                 match &start.zone {
-                    None => None,
+                    None => host_zone().name().map(str::to_string),
                     Some(Zone::Named(tz)) => Some(tz.name().to_string()),
                     Some(Zone::Custom(_)) => return Err(IcsError::ValidCalendarData),
                 }
@@ -997,6 +1010,8 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
         starts_ms: start.ms,
         ends_ms,
         all_day,
+        start_zone,
+        end_zone,
         status,
         attendees,
         tags,

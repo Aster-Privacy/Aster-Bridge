@@ -1078,3 +1078,224 @@ fn merge_keeps_stored_all_day_exception_text() {
     assert!(text.is_ok());
     assert_eq!(merged.map(|m| m["recurrence_exceptions"].clone()), Some(stored));
 }
+
+#[test]
+fn blob_zones_render_as_tzid() {
+    let mut blob = timed_blob();
+    blob.insert("start_time_zone".into(), json!("America/New_York"));
+    blob.insert("end_time_zone".into(), json!("Europe/Berlin"));
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("DTSTART;TZID=America/New_York:20260302T100000\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;TZID=Europe/Berlin:20260302T170000\r\n"), "{flat}");
+    assert!(flat.contains("TZID:America/New_York\r\n"));
+    assert!(flat.contains("TZID:Europe/Berlin\r\n"));
+    let back = reimport(&render_one(&blob));
+    assert_eq!(back[0]["start_time_zone"], json!("America/New_York"));
+    assert_eq!(back[0]["end_time_zone"], json!("Europe/Berlin"));
+    assert_eq!(back[0]["starts_at"], blob["starts_at"]);
+    assert_eq!(back[0]["ends_at"], blob["ends_at"]);
+}
+
+#[test]
+fn invalid_or_utc_blob_zones_render_as_utc() {
+    for zone in ["UTC", "Not/AZone", ""] {
+        let mut blob = timed_blob();
+        blob.insert("start_time_zone".into(), json!(zone));
+        let flat = unfold(&render_one(&blob));
+        assert!(flat.contains("DTSTART:20260302T150000Z\r\n"), "{zone}: {flat}");
+    }
+}
+
+#[test]
+fn client_zone_changes_update_the_blob() {
+    let text = event("").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART;TZID=Asia/Tokyo:20260301T190000\r\nDTEND;TZID=Asia/Tokyo:20260301T200000",
+    );
+    let resource = parse_resource(text.as_bytes()).expect("parse");
+    let mut existing = timed_blob();
+    existing.insert("start_time_zone".into(), json!("America/New_York"));
+    existing.insert("end_time_zone".into(), json!("America/New_York"));
+    let merged = merge_component(Some(&existing), &resource.components[0]).expect("merge");
+    assert_eq!(merged["start_time_zone"], json!("Asia/Tokyo"));
+    assert_eq!(merged["end_time_zone"], json!("Asia/Tokyo"));
+    assert_eq!(merged["starts_at"], json!("2026-03-01T10:00:00.000Z"));
+    let utc = parse_resource(event("").as_bytes()).expect("parse");
+    let cleared = merge_component(Some(&existing), &utc.components[0]).expect("merge");
+    assert!(cleared.get("start_time_zone").is_none());
+    assert!(cleared.get("end_time_zone").is_none());
+}
+
+#[test]
+fn all_day_events_carry_no_zone() {
+    let text = event("").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART;VALUE=DATE:20260301\r\nDTEND;VALUE=DATE:20260302",
+    );
+    let mut existing = timed_blob();
+    existing.insert("start_time_zone".into(), json!("America/New_York"));
+    let resource = parse_resource(text.as_bytes()).expect("parse");
+    let merged = merge_component(Some(&existing), &resource.components[0]).expect("merge");
+    assert_eq!(merged["is_all_day"], json!(true));
+    assert!(merged.get("start_time_zone").is_none());
+    let mut blob = merged.clone();
+    blob.insert("start_time_zone".into(), json!("America/New_York"));
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260301\r\n"), "{flat}");
+}
+
+#[test]
+fn floating_times_take_the_host_zone() {
+    set_test_host(Some(chrono_tz::Europe::Paris));
+    let text = event("RRULE:FREQ=DAILY;COUNT=3\r\n").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART:20260301T100000\r\nDTEND:20260301T110000",
+    );
+    let back = reimport(&text);
+    set_test_host(None);
+    assert_eq!(back[0]["starts_at"], json!("2026-03-01T09:00:00.000Z"));
+    assert_eq!(back[0]["start_time_zone"], json!("Europe/Paris"));
+    assert_eq!(back[0]["recurrence"]["time_zone"], json!("Europe/Paris"));
+}
+
+#[test]
+fn utc_rule_zone_wins_over_start_zone() {
+    let mut blob = recurring_blob();
+    blob["recurrence"]["time_zone"] = json!("UTC");
+    blob.insert("start_time_zone".into(), json!("America/New_York"));
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("DTSTART:20260302T080000Z\r\n"), "{flat}");
+    assert!(flat.contains("DTEND:20260302T083000Z\r\n"), "{flat}");
+    assert!(!flat.contains("TZID=America/New_York"), "{flat}");
+}
+
+fn override_section(text: &str) -> String {
+    let flat = unfold(text);
+    let at = flat.find("RECURRENCE-ID").expect("override");
+    let begin = flat[..at].rfind("BEGIN:VEVENT").expect("begin");
+    let end = at + flat[at..].find("END:VEVENT").expect("end");
+    flat[begin..end].to_string()
+}
+
+#[test]
+fn overrides_use_their_own_start_zone() {
+    let master = recurring_blob();
+    let mut moved = override_blob();
+    moved.insert("start_time_zone".into(), json!("America/New_York"));
+    moved.insert("end_time_zone".into(), json!("America/New_York"));
+    let text = render_resource(&[&master, &moved], None, &[]).expect("render").to_string();
+    let own = override_section(&text);
+    assert!(own.contains("DTSTART;TZID=America/New_York:20260309T060000\r\n"), "{own}");
+    assert!(own.contains("DTEND;TZID=America/New_York:20260309T063000\r\n"), "{own}");
+    let plain = override_blob();
+    let text = render_resource(&[&master, &plain], None, &[]).expect("render").to_string();
+    let inherited = override_section(&text);
+    assert!(inherited.contains("DTSTART;TZID=Europe/Berlin:20260309T110000\r\n"), "{inherited}");
+    assert!(inherited.contains("DTEND;TZID=Europe/Berlin:20260309T113000\r\n"), "{inherited}");
+}
+
+#[test]
+fn end_zone_does_not_borrow_the_start_zone() {
+    let mut blob = timed_blob();
+    blob.insert("start_time_zone".into(), json!("America/New_York"));
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("DTSTART;TZID=America/New_York:20260302T100000\r\n"), "{flat}");
+    assert!(flat.contains("DTEND:20260302T160000Z\r\n"), "{flat}");
+    let mut series = recurring_blob();
+    series.insert("end_time_zone".into(), json!("UTC"));
+    let flat = unfold(&render_one(&series));
+    assert!(flat.contains("DTSTART;TZID=Europe/Berlin:20260302T090000\r\n"), "{flat}");
+    assert!(flat.contains("DTEND:20260302T083000Z\r\n"), "{flat}");
+    let flat = unfold(&render_one(&recurring_blob()));
+    assert!(flat.contains("DTEND;TZID=Europe/Berlin:20260302T093000\r\n"), "{flat}");
+}
+
+#[test]
+fn repeated_hour_times_keep_their_instant() {
+    let mut blob = timed_blob();
+    blob.insert("starts_at".into(), json!("2026-11-01T05:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-11-01T06:30:00.000Z"));
+    blob.insert("start_time_zone".into(), json!("America/New_York"));
+    blob.insert("end_time_zone".into(), json!("America/New_York"));
+    let text = render_one(&blob);
+    let flat = unfold(&text);
+    assert!(flat.contains("DTSTART;TZID=America/New_York:20261101T010000\r\n"), "{flat}");
+    assert!(flat.contains("DTEND:20261101T063000Z\r\n"), "{flat}");
+    let back = reimport(&text);
+    assert_eq!(back[0]["starts_at"], blob["starts_at"]);
+    assert_eq!(back[0]["ends_at"], blob["ends_at"]);
+}
+
+#[test]
+fn repeated_hour_series_keep_their_duration() {
+    let mut blob = recurring_blob();
+    blob.insert("starts_at".into(), json!("2026-11-01T06:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-11-01T06:30:00.000Z"));
+    blob["recurrence"]["time_zone"] = json!("America/New_York");
+    let text = render_one(&blob);
+    let flat = unfold(&text);
+    assert!(flat.contains("DTSTART;TZID=America/New_York:20261101T010000\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;TZID=America/New_York:20261101T013000\r\n"), "{flat}");
+}
+
+#[test]
+fn unchanged_utc_times_keep_the_stored_zone() {
+    let mut existing = timed_blob();
+    existing.insert("start_time_zone".into(), json!("America/New_York"));
+    existing.insert("end_time_zone".into(), json!("America/New_York"));
+    let text = event("").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART:20260302T150000Z\r\nDTEND:20260302T170000Z",
+    );
+    let resource = parse_resource(text.as_bytes()).expect("parse");
+    let merged = merge_component(Some(&existing), &resource.components[0]).expect("merge");
+    assert_eq!(merged["start_time_zone"], json!("America/New_York"));
+    assert!(merged.get("end_time_zone").is_none());
+}
+
+#[test]
+fn repeated_hours_east_of_utc_take_the_first_instant() {
+    let mut blob = timed_blob();
+    blob.insert("starts_at".into(), json!("2026-10-25T00:30:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-10-25T01:30:00.000Z"));
+    blob.insert("start_time_zone".into(), json!("Europe/Berlin"));
+    blob.insert("end_time_zone".into(), json!("Europe/Berlin"));
+    let text = render_one(&blob);
+    let flat = unfold(&text);
+    assert!(flat.contains("DTSTART;TZID=Europe/Berlin:20261025T023000\r\n"), "{flat}");
+    assert!(flat.contains("DTEND:20261025T013000Z\r\n"), "{flat}");
+    let back = reimport(&text);
+    assert_eq!(back[0]["starts_at"], blob["starts_at"]);
+    assert_eq!(back[0]["ends_at"], blob["ends_at"]);
+    let put = event("").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART;TZID=Europe/Berlin:20261025T023000\r\nDTEND;TZID=Europe/Berlin:20261025T040000",
+    );
+    assert_ne!(put, event(""));
+    let resource = parse_resource(put.as_bytes()).expect("parse");
+    let merged = merge_component(None, &resource.components[0]).expect("merge");
+    assert_eq!(merged["starts_at"], json!("2026-10-25T00:30:00.000Z"));
+    assert_eq!(merged["ends_at"], json!("2026-10-25T03:00:00.000Z"));
+}
+
+#[test]
+fn unused_zones_are_not_declared() {
+    let mut blob = timed_blob();
+    blob.insert("starts_at".into(), json!("2026-11-01T06:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-11-01T06:30:00.000Z"));
+    blob.insert("start_time_zone".into(), json!("America/New_York"));
+    blob.insert("end_time_zone".into(), json!("America/New_York"));
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("DTSTART:20261101T060000Z\r\n"), "{flat}");
+    assert!(!flat.contains("BEGIN:VTIMEZONE"), "{flat}");
+}
+
+#[test]
+fn repeated_hour_extra_dates_render_as_utc() {
+    let mut blob = recurring_blob();
+    blob["recurrence"]["time_zone"] = json!("America/New_York");
+    blob["recurrence"]["extra_dates"] = json!(["2026-11-01T06:30:00.000Z"]);
+    let text = render_one(&blob);
+    let flat = unfold(&text);
+    assert!(flat.contains("RDATE:20261101T063000Z\r\n"), "{flat}");
+}
