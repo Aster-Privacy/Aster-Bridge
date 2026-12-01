@@ -36,14 +36,14 @@ use super::limits::{
     DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS,
     MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES,
     MAX_LOCATION_UNITS, MAX_NAME_BYTES, MAX_OCCURRENCE_SPAN_MS, MAX_PROPS_PER_COMPONENT, MAX_REMINDER_MINUTES, MAX_TAGS,
-    MAX_TAG_UNITS, MAX_TEXT_FIELD_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_YEAR, MIN_YEAR, PRODID,
+    MAX_TAG_UNITS, MAX_TEXT_FIELD_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_VEVENTS, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::mapping::{
     format_params, normalize_aster, safe_http_url, truncate_units, utf16_len, ASTER_FIELDS, CALENDAR_REGENERATED,
     REGENERATED_PROPS,
 };
 use super::parse::parse_tree;
-use super::rrule::{exception_key, iso_to_ms, normalize_iso_list, rule_from_blob, rule_to_rrule, Rule};
+use super::rrule::{clamped_rule, exception_key, iso_to_ms, normalize_iso_list, rule_from_blob, rule_to_rrule, Rule};
 use super::tz::{host_zone, render_vtimezone, valid_time_zone, Zone};
 use super::{IcsError, IndexEntry};
 
@@ -199,7 +199,7 @@ fn renderable(ms: i64) -> bool {
 fn valid_uid(uid: &str) -> bool {
     !uid.is_empty()
         && uid.len() <= MAX_UID_BYTES
-        && !uid.chars().any(|c| c.is_control() || c == ';' || is_xml_noncharacter(c))
+        && !uid.chars().any(|c| c.is_control() || is_xml_noncharacter(c))
 }
 
 fn build_member<'a>(blob: &'a Map<String, Value>, stamps: Option<&(i64, i64)>) -> Result<Member<'a>, IcsError> {
@@ -331,10 +331,27 @@ fn exact_form(form: Form, ms: i64) -> Form {
     }
 }
 
+fn recurrence_form(all_day: bool, master_form: Option<Form>, ms: i64) -> Form {
+    match master_form {
+        Some(Form::Zoned(tz)) => exact_form(Form::Zoned(tz), ms),
+        Some(Form::Utc) => Form::Utc,
+        _ if all_day => Form::Date,
+        _ => Form::Utc,
+    }
+}
+
 fn all_day_end_exclusive(member: &Member) -> i64 {
+    all_day_exclusive_ms(member.starts_ms, member.ends_ms)
+}
+
+pub(crate) fn all_day_last_key(starts_ms: i64, ends_ms: i64) -> String {
+    occurrence_key(all_day_exclusive_ms(starts_ms, ends_ms.max(starts_ms)) - 1, true)
+}
+
+fn all_day_exclusive_ms(starts_ms: i64, ends_ms: i64) -> i64 {
     let host = host_zone();
-    let sw = host.wall_of(member.starts_ms);
-    let ew = host.wall_of(member.ends_ms);
+    let sw = host.wall_of(starts_ms);
+    let ew = host.wall_of(ends_ms);
     let start_day = day_number(sw.year, sw.month, sw.day);
     let raw_end = day_number(ew.year, ew.month, ew.day);
     let at_midnight = ew.hour == 0 && ew.minute == 0 && ew.second == 0 && ew.millisecond == 0;
@@ -587,6 +604,7 @@ fn render_event(
     uid: &str,
     member: &Member,
     master_rule: Option<&Rule>,
+    master_form: Option<Form>,
     override_ms: &[i64],
     text_units: usize,
 ) {
@@ -603,12 +621,16 @@ fn render_event(
     event.push(&format!("DTSTART{}:{}", form.params(), form.value(member.starts_ms)));
     event.push(&format!("DTEND{}:{}", end_form.params(), end_form.value(end_ms)));
     if let Some(ms) = member.recurrence_ms {
-        let id_form = if member.all_day { Form::Date } else { Form::Utc };
+        let id_form = recurrence_form(member.all_day, master_form, ms);
         event.push(&format!("RECURRENCE-ID{}:{}", id_form.params(), id_form.value(ms)));
     }
     if let Some(rule) = &member.rule {
-        event.push(&format!("RRULE:{}", rule_to_rrule(rule, member.all_day)));
         let zone = if member.all_day { host_zone() } else { rule.zone() };
+        let rrule = match clamped_rule(rule, &zone.wall_of(member.starts_ms)) {
+            Some(clamped) => rule_to_rrule(&clamped, member.all_day),
+            None => rule_to_rrule(rule, member.all_day),
+        };
+        event.push(&format!("RRULE:{rrule}"));
         let skip: BTreeSet<String> = override_ms
             .iter()
             .map(|ms| exception_key(*ms, member.all_day, &zone))
@@ -781,6 +803,10 @@ fn render_with_steps(
     }
     let master_rule = master.as_ref().and_then(|m| m.rule.as_ref());
     let all: Vec<&Member> = master.iter().chain(overrides.iter()).collect();
+    if all.len() > MAX_VEVENTS {
+        return Err(IcsError::MaxResourceSize);
+    }
+    let master_form = master.as_ref().map(|m| event_forms(m, None).0);
     let mut zones: Vec<Tz> = Vec::new();
     for member in &all {
         let (start, end, _) = event_forms(member, master_rule);
@@ -819,10 +845,10 @@ fn render_with_steps(
     for &text_units in steps {
         let mut out = Zeroizing::new(head.as_str().to_owned());
         if let Some(master) = &master {
-            render_event(&mut out, &uid, master, None, &override_ms, text_units);
+            render_event(&mut out, &uid, master, None, None, &override_ms, text_units);
         }
         for member in &overrides {
-            render_event(&mut out, &uid, member, master_rule, &[], text_units);
+            render_event(&mut out, &uid, member, master_rule, master_form, &[], text_units);
         }
         push_folded(&mut out, "END:VCALENDAR");
         let checked = if strict { parse_tree(out.as_bytes()).map(|_| ()) } else { split_lines(out.as_bytes()).map(|_| ()) };

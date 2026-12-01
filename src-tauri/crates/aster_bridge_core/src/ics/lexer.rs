@@ -236,10 +236,8 @@ pub(crate) fn unescape_text(value: &str) -> Result<String, IcsError> {
             Some(';') => out.push(';'),
             Some(',') => out.push(','),
             Some('n') | Some('N') => out.push('\n'),
-            _ => {
-                out.zeroize();
-                return Err(IcsError::ValidCalendarData);
-            }
+            Some(other) => out.push(other),
+            None => out.push('\\'),
         }
     }
     if out.bytes().any(|b| (b < 0x20 && b != b'\t' && b != b'\n') || b == 0x7f) || out.chars().any(is_xml_noncharacter) {
@@ -399,8 +397,9 @@ mod tests {
     #[test]
     fn text_escapes_are_exact() {
         assert_eq!(unescape_text("a\\,b\\;c\\\\d\\ne\\Nf").as_deref(), Ok("a,b;c\\d\ne\nf"));
-        assert_eq!(unescape_text("a\\tb"), Err(IcsError::ValidCalendarData));
-        assert_eq!(unescape_text("a\\"), Err(IcsError::ValidCalendarData));
+        assert_eq!(unescape_text("a\\:b\\tc").as_deref(), Ok("a:btc"));
+        assert_eq!(unescape_text("a\\").as_deref(), Ok("a\\"));
+        assert_eq!(unescape_text("a\\\u{7}"), Err(IcsError::ValidCalendarData));
         assert_eq!(escape_text("a,b;c\\d\r\ne\nf"), "a\\,b\\;c\\\\d\\ne\\nf");
         assert_eq!(split_text_list("a\\,b,c,"), vec!["a\\,b", "c", ""]);
     }

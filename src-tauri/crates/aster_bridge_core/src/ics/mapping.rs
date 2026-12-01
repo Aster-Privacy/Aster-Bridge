@@ -35,7 +35,7 @@ use super::limits::{
     MAX_REMINDER_MINUTES, MAX_TAGS, MAX_TAG_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::parse::{parse_tree, Node};
-use super::rrule::{iso_to_ms, normalize_iso, parse_rrule, Rule};
+use super::rrule::{iso_to_ms, normalize_iso, parse_rrule, unclamp_rule, Rule};
 use super::tz::{fixed_offset_name, host_zone, resolve_named, CustomZone, Zone};
 use super::{Component, IcsError, Resource};
 
@@ -186,7 +186,7 @@ pub(crate) fn build_ctx(root: &Node) -> Result<Ctx, IcsError> {
                     return Err(IcsError::ValidCalendarData);
                 }
             }
-            "METHOD" => return Err(IcsError::ValidObjectResource),
+            "METHOD" => {}
             _ => {
                 if prop.raw.len() > MAX_EXTRA_LINE_BYTES {
                     return Err(IcsError::MaxResourceSize);
@@ -304,9 +304,6 @@ fn stamp_list(
         Some(tzid) => Some(ctx.zone_for(tzid)?),
         None => None,
     };
-    if matches!(zone, Some(Zone::Custom(_))) {
-        return Err(IcsError::ValidCalendarData);
-    }
     let tzid = line.param("TZID").unwrap_or_default().to_string();
     for part in line.value.split(',') {
         if !seen.insert((tzid.clone(), kind == Some(true), part.to_string())) {
@@ -863,7 +860,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             if value.len() > MAX_UID_BYTES {
                 return Err(IcsError::MaxResourceSize);
             }
-            if value.chars().any(|c| c.is_control() || c == ';') {
+            if value.chars().any(char::is_control) {
                 return Err(IcsError::ValidCalendarData);
             }
             value.to_string()
@@ -958,10 +955,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             return Err(IcsError::ValidObjectResource);
         }
         let mut extra_dates = Vec::new();
-        if rrules.is_empty() && !rdates.is_empty() {
-            return Err(IcsError::ValidObjectResource);
-        }
-        if !rrules.is_empty() {
+        if !rrules.is_empty() || !rdates.is_empty() {
             let mut seen = BTreeSet::new();
             for line in &rdates {
                 stamp_list(line, ctx, &mut extra_dates, &mut seen, MAX_EXTRA_DATES)?;
@@ -971,13 +965,19 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
                 stamp_list(line, ctx, &mut exceptions, &mut seen, MAX_BLOB_EXDATES)?;
             }
         }
-        if let Some(line) = rrules.first() {
+        let rrule_text = match rrules.first() {
+            Some(line) => Some(line.value.as_str()),
+            None if !extra_dates.is_empty() => Some("FREQ=DAILY;COUNT=1"),
+            None => None,
+        };
+        if let Some(text) = rrule_text {
             let zone = if start.utc {
                 Zone::Named(Tz::UTC)
             } else {
                 start.zone.clone().unwrap_or_else(host_zone)
             };
-            let mut parsed = parse_rrule(&line.value, &zone)?;
+            let mut parsed = parse_rrule(text, &zone)?;
+            unclamp_rule(&mut parsed, &zone.wall_of(start.ms));
             parsed.time_zone = if all_day {
                 None
             } else if start.utc {
@@ -992,8 +992,6 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             extra_dates.sort();
             parsed.extra_dates = extra_dates;
             rule = Some(parsed);
-        } else if !extra_dates.is_empty() {
-            return Err(IcsError::ValidObjectResource);
         } else {
             exceptions.clear();
         }

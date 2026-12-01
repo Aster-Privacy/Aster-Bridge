@@ -22,9 +22,10 @@ use zeroize::Zeroizing;
 
 use super::lexer::{is_name_byte, parse_content_line, push_folded, split_lines, split_lines_with, ContentLine};
 use super::limits::{
-    MAX_COMPONENTS, MAX_DEPTH, MAX_NAME_BYTES, MAX_OBSERVANCES, MAX_PROPS_PER_COMPONENT, MAX_VALARMS,
-    MAX_VEVENTS, MAX_VTIMEZONES,
+    MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_DEPTH, MAX_NAME_BYTES, MAX_OBSERVANCES, MAX_PROPS_PER_COMPONENT,
+    MAX_VALARMS, MAX_VEVENTS, MAX_VTIMEZONES,
 };
+use super::mapping::OVERRIDE_ID;
 use super::IcsError;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -114,6 +115,7 @@ fn component_name(line: &ContentLine) -> Result<String, IcsError> {
 
 fn build(lines: &[Zeroizing<String>], caps: Caps) -> Result<Node, IcsError> {
     let mut stack: Vec<Node> = Vec::new();
+    let mut counts: Vec<(usize, usize)> = Vec::new();
     let mut root: Option<Node> = None;
     for text in lines {
         if root.is_some() {
@@ -146,6 +148,7 @@ fn build(lines: &[Zeroizing<String>], caps: Caps) -> Result<Node, IcsError> {
                 }
             }
             stack.push(Node::new(name));
+            counts.push((0, 0));
             continue;
         }
         if line.name == "END" {
@@ -153,6 +156,7 @@ fn build(lines: &[Zeroizing<String>], caps: Caps) -> Result<Node, IcsError> {
             let Some(node) = stack.pop() else {
                 return Err(IcsError::ValidCalendarData);
             };
+            counts.pop();
             if node.name != name {
                 return Err(IcsError::ValidCalendarData);
             }
@@ -162,12 +166,18 @@ fn build(lines: &[Zeroizing<String>], caps: Caps) -> Result<Node, IcsError> {
             }
             continue;
         }
-        let Some(top) = stack.last_mut() else {
+        let (Some(top), Some(count)) = (stack.last_mut(), counts.last_mut()) else {
             return Err(IcsError::ValidCalendarData);
         };
-        if caps.strict && top.props.len() >= MAX_PROPS_PER_COMPONENT {
+        let (cap, used) = if line.name == OVERRIDE_ID {
+            (MAX_BLOB_EXDATES, &mut count.1)
+        } else {
+            (MAX_PROPS_PER_COMPONENT, &mut count.0)
+        };
+        if caps.strict && *used >= cap {
             return Err(IcsError::MaxResourceSize);
         }
+        *used += 1;
         top.props.push(line);
     }
     root.ok_or(IcsError::ValidCalendarData)

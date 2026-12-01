@@ -313,6 +313,58 @@ pub(crate) fn rule_to_rrule(rule: &Rule, all_day: bool) -> String {
     parts.join(";")
 }
 
+fn clamp_target(rule: &Rule, start: &Wall) -> Option<(i64, i64)> {
+    if !matches!(rule.frequency, Freq::Monthly | Freq::Yearly) || !rule.by_weekday.is_empty() || start.day <= 28 {
+        return None;
+    }
+    let month = match (rule.frequency, rule.by_month.as_slice()) {
+        (Freq::Monthly, []) => 0,
+        (Freq::Yearly, []) => start.month,
+        (Freq::Yearly, [one]) => *one,
+        _ => return None,
+    };
+    let shortest = if month == 0 { 28 } else { days_in_month(2001, month) };
+    if shortest >= start.day {
+        None
+    } else {
+        Some((month, shortest))
+    }
+}
+
+pub(crate) fn clamped_rule(rule: &Rule, start: &Wall) -> Option<Rule> {
+    if !rule.by_month_day.is_empty() || !rule.by_set_pos.is_empty() {
+        return None;
+    }
+    let (month, shortest) = clamp_target(rule, start)?;
+    let mut out = rule.clone();
+    out.by_month_day = (shortest..=start.day).collect();
+    out.by_set_pos = vec![-1];
+    if month > 0 {
+        out.by_month = vec![month];
+    }
+    Some(out)
+}
+
+pub(crate) fn unclamp_rule(rule: &mut Rule, start: &Wall) {
+    if rule.frequency == Freq::Yearly && rule.by_month.is_empty() {
+        return;
+    }
+    let Some((month, shortest)) = clamp_target(rule, start) else {
+        return;
+    };
+    let range: Vec<i64> = (shortest..=start.day).collect();
+    let ranged = rule.by_month_day == range && rule.by_set_pos == [-1];
+    let last = start.day == 31 && rule.by_month_day == [-1] && rule.by_set_pos.is_empty();
+    if !ranged && !last {
+        return;
+    }
+    rule.by_month_day.clear();
+    rule.by_set_pos.clear();
+    if month == start.month {
+        rule.by_month.clear();
+    }
+}
+
 fn strict_int(raw: &str) -> Result<i64, IcsError> {
     let trimmed = raw.trim();
     let (negative, body) = match trimmed.as_bytes().first() {

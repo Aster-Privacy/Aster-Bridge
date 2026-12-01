@@ -26,7 +26,7 @@ use super::civil::format_iso;
 use super::limits::MAX_BLOB_EXDATES;
 use super::mapping::{aster_default, extra_to_json, single_event, vevent_fields, ASTER_KEYS};
 use super::rrule::{iso_to_ms, normalize_iso_list, rule_to_json};
-use super::write::{normalize_identifier, normalized_sequence, occurrence_key};
+use super::write::{all_day_last_key, normalize_identifier, normalized_sequence, occurrence_key};
 use super::{Component, IcsError};
 
 fn previous_responses(existing: Option<&Map<String, Value>>) -> BTreeMap<String, (String, Value)> {
@@ -114,6 +114,13 @@ pub(crate) fn merge_component(
     let stored_ms = |key: &str| existing.and_then(|e| e.get(key)).and_then(Value::as_str).and_then(iso_to_ms);
     let same_start = stored_ms("starts_at").is_some_and(|ms| (ms - fields.starts_ms).abs() < 1_000);
     let same_end = stored_ms("ends_at").is_some_and(|ms| (ms - fields.ends_ms).abs() < 1_000);
+    let stored_all_day = existing.is_some_and(|e| e.get("is_all_day") == Some(&Value::Bool(true)));
+    let stored_start = stored_ms("starts_at").filter(|_| fields.all_day && stored_all_day);
+    let keep_start = stored_start.is_some_and(|ms| occurrence_key(ms, true) == occurrence_key(fields.starts_ms, true));
+    let keep_end = match (stored_start, stored_ms("ends_at")) {
+        (Some(start), Some(end)) => all_day_last_key(start, end) == occurrence_key(fields.ends_ms, true),
+        _ => false,
+    };
     let previous = previous_responses(existing);
     if existing.is_none() || normalize_identifier(blob.get("uid")).is_none() {
         blob.insert("uid".into(), Value::from(fields.uid.clone()));
@@ -121,8 +128,12 @@ pub(crate) fn merge_component(
     blob.insert("title".into(), Value::from(fields.title));
     blob.insert("description".into(), Value::from(fields.description));
     blob.insert("location".into(), Value::from(fields.location));
-    blob.insert("starts_at".into(), Value::from(format_iso(fields.starts_ms)));
-    blob.insert("ends_at".into(), Value::from(format_iso(fields.ends_ms)));
+    if !keep_start {
+        blob.insert("starts_at".into(), Value::from(format_iso(fields.starts_ms)));
+    }
+    if !keep_end {
+        blob.insert("ends_at".into(), Value::from(format_iso(fields.ends_ms)));
+    }
     blob.insert("is_all_day".into(), Value::Bool(fields.all_day));
     for (key, zone, same) in [
         ("start_time_zone", fields.start_zone, same_start),

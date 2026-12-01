@@ -307,8 +307,8 @@ fn recurring_series_with_override_round_trips() {
     assert!(flat.contains("DTSTART;TZID=Europe/Berlin:20260302T090000\r\n"));
     assert!(flat.contains("RRULE:"));
     assert!(flat.contains("EXDATE;TZID=Europe/Berlin:20260304T090000\r\n"));
-    assert!(!flat.contains("20260309T090000\r\n"));
-    assert!(flat.contains("RECURRENCE-ID:20260309T080000Z\r\n"));
+    assert_eq!(flat.matches("20260309T090000\r\n").count(), 1);
+    assert!(flat.contains("RECURRENCE-ID;TZID=Europe/Berlin:20260309T090000\r\n"));
     assert!(flat.contains("DTSTART;TZID=Europe/Berlin:20260309T110000\r\n"));
     let master_at = flat.find("SUMMARY:Standup\r\n").expect("master");
     let override_at = flat.find("SUMMARY:Standup moved\r\n").expect("override");
@@ -426,7 +426,9 @@ fn uid_override_and_null_uid() {
     assert_eq!(render_resource(&[&blob], None, &[]).err(), Some(IcsError::ValidCalendarData));
     let text = render_resource(&[&blob], Some("row-1@aster.calendar"), &[]).expect("render");
     assert!(text.contains("UID:row-1@aster.calendar\r\n"));
-    assert_eq!(render_resource(&[&blob], Some("bad;uid"), &[]).err(), Some(IcsError::ValidCalendarData));
+    let text = render_resource(&[&blob], Some("odd;uid"), &[]).expect("render");
+    assert!(text.contains("UID:odd;uid\r\n"));
+    assert_eq!(render_resource(&[&blob], Some("bad\u{1}uid"), &[]).err(), Some(IcsError::ValidCalendarData));
     assert_eq!(render_resource(&[], None, &[]).err(), Some(IcsError::ValidCalendarData));
     let master = recurring_blob();
     assert_eq!(
@@ -550,7 +552,7 @@ fn caps_are_enforced() {
         .collect();
     assert_eq!(parse_resource(event(&alarms).as_bytes()).err(), Some(IcsError::MaxResourceSize));
     let method = wrap("METHOD:REQUEST\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260301T100000Z\r\nEND:VEVENT\r\n");
-    assert!(parse_resource(method.as_bytes()).is_err());
+    assert_eq!(parse_resource(method.as_bytes()).map(|r| r.components.len()), Ok(1));
     let todo = wrap("BEGIN:VTODO\r\nUID:t\r\nEND:VTODO\r\n");
     assert_eq!(parse_resource(todo.as_bytes()).err(), Some(IcsError::SupportedComponent));
     assert_eq!(parse_component(&todo).err(), Some(IcsError::SupportedComponent));
@@ -559,7 +561,9 @@ fn caps_are_enforced() {
     let by_hour = event("RRULE:FREQ=DAILY;BYHOUR=9\r\n");
     assert!(parse_resource(by_hour.as_bytes()).is_err());
     let rdate_only = event("RDATE:20260305T100000Z\r\n");
-    assert_eq!(parse_resource(rdate_only.as_bytes()).err(), Some(IcsError::ValidObjectResource));
+    let merged = reimport(&rdate_only);
+    assert_eq!(merged[0]["recurrence"]["count"], json!(1));
+    assert_eq!(merged[0]["recurrence"]["extra_dates"], json!(["2026-03-05T10:00:00.000Z"]));
     let early = event("").replace("DTSTART:20260301T100000Z", "DTSTART:18000301T100000Z");
     assert!(parse_resource(early.as_bytes()).is_err());
     let two_uids = wrap(concat!(
@@ -583,8 +587,9 @@ fn exception_lists_are_bounded_before_parsing() {
     assert_eq!(merged[0]["recurrence_exceptions"], json!(["2026-03-05T10:00:00.000Z"]));
     let zone = "BEGIN:VTIMEZONE\r\nTZID:Made/Up\r\nBEGIN:STANDARD\r\nDTSTART:16011104T020000\r\nRRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010311T020000\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n";
     let head = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z\r\n";
-    let custom = wrap(&format!("{zone}{head}RRULE:FREQ=DAILY\r\nEXDATE;TZID=Made/Up:20260305T110000\r\nEND:VEVENT\r\n"));
-    assert_eq!(parse_resource(custom.as_bytes()).err(), Some(IcsError::ValidCalendarData));
+    let custom = wrap(&format!("{zone}{head}RRULE:FREQ=DAILY\r\nEXDATE;TZID=Made/Up:20260305T050000\r\nEND:VEVENT\r\n"));
+    let merged = reimport(&custom);
+    assert_eq!(merged[0]["recurrence_exceptions"], json!(["2026-03-05T10:00:00.000Z"]));
     let single = custom.replace("RRULE:FREQ=DAILY\r\n", "");
     assert!(parse_resource(single.as_bytes()).is_ok());
     let stamps: Vec<String> = (0..730)
@@ -1386,4 +1391,171 @@ fn acknowledged_alarms_keep_their_reminder() {
     assert_eq!(back[0]["reminder_minutes"], json!(15));
     let flat = unfold(&render_one(&back[0]));
     assert_eq!(flat.matches("BEGIN:VALARM").count(), 1, "{flat}");
+}
+
+fn daily_master() -> Map<String, Value> {
+    let mut master = recurring_blob();
+    master.insert(
+        "recurrence".into(),
+        json!({"frequency": "daily", "interval": 1, "by_weekday": [], "count": null, "until": null, "time_zone": "UTC"}),
+    );
+    master.insert("recurrence_exceptions".into(), json!([]));
+    master
+}
+
+fn daily_override(master: &Map<String, Value>, index: usize, recurrence_id: &str, starts_at: &str, ends_at: &str) -> Map<String, Value> {
+    let mut moved = master.clone();
+    moved.insert("id".into(), json!(format!("row-o{index}")));
+    moved.insert("recurrence".into(), Value::Null);
+    moved.insert("recurrence_id".into(), json!(recurrence_id));
+    moved.insert("starts_at".into(), json!(starts_at));
+    moved.insert("ends_at".into(), json!(ends_at));
+    moved
+}
+
+#[test]
+fn large_series_round_trips() {
+    let zones = [
+        "Europe/Berlin", "Europe/Paris", "Europe/London", "Europe/Madrid", "Europe/Rome", "Europe/Athens",
+        "Europe/Helsinki", "Europe/Moscow", "Asia/Tokyo", "Asia/Seoul", "Asia/Shanghai", "Asia/Kolkata",
+        "Asia/Dubai", "Asia/Singapore", "Australia/Sydney", "Australia/Perth", "Pacific/Auckland",
+        "America/New_York", "America/Chicago", "America/Denver", "America/Los_Angeles", "America/Sao_Paulo",
+        "America/Mexico_City", "Africa/Cairo", "Africa/Johannesburg",
+    ];
+    let master = daily_master();
+    let overrides: Vec<Map<String, Value>> = (0..60)
+        .map(|i| {
+            let (month, day) = if i < 30 { (3, 2 + i) } else { (4, i - 29) };
+            let mut moved = daily_override(
+                &master,
+                i,
+                &format!("2026-{month:02}-{day:02}T08:00:00.000Z"),
+                &format!("2026-{month:02}-{day:02}T10:00:00.000Z"),
+                &format!("2026-{month:02}-{day:02}T10:30:00.000Z"),
+            );
+            moved.insert("start_time_zone".into(), json!(zones[i % zones.len()]));
+            moved.insert("end_time_zone".into(), json!(zones[i % zones.len()]));
+            moved
+        })
+        .collect();
+    let mut members: Vec<&Map<String, Value>> = vec![&master];
+    members.extend(overrides.iter());
+    let text = render_resource(&members, None, &[]).expect("render").to_string();
+    assert_eq!(text.matches("BEGIN:VEVENT\r\n").count(), 61);
+    assert!(text.matches("BEGIN:VTIMEZONE\r\n").count() > 16);
+    let merged = reimport(&text);
+    assert_eq!(merged.len(), 61);
+    let mut ids: Vec<String> = merged
+        .iter()
+        .filter_map(|m| m.get("recurrence_id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    ids.sort();
+    let mut expected: Vec<String> = overrides
+        .iter()
+        .map(|o| o["recurrence_id"].as_str().unwrap_or("").to_string())
+        .collect();
+    expected.sort();
+    assert_eq!(ids, expected);
+}
+
+#[test]
+fn series_beyond_component_cap_is_refused() {
+    let master = daily_master();
+    let overrides: Vec<Map<String, Value>> = (0..super::limits::MAX_VEVENTS)
+        .map(|i| {
+            let year = 2026 + i / 336;
+            let month = 1 + (i % 336) / 28;
+            let day = 1 + i % 28;
+            daily_override(
+                &master,
+                i,
+                &format!("{year}-{month:02}-{day:02}T08:00:00.000Z"),
+                &format!("{year}-{month:02}-{day:02}T09:00:00.000Z"),
+                &format!("{year}-{month:02}-{day:02}T09:30:00.000Z"),
+            )
+        })
+        .collect();
+    let mut members: Vec<&Map<String, Value>> = vec![&master];
+    members.extend(overrides.iter());
+    assert_eq!(render_resource(&members, None, &[]).err(), Some(IcsError::MaxResourceSize));
+}
+
+fn clamp_blob(starts_at: &str, ends_at: &str, frequency: &str) -> Map<String, Value> {
+    let mut blob = timed_blob();
+    blob.insert("starts_at".into(), json!(starts_at));
+    blob.insert("ends_at".into(), json!(ends_at));
+    blob.insert(
+        "recurrence".into(),
+        json!({"frequency": frequency, "interval": 1, "by_weekday": [], "count": 6, "until": null, "time_zone": "UTC"}),
+    );
+    blob
+}
+
+#[test]
+fn month_end_rules_render_as_clamped() {
+    let monthly = clamp_blob("2026-01-31T10:00:00.000Z", "2026-01-31T11:00:00.000Z", "monthly");
+    let flat = unfold(&render_one(&monthly));
+    assert!(flat.contains("RRULE:FREQ=MONTHLY;BYMONTHDAY=28,29,30,31;BYSETPOS=-1;COUNT=6\r\n"), "{flat}");
+    let back = reimport(&flat);
+    assert_eq!(back[0]["recurrence"]["frequency"], json!("monthly"));
+    assert_eq!(back[0]["recurrence"]["count"], json!(6));
+    assert!(back[0]["recurrence"].get("by_month_day").is_none());
+    assert!(back[0]["recurrence"].get("by_set_pos").is_none());
+    assert!(back[0]["recurrence"].get("by_month").is_none());
+    let yearly = clamp_blob("2028-02-29T10:00:00.000Z", "2028-02-29T11:00:00.000Z", "yearly");
+    let flat = unfold(&render_one(&yearly));
+    assert!(flat.contains("RRULE:FREQ=YEARLY;BYMONTH=2;BYMONTHDAY=28,29;BYSETPOS=-1;COUNT=6\r\n"), "{flat}");
+    let back = reimport(&flat);
+    assert_eq!(back[0]["recurrence"]["frequency"], json!("yearly"));
+    assert!(back[0]["recurrence"].get("by_month_day").is_none());
+    assert!(back[0]["recurrence"].get("by_set_pos").is_none());
+    assert!(back[0]["recurrence"].get("by_month").is_none());
+    let early = clamp_blob("2026-01-15T10:00:00.000Z", "2026-01-15T11:00:00.000Z", "monthly");
+    assert!(unfold(&render_one(&early)).contains("RRULE:FREQ=MONTHLY;COUNT=6\r\n"));
+}
+
+#[test]
+fn last_day_rule_maps_to_month_end_series() {
+    let text = event("RRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=3\r\n")
+        .replace("DTSTART:20260301T100000Z", "DTSTART:20260131T100000Z")
+        .replace("DTEND:20260301T110000Z", "DTEND:20260131T110000Z");
+    let back = reimport(&text);
+    assert_eq!(back[0]["recurrence"]["frequency"], json!("monthly"));
+    assert!(back[0]["recurrence"].get("by_month_day").is_none());
+    let thirtieth = event("RRULE:FREQ=MONTHLY;BYMONTHDAY=-1;COUNT=3\r\n")
+        .replace("DTSTART:20260301T100000Z", "DTSTART:20260430T100000Z")
+        .replace("DTEND:20260301T110000Z", "DTEND:20260430T110000Z");
+    let back = reimport(&thirtieth);
+    assert_eq!(back[0]["recurrence"]["by_month_day"], json!([-1]));
+}
+
+#[test]
+fn all_day_dates_keep_stored_instant() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let mut blob = timed_blob();
+    blob.insert("is_all_day".into(), json!(true));
+    blob.insert("starts_at".into(), json!("2026-05-01T07:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-05-02T06:59:59.999Z"));
+    let text = render_one(&blob);
+    let same = parse_resource(text.as_bytes()).and_then(|r| merge_component(Some(&blob), &r.components[0]));
+    let moved_text = unfold(&text).replace("DTSTART;VALUE=DATE:20260501\r\n", "DTSTART;VALUE=DATE:20260502\r\n");
+    let moved = parse_resource(moved_text.as_bytes()).and_then(|r| merge_component(Some(&blob), &r.components[0]));
+    set_test_host(None);
+    assert!(unfold(&text).contains("DTSTART;VALUE=DATE:20260501\r\n"));
+    let same = same.expect("merge");
+    assert_eq!(same["starts_at"], json!("2026-05-01T07:00:00.000Z"));
+    assert_eq!(same["ends_at"], json!("2026-05-02T06:59:59.999Z"));
+    let moved = moved.expect("merge");
+    assert_eq!(moved["starts_at"], json!("2026-05-02T04:00:00.000Z"));
+    assert_eq!(moved["ends_at"], json!("2026-05-02T06:59:59.999Z"));
+}
+
+#[test]
+fn lenient_inputs_are_accepted() {
+    let escaped = reimport(&event("DESCRIPTION:a\\:b \\x end\\\r\n"));
+    assert_eq!(escaped[0]["description"], json!("a:b x end\\"));
+    let uid = reimport(&event("").replace("UID:u1\r\n", "UID:a;b\r\n"));
+    assert_eq!(uid[0]["uid"], json!("a;b"));
+    let published = wrap("METHOD:PUBLISH\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260301T100000Z\r\nEND:VEVENT\r\n");
+    assert_eq!(reimport(&published).len(), 1);
 }
