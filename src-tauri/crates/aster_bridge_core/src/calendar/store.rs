@@ -49,6 +49,7 @@ const UNAVAILABLE_RECHECK: Duration = Duration::from_secs(600);
 const KEY_RELOAD_INTERVAL: Duration = Duration::from_secs(600);
 pub const UNREADABLE_RETRY_SECS: u64 = 30;
 pub const MATCH_CHUNK_GROUPS: usize = 64;
+const MATCH_REQUEST_BUDGET: Duration = Duration::from_secs(3);
 
 fn match_lanes() -> &'static Arc<tokio::sync::Semaphore> {
     static LANES: std::sync::OnceLock<Arc<tokio::sync::Semaphore>> = std::sync::OnceLock::new();
@@ -224,13 +225,21 @@ pub struct CalendarStore {
     down_until: StdMutex<Option<Instant>>,
 }
 
-fn match_chunk<T>(ring: &CalendarKeyring, chunk: Vec<(String, String, Vec<CachedRow>)>, test: &T) -> Vec<(String, String)>
+fn match_chunk<T>(
+    ring: &CalendarKeyring,
+    chunk: Vec<(String, String, Vec<CachedRow>)>,
+    test: &T,
+    deadline: Instant,
+) -> Vec<(String, String)>
 where
     T: Fn(&[&BlobMap]) -> bool + ?Sized,
 {
     chunk
         .into_iter()
         .filter_map(|(href, etag, rows)| {
+            if Instant::now() >= deadline {
+                return Some((href, etag));
+            }
             let opened: Result<Vec<SecretBlob>, _> = rows.iter().map(|row| row.open(ring)).collect();
             let Ok(blobs) = opened else {
                 return Some((href, etag));
@@ -528,6 +537,7 @@ impl CalendarStore {
                 .collect()
         };
         let test = Arc::new(test);
+        let deadline = Instant::now() + MATCH_REQUEST_BUDGET;
         let mut out = Vec::new();
         let mut rest = jobs;
         while !rest.is_empty() {
@@ -540,7 +550,7 @@ impl CalendarStore {
             })?;
             let hits = tokio::task::spawn_blocking(move || {
                 let _lane = lane;
-                match_chunk(&ring, chunk, test.as_ref())
+                match_chunk(&ring, chunk, test.as_ref(), deadline)
             })
             .await
             .map_err(|_| StoreError::Retry {

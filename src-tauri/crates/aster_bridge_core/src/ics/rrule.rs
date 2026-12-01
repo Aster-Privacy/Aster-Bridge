@@ -347,7 +347,9 @@ fn weekday_code(code: &str) -> Result<i64, IcsError> {
         .ok_or(IcsError::ValidObjectResource)
 }
 
-fn parse_by_day(raw: &str) -> Result<(Vec<i64>, Vec<(i64, i64)>), IcsError> {
+type ByDay = (Vec<i64>, Vec<(i64, i64)>);
+
+fn parse_by_day(raw: &str) -> Result<ByDay, IcsError> {
     let mut plain = BTreeSet::new();
     let mut ordinals = Vec::new();
     for part in raw.split(',') {
@@ -580,7 +582,7 @@ impl Budget {
             return false;
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks % 256 == 0 && Instant::now() >= self.deadline {
+        if self.ticks.is_multiple_of(256) && Instant::now() >= self.deadline {
             self.spent = true;
         }
         !self.spent
@@ -619,7 +621,7 @@ fn week_start_day(day: i64, week_start: i64) -> i64 {
     day - (weekday - week_start + 7).rem_euclid(7)
 }
 
-fn resolve_month_days(year: i64, month: i64, rule: &Rule, anchor_day: i64) -> Vec<i64> {
+fn resolve_month_days(year: i64, month: i64, rule: &Rule, anchor_day: i64, clamp: bool) -> Vec<i64> {
     let length = days_in_month(year, month);
     let weekday_of = |d: i64| weekday_of_day(day_number(year, month, d));
     if !rule.by_month_day.is_empty() {
@@ -640,7 +642,11 @@ fn resolve_month_days(year: i64, month: i64, rule: &Rule, anchor_day: i64) -> Ve
             .filter(|d| rule.by_weekday.contains(&weekday_of(*d)))
             .collect();
     }
-    vec![anchor_day.min(length)]
+    if anchor_day <= length || clamp {
+        vec![anchor_day.min(length)]
+    } else {
+        Vec::new()
+    }
 }
 
 fn apply_set_pos(days: Vec<i64>, rule: &Rule) -> Vec<i64> {
@@ -662,7 +668,7 @@ fn month_parts(month_index: i64) -> (i64, i64) {
     (month_index.div_euclid(12), month_index.rem_euclid(12) + 1)
 }
 
-fn period_candidates(index: i64, rule: &Rule, start: &Wall, week_start: i64) -> Vec<i64> {
+fn period_candidates(index: i64, rule: &Rule, start: &Wall, week_start: i64, clamp: bool) -> Vec<i64> {
     let anchor = day_number(start.year, start.month, start.day);
     match rule.frequency {
         Freq::Daily => {
@@ -698,7 +704,7 @@ fn period_candidates(index: i64, rule: &Rule, start: &Wall, week_start: i64) -> 
         }
         Freq::Monthly => {
             let (year, month) = month_parts(start.year * 12 + (start.month - 1) + index * rule.interval);
-            let days = resolve_month_days(year, month, rule, start.day)
+            let days = resolve_month_days(year, month, rule, start.day, clamp)
                 .into_iter()
                 .map(|d| day_number(year, month, d))
                 .collect();
@@ -715,13 +721,20 @@ fn period_candidates(index: i64, rule: &Rule, start: &Wall, week_start: i64) -> 
             };
             let mut days = Vec::new();
             for month in months {
-                for d in resolve_month_days(year, month, rule, start.day) {
+                for d in resolve_month_days(year, month, rule, start.day, clamp) {
                     days.push(day_number(year, month, d));
                 }
             }
             apply_set_pos(days, rule)
         }
     }
+}
+
+fn clamp_can_differ(rule: &Rule, start: &Wall) -> bool {
+    matches!(rule.frequency, Freq::Monthly | Freq::Yearly)
+        && rule.by_month_day.is_empty()
+        && rule.by_weekday.is_empty()
+        && start.day > 28
 }
 
 fn period_index_at(target_ms: i64, rule: &Rule, start: &Wall, week_start: i64, zone: &Zone) -> i64 {
@@ -770,7 +783,7 @@ pub(crate) fn occurrence_starts(
     let zone = rule.zone();
     let limit = limit.min(MAX_WINDOW_RESULTS);
     let week_start = rule.week_start.unwrap_or(DEFAULT_WEEK_START);
-    let duration_ms = (series.end_ms - series.start_ms).max(0).min(MAX_OCCURRENCE_SPAN_MS);
+    let duration_ms = (series.end_ms - series.start_ms).clamp(0, MAX_OCCURRENCE_SPAN_MS);
     let until_ms = rule.until_ms();
     let mut exceptions: BTreeSet<String> = series
         .exceptions
@@ -791,94 +804,98 @@ pub(crate) fn occurrence_starts(
         }
         emitted.insert(instant_ms);
     };
-    let mut index = if rule.count.is_none() {
-        period_index_at(earliest_visible_ms, rule, &start, week_start, &zone)
-    } else {
-        0
-    };
-    let wall_day = |instant_ms: i64| {
-        let w = zone.wall_of(instant_ms);
-        day_number(w.year, w.month, w.day)
-    };
-    let fast_after_day = day_number(start.year, start.month, start.day) + 2;
-    let fast_before_day = wall_day(earliest_visible_ms) - 2;
-    let fast_until_day = until_ms.map(|u| wall_day(u) - 2);
-    let range_end_day = wall_day(range_end_ms);
-    let mut counted: i64 = 0;
-    let mut periods = 0usize;
-    let mut candidates_seen = 0usize;
-    let mut done = false;
     let mut capped = false;
-    loop {
-        if done {
-            break;
-        }
-        if periods >= MAX_PERIODS || emitted.len() >= limit || candidates_seen >= MAX_CANDIDATES {
-            capped = true;
-            break;
-        }
-        periods += 1;
-        if !budget.spend() {
-            capped = true;
-            break;
-        }
-        let floor_day = period_floor_day(index, rule, &start, week_start);
-        if floor_day > range_end_day + 2
-            || (floor_day >= range_end_day - 2
-                && period_floor_ms(index, rule, &start, week_start, &zone) > range_end_ms)
-        {
-            break;
-        }
-        for day in period_candidates(index, rule, &start, week_start) {
-            candidates_seen += 1;
-            if candidates_seen > MAX_CANDIDATES || !budget.spend() {
-                capped = true;
-                done = true;
+    let passes: &[bool] = if clamp_can_differ(rule, &start) { &[false, true] } else { &[false] };
+    for &clamp in passes {
+        let mut index = if rule.count.is_none() {
+            period_index_at(earliest_visible_ms, rule, &start, week_start, &zone)
+        } else {
+            0
+        };
+        let wall_day = |instant_ms: i64| {
+            let w = zone.wall_of(instant_ms);
+            day_number(w.year, w.month, w.day)
+        };
+        let fast_after_day = day_number(start.year, start.month, start.day) + 2;
+        let fast_before_day = wall_day(earliest_visible_ms) - 2;
+        let fast_until_day = until_ms.map(|u| wall_day(u) - 2);
+        let range_end_day = wall_day(range_end_ms);
+        let mut counted: i64 = 0;
+        let mut periods = 0usize;
+        let mut candidates_seen = 0usize;
+        let mut done = false;
+        loop {
+            if done {
                 break;
             }
-            if let Some(count) = rule.count {
-                if day >= fast_after_day
-                    && day <= fast_before_day
-                    && fast_until_day.is_none_or(|u| day <= u)
-                {
-                    counted += 1;
-                    if counted > count {
-                        done = true;
-                        break;
+            if periods >= MAX_PERIODS || emitted.len() >= limit || candidates_seen >= MAX_CANDIDATES {
+                capped = true;
+                break;
+            }
+            periods += 1;
+            if !budget.spend() {
+                capped = true;
+                break;
+            }
+            let floor_day = period_floor_day(index, rule, &start, week_start);
+            if floor_day > range_end_day + 2
+                || (floor_day >= range_end_day - 2
+                    && period_floor_ms(index, rule, &start, week_start, &zone) > range_end_ms)
+            {
+                break;
+            }
+            for day in period_candidates(index, rule, &start, week_start, clamp) {
+                candidates_seen += 1;
+                if candidates_seen > MAX_CANDIDATES || !budget.spend() {
+                    capped = true;
+                    done = true;
+                    break;
+                }
+                if let Some(count) = rule.count {
+                    if day >= fast_after_day
+                        && day <= fast_before_day
+                        && fast_until_day.is_none_or(|u| day <= u)
+                    {
+                        counted += 1;
+                        if counted > count {
+                            done = true;
+                            break;
+                        }
+                        continue;
                     }
+                }
+                let (y, m, d, _) = date_of_day(day);
+                let instant_ms = zone.instant_of(&Wall {
+                    year: y,
+                    month: m,
+                    day: d,
+                    hour: start.hour,
+                    minute: start.minute,
+                    second: start.second,
+                    millisecond: start.millisecond,
+                });
+                if instant_ms < series.start_ms {
                     continue;
                 }
+                if until_ms.is_some_and(|u| instant_ms > u) {
+                    done = true;
+                    break;
+                }
+                counted += 1;
+                if rule.count.is_some_and(|c| counted > c) {
+                    done = true;
+                    break;
+                }
+                if instant_ms > range_end_ms {
+                    done = true;
+                    break;
+                }
+                push_visible(instant_ms, &mut emitted);
             }
-            let (y, m, d, _) = date_of_day(day);
-            let instant_ms = zone.instant_of(&Wall {
-                year: y,
-                month: m,
-                day: d,
-                hour: start.hour,
-                minute: start.minute,
-                second: start.second,
-                millisecond: start.millisecond,
-            });
-            if instant_ms < series.start_ms {
-                continue;
-            }
-            if until_ms.is_some_and(|u| instant_ms > u) {
-                done = true;
-                break;
-            }
-            counted += 1;
-            if rule.count.is_some_and(|c| counted > c) {
-                done = true;
-                break;
-            }
-            if instant_ms > range_end_ms {
-                done = true;
-                break;
-            }
-            push_visible(instant_ms, &mut emitted);
+            index += 1;
         }
-        index += 1;
     }
+    push_visible(series.start_ms, &mut emitted);
     for extra in &rule.extra_dates {
         if let Some(ms) = iso_to_ms(extra) {
             push_visible(ms, &mut emitted);
@@ -986,7 +1003,29 @@ mod tests {
         assert!(!out.capped);
         let r = rule("FREQ=MONTHLY;COUNT=3", &zone);
         let out = expand(&r, utc(2026, 1, 31, 9, 0), false, utc(2026, 1, 1, 0, 0), utc(2027, 1, 1, 0, 0));
-        assert_eq!(out.starts, vec![utc(2026, 1, 31, 9, 0), utc(2026, 2, 28, 9, 0), utc(2026, 3, 31, 9, 0)]);
+        assert_eq!(
+            out.starts,
+            vec![utc(2026, 1, 31, 9, 0), utc(2026, 2, 28, 9, 0), utc(2026, 3, 31, 9, 0), utc(2026, 5, 31, 9, 0)]
+        );
+    }
+
+    #[test]
+    fn short_month_rules_match_both_readings() {
+        let zone = Zone::Named(Tz::UTC);
+        let r = rule("FREQ=YEARLY;COUNT=2", &zone);
+        let out = expand(&r, utc(2024, 2, 29, 9, 0), false, utc(2024, 1, 1, 0, 0), utc(2030, 1, 1, 0, 0));
+        assert_eq!(out.starts, vec![utc(2024, 2, 29, 9, 0), utc(2025, 2, 28, 9, 0), utc(2028, 2, 29, 9, 0)]);
+        let r = rule("FREQ=MONTHLY;COUNT=3", &zone);
+        let out = expand(&r, utc(2026, 1, 15, 9, 0), false, utc(2026, 1, 1, 0, 0), utc(2027, 1, 1, 0, 0));
+        assert_eq!(out.starts, vec![utc(2026, 1, 15, 9, 0), utc(2026, 2, 15, 9, 0), utc(2026, 3, 15, 9, 0)]);
+    }
+
+    #[test]
+    fn start_outside_the_rule_still_counts() {
+        let zone = Zone::Named(Tz::UTC);
+        let r = rule("FREQ=WEEKLY;BYDAY=MO;COUNT=2", &zone);
+        let out = expand(&r, utc(2026, 1, 6, 9, 0), false, utc(2026, 1, 6, 0, 0), utc(2026, 1, 7, 0, 0));
+        assert_eq!(out.starts, vec![utc(2026, 1, 6, 9, 0)]);
     }
 
     #[test]

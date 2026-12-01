@@ -67,6 +67,7 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
         .filter_map(|m| normalize_identifier(m.get("recurrence_id")))
         .filter_map(|id| iso_to_ms(&id))
         .collect();
+    let mut budget = Budget::new();
     for blob in members {
         let Some(span) = span_of(blob) else {
             continue;
@@ -93,7 +94,6 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
             exceptions: &exceptions,
         };
         let duration = (span.ends_ms - span.starts_ms).clamp(0, MAX_OCCURRENCE_SPAN_MS);
-        let mut budget = Budget::new();
         let expansion = occurrence_starts(
             &series,
             &extra_keys,
