@@ -22,8 +22,10 @@ use std::collections::BTreeSet;
 
 use serde_json::{Map, Value};
 
-use super::limits::{MAX_BLOB_EXDATES, MAX_OCCURRENCE_SPAN_MS, MAX_WINDOW_RESULTS};
-use super::rrule::{exception_key, iso_to_ms, normalize_iso_list, occurrence_starts, Budget, Series};
+use super::limits::{MAX_BLOB_EXDATES, MAX_WINDOW_RESULTS};
+use super::rrule::{
+    exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts, Budget, Series,
+};
 use super::tz::host_zone;
 use super::write::{blob_rule, max_ms, min_ms, normalize_identifier};
 
@@ -93,7 +95,7 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
             rule: &rule,
             exceptions: &exceptions,
         };
-        let duration = (span.ends_ms - span.starts_ms).clamp(0, MAX_OCCURRENCE_SPAN_MS);
+        let duration = occurrence_span_ms(span.starts_ms, span.ends_ms, span.all_day);
         let expansion = occurrence_starts(
             &series,
             &extra_keys,

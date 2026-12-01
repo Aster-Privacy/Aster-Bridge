@@ -1326,3 +1326,64 @@ fn repeated_hour_extra_dates_render_as_utc() {
     let flat = unfold(&text);
     assert!(flat.contains("RDATE:20261101T063000Z\r\n"), "{flat}");
 }
+
+#[test]
+fn date_only_until_uses_the_event_zone() {
+    set_test_host(Some(chrono_tz::Europe::Berlin));
+    let text = event("RRULE:FREQ=DAILY;UNTIL=20260110\r\n").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART;TZID=America/Los_Angeles:20260105T180000\r\nDTEND;TZID=America/Los_Angeles:20260105T190000",
+    );
+    let back = reimport(&text);
+    let last_seen = overlaps(&[&back[0]], Some(1_768_095_000_000), Some(1_768_098_600_000));
+    set_test_host(None);
+    assert_eq!(back[0]["recurrence"]["until"], json!("2026-01-11T07:59:59.999Z"));
+    assert!(last_seen);
+}
+
+#[test]
+fn all_day_series_expand_in_the_local_zone() {
+    set_test_host(Some(chrono_tz::Europe::Berlin));
+    let mut master = recurring_blob();
+    master.insert("is_all_day".into(), json!(true));
+    master.insert("starts_at".into(), json!("2026-01-04T23:00:00.000Z"));
+    master.insert("ends_at".into(), json!("2026-01-05T22:59:59.999Z"));
+    master.insert(
+        "recurrence".into(),
+        json!({"frequency": "weekly", "interval": 1, "time_zone": "America/Los_Angeles"}),
+    );
+    let mut moved = master.clone();
+    moved.remove("recurrence");
+    moved.insert("recurrence_id".into(), json!("2026-01-11T23:00:00.000Z"));
+    moved.insert("starts_at".into(), json!("2026-01-19T23:00:00.000Z"));
+    moved.insert("ends_at".into(), json!("2026-01-20T22:59:59.999Z"));
+    let alone = overlaps(&[&master], Some(1_768_172_400_000), Some(1_768_176_000_000));
+    let replaced = overlaps(&[&master, &moved], Some(1_768_172_400_000), Some(1_768_176_000_000));
+    set_test_host(None);
+    assert!(alone);
+    assert!(!replaced);
+}
+
+#[test]
+fn all_day_instances_cover_a_long_day() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let mut master = recurring_blob();
+    master.insert("is_all_day".into(), json!(true));
+    master.insert("starts_at".into(), json!("2026-10-25T04:00:00.000Z"));
+    master.insert("ends_at".into(), json!("2026-10-26T03:59:59.999Z"));
+    master.insert("recurrence".into(), json!({"frequency": "weekly", "interval": 1}));
+    let hit = overlaps(&[&master], Some(1_793_593_800_000), Some(1_793_595_000_000));
+    set_test_host(None);
+    assert!(hit);
+}
+
+#[test]
+fn acknowledged_alarms_keep_their_reminder() {
+    let text = event(
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Reminder\r\nX-WR-ALARMUID:5D3C\r\nX-APPLE-DEFAULT-ALARM:FALSE\r\nACKNOWLEDGED:20261201T100000Z\r\nEND:VALARM\r\n",
+    );
+    let back = reimport(&text);
+    assert_eq!(back[0]["reminder_minutes"], json!(15));
+    let flat = unfold(&render_one(&back[0]));
+    assert_eq!(flat.matches("BEGIN:VALARM").count(), 1, "{flat}");
+}

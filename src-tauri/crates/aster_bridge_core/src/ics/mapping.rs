@@ -452,8 +452,12 @@ fn alarm_minutes(alarm: &Node) -> Option<i64> {
     if !alarm.children.is_empty() {
         return None;
     }
-    let allowed = ["ACTION", "TRIGGER", "DESCRIPTION", "UID", "X-WR-ALARMUID"];
-    if alarm.props.iter().any(|p| !allowed.contains(&p.name.as_str())) {
+    let allowed = ["ACTION", "TRIGGER", "DESCRIPTION", "UID", "ACKNOWLEDGED", "RELATED-TO"];
+    if alarm
+        .props
+        .iter()
+        .any(|p| !allowed.contains(&p.name.as_str()) && !p.name.starts_with("X-"))
+    {
         return None;
     }
     let mut actions = alarm.all("ACTION");

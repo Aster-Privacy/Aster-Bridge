@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, VecDeque};
 use std::str::FromStr;
 use std::sync::{Arc, OnceLock};
 
@@ -546,10 +546,10 @@ pub(crate) fn render_vtimezone(out: &mut String, tz: Tz, from_ms: i64, to_ms: i6
     push_folded(out, &format!("TZID:{}", tz.name()));
     let step = DAY_MS / 2;
     let mut state = zone_state(tz, from_ms);
-    let mut observances: Vec<(i64, i64, i64, bool, Option<String>)> =
-        vec![(from_ms, state.0, state.0, state.1, state.2.clone())];
+    let first = (from_ms, state.0, state.0, state.1, state.2.clone());
+    let mut observances: VecDeque<(i64, i64, i64, bool, Option<String>)> = VecDeque::new();
     let mut cursor = from_ms;
-    while cursor < to_ms && observances.len() < MAX_OBSERVANCES {
+    while cursor < to_ms {
         let next = cursor.saturating_add(step).min(to_ms);
         let probe = zone_state(tz, next);
         if probe.0 != state.0 || probe.1 != state.1 {
@@ -559,14 +559,17 @@ pub(crate) fn render_vtimezone(out: &mut String, tz: Tz, from_ms: i64, to_ms: i6
                 next
             };
             let after = zone_state(tz, at);
-            observances.push((at, state.0, after.0, after.1, after.2.clone()));
+            if observances.len() + 1 >= MAX_OBSERVANCES {
+                observances.pop_front();
+            }
+            observances.push_back((at, state.0, after.0, after.1, after.2.clone()));
             state = after;
             cursor = at;
             continue;
         }
         cursor = next;
     }
-    for (at, from, to, dst, name) in observances {
+    for (at, from, to, dst, name) in std::iter::once(first).chain(observances) {
         let kind = if dst { "DAYLIGHT" } else { "STANDARD" };
         push_folded(out, &format!("BEGIN:{kind}"));
         push_folded(out, &format!("DTSTART:{}", format_basic_wall(&wall_from_ms(at + from))));
@@ -612,6 +615,24 @@ mod tests {
         let mut t = date_wall(2026, 6, 1);
         t.hour = 9;
         assert_eq!(format_iso(tokyo.instant_of(&t)), "2026-06-01T00:00:00.000Z");
+    }
+
+    #[test]
+    fn long_windows_keep_the_recent_transitions() {
+        let tz = Tz::America__New_York;
+        let mut body = String::from("BEGIN:VCALENDAR
+VERSION:2.0
+");
+        render_vtimezone(&mut body, tz, wall_to_ms(&date_wall(1959, 1, 5)), wall_to_ms(&date_wall(2028, 6, 1)));
+        body.push_str("END:VCALENDAR
+");
+        let tree = parse_tree(body.as_bytes()).expect("tree");
+        assert!(tree.children[0].children.len() <= MAX_OBSERVANCES);
+        let zone = CustomZone::from_node(&tree.children[0]).expect("zone");
+        for (y, m, d) in [(1959, 2, 1), (2026, 1, 15), (2026, 7, 15), (2027, 12, 1)] {
+            let t = wall_to_ms(&date_wall(y, m, d));
+            assert_eq!(zone.offset_ms(t), named_offset_ms(tz, t), "{y}-{m}-{d}");
+        }
     }
 
     #[test]

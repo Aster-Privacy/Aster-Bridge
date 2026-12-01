@@ -401,7 +401,7 @@ pub(crate) fn parse_until(raw: &str, zone: &Zone) -> Result<i64, IcsError> {
         wall.minute = 59;
         wall.second = 59;
         wall.millisecond = 999;
-        return Ok(host_zone().instant_of(&wall));
+        return Ok(zone.instant_of(&wall));
     }
     if !(b.len() == 15 || b.len() == 16) || b[8] != b'T' {
         return Err(IcsError::ValidObjectResource);
@@ -771,6 +771,17 @@ fn period_floor_ms(index: i64, rule: &Rule, start: &Wall, week_start: i64, zone:
     zone.instant_of(&date_wall(y, m, d))
 }
 
+const ALL_DAY_SHIFT_MS: i64 = 3_600_000;
+
+pub(crate) fn occurrence_span_ms(start_ms: i64, end_ms: i64, all_day: bool) -> i64 {
+    let span = end_ms.saturating_sub(start_ms).clamp(0, MAX_OCCURRENCE_SPAN_MS);
+    if all_day {
+        span.saturating_add(ALL_DAY_SHIFT_MS)
+    } else {
+        span
+    }
+}
+
 pub(crate) fn occurrence_starts(
     series: &Series,
     extra_keys: &BTreeSet<String>,
@@ -780,10 +791,10 @@ pub(crate) fn occurrence_starts(
     limit: usize,
 ) -> Expansion {
     let rule = series.rule;
-    let zone = rule.zone();
+    let zone = if series.all_day { host_zone() } else { rule.zone() };
     let limit = limit.min(MAX_WINDOW_RESULTS);
     let week_start = rule.week_start.unwrap_or(DEFAULT_WEEK_START);
-    let duration_ms = (series.end_ms - series.start_ms).clamp(0, MAX_OCCURRENCE_SPAN_MS);
+    let duration_ms = occurrence_span_ms(series.start_ms, series.end_ms, series.all_day);
     let until_ms = rule.until_ms();
     let mut exceptions: BTreeSet<String> = series
         .exceptions
