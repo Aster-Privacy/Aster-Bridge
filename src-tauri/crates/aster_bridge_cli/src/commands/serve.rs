@@ -992,14 +992,21 @@ impl Shared {
         .into_iter()
         .filter(|(_, port, _)| *port != 0)
         .map(|(service, port, security)| {
-            json!({
+            let mut entry = json!({
                 "name": service,
                 "label": service.label(),
                 "host": self.host,
                 "port": port,
                 "security": security,
                 "running": self.running.service_running(service),
-            })
+            });
+            if service == Service::Carddav {
+                entry["paths"] = json!({
+                    "carddav": "/addressbooks/user/",
+                    "caldav": "/calendars/user/",
+                });
+            }
+            entry
         })
         .collect()
     }

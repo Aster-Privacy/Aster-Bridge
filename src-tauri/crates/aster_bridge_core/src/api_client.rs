@@ -123,6 +123,14 @@ fn map_error_parts(status: reqwest::StatusCode, body: &str, retry_after: Option<
     legacy_error_body(status, body)
 }
 
+pub(crate) fn api_error_from_parts(
+    status: reqwest::StatusCode,
+    body: &str,
+    retry_after: Option<u64>,
+) -> BridgeError {
+    map_error_parts(status, body, retry_after)
+}
+
 fn map_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
     map_error_parts(status, body, None)
 }
@@ -951,6 +959,10 @@ impl ApiClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub(crate) fn http(&self) -> &Client {
+        &self.client
     }
 
     pub async fn generate_device_code(&self, req: &DeviceCodeRequest) -> Result<DeviceCodeResponse> {

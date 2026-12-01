@@ -118,6 +118,7 @@ export const SETTINGS_SEARCH_REGISTRY: SettingsSearchEntry[] = [
   { id: "carddav_server", group: "carddav", label_key: "section_carddav", keywords_key: "search_kw_carddav", requires: "bridge_access" },
   ...server_fields("carddav", [
     ["url", "field_carddav_url"],
+    ["caldav_url", "field_caldav_url"],
     ["hostname", "field_hostname"],
     ["port", "field_port"],
     ["username", "field_username"],

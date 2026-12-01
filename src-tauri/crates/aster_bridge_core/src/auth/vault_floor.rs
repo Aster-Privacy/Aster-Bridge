@@ -30,6 +30,7 @@ use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use crate::auth::session::VaultKeyMaterial;
+use crate::crypto::vault::VaultContents;
 
 const FLOOR_DIR: &str = "vault_floor";
 const FLOOR_DOMAIN: &[u8] = b"aster-bridge-vault-floor-v1";
@@ -42,6 +43,8 @@ pub struct VaultFloor {
     current_storage_key: Option<String>,
     #[serde(default)]
     retired: BTreeSet<String>,
+    #[serde(default)]
+    pq_seen: bool,
 }
 
 fn floors() -> &'static Mutex<HashMap<Uuid, VaultFloor>> {
@@ -85,11 +88,13 @@ fn storage_key_id(b64: &str) -> Option<String> {
 
 impl VaultFloor {
     pub fn admits(&self, material: &VaultKeyMaterial) -> bool {
-        let identity_retired = identity_id(&material.identity_key).is_some_and(|id| self.retired.contains(&id));
-        let storage_retired = material
-            .data_kek
-            .as_deref()
-            .and_then(|key| storage_key_id(key))
+        self.admits_keys(&material.identity_key, material.data_kek.as_deref().map(String::as_str))
+    }
+
+    fn admits_keys(&self, identity_key: &str, data_kek: Option<&str>) -> bool {
+        let identity_retired = identity_id(identity_key).is_some_and(|id| self.retired.contains(&id));
+        let storage_retired = data_kek
+            .and_then(storage_key_id)
             .is_some_and(|id| self.retired.contains(&id));
         !identity_retired && !storage_retired
     }
@@ -162,6 +167,10 @@ pub fn check_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<bool, 
     with_floor(user_id, |floor| floor.admits(material))
 }
 
+pub fn check_vault_contents(user_id: &Uuid, vault: &VaultContents) -> Result<bool, String> {
+    with_floor(user_id, |floor| floor.admits_keys(&vault.identity_key, vault.data_kek.as_deref()))
+}
+
 pub fn admit_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> bool {
     match check_vault(user_id, material) {
         Ok(admitted) => admitted,
@@ -179,6 +188,23 @@ pub fn record_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<(), S
         if next == *floor {
             return Ok(());
         }
+        store_floor(user_id, &next)?;
+        *floor = next;
+        Ok(())
+    })?
+}
+
+pub fn pq_seen(user_id: &Uuid) -> Result<bool, String> {
+    with_floor(user_id, |floor| floor.pq_seen)
+}
+
+pub fn record_pq(user_id: &Uuid) -> Result<(), String> {
+    with_floor(user_id, |floor| {
+        if floor.pq_seen {
+            return Ok(());
+        }
+        let mut next = floor.clone();
+        next.pq_seen = true;
         store_floor(user_id, &next)?;
         *floor = next;
         Ok(())
@@ -235,6 +261,21 @@ pub(crate) mod tests {
         assert!(!floor.admits(&old));
         assert!(!floor.admits(&material("new-key", &["old-key"], Some([1u8; 32]))));
         assert!(floor.admits(&rotated));
+    }
+
+    #[test]
+    fn a_seen_pq_vault_is_remembered_on_disk() {
+        let (_serial, dir) = isolated_root();
+        let user = Uuid::from_u128(77);
+        assert!(!pq_seen(&user).unwrap());
+        record_pq(&user).unwrap();
+        assert!(pq_seen(&user).unwrap());
+        floors().lock().unwrap().clear();
+        use_data_dir(dir.path());
+        assert!(pq_seen(&user).unwrap());
+        record_vault(&user, &material("id", &[], None)).unwrap();
+        floors().lock().unwrap().clear();
+        assert!(pq_seen(&user).unwrap());
     }
 
     #[test]

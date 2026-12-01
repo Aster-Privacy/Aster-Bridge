@@ -691,6 +691,7 @@ function ProvisionSettingsRows({ settings }: { settings: ProvisionBundle }) {
       <InfoRow label={t("smtp_port")} value={String(settings.smtp_port)} />
       {settings.jmap_enabled && <InfoRow label={t("field_session_url")} value={settings.jmap_url} />}
       {settings.carddav_enabled && <InfoRow label={t("field_carddav_url")} value={settings.carddav_url} />}
+      {settings.carddav_enabled && <InfoRow label={t("field_caldav_url")} value={settings.caldav_url} />}
     </div>
   );
 }
@@ -1576,6 +1577,7 @@ function ConfigPanel({
   const jmap_https_enabled = conn_info?.jmap_https_enabled ?? false;
   const carddav_port = String(conn_info?.carddav_port || 1081);
   const carddav_url = conn_info?.carddav_url || `http://127.0.0.1:${carddav_port}/`;
+  const caldav_url = conn_info?.caldav_url || `http://127.0.0.1:${carddav_port}/calendars/user/`;
   const carddav_enabled = conn_info?.carddav_enabled ?? true;
   const pop3_host = imap_host;
   const pop3_port = String(conn_info?.pop3_port || 1110);
@@ -1678,6 +1680,7 @@ function ConfigPanel({
         <ServerCard title={carddav_enabled ? t("section_carddav") : t("section_carddav_disabled")} icon={<UserGroupIcon />} hint={t("carddav_hint")} search_group="carddav">
           <InfoRow label={t("field_protocol")} value={t("field_carddav_protocol")} copy={false} mono={false} />
           <InfoRow label={t("field_carddav_url")} value={carddav_url} search_id="carddav_url" />
+          <InfoRow label={t("field_caldav_url")} value={caldav_url} search_id="carddav_caldav_url" />
           <InfoRow label={t("field_hostname")} value="127.0.0.1" search_id="carddav_hostname" />
           <InfoRow label={t("field_port")} value={carddav_port} search_id="carddav_port" />
           <InfoRow label={t("field_authentication")} value={t("field_http_basic")} copy={false} mono={false} />

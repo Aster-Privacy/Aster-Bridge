@@ -28,12 +28,13 @@ We don't pursue legal action against researchers who:
 
 ## Encryption architecture
 
-Aster Bridge decrypts your mail locally on your device using keys derived from your Aster vault. Mail that you send to another Aster user is encrypted on your device before it leaves. Mail to an outside address is handed to the Aster mail server over TLS for delivery, unless the bridge can encrypt it with the recipient's OpenPGP key. The local IMAP, POP, SMTP, JMAP, and CardDAV servers only accept connections from clients on 127.0.0.1.
+Aster Bridge decrypts your mail locally on your device using keys derived from your Aster vault. Mail that you send to another Aster user is encrypted on your device before it leaves. Mail to an outside address is handed to the Aster mail server over TLS for delivery, unless the bridge can encrypt it with the recipient's OpenPGP key. By default, the local IMAP, POP3, SMTP, JMAP, CardDAV, and CalDAV servers accept connections only from clients on 127.0.0.1. In network mode (the Docker image, or the command-line tool started with `--listen`), the bridge requires TLS on every protocol and accepts connections only from loopback and private addresses, or from the ranges you set with `ASTER_BRIDGE_ALLOW_FROM`.
 
 | Channel | Protocol |
 |---|---|
 | Aster Bridge to Aster backend | TLS 1.2+ (HTTPS), bearer token auth with Ed25519 device keys |
-| Bridge to mail client (local) | Plaintext or self-signed TLS on loopback only |
+| Bridge to mail client (default) | Plaintext or self-signed TLS on loopback only |
+| Bridge to mail client (network mode) | TLS required, private addresses unless you set other ranges |
 | Aster to Aster | X3DH and Double Ratchet with ML-KEM-768 (post-quantum) |
 | Aster to external recipients | Ed25519 OpenPGP when the recipient publishes a key, with portable keys that work with any OpenPGP client |
 

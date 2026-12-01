@@ -90,7 +90,8 @@ const en = {
   section_carddav_disabled: "CardDAV server (off)",
   field_carddav_protocol: "CardDAV (RFC 6352)",
   field_carddav_url: "Account URL",
-  carddav_hint: "Add the account URL as a CardDAV account in your contacts app.",
+  field_caldav_url: "Calendar URL",
+  carddav_hint: "Add the account URL as a CardDAV account in your contacts app, and the calendar URL as a CalDAV account in your calendar app.",
   section_pop3: "POP3 server",
   field_none: "None",
 
@@ -456,7 +457,7 @@ const en = {
   search_kw_incoming: "imap, incoming, receive, inbox, server, host",
   search_kw_outgoing: "smtp, outgoing, send, server, host",
   search_kw_jmap: "jmap, session, server, api",
-  search_kw_carddav: "carddav, contacts, address book, server",
+  search_kw_carddav: "carddav, caldav, contacts, address book, calendar, server",
   search_kw_pop3: "pop3, pop, download, server",
   search_kw_tls: "tls, ssl, certificate, fingerprint, https, starttls",
   search_kw_new_password: "app password, create, generate, add, new password",

@@ -200,6 +200,7 @@ struct ConnectionInfoResponse {
     pop3s_port: u16,
     carddav_port: u16,
     carddav_url: String,
+    caldav_url: String,
     carddav_enabled: bool,
     carddav_https_enabled: bool,
 }
@@ -1268,6 +1269,7 @@ async fn get_connection_info(state: State<'_, AppState>) -> Result<ConnectionInf
         pop3s_port,
         carddav_port,
         carddav_url: format!("{}://127.0.0.1:{}/", carddav_scheme, carddav_port),
+        caldav_url: format!("{}://127.0.0.1:{}/calendars/user/", carddav_scheme, carddav_port),
         carddav_enabled: guard.config.carddav_enabled,
         carddav_https_enabled,
     })
@@ -1390,6 +1392,7 @@ struct ProvisionBundle {
     jmap_enabled: bool,
     carddav_port: u16,
     carddav_url: String,
+    caldav_url: String,
     carddav_enabled: bool,
 }
 
@@ -1438,6 +1441,14 @@ async fn provision_bundle(
     } else {
         guard.config.carddav_port
     };
+    let carddav_scheme = if guard.config.carddav_https_enabled
+        && guard.config.tls_enabled
+        && guard.tls_server_config.is_some()
+    {
+        "https"
+    } else {
+        "http"
+    };
 
     Ok(ProvisionBundle {
         password_id,
@@ -1464,18 +1475,8 @@ async fn provision_bundle(
         ),
         jmap_enabled: guard.config.jmap_enabled,
         carddav_port,
-        carddav_url: format!(
-            "{}://127.0.0.1:{}/",
-            if guard.config.carddav_https_enabled
-                && guard.config.tls_enabled
-                && guard.tls_server_config.is_some()
-            {
-                "https"
-            } else {
-                "http"
-            },
-            carddav_port
-        ),
+        carddav_url: format!("{}://127.0.0.1:{}/", carddav_scheme, carddav_port),
+        caldav_url: format!("{}://127.0.0.1:{}/calendars/user/", carddav_scheme, carddav_port),
         carddav_enabled: guard.config.carddav_enabled,
     })
 }

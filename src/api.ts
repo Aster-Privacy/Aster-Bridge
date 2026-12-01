@@ -268,6 +268,7 @@ export interface ConnectionInfo {
   pop3s_port: number;
   carddav_port: number;
   carddav_url: string;
+  caldav_url: string;
   carddav_enabled: boolean;
   carddav_https_enabled: boolean;
 }
@@ -375,6 +376,7 @@ export interface ProvisionBundle {
   jmap_enabled: boolean;
   carddav_port: number;
   carddav_url: string;
+  caldav_url: string;
   carddav_enabled: boolean;
 }
 
