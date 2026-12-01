@@ -106,6 +106,10 @@ async fn key_server(vault: (String, String), token: String) -> String {
                 let token = token.clone();
                 async move { Json(json!({ "token": token })) }
             }),
+        )
+        .route(
+            "/settings/v1/preferences",
+            get(|| async { Json(json!({ "encrypted_preferences": null, "preferences_nonce": null })) }),
         );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
