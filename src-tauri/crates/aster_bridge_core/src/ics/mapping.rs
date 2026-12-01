@@ -292,13 +292,29 @@ pub(crate) fn parse_stamp(line: &ContentLine, ctx: &Ctx) -> Result<Stamp, IcsErr
     })
 }
 
-fn stamp_list(line: &ContentLine, ctx: &Ctx, out: &mut Vec<String>, limit: usize) -> Result<(), IcsError> {
+fn stamp_list(
+    line: &ContentLine,
+    ctx: &Ctx,
+    out: &mut Vec<String>,
+    seen: &mut BTreeSet<(String, bool, String)>,
+    limit: usize,
+) -> Result<(), IcsError> {
     let kind = value_kind(line)?;
     let zone = match line.param("TZID") {
         Some(tzid) => Some(ctx.zone_for(tzid)?),
         None => None,
     };
+    if matches!(zone, Some(Zone::Custom(_))) {
+        return Err(IcsError::ValidCalendarData);
+    }
+    let tzid = line.param("TZID").unwrap_or_default().to_string();
     for part in line.value.split(',') {
+        if !seen.insert((tzid.clone(), kind == Some(true), part.to_string())) {
+            continue;
+        }
+        if seen.len() > limit.saturating_mul(2) {
+            return Err(IcsError::MaxInstances);
+        }
         let (ms, date, _) = parse_stamp_value(part, kind == Some(true), zone.as_ref())?;
         if kind == Some(false) && date {
             return Err(IcsError::ValidCalendarData);
@@ -938,11 +954,18 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             return Err(IcsError::ValidObjectResource);
         }
         let mut extra_dates = Vec::new();
-        for line in &rdates {
-            stamp_list(line, ctx, &mut extra_dates, MAX_EXTRA_DATES)?;
+        if rrules.is_empty() && !rdates.is_empty() {
+            return Err(IcsError::ValidObjectResource);
         }
-        for line in &exdates {
-            stamp_list(line, ctx, &mut exceptions, MAX_BLOB_EXDATES)?;
+        if !rrules.is_empty() {
+            let mut seen = BTreeSet::new();
+            for line in &rdates {
+                stamp_list(line, ctx, &mut extra_dates, &mut seen, MAX_EXTRA_DATES)?;
+            }
+            let mut seen = BTreeSet::new();
+            for line in &exdates {
+                stamp_list(line, ctx, &mut exceptions, &mut seen, MAX_BLOB_EXDATES)?;
+            }
         }
         if let Some(line) = rrules.first() {
             let zone = if start.utc {
@@ -973,6 +996,9 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
     }
     for id in override_ids {
         if rule.is_some() && !exceptions.contains(&id) {
+            if exceptions.len() >= MAX_BLOB_EXDATES {
+                return Err(IcsError::MaxInstances);
+            }
             exceptions.push(id);
         }
     }

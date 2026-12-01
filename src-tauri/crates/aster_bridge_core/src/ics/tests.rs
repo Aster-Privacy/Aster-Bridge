@@ -577,6 +577,33 @@ fn caps_are_enforced() {
 }
 
 #[test]
+fn exception_lists_are_bounded_before_parsing() {
+    let repeated = vec!["20260305T100000Z"; 12_000].join(",");
+    let merged = reimport(&event(&format!("RRULE:FREQ=DAILY\r\nEXDATE:{repeated}\r\n")));
+    assert_eq!(merged[0]["recurrence_exceptions"], json!(["2026-03-05T10:00:00.000Z"]));
+    let zone = "BEGIN:VTIMEZONE\r\nTZID:Made/Up\r\nBEGIN:STANDARD\r\nDTSTART:16011104T020000\r\nRRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010311T020000\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\n";
+    let head = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z\r\n";
+    let custom = wrap(&format!("{zone}{head}RRULE:FREQ=DAILY\r\nEXDATE;TZID=Made/Up:20260305T110000\r\nEND:VEVENT\r\n"));
+    assert_eq!(parse_resource(custom.as_bytes()).err(), Some(IcsError::ValidCalendarData));
+    let single = custom.replace("RRULE:FREQ=DAILY\r\n", "");
+    assert!(parse_resource(single.as_bytes()).is_ok());
+    let stamps: Vec<String> = (0..730)
+        .map(|i| {
+            let year = 2027 + i / 336;
+            let month = 1 + (i % 336) / 28;
+            let day = 1 + i % 28;
+            format!("{year}{month:02}{day:02}T100000Z")
+        })
+        .collect();
+    let lines: String = stamps.chunks(10).map(|c| format!("EXDATE:{}\r\n", c.join(","))).collect();
+    let moved = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260302T100000Z\r\nDTSTART:20260302T120000Z\r\nDTEND:20260302T130000Z\r\nEND:VEVENT\r\n";
+    let full = wrap(&format!("{head}RRULE:FREQ=DAILY\r\n{lines}END:VEVENT\r\n{moved}"));
+    let outcome = parse_resource(full.as_bytes())
+        .and_then(|r| r.components.iter().map(|c| merge_component(None, c)).collect::<Result<Vec<_>, _>>());
+    assert_eq!(outcome.err(), Some(IcsError::MaxInstances));
+}
+
+#[test]
 fn time_range_single_events() {
     let blob = timed_blob();
     let start = 1_772_463_600_000;
@@ -755,7 +782,7 @@ fn mutated_documents_never_panic() {
     let mut rng = Rng(0x2545_f491_4f6c_dd1d);
     let master = recurring_blob();
     let moved = override_blob();
-    let seeds = vec![
+    let seeds = [
         render_one(&timed_blob()).into_bytes(),
         render_resource(&[&master, &moved], None, &[])
             .expect("render")
