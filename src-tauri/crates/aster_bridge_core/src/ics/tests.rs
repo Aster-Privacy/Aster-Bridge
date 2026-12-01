@@ -1594,6 +1594,38 @@ fn unproduced_starts_become_extra_dates() {
 }
 
 #[test]
+fn a_date_recurrence_id_on_a_timed_series_is_refused() {
+    let head = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n";
+    let dated = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;VALUE=DATE:20260302\r\nDTSTART:20260302T120000Z\r\nDTEND:20260302T130000Z\r\nEND:VEVENT\r\n";
+    let timed = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID:20260302T100000Z\r\nDTSTART:20260302T120000Z\r\nDTEND:20260302T130000Z\r\nEND:VEVENT\r\n";
+    assert_eq!(
+        parse_resource(wrap(&format!("{head}{dated}")).as_bytes()).err(),
+        Some(IcsError::ValidCalendarData)
+    );
+    assert_eq!(
+        parse_resource(wrap(&format!("{dated}{head}")).as_bytes()).err(),
+        Some(IcsError::ValidCalendarData)
+    );
+    assert!(parse_resource(wrap(&format!("{head}{timed}")).as_bytes()).is_ok());
+    let all_day = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART;VALUE=DATE:20260301\r\nRRULE:FREQ=DAILY;COUNT=5\r\nEND:VEVENT\r\n";
+    let moved = "BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\nRECURRENCE-ID;VALUE=DATE:20260302\r\nDTSTART;VALUE=DATE:20260303\r\nEND:VEVENT\r\n";
+    assert!(parse_resource(wrap(&format!("{all_day}{moved}")).as_bytes()).is_ok());
+}
+
+#[test]
+fn shedding_large_unknown_properties_keeps_the_reminder_alarm() {
+    let big = "a".repeat(7_000);
+    let text = event(&format!(
+        "X-BIG-A:{big}\r\nX-BIG-B:{big}\r\nX-BIG-C:{big}\r\nBEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Remember\r\nEND:VALARM\r\n"
+    ));
+    let back = reimport(&text);
+    assert_eq!(back[0]["reminder_minutes"], json!(15));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(flat.contains("DESCRIPTION:Remember\r\n"), "{flat}");
+    assert!(flat.matches("X-BIG-").count() < 3, "{flat}");
+}
+
+#[test]
 fn date_exdates_on_timed_series_use_the_start_time() {
     set_test_host(Some(chrono_tz::America::New_York));
     let text = event("RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE;VALUE=DATE:20260304\r\n").replace(

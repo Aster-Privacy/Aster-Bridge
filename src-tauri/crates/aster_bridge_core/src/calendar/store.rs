@@ -491,6 +491,14 @@ impl CalendarStore {
         guarded
     }
 
+    async fn floored(&self, ring: Arc<CalendarKeyring>) -> Result<Arc<CalendarKeyring>, StoreError> {
+        let ring = self.hold_pq_floor(ring).await;
+        if !ring.can_write() {
+            return Err(StoreError::NoWriteKey);
+        }
+        Ok(ring)
+    }
+
     async fn refresh(&self, ring: &Arc<CalendarKeyring>) -> Result<(), StoreError> {
         self.sync.freshness.invalidate().await;
         self.drive_sync(ring.clone(), true)
@@ -653,7 +661,8 @@ impl CalendarStore {
         let limit = limit.map(|limit| limit.max(1));
         let cache = self.sync.cache.read().await;
         let index = cache.index(&calendar_id).ok_or(StoreError::NotFound)?;
-        let current = format_sync_token(cache.epoch(), index.seq());
+        let epoch = cache.calendar_epoch(&calendar_id);
+        let current = format_sync_token(&epoch, index.seq());
         let token = token.map(str::trim).filter(|t| !t.is_empty());
         let Some(token) = token else {
             let Some(limit) = limit.filter(|limit| index.groups.len() > *limit) else {
@@ -696,7 +705,7 @@ impl CalendarStore {
             ordered.truncate(cap);
             ordered
                 .last()
-                .map(|(seq, _)| format_sync_token(cache.epoch(), *seq))
+                .map(|(seq, _)| format_sync_token(&epoch, *seq))
                 .unwrap_or_else(|| token.to_string())
         } else {
             current
@@ -938,7 +947,7 @@ impl CalendarStore {
     }
 
     pub async fn put(&self, calendar_id: Uuid, name: &str, body: &[u8], pre: &Preconditions) -> Result<PutOutcome, StoreError> {
-        let ring = self.ready().await?;
+        let mut ring = self.ready().await?;
         if self.sync.cache.read().await.calendar(&calendar_id).is_none() {
             return Err(StoreError::Location);
         }
@@ -955,6 +964,7 @@ impl CalendarStore {
         let lock = self.lock_for(calendar_id);
         let _guard = lock.lock().await;
         self.refresh(&ring).await?;
+        ring = self.floored(ring).await?;
         for attempt in 0..2 {
             let (pending, created) = self
                 .plan_put(&ring, calendar_id, name, &parsed.components, &parsed.uid, pre)
@@ -971,6 +981,7 @@ impl CalendarStore {
                 }
                 Err(StoreError::Conflict) => {
                     self.resync(&ring).await;
+                    ring = self.floored(ring).await?;
                     if has_preconditions(pre) {
                         return Err(StoreError::Precondition);
                     }
@@ -985,8 +996,8 @@ impl CalendarStore {
     }
 
     pub async fn delete(&self, calendar_id: Uuid, name: &str, pre: &Preconditions) -> Result<(), StoreError> {
-        let ring = self.ready().await?;
-        if self.sync.cache.read().await.calendar(&calendar_id).is_none() {
+        let mut ring = self.ready().await?;
+        if !self.sync.cache.read().await.calendar(&calendar_id).is_some_and(|c| c.readable) {
             return Err(StoreError::NotFound);
         }
         if !ring.can_write() {
@@ -995,6 +1006,7 @@ impl CalendarStore {
         let lock = self.lock_for(calendar_id);
         let _guard = lock.lock().await;
         self.refresh(&ring).await?;
+        ring = self.floored(ring).await?;
         for attempt in 0..2 {
             let rows = {
                 let cache = self.sync.cache.read().await;
@@ -1038,6 +1050,7 @@ impl CalendarStore {
                 Err(error) => return Err(self.fail(error)),
             }
             self.resync(&ring).await;
+            ring = self.floored(ring).await?;
             if has_preconditions(pre) {
                 return Err(StoreError::Precondition);
             }
@@ -1049,7 +1062,7 @@ impl CalendarStore {
     }
 
     pub async fn patch_calendar(&self, calendar_id: Uuid, patch: &CalendarPatch) -> Result<(), StoreError> {
-        let ring = self.ready().await?;
+        let mut ring = self.ready().await?;
         if self.sync.cache.read().await.calendar(&calendar_id).is_none() {
             return Err(StoreError::NotFound);
         }
@@ -1121,6 +1134,7 @@ impl CalendarStore {
                 }
                 Err(StoreError::Conflict) => {
                     self.resync(&ring).await;
+                    ring = self.floored(ring).await?;
                     if attempt == 1 {
                         return Err(StoreError::Conflict);
                     }
@@ -1283,6 +1297,44 @@ mod tests {
         ));
         store.wipe().await;
         assert!(store.keyring_wait().is_none());
+    }
+
+    #[tokio::test]
+    async fn a_write_after_post_quantum_rows_appear_is_refused_without_a_pq_key() {
+        let session = Session {
+            data_kek: None,
+            user_id: Uuid::new_v4(),
+            username: "tester".to_string(),
+            email: "tester@aster.test".to_string(),
+            access_token: Zeroizing::new("stub".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery: Default::default(),
+            external_pgp_key: None,
+        };
+        let accounts = crate::crypto::account_key::AccountKeyring {
+            current: Some(Zeroizing::new([4u8; 32])),
+            all: vec![Zeroizing::new([4u8; 32])],
+        };
+        let classical = CalendarKeyring::from_parts(&accounts, &[]);
+        let store = CalendarStore::with_keyring(
+            Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:9")),
+            Arc::new(RwLock::new(session)),
+            Arc::new(super::super::codec_ics::IcsCodec),
+            classical,
+        );
+        let ring = store.fixed.clone().unwrap();
+        assert!(store.floored(ring.clone()).await.is_ok());
+        store.sync.cache.write().await.note_pq_for_test();
+        assert!(matches!(store.floored(ring).await, Err(StoreError::NoWriteKey)));
     }
 
     #[test]

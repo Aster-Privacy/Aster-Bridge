@@ -93,6 +93,7 @@ pub(crate) struct Extra {
 pub(crate) struct Fields {
     pub uid: String,
     pub recurrence_id: Option<String>,
+    pub recurrence_id_date: bool,
     pub title: String,
     pub description: String,
     pub location: String,
@@ -996,14 +997,15 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
     } else {
         end_exclusive
     };
-    let recurrence_id = match recurrence_id {
+    let (recurrence_id, recurrence_id_date) = match recurrence_id {
         Some(line) => {
             if line.param_upper("RANGE").is_some() {
                 return Err(IcsError::ValidObjectResource);
             }
-            Some(format_iso(parse_stamp(line, ctx)?.ms))
+            let stamp = parse_stamp(line, ctx)?;
+            (Some(format_iso(stamp.ms)), stamp.date)
         }
-        None => None,
+        None => (None, false),
     };
     let sequence = match sequence {
         Some(line) => {
@@ -1118,14 +1120,16 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             _ => extra.components.push(lines),
         }
     }
+    shed_extra(&mut extra);
     if check_extra(&extra).is_err() && !extra.reminder_alarm.is_empty() {
         extra.reminder_alarm.clear();
+        shed_extra(&mut extra);
     }
-    shed_extra(&mut extra);
     check_extra(&extra)?;
     Ok(Fields {
         uid,
         recurrence_id,
+        recurrence_id_date,
         title: match summary {
             Some(line) => text_value(line, MAX_TITLE_UNITS)?,
             None => String::new(),
@@ -1211,6 +1215,8 @@ pub(crate) fn parse_resource(body: &[u8]) -> Result<Resource, IcsError> {
     let mut master: Option<usize> = None;
     let mut ids: BTreeSet<String> = BTreeSet::new();
     let mut parsed: Vec<(usize, Option<String>)> = Vec::new();
+    let mut timed_master = false;
+    let mut date_override = false;
     for (index, child) in root.children.iter().enumerate() {
         if child.name != "VEVENT" {
             continue;
@@ -1226,11 +1232,13 @@ pub(crate) fn parse_resource(body: &[u8]) -> Result<Resource, IcsError> {
                 if master.replace(index).is_some() {
                     return Err(IcsError::ValidObjectResource);
                 }
+                timed_master = !fields.all_day;
             }
             Some(id) => {
                 if !ids.insert(id.clone()) {
                     return Err(IcsError::ValidObjectResource);
                 }
+                date_override |= fields.recurrence_id_date;
             }
         }
         parsed.push((index, fields.recurrence_id.clone()));
@@ -1238,6 +1246,9 @@ pub(crate) fn parse_resource(body: &[u8]) -> Result<Resource, IcsError> {
     let Some(uid) = uid else {
         return Err(IcsError::ValidCalendarData);
     };
+    if timed_master && date_override {
+        return Err(IcsError::ValidCalendarData);
+    }
     let override_ids: Vec<String> = ids.into_iter().collect();
     let mut components = Vec::with_capacity(parsed.len());
     let mut total = 0usize;

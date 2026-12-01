@@ -688,6 +688,11 @@ impl CalendarCache {
         self.pq_seen
     }
 
+    #[cfg(test)]
+    pub(crate) fn note_pq_for_test(&mut self) {
+        self.pq_seen = true;
+    }
+
     pub fn wipe(&mut self) {
         *self = Self::new();
     }
@@ -704,6 +709,14 @@ impl CalendarCache {
 
     pub fn epoch(&self) -> &str {
         &self.epoch
+    }
+
+    pub fn calendar_epoch(&self, calendar_id: &Uuid) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"aster-caldav-sync-token");
+        hasher.update(self.epoch.as_bytes());
+        hasher.update(calendar_id.as_bytes());
+        hasher.finalize()[..16].iter().map(|b| format!("{:02x}", b)).collect()
     }
 
     pub fn events_cursor(&self) -> Option<&SyncCursor> {
@@ -788,7 +801,7 @@ impl CalendarCache {
     pub fn sync_token(&self, calendar_id: &Uuid) -> Option<String> {
         self.index
             .get(calendar_id)
-            .map(|index| format_sync_token(&self.epoch, index.seq))
+            .map(|index| format_sync_token(&self.calendar_epoch(calendar_id), index.seq))
     }
 
     pub fn undecryptable_count(&self) -> usize {
@@ -1163,7 +1176,7 @@ impl CalendarCache {
     pub fn change_log(&self, calendar_id: &Uuid, token: &str) -> Result<Vec<(u64, String)>, TokenError> {
         let index = self.index.get(calendar_id).ok_or(TokenError::Invalid)?;
         let (epoch, seq) = parse_sync_token(token).ok_or(TokenError::Invalid)?;
-        if epoch != self.epoch || seq > index.seq || seq < index.floor {
+        if epoch != self.calendar_epoch(calendar_id) || seq > index.seq || seq < index.floor {
             return Err(TokenError::Invalid);
         }
         Ok(index
@@ -1197,7 +1210,7 @@ impl CalendarCache {
         ordered.truncate(limit);
         let cut = ordered.last().map(|(seq, _)| *seq).unwrap_or(floor);
         Ok(Some(Changes {
-            token: format_sync_token(&self.epoch, cut),
+            token: format_sync_token(&self.calendar_epoch(calendar_id), cut),
             changed: ordered
                 .into_iter()
                 .map(|(_, group)| (group.href.clone(), group.etag.clone()))
@@ -1208,7 +1221,7 @@ impl CalendarCache {
 
     pub fn changes_since(&self, calendar_id: &Uuid, token: Option<&str>) -> Result<Changes, TokenError> {
         let index = self.index.get(calendar_id).ok_or(TokenError::Invalid)?;
-        let current = format_sync_token(&self.epoch, index.seq);
+        let current = format_sync_token(&self.calendar_epoch(calendar_id), index.seq);
         let Some(token) = token.filter(|t| !t.is_empty()) else {
             return Ok(Changes {
                 token: current,
@@ -1221,7 +1234,7 @@ impl CalendarCache {
             });
         };
         let (epoch, seq) = parse_sync_token(token).ok_or(TokenError::Invalid)?;
-        if epoch != self.epoch || seq > index.seq || seq < index.floor {
+        if epoch != self.calendar_epoch(calendar_id) || seq > index.seq || seq < index.floor {
             return Err(TokenError::Invalid);
         }
         let mut touched: Vec<&str> = index
@@ -2362,6 +2375,12 @@ mod tests {
             Err(TokenError::Invalid)
         );
         assert_eq!(cache.changes_since(&cal(), Some("garbage")), Err(TokenError::Invalid));
+        assert_ne!(cache.calendar_epoch(&cal()), cache.calendar_epoch(&id(9)));
+        assert_ne!(cache.calendar_epoch(&cal()), cache.epoch());
+        let elsewhere = format_sync_token(&cache.calendar_epoch(&id(9)), seq);
+        assert_eq!(cache.changes_since(&cal(), Some(&elsewhere)), Err(TokenError::Invalid));
+        assert_eq!(cache.change_log(&cal(), &elsewhere), Err(TokenError::Invalid));
+        assert!(cache.changes_since(&cal(), Some(&token)).is_ok());
         assert_eq!(cache.changes_since(&id(5), None), Err(TokenError::Invalid));
         cache.wipe();
         assert_ne!(cache.epoch(), epoch);
