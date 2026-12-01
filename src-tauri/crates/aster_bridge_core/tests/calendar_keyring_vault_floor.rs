@@ -222,7 +222,7 @@ async fn the_current_vault_loads_a_writable_pq_ring() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_vault_missing_its_pq_seed_reads_with_the_session_pq_key_but_writes_v2() {
+async fn a_vault_missing_its_pq_seed_reads_with_the_session_pq_key_but_never_writes_v2() {
     let account = rotated_account();
     let full = json!({
         "identity_key": account.new_armored,
@@ -247,9 +247,9 @@ async fn a_vault_missing_its_pq_seed_reads_with_the_session_pq_key_but_writes_v2
     let ring = load(stripped, account_token(&account.new), signed_in)
         .await
         .expect("stripped vault");
-    assert!(!ring.has_pq());
+    assert!(ring.has_pq());
     assert!(write_id(&ring).is_none());
-    assert_eq!(write_format(&ring, None), Ok(FORMAT_V2));
+    assert!(write_format(&ring, None).is_err());
     assert!(write_format(&ring, Some(FORMAT_V3)).is_err());
     let vault_write = write_id(&expected).expect("vault write key");
     assert!(ring.v3_key(&vault_write).is_some());
@@ -271,6 +271,7 @@ async fn a_session_without_pq_keys_accepts_a_vault_without_them() {
     let ring = load(vault, account_token(&account.new), signed_in).await.expect("vault");
     assert!(!ring.has_pq());
     assert!(ring.can_write());
+    assert_eq!(write_format(&ring, None), Ok(FORMAT_V2));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

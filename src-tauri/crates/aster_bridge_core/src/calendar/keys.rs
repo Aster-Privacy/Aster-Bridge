@@ -307,8 +307,24 @@ impl CalendarKeyring {
             }
         }
         if older.has_pq && !self.has_pq {
+            let same_base = match (self.v2_write.as_ref(), older.v2_write.as_ref()) {
+                (Some(new), Some(old)) => bool::from(new.as_slice().ct_eq(old.as_slice())),
+                _ => false,
+            };
             self.has_pq = true;
-            self.v3_write = older.v3_write.as_ref().map(V3Key::duplicate);
+            self.v3_write = if same_base {
+                older.v3_write.as_ref().map(V3Key::duplicate)
+            } else {
+                None
+            };
+        }
+        self
+    }
+
+    pub fn without_pq_writes(mut self) -> Self {
+        if !self.has_pq {
+            self.has_pq = true;
+            self.v3_write = None;
         }
         self
     }
@@ -407,11 +423,21 @@ pub async fn load_calendar_keyring(
     );
     let accounts =
         load_account_keyring(client, &token, &identity_key, &previous_keys, &passphrase).await;
-    tokio::task::spawn_blocking(move || {
-        CalendarKeyring::from_secrets(&accounts, &vault_pq_secrets(&vault), &session_pq)
+    let vault_pq = vault_pq_secrets(&vault);
+    let pq_floor = if vault_pq.is_empty() {
+        crate::auth::vault_floor::pq_seen(&user_id).map_err(BridgeError::Crypto)?
+    } else {
+        if let Err(e) = crate::auth::vault_floor::record_pq(&user_id) {
+            tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
+        }
+        false
+    };
+    let ring = tokio::task::spawn_blocking(move || {
+        CalendarKeyring::from_secrets(&accounts, &vault_pq, &session_pq)
     })
     .await
-    .map_err(|_| BridgeError::Crypto("keyring task failed".to_string()))
+    .map_err(|_| BridgeError::Crypto("keyring task failed".to_string()))?;
+    Ok(if pq_floor { ring.without_pq_writes() } else { ring })
 }
 
 #[cfg(test)]
@@ -672,6 +698,22 @@ mod tests {
         assert!(lost_pq.has_pq());
         assert!(lost_pq.can_write());
         assert_eq!(lost_pq.v3_write_key().unwrap().id(), older.v3_write_key().unwrap().id());
+
+        let rotated_without_pq = CalendarKeyring::from_parts(&ring(Some([9u8; 32]), &[[1u8; 32]]), &[]).keeping(&older);
+        assert!(rotated_without_pq.has_pq());
+        assert!(rotated_without_pq.v3_write_key().is_none());
+        assert!(rotated_without_pq.covers(&older));
+    }
+
+    #[test]
+    fn a_ring_without_pq_writes_refuses_to_write_v2() {
+        let plain = CalendarKeyring::from_parts(&ring(Some([1u8; 32]), &[]), &[]);
+        assert!(!plain.has_pq());
+        let guarded = plain.without_pq_writes();
+        assert!(guarded.has_pq());
+        assert!(guarded.v3_write_key().is_none());
+        assert!(guarded.v2_write_key().is_some());
+        assert!(crate::calendar::crypto::write_format(&guarded, None).is_err());
     }
 
     #[test]
