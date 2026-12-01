@@ -31,6 +31,7 @@ pub const MAX_CLIENT_REF_LEN: usize = 64;
 pub const EVENT_PAGE_SIZE: u32 = 500;
 pub const SYNC_CURSOR_EXPIRED_CODE: &str = "SYNC_CURSOR_EXPIRED";
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
+pub const MAX_RESPONSE_BYTES: usize = 64 * 1024 * 1024;
 const MAX_ERROR_CODE_LEN: usize = 64;
 
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
@@ -151,6 +152,14 @@ pub enum BatchOp {
 }
 
 impl BatchOp {
+    fn event_id(&self) -> Option<Uuid> {
+        match self {
+            BatchOp::Create { id, .. } => *id,
+            BatchOp::Update { event_id, .. } | BatchOp::Delete { event_id, .. } => Some(*event_id),
+        }
+    }
+
+
     fn client_ref(&self) -> Option<&str> {
         match self {
             BatchOp::Create { client_ref, .. } => client_ref.as_deref(),
@@ -386,6 +395,34 @@ fn validate_batch(ops: &[BatchOp]) -> Result<(), CalendarApiError> {
     Ok(())
 }
 
+async fn read_capped(mut response: reqwest::Response, cap: usize) -> Result<Option<Vec<u8>>, ()> {
+    if response.content_length().is_some_and(|n| n > cap as u64) {
+        return Ok(None);
+    }
+    let mut out = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| ())? {
+        if out.len().saturating_add(chunk.len()) > cap {
+            return Ok(None);
+        }
+        out.extend_from_slice(&chunk);
+    }
+    Ok(Some(out))
+}
+
+async fn read_prefix(mut response: reqwest::Response, cap: usize) -> Vec<u8> {
+    let mut out = Vec::new();
+    while out.len() < cap {
+        match response.chunk().await {
+            Ok(Some(chunk)) => {
+                let take = chunk.len().min(cap - out.len());
+                out.extend_from_slice(&chunk[..take]);
+            }
+            _ => break,
+        }
+    }
+    out
+}
+
 impl ApiClient {
     async fn calendar_call<T: DeserializeOwned>(
         &self,
@@ -420,10 +457,11 @@ impl ApiClient {
         let status = response.status();
         tracing::debug!(route = route.label(), method = %method, status = status.as_u16(), "calendar request");
         if status.is_success() {
-            let bytes = response
-                .bytes()
-                .await
-                .map_err(|_| CalendarApiError::Retryable { retry_after: None })?;
+            let bytes = match read_capped(response, MAX_RESPONSE_BYTES).await {
+                Ok(Some(bytes)) => bytes,
+                Ok(None) => return Err(CalendarApiError::BadResponse),
+                Err(()) => return Err(CalendarApiError::Retryable { retry_after: None }),
+            };
             return serde_json::from_slice(&bytes).map_err(|_| CalendarApiError::BadResponse);
         }
         let retry_after = crate::guard::error::parse_retry_after_header(
@@ -432,9 +470,8 @@ impl ApiClient {
                 .get(reqwest::header::RETRY_AFTER)
                 .and_then(|value| value.to_str().ok()),
         );
-        let bytes = response.bytes().await.unwrap_or_default();
-        let limited = &bytes[..bytes.len().min(MAX_ERROR_BODY_BYTES)];
-        let body = String::from_utf8_lossy(limited);
+        let bytes = read_prefix(response, MAX_ERROR_BODY_BYTES).await;
+        let body = String::from_utf8_lossy(&bytes);
         Err(classify_failure(route, status, &body, retry_after))
     }
 
@@ -551,6 +588,13 @@ impl ApiClient {
             .calendar_call(RouteKind::Batch, Method::POST, "/events/batch", access_token, &[], Some(&body))
             .await?;
         if response.results.len() != operations.len() {
+            return Err(CalendarApiError::BadResponse);
+        }
+        let mismatched = operations
+            .iter()
+            .zip(&response.results)
+            .any(|(op, result)| op.event_id().is_some_and(|id| id != result.event_id));
+        if mismatched {
             return Err(CalendarApiError::BadResponse);
         }
         Ok(response.results)
@@ -701,10 +745,24 @@ mod tests {
                 "/calendar/v1/events/batch",
                 post(
                     |State(seen): State<Shared>, headers: HeaderMap, Json(body): Json<serde_json::Value>| async move {
-                        let count = body["operations"].as_array().map(|a| a.len()).unwrap_or(0);
+                        let ids: Vec<serde_json::Value> = body["operations"]
+                            .as_array()
+                            .map(|ops| {
+                                ops.iter()
+                                    .enumerate()
+                                    .map(|(i, op)| {
+                                        op.get("event_id")
+                                            .or_else(|| op.get("id"))
+                                            .cloned()
+                                            .unwrap_or_else(|| serde_json::json!(Uuid::from_u128(i as u128 + 100)))
+                                    })
+                                    .collect()
+                            })
+                            .unwrap_or_default();
                         record(&seen, &headers, HashMap::new(), Some(body)).await;
-                        let results: Vec<_> = (0..count)
-                            .map(|i| serde_json::json!({"event_id": Uuid::from_u128(i as u128 + 100), "updated_at": "2026-11-20T10:00:00Z", "version": 1}))
+                        let results: Vec<_> = ids
+                            .into_iter()
+                            .map(|id| serde_json::json!({"event_id": id, "updated_at": "2026-11-20T10:00:00Z", "version": 1}))
                             .collect();
                         Json(serde_json::json!({"results": results}))
                     },
@@ -764,6 +822,29 @@ mod tests {
             blob_nonce: "AAAAAAAAAAAAAAAA".into(),
             calendar_id: None,
             expected_version: Some(3),
+        }
+    }
+
+    #[tokio::test]
+    async fn response_bodies_are_capped() {
+        let stream = || {
+            axum::body::Body::from_stream(futures_util::stream::iter(
+                (0..64).map(|_| Ok::<_, std::io::Error>(vec![b'a'; 1024])),
+            ))
+        };
+        let app = Router::new()
+            .route("/stream", get(move || async move { stream() }))
+            .route("/sized", get(|| async { vec![b'a'; 65_536] }));
+        let base = spawn(app).await;
+        let http = reqwest::Client::new();
+        for path in ["/stream", "/sized"] {
+            let url = format!("{base}{path}");
+            let small = read_capped(http.get(&url).send().await.unwrap(), 4096).await;
+            assert_eq!(small, Ok(None), "{path}");
+            let whole = read_capped(http.get(&url).send().await.unwrap(), 65_536).await;
+            assert_eq!(whole.map(|b| b.map(|b| b.len())), Ok(Some(65_536)), "{path}");
+            let prefix = read_prefix(http.get(&url).send().await.unwrap(), 100).await;
+            assert_eq!(prefix.len(), 100, "{path}");
         }
     }
 
@@ -929,6 +1010,48 @@ mod tests {
         let dup = vec![ops[0].clone(), ops[0].clone()];
         assert!(matches!(api.calendar_batch_events("tok", &dup).await, Err(CalendarApiError::Rejected(_))));
         assert_eq!(seen.lock().await.bodies.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn batch_results_must_name_the_sent_events() {
+        let app = Router::new().route(
+            "/calendar/v1/events/batch",
+            post(|| async {
+                Json(serde_json::json!({"results": [
+                    {"event_id": Uuid::from_u128(9), "updated_at": "2026-11-20T10:00:00Z", "version": 1}
+                ]}))
+            }),
+        );
+        let api = ApiClient::new_with_base_url(&spawn(app).await);
+        let update = BatchOp::Update {
+            event_id: Uuid::from_u128(2),
+            calendar_id: None,
+            encrypted_blob: "AgAA".into(),
+            blob_nonce: "AAAAAAAAAAAAAAAA".into(),
+            expected_version: Some(1),
+        };
+        assert!(matches!(
+            api.calendar_batch_events("tok", &[update]).await,
+            Err(CalendarApiError::BadResponse)
+        ));
+        let create = |id| BatchOp::Create {
+            client_ref: None,
+            id,
+            calendar_id: Uuid::nil(),
+            encrypted_blob: "AgAA".into(),
+            blob_nonce: "AAAAAAAAAAAAAAAA".into(),
+        };
+        assert!(matches!(
+            api.calendar_batch_events("tok", &[create(Some(Uuid::from_u128(1)))]).await,
+            Err(CalendarApiError::BadResponse)
+        ));
+        let accepted = api.calendar_batch_events("tok", &[create(None)]).await.unwrap();
+        assert_eq!(accepted[0].event_id, Uuid::from_u128(9));
+        let delete = BatchOp::Delete {
+            event_id: Uuid::from_u128(9),
+            expected_version: None,
+        };
+        assert!(api.calendar_batch_events("tok", &[delete]).await.is_ok());
     }
 
     #[tokio::test]
