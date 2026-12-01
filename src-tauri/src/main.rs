@@ -1759,13 +1759,11 @@ async fn current_recipient_key(
             .ok_or_else(|| "not authenticated".to_string())?;
         (guard.db.clone(), guard.client.clone(), session)
     };
-    let (account_id, username, token) = {
+    let (account_id, token) = {
         let s = session.read().await;
-        (s.user_id.to_string(), s.username.clone(), s.access_token.clone())
+        (s.user_id.to_string(), s.access_token.clone())
     };
-    let key = crypto::recipient_trust::fetch_recipient_account_key(
-        &client, &token, &username, &address,
-    )
+    let key = crypto::recipient_trust::fetch_recipient_account_key(&client, &token, &address)
     .await
     .map_err(|e| e.to_string())?;
     Ok((db, account_id, address, key))
