@@ -24,9 +24,8 @@ use serde_json::{Map, Value};
 
 use super::limits::{MAX_BLOB_EXDATES, MAX_WINDOW_RESULTS};
 use super::rrule::{
-    exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts, Budget, Series,
+    exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts, series_zone, Budget, Series,
 };
-use super::tz::host_zone;
 use super::write::{blob_rule, max_ms, min_ms, normalize_identifier};
 
 struct Span {
@@ -82,7 +81,7 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
             }
             continue;
         };
-        let zone = if span.all_day { host_zone() } else { rule.zone() };
+        let zone = series_zone(&rule, span.starts_ms, span.all_day);
         let extra_keys: BTreeSet<String> = override_ids
             .iter()
             .map(|ms| exception_key(*ms, span.all_day, &zone))

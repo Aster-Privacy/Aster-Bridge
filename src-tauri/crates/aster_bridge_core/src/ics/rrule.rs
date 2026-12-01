@@ -21,6 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
+use chrono_tz::Tz;
 use serde_json::{Map, Value};
 
 use super::civil::{
@@ -31,7 +32,7 @@ use super::limits::{
     CPU_BUDGET_MS, MAX_CANDIDATES, MAX_COUNT, MAX_EXTRA_DATES, MAX_INTERVAL, MAX_OCCURRENCE_SPAN_MS,
     MAX_PERIODS, MAX_SET_POS, MAX_WINDOW_RESULTS, MAX_YEAR, MIN_YEAR,
 };
-use super::tz::{host_zone, valid_time_zone, Zone};
+use super::tz::{all_day_date, all_day_tz, host_zone, valid_time_zone, Zone};
 use super::IcsError;
 
 const WEEKDAY_CODES: [&str; 7] = ["SU", "MO", "TU", "WE", "TH", "FR", "SA"];
@@ -268,16 +269,24 @@ fn join_ints(values: &[i64]) -> String {
         .join(",")
 }
 
-fn format_until(until: &str, all_day: bool) -> Option<String> {
+fn format_until(until: &str, all_day: bool, hint: Option<Tz>) -> Option<String> {
     let ms = iso_to_ms(until)?.clamp(super::write::render_floor_ms(), super::write::render_ceiling_ms());
     if all_day {
-        Some(format_basic_date(&host_zone().wall_of(ms)))
+        Some(format_basic_date(&all_day_date(ms, hint)))
     } else {
         Some(format_basic_utc(ms))
     }
 }
 
-pub(crate) fn rule_to_rrule(rule: &Rule, all_day: bool) -> String {
+pub(crate) fn series_zone(rule: &Rule, start_ms: i64, all_day: bool) -> Zone {
+    if all_day {
+        Zone::Named(all_day_tz(start_ms, rule.time_zone.as_deref().and_then(valid_time_zone)))
+    } else {
+        rule.zone()
+    }
+}
+
+pub(crate) fn rule_to_rrule(rule: &Rule, all_day: bool, hint: Option<Tz>) -> String {
     let mut parts = vec![format!("FREQ={}", rule.frequency.as_str().to_ascii_uppercase())];
     if rule.interval > 1 {
         parts.push(format!("INTERVAL={}", rule.interval));
@@ -302,7 +311,7 @@ pub(crate) fn rule_to_rrule(rule: &Rule, all_day: bool) -> String {
     if let Some(count) = rule.count {
         parts.push(format!("COUNT={count}"));
     }
-    if let Some(until) = rule.until.as_deref().and_then(|u| format_until(u, all_day)) {
+    if let Some(until) = rule.until.as_deref().and_then(|u| format_until(u, all_day, hint)) {
         parts.push(format!("UNTIL={until}"));
     }
     if let Some(week_start) = rule.week_start {
@@ -657,7 +666,11 @@ pub(crate) struct Expansion {
 
 pub(crate) fn exception_key(instant_ms: i64, all_day: bool, zone: &Zone) -> String {
     if all_day {
-        format_date_key(&zone.wall_of(instant_ms))
+        let hint = match zone {
+            Zone::Named(tz) => Some(*tz),
+            _ => None,
+        };
+        format_date_key(&all_day_date(instant_ms, hint))
     } else {
         instant_ms.to_string()
     }
@@ -843,7 +856,7 @@ pub(crate) fn occurrence_starts(
     limit: usize,
 ) -> Expansion {
     let rule = series.rule;
-    let zone = if series.all_day { host_zone() } else { rule.zone() };
+    let zone = series_zone(rule, series.start_ms, series.all_day);
     let limit = limit.min(MAX_WINDOW_RESULTS);
     let week_start = rule.week_start.unwrap_or(DEFAULT_WEEK_START);
     let duration_ms = occurrence_span_ms(series.start_ms, series.end_ms, series.all_day);
@@ -928,15 +941,19 @@ pub(crate) fn occurrence_starts(
                     }
                 }
                 let (y, m, d, _) = date_of_day(day);
-                let instant_ms = zone.instant_of(&Wall {
-                    year: y,
-                    month: m,
-                    day: d,
-                    hour: start.hour,
-                    minute: start.minute,
-                    second: start.second,
-                    millisecond: start.millisecond,
-                });
+                let instant_ms = if (y, m, d) == (start.year, start.month, start.day) {
+                    series.start_ms
+                } else {
+                    zone.instant_of(&Wall {
+                        year: y,
+                        month: m,
+                        day: d,
+                        hour: start.hour,
+                        minute: start.minute,
+                        second: start.second,
+                        millisecond: start.millisecond,
+                    })
+                };
                 if instant_ms < series.start_ms {
                     continue;
                 }
@@ -958,7 +975,6 @@ pub(crate) fn occurrence_starts(
             index += 1;
         }
     }
-    push_visible(series.start_ms, &mut emitted);
     for extra in &rule.extra_dates {
         if let Some(ms) = iso_to_ms(extra) {
             push_visible(ms, &mut emitted);
@@ -972,10 +988,28 @@ pub(crate) fn occurrence_starts(
     Expansion { starts, capped }
 }
 
+pub(crate) fn rule_produces_start(rule: &Rule, start_ms: i64, all_day: bool) -> bool {
+    let bare = Rule {
+        extra_dates: Vec::new(),
+        ..rule.clone()
+    };
+    let series = Series {
+        start_ms,
+        end_ms: start_ms,
+        all_day,
+        rule: &bare,
+        exceptions: &[],
+    };
+    occurrence_starts(&series, &BTreeSet::new(), start_ms, start_ms, &mut Budget::new(), 1)
+        .starts
+        .contains(&start_ms)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ics::civil::wall_to_ms;
+    use crate::ics::tz::set_test_host;
     use chrono_tz::Tz;
 
     fn utc(y: i64, m: i64, d: i64, h: i64, min: i64) -> i64 {
@@ -1012,7 +1046,7 @@ mod tests {
         assert_eq!(r.frequency, Freq::Weekly);
         assert_eq!(r.by_weekday, vec![1, 3]);
         assert_eq!(r.week_start, Some(0));
-        assert_eq!(rule_to_rrule(&r, false), "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=10;WKST=SU");
+        assert_eq!(rule_to_rrule(&r, false, None), "FREQ=WEEKLY;INTERVAL=2;BYDAY=MO,WE;COUNT=10;WKST=SU");
         let daily = rule("FREQ=DAILY;BYDAY=MO,TU", &zone);
         assert_eq!(daily.frequency, Freq::Weekly);
         let nth = rule("FREQ=MONTHLY;BYDAY=-1FR", &zone);
@@ -1020,7 +1054,7 @@ mod tests {
         assert_eq!(nth.by_set_pos, vec![-1]);
         let until = rule("FREQ=DAILY;UNTIL=20260110T000000Z", &zone);
         assert_eq!(until.until.as_deref(), Some("2026-01-10T00:00:00.000Z"));
-        assert_eq!(rule_to_rrule(&until, false), "FREQ=DAILY;UNTIL=20260110T000000Z");
+        assert_eq!(rule_to_rrule(&until, false, None), "FREQ=DAILY;UNTIL=20260110T000000Z");
         let json = rule_to_json(&nth);
         let back = rule_from_blob(&json).expect("blob");
         assert_eq!(back.by_set_pos, vec![-1]);
@@ -1084,11 +1118,47 @@ mod tests {
     }
 
     #[test]
-    fn start_outside_the_rule_still_counts() {
+    fn start_outside_the_rule_is_not_an_occurrence() {
         let zone = Zone::Named(Tz::UTC);
         let r = rule("FREQ=WEEKLY;BYDAY=MO;COUNT=2", &zone);
         let out = expand(&r, utc(2026, 1, 6, 9, 0), false, utc(2026, 1, 6, 0, 0), utc(2026, 1, 7, 0, 0));
-        assert_eq!(out.starts, vec![utc(2026, 1, 6, 9, 0)]);
+        assert!(out.starts.is_empty());
+        let wide = expand(&r, utc(2026, 1, 6, 9, 0), false, utc(2026, 1, 1, 0, 0), utc(2026, 3, 1, 0, 0));
+        assert_eq!(wide.starts, vec![utc(2026, 1, 12, 9, 0), utc(2026, 1, 19, 9, 0)]);
+        assert!(!rule_produces_start(&r, utc(2026, 1, 6, 9, 0), false));
+        assert!(rule_produces_start(&r, utc(2026, 1, 12, 9, 0), false));
+        let mut with_start = r.clone();
+        with_start.extra_dates = vec![format_iso(utc(2026, 1, 6, 9, 0))];
+        let listed = expand(&with_start, utc(2026, 1, 6, 9, 0), false, utc(2026, 1, 1, 0, 0), utc(2026, 3, 1, 0, 0));
+        assert_eq!(listed.starts, vec![utc(2026, 1, 6, 9, 0), utc(2026, 1, 12, 9, 0), utc(2026, 1, 19, 9, 0)]);
+        assert!(!rule_produces_start(&with_start, utc(2026, 1, 6, 9, 0), false));
+    }
+
+    #[test]
+    fn all_day_series_follow_the_browser_date() {
+        set_test_host(Some(Tz::Europe__Berlin));
+        let new_york = Tz::America__New_York;
+        let start = Zone::Named(new_york).instant_of(&date_wall(2026, 1, 5));
+        let mut r = rule("FREQ=WEEKLY;COUNT=3", &Zone::Named(new_york));
+        assert_eq!(exception_key(start, true, &series_zone(&r, start, true)), "2026-01-05");
+        let exceptions = vec![format_iso(start + 7 * DAY)];
+        let series = Series {
+            start_ms: start,
+            end_ms: start + DAY - 1,
+            all_day: true,
+            rule: &r,
+            exceptions: &exceptions,
+        };
+        let out = occurrence_starts(&series, &BTreeSet::new(), start, start + 30 * DAY, &mut Budget::new(), 100);
+        assert_eq!(out.starts, vec![start, start + 14 * DAY]);
+        r.time_zone = None;
+        let zone = series_zone(&r, start, true);
+        assert_eq!(exception_key(start, true, &zone), "2026-01-05");
+        assert_eq!(exception_key(start + 7 * DAY, true, &zone), "2026-01-12");
+        r.until = Some(format_iso(start + 14 * DAY + DAY - 1));
+        r.count = None;
+        assert_eq!(rule_to_rrule(&r, true, Some(new_york)), "FREQ=WEEKLY;UNTIL=20260119");
+        set_test_host(None);
     }
 
     #[test]

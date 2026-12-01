@@ -33,18 +33,21 @@ use super::lexer::{
     split_lines, ContentLine,
 };
 use super::limits::{
-    DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS,
+    DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_COUNT, MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS,
     MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES,
     MAX_LOCATION_UNITS, MAX_NAME_BYTES, MAX_OCCURRENCE_SPAN_MS, MAX_PROPS_PER_COMPONENT, MAX_REMINDER_MINUTES, MAX_TAGS,
     MAX_TAG_UNITS, MAX_TEXT_FIELD_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_VEVENTS, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::mapping::{
-    format_params, normalize_aster, safe_http_url, truncate_units, utf16_len, ASTER_FIELDS, CALENDAR_REGENERATED,
-    REGENERATED_PROPS,
+    format_params, normalize_aster, safe_http_url, trigger_minutes, truncate_units, utf16_len, ASTER_FIELDS,
+    CALENDAR_REGENERATED, REGENERATED_PROPS,
 };
 use super::parse::parse_tree;
-use super::rrule::{clamped_rule, exception_key, iso_to_ms, normalize_iso_list, rule_from_blob, rule_to_rrule, Rule};
-use super::tz::{host_zone, render_vtimezone, valid_time_zone, Zone};
+use super::rrule::{
+    clamped_rule, exception_key, iso_to_ms, normalize_iso_list, rule_from_blob, rule_produces_start, rule_to_rrule,
+    series_zone, Rule,
+};
+use super::tz::{all_day_date, all_day_tz, host_zone, render_vtimezone, valid_time_zone, Zone};
 use super::{IcsError, IndexEntry};
 
 const MAX_DAV_NAME_BYTES: usize = 260;
@@ -106,12 +109,16 @@ pub(crate) fn recurrence_matches(stored: &Map<String, Value>, incoming: Option<&
     if stored_ms.div_euclid(1_000) == incoming_ms.div_euclid(1_000) {
         return true;
     }
-    stored.get("is_all_day") == Some(&Value::Bool(true)) && Form::Date.value(stored_ms) == Form::Date.value(incoming_ms)
+    stored.get("is_all_day") == Some(&Value::Bool(true)) && all_day_key(stored_ms) == all_day_key(incoming_ms)
+}
+
+fn all_day_key(ms: i64) -> String {
+    format_basic_date(&all_day_date(ms, None))
 }
 
 pub(crate) fn occurrence_key(ms: i64, all_day: bool) -> String {
     if all_day {
-        Form::Date.value(ms)
+        all_day_key(ms)
     } else {
         ms.div_euclid(1_000).to_string()
     }
@@ -240,7 +247,7 @@ fn stamp_text(ms: i64) -> String {
 
 #[derive(Clone, Copy)]
 enum Form {
-    Date,
+    Date(Tz),
     Utc,
     Zoned(Tz),
 }
@@ -248,7 +255,7 @@ enum Form {
 impl Form {
     fn params(&self) -> String {
         match self {
-            Form::Date => ";VALUE=DATE".to_string(),
+            Form::Date(_) => ";VALUE=DATE".to_string(),
             Form::Utc => String::new(),
             Form::Zoned(tz) => format!(";TZID={}", tz.name()),
         }
@@ -256,7 +263,7 @@ impl Form {
 
     fn value(&self, ms: i64) -> String {
         match self {
-            Form::Date => format_basic_date(&host_zone().wall_of(ms)),
+            Form::Date(tz) => format_basic_date(&all_day_date(ms, Some(*tz))),
             Form::Utc => format_basic_utc(ms),
             Form::Zoned(tz) => format_basic_wall(&Zone::Named(*tz).wall_of(ms)),
         }
@@ -280,9 +287,21 @@ fn blob_form(member: &Member, key: &str) -> Option<Form> {
     zone_form(member.blob.get(key)?.as_str())
 }
 
+fn all_day_form(member: &Member, master_rule: Option<&Rule>) -> Form {
+    let hint = [
+        member.rule.as_ref().and_then(|r| r.time_zone.as_deref()),
+        master_rule.and_then(|r| r.time_zone.as_deref()),
+        member.blob.get("start_time_zone").and_then(Value::as_str),
+    ]
+    .into_iter()
+    .flatten()
+    .find_map(|name| valid_time_zone(name.trim()));
+    Form::Date(all_day_tz(member.starts_ms, hint))
+}
+
 fn form_of(member: &Member, master_rule: Option<&Rule>) -> Form {
     if member.all_day {
-        return Form::Date;
+        return all_day_form(member, master_rule);
     }
     rule_form(member.rule.as_ref())
         .or_else(|| blob_form(member, "start_time_zone"))
@@ -292,7 +311,7 @@ fn form_of(member: &Member, master_rule: Option<&Rule>) -> Form {
 
 fn end_form_of(member: &Member, master_rule: Option<&Rule>) -> Form {
     if member.all_day {
-        return Form::Date;
+        return all_day_form(member, master_rule);
     }
     blob_form(member, "end_time_zone")
         .or_else(|| rule_form(member.rule.as_ref()))
@@ -314,7 +333,7 @@ fn event_forms(member: &Member, master_rule: Option<&Rule>) -> (Form, Form, i64)
     let zoned_start = form_of(member, master_rule);
     let start = if member.rule.is_some() { zoned_start } else { exact_form(zoned_start, member.starts_ms) };
     let end_ms = if member.all_day {
-        all_day_end_exclusive(member)
+        all_day_end_exclusive(member, zoned_start)
     } else if member.rule.is_some() {
         member.ends_ms.saturating_add(wall_shift(zoned_start, member.starts_ms))
     } else {
@@ -335,38 +354,47 @@ fn recurrence_form(all_day: bool, master_form: Option<Form>, ms: i64) -> Form {
     match master_form {
         Some(Form::Zoned(tz)) => exact_form(Form::Zoned(tz), ms),
         Some(Form::Utc) => Form::Utc,
-        _ if all_day => Form::Date,
+        Some(Form::Date(tz)) if all_day => Form::Date(tz),
+        _ if all_day => Form::Date(all_day_tz(ms, None)),
         _ => Form::Utc,
     }
 }
 
-fn all_day_end_exclusive(member: &Member) -> i64 {
-    all_day_exclusive_ms(member.starts_ms, member.ends_ms)
+fn all_day_end_exclusive(member: &Member, form: Form) -> i64 {
+    let tz = match form {
+        Form::Date(tz) => tz,
+        _ => all_day_tz(member.starts_ms, None),
+    };
+    all_day_exclusive_ms(member.starts_ms, member.ends_ms, tz)
 }
 
 pub(crate) fn all_day_last_key(starts_ms: i64, ends_ms: i64) -> String {
-    occurrence_key(all_day_exclusive_ms(starts_ms, ends_ms.max(starts_ms)) - 1, true)
+    let tz = all_day_tz(starts_ms, None);
+    let exclusive = all_day_exclusive_ms(starts_ms, ends_ms.max(starts_ms), tz);
+    format_basic_date(&all_day_date(exclusive - 1, Some(tz)))
 }
 
-fn all_day_exclusive_ms(starts_ms: i64, ends_ms: i64) -> i64 {
+fn all_day_exclusive_ms(starts_ms: i64, ends_ms: i64, tz: Tz) -> i64 {
+    let zone = Zone::Named(tz);
     let host = host_zone();
-    let sw = host.wall_of(starts_ms);
-    let ew = host.wall_of(ends_ms);
-    let start_day = day_number(sw.year, sw.month, sw.day);
-    let raw_end = day_number(ew.year, ew.month, ew.day);
-    let at_midnight = ew.hour == 0 && ew.minute == 0 && ew.second == 0 && ew.millisecond == 0;
-    let day_instant = |day: i64| {
+    let first = all_day_date(starts_ms, Some(tz));
+    let start_day = day_number(first.year, first.month, first.day);
+    let longest = MAX_OCCURRENCE_SPAN_MS / DAY_MS;
+    let days = (ends_ms.saturating_sub(starts_ms).max(0) + DAY_MS / 2) / DAY_MS;
+    let mut end_day = start_day + days.clamp(1, longest);
+    let day_wall = |day: i64| {
         let (y, m, d) = civil_from_days(day);
-        host.instant_of(&date_wall(y, m, d))
+        date_wall(y, m, d)
     };
-    let start_ms = day_instant(start_day);
-    let longest = start_day + MAX_OCCURRENCE_SPAN_MS / DAY_MS;
-    let natural_end = if at_midnight && raw_end > start_day { raw_end } else { raw_end.max(start_day) + 1 };
-    let mut end_day = natural_end.min(longest);
-    while end_day > start_day + 1 && day_instant(end_day) - start_ms > MAX_OCCURRENCE_SPAN_MS {
+    let too_long = |day: i64| {
+        let (a, b) = (day_wall(start_day), day_wall(day));
+        zone.instant_of(&b) - zone.instant_of(&a) > MAX_OCCURRENCE_SPAN_MS
+            || host.instant_of(&b) - host.instant_of(&a) > MAX_OCCURRENCE_SPAN_MS
+    };
+    while end_day > start_day + 1 && too_long(end_day) {
         end_day -= 1;
     }
-    day_instant(end_day)
+    zone.instant_of(&day_wall(end_day))
 }
 
 pub(crate) fn extra_object(blob: &Map<String, Value>) -> Option<&Map<String, Value>> {
@@ -527,6 +555,46 @@ fn valid_component(lines: &[&str]) -> Option<String> {
     Some(name)
 }
 
+fn stored_reminder_alarm(extra: Option<&Map<String, Value>>, minutes: i64) -> Option<Vec<&str>> {
+    let lines = extra_strings(extra, "reminder_alarm");
+    if valid_component(&lines).as_deref() != Some("VALARM") {
+        return None;
+    }
+    let mut triggers = lines.iter().filter_map(|raw| checked_line(raw)).filter(|line| line.name == "TRIGGER");
+    let trigger = match (triggers.next(), triggers.next()) {
+        (Some(t), None) => t,
+        _ => return None,
+    };
+    if trigger_minutes(&trigger) == Some(minutes) {
+        Some(lines)
+    } else {
+        None
+    }
+}
+
+fn push_conference(event: &mut Event, extra: Option<&Map<String, Value>>, url: &str) {
+    let stored = extra
+        .and_then(|o| o.get("conference_line"))
+        .and_then(Value::as_str)
+        .and_then(|raw| checked_line(raw).map(|line| (raw, line)))
+        .filter(|(_, line)| line.name == "CONFERENCE");
+    if let Some((raw, line)) = &stored {
+        if safe_http_url(&line.value).as_deref() == Some(url) {
+            event.push(raw);
+            return;
+        }
+    }
+    let extra_url = extra_strings(extra, "props")
+        .into_iter()
+        .filter_map(checked_line)
+        .any(|line| line.name == "URL");
+    if stored.is_some() || extra_url {
+        event.push(&format!("CONFERENCE;VALUE=URI:{url}"));
+    } else {
+        event.push(&format!("URL:{url}"));
+    }
+}
+
 fn push_extra_props(event: &mut Event, extra: Option<&Map<String, Value>>, has_organizer: bool) {
     for raw in extra_strings(extra, "props") {
         if event.props >= MAX_PROPS_PER_COMPONENT {
@@ -625,21 +693,45 @@ fn render_event(
         event.push(&format!("RECURRENCE-ID{}:{}", id_form.params(), id_form.value(ms)));
     }
     if let Some(rule) = &member.rule {
-        let zone = if member.all_day { host_zone() } else { rule.zone() };
-        let rrule = match clamped_rule(rule, &zone.wall_of(member.starts_ms)) {
-            Some(clamped) => rule_to_rrule(&clamped, member.all_day),
-            None => rule_to_rrule(rule, member.all_day),
+        let hint = match form {
+            Form::Date(tz) => Some(tz),
+            _ => None,
+        };
+        let zone = match hint {
+            Some(tz) if member.all_day => Zone::Named(tz),
+            _ => series_zone(rule, member.starts_ms, member.all_day),
+        };
+        let produced = rule_produces_start(rule, member.starts_ms, member.all_day);
+        let counted;
+        let emitted = if produced {
+            rule
+        } else {
+            counted = Rule { count: rule.count.map(|c| c.saturating_add(1).min(MAX_COUNT)), ..rule.clone() };
+            &counted
+        };
+        let rrule = match clamped_rule(emitted, &zone.wall_of(member.starts_ms)) {
+            Some(clamped) => rule_to_rrule(&clamped, member.all_day, hint),
+            None => rule_to_rrule(emitted, member.all_day, hint),
         };
         event.push(&format!("RRULE:{rrule}"));
         let skip: BTreeSet<String> = override_ms
             .iter()
             .map(|ms| exception_key(*ms, member.all_day, &zone))
             .collect();
-        let exdates: Vec<i64> = normalize_iso_list(blob.get("recurrence_exceptions"), MAX_BLOB_EXDATES)
+        let mut exdates: Vec<i64> = normalize_iso_list(blob.get("recurrence_exceptions"), MAX_BLOB_EXDATES)
             .iter()
             .filter_map(|e| iso_to_ms(e))
             .filter(|ms| renderable(*ms) && !skip.contains(&exception_key(*ms, member.all_day, &zone)))
             .collect();
+        let start_key = exception_key(member.starts_ms, member.all_day, &zone);
+        let start_is_extra = rule
+            .extra_dates
+            .iter()
+            .filter_map(|e| iso_to_ms(e))
+            .any(|ms| exception_key(ms, member.all_day, &zone) == start_key);
+        if !produced && !start_is_extra && !skip.contains(&start_key) {
+            exdates.insert(0, member.starts_ms);
+        }
         push_list(&mut event, "EXDATE", form, &exdates);
         let rdates: Vec<i64> = rule.extra_dates.iter().filter_map(|e| iso_to_ms(e)).filter(|ms| renderable(*ms)).collect();
         let rdate_form = if rdates.iter().any(|ms| wall_shift(form, *ms).abs() >= 1_000) { Form::Utc } else { form };
@@ -669,8 +761,7 @@ fn render_event(
         _ => {}
     }
     if let Some(url) = safe_http_url(string_field(blob, "conference_url")) {
-        event.push(&format!("CONFERENCE;VALUE=URI:{url}"));
-        event.push(&format!("URL:{url}"));
+        push_conference(&mut event, extra, &url);
     }
     let organizer = truncate_units(string_field(blob, "organizer_email").trim(), MAX_EMAIL_UNITS);
     let has_organizer = valid_email(&organizer);
@@ -724,11 +815,17 @@ fn render_event(
     let out = event.out;
     let mut alarms = 0;
     if let Some(minutes) = reminder_minutes(blob) {
-        push_folded(out, "BEGIN:VALARM");
-        push_folded(out, "ACTION:DISPLAY");
-        push_folded(out, &format!("DESCRIPTION:{}", escape_text(&title)));
-        push_folded(out, &format!("TRIGGER:{}", reminder_trigger(minutes)));
-        push_folded(out, "END:VALARM");
+        if let Some(lines) = stored_reminder_alarm(extra, minutes) {
+            for line in &lines {
+                push_folded(out, line);
+            }
+        } else {
+            push_folded(out, "BEGIN:VALARM");
+            push_folded(out, "ACTION:DISPLAY");
+            push_folded(out, &format!("DESCRIPTION:{}", escape_text(&title)));
+            push_folded(out, &format!("TRIGGER:{}", reminder_trigger(minutes)));
+            push_folded(out, "END:VALARM");
+        }
         alarms = 1;
     }
     push_extra_components(out, extra, alarms);

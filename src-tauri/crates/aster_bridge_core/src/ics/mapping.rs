@@ -35,8 +35,8 @@ use super::limits::{
     MAX_REMINDER_MINUTES, MAX_TAGS, MAX_TAG_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::parse::{parse_tree, Node};
-use super::rrule::{iso_to_ms, normalize_iso, parse_rrule, unclamp_rule, Rule};
-use super::tz::{fixed_offset_name, host_zone, resolve_named, CustomZone, Zone};
+use super::rrule::{iso_to_ms, normalize_iso, parse_rrule, rule_produces_start, unclamp_rule, Rule};
+use super::tz::{fixed_offset_name, host_zone, match_iana, resolve_named, CustomZone, Zone};
 use super::{Component, IcsError, Resource};
 
 pub(crate) const OVERRIDE_ID: &str = "X-ASTER-OVERRIDE-ID";
@@ -83,6 +83,8 @@ pub(crate) const ASTER_KEYS: &[&str] = &[
 pub(crate) struct Extra {
     pub props: Vec<String>,
     pub components: Vec<Vec<String>>,
+    pub reminder_alarm: Vec<String>,
+    pub conference_line: Option<String>,
     pub calendar_props: Vec<String>,
     pub attendee_params: Map<String, Value>,
     pub organizer_params: Option<String>,
@@ -164,7 +166,11 @@ pub(crate) fn build_ctx(root: &Node) -> Result<Ctx, IcsError> {
             Some(tz) => Zone::Named(tz),
             None => {
                 let custom = CustomZone::from_node(child)?;
-                match custom.single_offset().and_then(fixed_offset_name) {
+                match custom
+                    .single_offset()
+                    .and_then(fixed_offset_name)
+                    .or_else(|| match_iana(&custom))
+                {
                     Some(tz) => Zone::Named(tz),
                     None => Zone::Custom(Arc::new(custom)),
                 }
@@ -298,6 +304,7 @@ fn stamp_list(
     out: &mut Vec<String>,
     seen: &mut BTreeSet<(String, bool, String)>,
     limit: usize,
+    anchor: Option<(&Zone, &Wall)>,
 ) -> Result<(), IcsError> {
     let kind = value_kind(line)?;
     let zone = match line.param("TZID") {
@@ -316,6 +323,21 @@ fn stamp_list(
         if kind == Some(false) && date {
             return Err(IcsError::ValidCalendarData);
         }
+        let ms = match anchor {
+            Some((series_zone, time)) if date => {
+                let day = host_zone().wall_of(ms);
+                series_zone.instant_of(&Wall {
+                    year: day.year,
+                    month: day.month,
+                    day: day.day,
+                    hour: time.hour,
+                    minute: time.minute,
+                    second: time.second,
+                    millisecond: time.millisecond,
+                })
+            }
+            _ => ms,
+        };
         let iso = format_iso(ms);
         if !out.contains(&iso) {
             if out.len() >= limit {
@@ -445,11 +467,11 @@ pub(crate) fn safe_http_url(value: &str) -> Option<String> {
     Some(trimmed.to_string())
 }
 
-fn alarm_minutes(alarm: &Node) -> Option<i64> {
+fn alarm_minutes(alarm: &Node, action: &str) -> Option<i64> {
     if !alarm.children.is_empty() {
         return None;
     }
-    let allowed = ["ACTION", "TRIGGER", "DESCRIPTION", "UID", "ACKNOWLEDGED", "RELATED-TO"];
+    let allowed = ["ACTION", "TRIGGER", "DESCRIPTION", "UID", "ACKNOWLEDGED", "RELATED-TO", "ATTACH"];
     if alarm
         .props
         .iter()
@@ -459,7 +481,7 @@ fn alarm_minutes(alarm: &Node) -> Option<i64> {
     }
     let mut actions = alarm.all("ACTION");
     match (actions.next(), actions.next()) {
-        (Some(a), None) if a.value.trim().eq_ignore_ascii_case("DISPLAY") => {}
+        (Some(a), None) if a.value.trim().eq_ignore_ascii_case(action) => {}
         _ => return None,
     }
     let mut triggers = alarm.all("TRIGGER");
@@ -467,6 +489,10 @@ fn alarm_minutes(alarm: &Node) -> Option<i64> {
         (Some(t), None) => t,
         _ => return None,
     };
+    trigger_minutes(trigger)
+}
+
+pub(crate) fn trigger_minutes(trigger: &ContentLine) -> Option<i64> {
     if trigger.params.iter().any(|p| match p.name.as_str() {
         "VALUE" => !p.values.iter().all(|v| v.eq_ignore_ascii_case("DURATION")),
         "RELATED" => !p.values.iter().all(|v| v.eq_ignore_ascii_case("START")),
@@ -618,6 +644,8 @@ fn add_categories(line: &ContentLine, tags: &mut Vec<String>, leftovers: &mut Ve
 pub(crate) fn check_extra(extra: &Extra) -> Result<(), IcsError> {
     let entries = extra.props.len()
         + extra.components.iter().map(Vec::len).sum::<usize>()
+        + extra.reminder_alarm.len()
+        + usize::from(extra.conference_line.is_some())
         + extra.calendar_props.len();
     if entries > MAX_EXTRA_ENTRIES {
         return Err(IcsError::MaxResourceSize);
@@ -649,6 +677,12 @@ fn extra_json_core(extra: &Extra) -> Value {
             "components".into(),
             Value::Array(extra.components.iter().map(|c| string_array(c)).collect()),
         );
+    }
+    if !extra.reminder_alarm.is_empty() {
+        o.insert("reminder_alarm".into(), string_array(&extra.reminder_alarm));
+    }
+    if let Some(line) = &extra.conference_line {
+        o.insert("conference_line".into(), Value::from(line.clone()));
     }
     if !extra.calendar_props.is_empty() {
         o.insert("calendar_props".into(), string_array(&extra.calendar_props));
@@ -831,12 +865,18 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             _ => push_extra_line(&mut extra, line)?,
         }
     }
-    if let Some(url) = conference_lines
+    let conference_source = conference_lines
         .iter()
-        .chain(url_lines.iter())
-        .find_map(|line| safe_http_url(&line.value))
-    {
+        .find_map(|line| safe_http_url(&line.value).map(|url| (url, Some(*line))))
+        .or_else(|| url_lines.iter().find_map(|line| safe_http_url(&line.value).map(|url| (url, None))));
+    if let Some((url, source)) = conference_source {
         conference_url = url;
+        if let Some(line) = source {
+            if line.raw.len() > MAX_EXTRA_LINE_BYTES {
+                return Err(IcsError::MaxResourceSize);
+            }
+            extra.conference_line = Some(line.raw.clone());
+        }
     }
     for line in conference_lines.iter().chain(url_lines.iter()) {
         if conference_url.is_empty() || safe_http_url(&line.value).as_deref() != Some(conference_url.as_str()) {
@@ -955,14 +995,21 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             return Err(IcsError::ValidObjectResource);
         }
         let mut extra_dates = Vec::new();
+        let series_zone = if start.utc {
+            Zone::Named(Tz::UTC)
+        } else {
+            start.zone.clone().unwrap_or_else(host_zone)
+        };
+        let start_wall = series_zone.wall_of(start.ms);
+        let anchor = if all_day { None } else { Some((&series_zone, &start_wall)) };
         if !rrules.is_empty() || !rdates.is_empty() {
             let mut seen = BTreeSet::new();
             for line in &rdates {
-                stamp_list(line, ctx, &mut extra_dates, &mut seen, MAX_EXTRA_DATES)?;
+                stamp_list(line, ctx, &mut extra_dates, &mut seen, MAX_EXTRA_DATES, None)?;
             }
             let mut seen = BTreeSet::new();
             for line in &exdates {
-                stamp_list(line, ctx, &mut exceptions, &mut seen, MAX_BLOB_EXDATES)?;
+                stamp_list(line, ctx, &mut exceptions, &mut seen, MAX_BLOB_EXDATES, anchor)?;
             }
         }
         let rrule_text = match rrules.first() {
@@ -971,11 +1018,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             None => None,
         };
         if let Some(text) = rrule_text {
-            let zone = if start.utc {
-                Zone::Named(Tz::UTC)
-            } else {
-                start.zone.clone().unwrap_or_else(host_zone)
-            };
+            let zone = series_zone;
             let mut parsed = parse_rrule(text, &zone)?;
             unclamp_rule(&mut parsed, &zone.wall_of(start.ms));
             parsed.time_zone = if all_day {
@@ -989,6 +1032,26 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
                     Some(Zone::Custom(_)) => return Err(IcsError::ValidCalendarData),
                 }
             };
+            if !rule_produces_start(&parsed, start.ms, all_day) {
+                let before = exceptions.len();
+                exceptions.retain(|e| iso_to_ms(e) != Some(start.ms));
+                let excluded = exceptions.len() != before;
+                let listed = extra_dates.iter().any(|e| iso_to_ms(e) == Some(start.ms));
+                if !excluded && !listed {
+                    if extra_dates.len() >= MAX_EXTRA_DATES {
+                        return Err(IcsError::MaxInstances);
+                    }
+                    extra_dates.push(format_iso(start.ms));
+                }
+                match parsed.count {
+                    Some(count) if count > 1 => parsed.count = Some(count - 1),
+                    Some(_) => {
+                        parsed.count = None;
+                        parsed.until = Some(format_iso(start.ms - 1));
+                    }
+                    None => {}
+                }
+            }
             extra_dates.sort();
             parsed.extra_dates = extra_dates;
             rule = Some(parsed);
@@ -1005,19 +1068,31 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
         }
     }
     let mut reminder_minutes = None;
-    for child in &event.children {
-        if child.name == "VALARM" && reminder_minutes.is_none() {
-            if let Some(minutes) = alarm_minutes(child) {
-                reminder_minutes = Some(minutes);
-                continue;
+    let reminder_index = ["DISPLAY", "AUDIO"].iter().find_map(|action| {
+        event.children.iter().enumerate().find_map(|(i, child)| {
+            if child.name != "VALARM" {
+                return None;
             }
-        }
+            alarm_minutes(child, action).map(|minutes| (i, minutes))
+        })
+    });
+    for (i, child) in event.children.iter().enumerate() {
         let mut lines = Vec::new();
         child.raw_lines(&mut lines);
-        if lines.iter().any(|l| l.len() > MAX_EXTRA_LINE_BYTES) {
-            return Err(IcsError::MaxResourceSize);
+        let oversized = lines.iter().any(|l| l.len() > MAX_EXTRA_LINE_BYTES);
+        match reminder_index {
+            Some((index, minutes)) if index == i => {
+                reminder_minutes = Some(minutes);
+                if !oversized {
+                    extra.reminder_alarm = lines;
+                }
+            }
+            _ if oversized => return Err(IcsError::MaxResourceSize),
+            _ => extra.components.push(lines),
         }
-        extra.components.push(lines);
+    }
+    if check_extra(&extra).is_err() && !extra.reminder_alarm.is_empty() {
+        extra.reminder_alarm.clear();
     }
     check_extra(&extra)?;
     Ok(Fields {

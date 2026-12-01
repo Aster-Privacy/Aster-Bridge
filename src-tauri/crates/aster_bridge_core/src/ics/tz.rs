@@ -167,10 +167,116 @@ pub(crate) fn resolve_named(tzid: &str) -> Option<Tz> {
         return Some(tz);
     }
     let lowered = cleaned.to_ascii_lowercase();
-    WINDOWS_TO_IANA
+    if let Some(tz) = WINDOWS_TO_IANA
         .iter()
         .find(|(windows, _)| windows.to_ascii_lowercase() == lowered)
         .and_then(|(_, iana)| Tz::from_str(iana).ok())
+    {
+        return Some(tz);
+    }
+    let segments: Vec<&str> = cleaned.split('/').filter(|s| !s.is_empty()).collect();
+    for take in [3usize, 2, 1] {
+        if segments.len() > take {
+            if let Some(tz) = valid_time_zone(&segments[segments.len() - take..].join("/")) {
+                return Some(tz);
+            }
+        }
+    }
+    None
+}
+
+fn at_day_edge(wall: &Wall) -> bool {
+    (wall.hour == 0 && wall.minute == 0 && wall.second == 0 && wall.millisecond == 0)
+        || (wall.hour == 23 && wall.minute == 59 && wall.second == 59 && wall.millisecond == 999)
+}
+
+pub(crate) fn all_day_tz(instant_ms: i64, hint: Option<Tz>) -> Tz {
+    if let Some(tz) = hint {
+        if at_day_edge(&Zone::Named(tz).wall_of(instant_ms)) {
+            return tz;
+        }
+    }
+    let host = host_tz();
+    if at_day_edge(&Zone::Named(host).wall_of(instant_ms)) {
+        return host;
+    }
+    Tz::Etc__GMTMinus13
+}
+
+pub(crate) fn all_day_date(instant_ms: i64, hint: Option<Tz>) -> Wall {
+    let wall = Zone::Named(all_day_tz(instant_ms, hint)).wall_of(instant_ms);
+    date_wall(wall.year, wall.month, wall.day)
+}
+
+const MATCH_SPAN_MS: i64 = 3 * 365 * DAY_MS;
+const MATCH_STEP_MS: i64 = 30 * DAY_MS;
+const MATCH_EDGE_MS: i64 = 3_600_000;
+const MAX_MATCH_CANDIDATES: usize = 64;
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| i64::try_from(d.as_millis()).unwrap_or(0))
+        .unwrap_or(0)
+}
+
+fn named_transitions(tz: Tz, from_ms: i64, to_ms: i64) -> Vec<i64> {
+    let mut out = Vec::new();
+    let mut cursor = from_ms;
+    let mut state = named_offset_ms(tz, from_ms);
+    while cursor < to_ms && out.len() < MAX_TZ_TRANSITIONS {
+        let next = cursor.saturating_add(DAY_MS).min(to_ms);
+        let probe = named_offset_ms(tz, next);
+        if probe != state {
+            out.push(find_transition(tz, cursor, next));
+            state = probe;
+        }
+        cursor = next;
+    }
+    out
+}
+
+pub(crate) fn match_iana(custom: &CustomZone) -> Option<Tz> {
+    match_iana_from(custom, now_ms().saturating_sub(365 * DAY_MS))
+}
+
+pub(crate) fn match_iana_from(custom: &CustomZone, from_ms: i64) -> Option<Tz> {
+    let to_ms = from_ms.saturating_add(MATCH_SPAN_MS);
+    let samples: Vec<i64> = (0..=MATCH_SPAN_MS / MATCH_STEP_MS)
+        .map(|i| from_ms.saturating_add(i * MATCH_STEP_MS))
+        .collect();
+    let expected: Vec<i64> = samples.iter().map(|t| custom.offset_ms(*t)).collect();
+    let standard = expected.iter().copied().min()?;
+    let candidates = std::iter::once(host_tz())
+        .chain(WINDOWS_TO_IANA.iter().filter_map(|(_, iana)| Tz::from_str(iana).ok()));
+    let mut seen: Vec<Tz> = Vec::new();
+    let mut checked = 0usize;
+    for tz in candidates {
+        if seen.contains(&tz) {
+            continue;
+        }
+        seen.push(tz);
+        let offsets: Vec<i64> = samples.iter().map(|t| named_offset_ms(tz, *t)).collect();
+        if offsets.iter().copied().min() != Some(standard) {
+            continue;
+        }
+        if checked >= MAX_MATCH_CANDIDATES {
+            return None;
+        }
+        checked += 1;
+        if offsets != expected {
+            continue;
+        }
+        let agrees = named_transitions(tz, from_ms, to_ms).iter().all(|at| {
+            [at.saturating_sub(MATCH_EDGE_MS), at.saturating_add(MATCH_EDGE_MS)]
+                .iter()
+                .all(|t| custom.offset_ms(*t) == named_offset_ms(tz, *t))
+        });
+        if agrees {
+            return Some(tz);
+        }
+    }
+    None
 }
 
 pub(crate) fn fixed_offset_name(offset_ms: i64) -> Option<Tz> {
@@ -420,6 +526,9 @@ impl CustomZone {
         for child in &node.children {
             if child.name != "STANDARD" && child.name != "DAYLIGHT" {
                 continue;
+            }
+            if observances.len() >= MAX_OBSERVANCES {
+                return Err(IcsError::ValidCalendarData);
             }
             let from = parse_utc_offset(&single(child, "TZOFFSETFROM")?.value)?;
             let to = parse_utc_offset(&single(child, "TZOFFSETTO")?.value)?;
@@ -684,5 +793,64 @@ VERSION:2.0
         assert_eq!(fixed_offset_name(1_800_000), None);
         assert_eq!(parse_utc_offset("+0530"), Ok(19_800_000));
         assert!(parse_utc_offset("0530").is_err());
+    }
+
+    #[test]
+    fn libical_prefixed_tzids_resolve() {
+        assert_eq!(
+            resolve_named("/freeassociation.sourceforge.net/Tzfile/Europe/London"),
+            Some(Tz::Europe__London)
+        );
+        assert_eq!(
+            resolve_named("/mozilla.org/20050126_1/America/New_York"),
+            Some(Tz::America__New_York)
+        );
+        assert_eq!(
+            resolve_named("/softwarestudio.org/Olson_20011030_5/America/New_York"),
+            Some(Tz::America__New_York)
+        );
+        assert_eq!(
+            resolve_named("/freeassociation.sourceforge.net/Tzfile/America/Argentina/Buenos_Aires"),
+            Some(Tz::America__Argentina__Buenos_Aires)
+        );
+        assert_eq!(resolve_named("/mozilla.org/20050126_1/Mars/Olympus"), None);
+    }
+
+    fn eastern_custom(daylight_hour: &str) -> CustomZone {
+        let text = format!("BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Custom\r\nBEGIN:STANDARD\r\nDTSTART:16011104T{daylight_hour}0000\r\nRRULE:FREQ=YEARLY;BYDAY=1SU;BYMONTH=11\r\nTZOFFSETFROM:-0400\r\nTZOFFSETTO:-0500\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010311T{daylight_hour}0000\r\nRRULE:FREQ=YEARLY;BYDAY=2SU;BYMONTH=3\r\nTZOFFSETFROM:-0500\r\nTZOFFSETTO:-0400\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n");
+        let tree = parse_tree(text.as_bytes()).expect("tree");
+        CustomZone::from_node(&tree.children[0]).expect("zone")
+    }
+
+    #[test]
+    fn custom_zones_match_iana_exactly() {
+        let from = wall_to_ms(&date_wall(2025, 1, 1));
+        assert_eq!(match_iana_from(&eastern_custom("02"), from), Some(Tz::America__New_York));
+        assert_eq!(match_iana_from(&eastern_custom("04"), from), None);
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Custom\r\nBEGIN:STANDARD\r\nDTSTART:16011028T030000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=10\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nBEGIN:DAYLIGHT\r\nDTSTART:16010325T020000\r\nRRULE:FREQ=YEARLY;BYDAY=-1SU;BYMONTH=3\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0200\r\nEND:DAYLIGHT\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        let tree = parse_tree(text.as_bytes()).expect("tree");
+        let central = CustomZone::from_node(&tree.children[0]).expect("zone");
+        set_test_host(Some(Tz::Europe__Berlin));
+        let hosted = match_iana_from(&central, from);
+        set_test_host(None);
+        assert_eq!(hosted, Some(Tz::Europe__Berlin));
+        let any = match_iana_from(&central, from).expect("match");
+        let mut t = from;
+        while t < from + MATCH_SPAN_MS {
+            assert_eq!(named_offset_ms(any, t), central.offset_ms(t), "{}", format_iso(t));
+            t += 3_600_000 * 5;
+        }
+    }
+
+    #[test]
+    fn observance_count_is_capped() {
+        let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VTIMEZONE\r\nTZID:Many\r\nBEGIN:STANDARD\r\nDTSTART:19700101T000000\r\nTZOFFSETFROM:+0100\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\nEND:VCALENDAR\r\n";
+        let tree = parse_tree(text.as_bytes()).expect("tree");
+        let mut node = tree.children[0].clone();
+        let observance = node.children[0].clone();
+        node.children = vec![observance.clone(); MAX_OBSERVANCES];
+        assert!(CustomZone::from_node(&node).is_ok());
+        node.children.push(observance);
+        assert_eq!(CustomZone::from_node(&node).err(), Some(IcsError::ValidCalendarData));
     }
 }

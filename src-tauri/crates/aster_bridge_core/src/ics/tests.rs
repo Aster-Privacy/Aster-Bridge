@@ -143,8 +143,8 @@ fn timed_event_round_trips() {
     assert!(flat.contains("STATUS:TENTATIVE\r\n"));
     assert!(flat.contains("TRANSP:TRANSPARENT\r\n"));
     assert!(flat.contains("CLASS:PRIVATE\r\n"));
-    assert!(flat.contains("CONFERENCE;VALUE=URI:https://meet.example.com/abc\r\n"));
-    assert!(flat.contains("URL:https://meet.example.com/abc\r\n"));
+    assert!(!flat.contains("CONFERENCE"));
+    assert_eq!(flat.matches("\r\nURL:https://meet.example.com/abc\r\n").count(), 1);
     assert!(flat.contains("ATTENDEE;CN=\"Ann, B\";PARTSTAT=ACCEPTED;ROLE=CHAIR:mailto:ann@example.com\r\n"));
     assert!(flat.contains("CATEGORIES:work,home\r\n"));
     assert!(flat.contains("TRIGGER:-PT30M\r\n"));
@@ -238,7 +238,7 @@ fn recurrence_ids_match_by_instant() {
 }
 
 #[test]
-fn all_day_recurrence_ids_match_by_host_date() {
+fn all_day_recurrence_ids_match_by_event_date() {
     set_test_host(Some(chrono_tz::America::New_York));
     let web = object(json!({"recurrence_id": "2026-12-01T05:00:00.000Z", "is_all_day": true}));
     let other_hour = object(json!({"recurrence_id": "2026-12-01T20:00:00.000Z", "is_all_day": true}));
@@ -253,7 +253,7 @@ fn all_day_recurrence_ids_match_by_host_date() {
         recurrence_matches(&midnight_utc, Some(host_midnight)),
     );
     set_test_host(None);
-    assert_eq!(results, (true, true, false, true, false));
+    assert_eq!(results, (true, false, false, false, true));
 }
 
 #[test]
@@ -1391,6 +1391,218 @@ fn acknowledged_alarms_keep_their_reminder() {
     assert_eq!(back[0]["reminder_minutes"], json!(15));
     let flat = unfold(&render_one(&back[0]));
     assert_eq!(flat.matches("BEGIN:VALARM").count(), 1, "{flat}");
+    assert!(flat.contains("X-WR-ALARMUID:5D3C\r\n"), "{flat}");
+    assert!(flat.contains("ACKNOWLEDGED:20261201T100000Z\r\n"), "{flat}");
+    assert!(flat.contains("DESCRIPTION:Reminder\r\n"), "{flat}");
+}
+
+#[test]
+fn changed_reminders_replace_the_stored_alarm() {
+    let text = event(
+        "BEGIN:VALARM\r\nACTION:DISPLAY\r\nTRIGGER:-PT15M\r\nDESCRIPTION:Reminder\r\nX-WR-ALARMUID:5D3C\r\nEND:VALARM\r\n",
+    );
+    let mut back = reimport(&text);
+    back[0].insert("reminder_minutes".into(), json!(45));
+    let flat = unfold(&render_one(&back[0]));
+    assert_eq!(flat.matches("BEGIN:VALARM").count(), 1, "{flat}");
+    assert!(flat.contains("TRIGGER:-PT45M\r\n"), "{flat}");
+    assert!(!flat.contains("X-WR-ALARMUID"), "{flat}");
+    assert!(!flat.contains("TRIGGER:-PT15M"), "{flat}");
+}
+
+#[test]
+fn audio_alarms_become_the_reminder() {
+    let text = event("BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nX-SOUND:Chime\r\nEND:VALARM\r\n");
+    let back = reimport(&text);
+    assert_eq!(back[0]["reminder_minutes"], json!(5));
+    let flat = unfold(&render_one(&back[0]));
+    assert_eq!(flat.matches("BEGIN:VALARM").count(), 1, "{flat}");
+    assert!(
+        flat.contains("BEGIN:VALARM\r\nACTION:AUDIO\r\nTRIGGER:-PT5M\r\nX-SOUND:Chime\r\nEND:VALARM\r\n"),
+        "{flat}"
+    );
+}
+
+#[test]
+fn conference_lines_keep_their_params() {
+    let text = event(
+        "CONFERENCE;VALUE=URI;FEATURE=VIDEO;LABEL=Join:https://meet.example.com/x\r\nURL:https://meet.example.com/x\r\n",
+    );
+    let mut back = reimport(&text);
+    assert_eq!(back[0]["conference_url"], json!("https://meet.example.com/x"));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(
+        flat.contains("CONFERENCE;VALUE=URI;FEATURE=VIDEO;LABEL=Join:https://meet.example.com/x\r\n"),
+        "{flat}"
+    );
+    assert!(!flat.contains("\r\nURL:"), "{flat}");
+    assert_eq!(flat.matches("CONFERENCE").count(), 1, "{flat}");
+    back[0].insert("conference_url".into(), json!("https://meet.example.com/y"));
+    let changed = unfold(&render_one(&back[0]));
+    assert!(changed.contains("CONFERENCE;VALUE=URI:https://meet.example.com/y\r\n"), "{changed}");
+    assert!(!changed.contains("meet.example.com/x"), "{changed}");
+    assert!(!changed.contains("\r\nURL:"), "{changed}");
+}
+
+#[test]
+fn url_conference_links_render_one_url() {
+    let back = reimport(&event("URL:https://meet.example.com/x\r\n"));
+    assert_eq!(back[0]["conference_url"], json!("https://meet.example.com/x"));
+    let flat = unfold(&render_one(&back[0]));
+    assert_eq!(flat.matches("\r\nURL:").count(), 1, "{flat}");
+    assert!(flat.contains("\r\nURL:https://meet.example.com/x\r\n"), "{flat}");
+    assert!(!flat.contains("CONFERENCE"), "{flat}");
+}
+
+#[test]
+fn other_urls_stay_beside_the_conference_link() {
+    let text = event("CONFERENCE;VALUE=URI:https://meet.example.com/x\r\nURL:https://example.com/page\r\n");
+    let back = reimport(&text);
+    assert_eq!(back[0]["conference_url"], json!("https://meet.example.com/x"));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(flat.contains("CONFERENCE;VALUE=URI:https://meet.example.com/x\r\n"), "{flat}");
+    assert!(flat.contains("\r\nURL:https://example.com/page\r\n"), "{flat}");
+    assert_eq!(flat.matches("\r\nURL:").count(), 1, "{flat}");
+    let two_urls = event("URL:https://meet.example.com/x\r\nURL:https://example.com/page\r\n");
+    let flat = unfold(&render_one(&reimport(&two_urls)[0]));
+    assert_eq!(flat.matches("\r\nURL:").count(), 1, "{flat}");
+    assert!(flat.contains("\r\nURL:https://example.com/page\r\n"), "{flat}");
+    assert!(flat.contains("CONFERENCE;VALUE=URI:https://meet.example.com/x\r\n"), "{flat}");
+}
+
+fn browser_all_day(starts_at: &str, ends_at: &str, zone: &str) -> Map<String, Value> {
+    let mut blob = timed_blob();
+    blob.insert("is_all_day".into(), json!(true));
+    blob.insert("starts_at".into(), json!(starts_at));
+    blob.insert("ends_at".into(), json!(ends_at));
+    blob.insert("start_time_zone".into(), json!(zone));
+    blob.insert("end_time_zone".into(), json!(zone));
+    blob
+}
+
+#[test]
+fn all_day_new_york_browser_on_a_berlin_host() {
+    set_test_host(Some(chrono_tz::Europe::Berlin));
+    let blob = browser_all_day("2026-05-01T04:00:00.000Z", "2026-05-02T03:59:59.999Z", "America/New_York");
+    let flat = unfold(&render_one(&blob));
+    let back = reimport(&flat);
+    set_test_host(None);
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;VALUE=DATE:20260502\r\n"), "{flat}");
+    assert_eq!(back[0]["starts_at"], json!("2026-04-30T22:00:00.000Z"));
+}
+
+#[test]
+fn all_day_berlin_browser_on_a_new_york_host() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let blob = browser_all_day("2026-04-30T22:00:00.000Z", "2026-05-01T21:59:59.999Z", "Europe/Berlin");
+    let flat = unfold(&render_one(&blob));
+    let back = reimport(&flat);
+    set_test_host(None);
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;VALUE=DATE:20260502\r\n"), "{flat}");
+    assert_eq!(back[0]["starts_at"], json!("2026-05-01T04:00:00.000Z"));
+}
+
+#[test]
+fn multi_day_all_day_events_keep_their_length() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let blob = browser_all_day("2026-04-30T22:00:00.000Z", "2026-05-03T21:59:59.999Z", "Europe/Berlin");
+    let flat = unfold(&render_one(&blob));
+    set_test_host(None);
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;VALUE=DATE:20260504\r\n"), "{flat}");
+}
+
+#[test]
+fn all_day_dates_without_a_zone_fall_back_to_the_utc_date() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let mut blob = timed_blob();
+    blob.insert("is_all_day".into(), json!(true));
+    blob.insert("starts_at".into(), json!("2026-04-30T15:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-05-01T14:59:59.999Z"));
+    let flat = unfold(&render_one(&blob));
+    set_test_host(None);
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;VALUE=DATE:20260502\r\n"), "{flat}");
+}
+
+#[test]
+fn recurring_all_day_series_use_the_browser_dates() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let mut master = browser_all_day("2026-04-30T22:00:00.000Z", "2026-05-01T21:59:59.999Z", "Europe/Berlin");
+    master.insert(
+        "recurrence".into(),
+        json!({"frequency": "weekly", "interval": 1, "count": 4, "until": null, "time_zone": "Europe/Berlin"}),
+    );
+    master.insert("recurrence_exceptions".into(), json!(["2026-05-07T22:00:00.000Z"]));
+    let mut moved = master.clone();
+    moved.insert("recurrence".into(), Value::Null);
+    moved.insert("recurrence_exceptions".into(), json!([]));
+    moved.insert("recurrence_id".into(), json!("2026-05-14T22:00:00.000Z"));
+    moved.insert("starts_at".into(), json!("2026-05-15T22:00:00.000Z"));
+    moved.insert("ends_at".into(), json!("2026-05-16T21:59:59.999Z"));
+    moved.insert("title".into(), json!("moved"));
+    let text = render_resource(&[&master, &moved], None, &[]).map(|t| t.to_string());
+    set_test_host(None);
+    let flat = unfold(&text.expect("render"));
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260501\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;VALUE=DATE:20260502\r\n"), "{flat}");
+    assert!(flat.contains("COUNT=4"), "{flat}");
+    assert!(flat.contains("EXDATE;VALUE=DATE:20260508\r\n"), "{flat}");
+    assert!(flat.contains("RECURRENCE-ID;VALUE=DATE:20260515\r\n"), "{flat}");
+    assert!(flat.contains("DTSTART;VALUE=DATE:20260516\r\n"), "{flat}");
+    assert!(flat.contains("DTEND;VALUE=DATE:20260517\r\n"), "{flat}");
+}
+
+#[test]
+fn starts_outside_the_rule_round_trip() {
+    let mut blob = recurring_blob();
+    blob.insert("starts_at".into(), json!("2026-03-03T08:00:00.000Z"));
+    blob.insert("ends_at".into(), json!("2026-03-03T08:30:00.000Z"));
+    blob.insert(
+        "recurrence".into(),
+        json!({"frequency": "weekly", "interval": 1, "by_weekday": [1], "count": 3, "until": null, "time_zone": "Europe/Berlin"}),
+    );
+    blob.insert("recurrence_exceptions".into(), json!([]));
+    let flat = unfold(&render_one(&blob));
+    assert!(flat.contains("COUNT=4"), "{flat}");
+    assert!(flat.contains("EXDATE;TZID=Europe/Berlin:20260303T090000\r\n"), "{flat}");
+    let back = reimport(&flat);
+    assert_eq!(back[0]["recurrence"]["count"], json!(3));
+    assert_eq!(back[0]["recurrence_exceptions"], json!([]));
+    let extra = back[0]["recurrence"]
+        .get("extra_dates")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    assert_eq!(extra, 0);
+    assert!(unfold(&render_one(&back[0])).contains("EXDATE;TZID=Europe/Berlin:20260303T090000\r\n"));
+}
+
+#[test]
+fn unproduced_starts_become_extra_dates() {
+    let back = reimport(&event("RRULE:FREQ=WEEKLY;BYDAY=MO;COUNT=3\r\n"));
+    assert_eq!(back[0]["recurrence"]["count"], json!(2));
+    assert_eq!(back[0]["recurrence"]["extra_dates"], json!(["2026-03-01T10:00:00.000Z"]));
+    assert_eq!(back[0]["recurrence_exceptions"], json!([]));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(flat.contains("COUNT=3"), "{flat}");
+    assert!(!flat.contains("EXDATE"), "{flat}");
+    let again = reimport(&flat);
+    assert_eq!(again[0]["recurrence"]["count"], json!(2));
+    assert_eq!(again[0]["recurrence"]["extra_dates"], json!(["2026-03-01T10:00:00.000Z"]));
+}
+
+#[test]
+fn date_exdates_on_timed_series_use_the_start_time() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let text = event("RRULE:FREQ=DAILY;COUNT=5\r\nEXDATE;VALUE=DATE:20260304\r\n").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART;TZID=Europe/Berlin:20260302T090000\r\nDTEND;TZID=Europe/Berlin:20260302T100000",
+    );
+    let back = reimport(&text);
+    set_test_host(None);
+    assert_eq!(back[0]["recurrence_exceptions"], json!(["2026-03-04T08:00:00.000Z"]));
 }
 
 fn daily_master() -> Map<String, Value> {
@@ -1547,7 +1759,19 @@ fn all_day_dates_keep_stored_instant() {
     assert_eq!(same["ends_at"], json!("2026-05-02T06:59:59.999Z"));
     let moved = moved.expect("merge");
     assert_eq!(moved["starts_at"], json!("2026-05-02T04:00:00.000Z"));
-    assert_eq!(moved["ends_at"], json!("2026-05-02T06:59:59.999Z"));
+    assert_eq!(moved["ends_at"], json!("2026-05-03T03:59:59.999Z"));
+}
+
+#[test]
+fn long_titles_keep_the_reminder_on_read_back() {
+    let mut blob = timed_blob();
+    blob.insert("title".into(), json!(",".repeat(limits::MAX_TITLE_UNITS)));
+    blob.insert("reminder_minutes".into(), json!(30));
+    let out = render_resource(&[&blob], None, &[]).expect("render");
+    let merged = read_back(&out);
+    assert_eq!(merged["reminder_minutes"], json!(30));
+    let again = render_resource(&[&merged], None, &[]).expect("render again");
+    assert_eq!(read_back(&again)["reminder_minutes"], json!(30));
 }
 
 #[test]
