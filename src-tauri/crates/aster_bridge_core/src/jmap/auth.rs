@@ -70,11 +70,24 @@ fn credential_tag(user: &str, pass: &str) -> [u8; 16] {
     tag
 }
 
+fn peer_bucket(peer: IpAddr) -> IpAddr {
+    match peer {
+        IpAddr::V4(v4) => IpAddr::V4(v4),
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => {
+                let prefix = u128::from(v6) & !((1u128 << 64) - 1);
+                IpAddr::V6(std::net::Ipv6Addr::from(prefix))
+            }
+        },
+    }
+}
+
 fn failure_key(peer: IpAddr, user: &str, pass: &str) -> FailureKey {
     if is_local_peer(peer) {
         FailureKey::Local(credential_tag(user, pass))
     } else {
-        FailureKey::Peer(peer)
+        FailureKey::Peer(peer_bucket(peer))
     }
 }
 
@@ -353,7 +366,7 @@ where
             .extensions
             .get::<ConnectInfo<SocketAddr>>()
             .map(|ConnectInfo(addr)| addr.ip());
-        if peer.is_some_and(|ip| !is_local_peer(ip) && peer_blocked(FailureKey::Peer(ip))) {
+        if peer.is_some_and(|ip| !is_local_peer(ip) && peer_blocked(FailureKey::Peer(peer_bucket(ip)))) {
             return Err(too_many_failures());
         }
 
@@ -581,6 +594,16 @@ mod tests {
         );
         assert_eq!(failure_key(lan, "me@aster.test", "x"), FailureKey::Peer(lan));
         assert_eq!(failure_key(lan, "me@aster.test", "y"), FailureKey::Peer(lan));
+        assert_eq!(failure_key(mapped_lan, "me@aster.test", "x"), FailureKey::Peer(lan));
+        let v6_a: IpAddr = "2001:db8:1:2:aaaa::1".parse().unwrap();
+        let v6_b: IpAddr = "2001:db8:1:2:ffff:1:2:3".parse().unwrap();
+        let v6_other: IpAddr = "2001:db8:1:3::1".parse().unwrap();
+        assert_eq!(failure_key(v6_a, "me", "x"), failure_key(v6_b, "me", "y"));
+        assert_ne!(failure_key(v6_a, "me", "x"), failure_key(v6_other, "me", "x"));
+        assert_eq!(
+            failure_key(v6_a, "me", "x"),
+            FailureKey::Peer("2001:db8:1:2::".parse().unwrap())
+        );
         let tag = credential_tag("me@aster.test", "good-password");
         assert!(!tag.iter().all(|b| *b == 0));
         let long = "p".repeat(64 * 1024);
@@ -686,6 +709,7 @@ mod tests {
             _ => panic!("a released slot was not handed back"),
         };
         drop(slot);
+        assert_eq!(peer_failures().lock().unwrap().get(&peer).unwrap().failures, 1);
         for slot in slots.drain(..) {
             slot.failed();
         }
