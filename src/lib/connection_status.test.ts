@@ -28,6 +28,7 @@ const info: ConnectionInfo = {
   pop3s_port: 1995,
   carddav_port: 1081,
   carddav_url: "http://127.0.0.1:1081",
+  caldav_url: "http://127.0.0.1:1081/calendars/user/",
   carddav_enabled: true,
   carddav_https_enabled: false,
 };
