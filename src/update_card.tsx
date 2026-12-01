@@ -31,6 +31,7 @@ import {
   ExclamationTriangleIcon,
 } from "@heroicons/react/20/solid";
 import { Button } from "@aster/ui";
+import { BRIDGE_MARK_SRC } from "./bridge_wordmark";
 import {
   parse_release_notes,
   tokenize_release_note,
@@ -226,7 +227,7 @@ function ProgressRing({
           alt=""
           className="h-full w-full select-none"
           draggable={false}
-          src="/mail_logo.webp"
+          src={BRIDGE_MARK_SRC}
         />
       </motion.div>
       <AnimatePresence>
@@ -246,7 +247,7 @@ function ProgressRing({
             {phase === "failed" ? (
               <ExclamationTriangleIcon className="h-2.5 w-2.5 text-white" />
             ) : (
-              <CheckIcon className="h-3 w-3 text-white" />
+              <CheckIcon className="h-3 w-3 text-[var(--accent-fg,#fff)]" />
             )}
           </motion.span>
         )}
@@ -531,7 +532,7 @@ export function UpdateCard({
         {can_dismiss && (
           <button
             aria-label={t("dismiss")}
-            className="-me-1 flex h-7 w-7 flex-shrink-0 items-center justify-center self-start rounded-lg text-txt-muted transition-colors hover:bg-surf-hover hover:text-txt-primary"
+            className="press_scale -me-1 flex h-7 w-7 flex-shrink-0 items-center justify-center self-start rounded-lg text-txt-muted transition-colors hover:bg-surf-hover hover:text-txt-primary"
             type="button"
             onClick={on_dismiss}
           >
@@ -595,7 +596,7 @@ export function UpdateCard({
                 <button
                   aria-controls={notes_id}
                   aria-expanded={notes_open}
-                  className="-ms-1.5 flex h-8 items-center gap-1 rounded-lg px-1.5 text-[12.5px] font-medium text-txt-secondary transition-colors hover:bg-surf-hover hover:text-txt-primary"
+                  className="press_layer -ms-1.5 flex h-8 items-center gap-1 rounded-lg px-1.5 text-[12.5px] font-medium text-txt-secondary transition-colors hover:bg-surf-hover hover:text-txt-primary"
                   type="button"
                   onClick={() => set_notes_open((open) => !open)}
                 >

@@ -19,14 +19,14 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
-import { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, AtSymbolIcon, TagIcon } from "@heroicons/react/24/outline";
+import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, ArrowRightStartOnRectangleIcon, QuestionMarkCircleIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
 import i18next from "./i18n";
 import * as api from "@/api";
-import type { ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
+import type { BridgeServices, ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
 import {
   apply_preferences,
   normalize_preferences,
@@ -51,17 +51,36 @@ import { use_update_installer } from "./use_update_installer";
 import { writeText as clipboard_write_text, readText as clipboard_read_text } from "@tauri-apps/plugin-clipboard-manager";
 import { notify_native, should_notify_activation } from "@/notify";
 import { GuardPendingPanel } from "./guard_pending_panel";
+import { BridgeWordmark } from "./bridge_wordmark";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
-import { DEFAULT_PROFILE_COLOR, HEX_COLOR, profile_gradient_background } from "@/lib/profile_palette";
+import { HEX_COLOR, get_avatar_color, get_contrast_text, get_initials } from "@/lib/profile_palette";
+import { HeaderSearch } from "./header_search";
+import { SETTINGS_SEARCH_CLIENTS, app_password_entries, type SettingsSearchGroup } from "@/lib/settings_search";
+import { connection_card_state, latest_client_activity, service_lines, uptime_parts } from "@/lib/connection_status";
 import {
   Button,
   UpgradeBtn,
   Modal,
   ModalBody,
   ModalActions,
-  Badge,
+  IslandSection,
+  IslandRow,
+  IslandEmpty,
+  SettingNote,
+  Switch,
+  Select,
+  SelectTrigger,
+  SelectValue,
+  SelectContent,
+  SelectItem,
+  Popover,
+  PopoverTrigger,
+  PopoverContent,
+  PlanBadgeView,
+  plan_badge_tier,
 } from "@aster/ui";
+import { ACCOUNT_SETTINGS_URL, HELP_CENTER_URL, REPORT_BUG_URL, account_menu_greeting_key, account_menu_name, account_menu_plan_label_key } from "@/lib/account_menu";
 
 type SyncProgress = {
   folder: string;
@@ -123,7 +142,7 @@ function ImportPanel({ progress, on_dismiss }: { progress: ImportProgress; on_di
             {progress.duplicates > 0 && ` ${t("import_duplicates_skipped", { count: progress.duplicates })}`}
           </p>
         </div>
-        <button type="button" onClick={on_dismiss} className="flex-shrink-0 text-txt-muted hover:text-txt-primary" aria-label={t("import_dismiss")}>
+        <button type="button" onClick={on_dismiss} className="press_scale flex-shrink-0 p-1 -m-1 rounded-full text-txt-muted hover:text-txt-primary" aria-label={t("import_dismiss")}>
           <XMarkIcon className="w-4 h-4" />
         </button>
       </div>
@@ -382,7 +401,7 @@ function get_toast_icon(type: ToastType) {
   const c = "w-4 h-4";
   if (type === "success") return <CheckIcon className={c} />;
   if (type === "warning") return <ExclamationTriangleIcon className={c} />;
-  if (type === "error") return <XMarkIcon className={c} />;
+  if (type === "error") return <ExclamationCircleIcon className={c} />;
   return <InformationCircleIcon className={c} />;
 }
 
@@ -449,7 +468,7 @@ function ToastContainer() {
               </span>
               <button
                 aria-label={i18next.t("dismiss")}
-                className="flex-shrink-0 text-txt-muted hover:text-txt-primary transition-colors p-1.5 -m-1.5"
+                className="press_scale flex-shrink-0 rounded-full text-txt-muted hover:text-txt-primary transition-colors p-1.5 -m-1.5"
                 onClick={() => dismiss_toast(toast.id)}
               >
                 <XMarkIcon className="w-3.5 h-3.5" />
@@ -579,7 +598,7 @@ function CopyValue({ value, mono = true, secret = false }: { value: string; mono
       onClick={on_copy}
       title={t("copy_to_clipboard")}
       aria-label={t("copy_to_clipboard")}
-      className="group ms-auto inline-flex items-center justify-end gap-1.5 max-w-full min-w-0 h-8 rounded-[var(--aster-radius-item)] px-2 cursor-pointer transition-colors hover:bg-[var(--aster-field-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-edge-primary"
+      className="press_layer group ms-auto inline-flex items-center justify-end gap-1.5 max-w-full min-w-0 h-8 rounded-[var(--aster-radius-item)] px-2 cursor-pointer transition-colors hover:bg-[var(--aster-field-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-edge-primary"
     >
       <span title={value} className={`truncate text-txt-primary ${mono ? "font-mono" : ""}`}>{value}</span>
       <span className="flex-shrink-0 text-txt-muted group-hover:text-txt-primary">
@@ -589,98 +608,75 @@ function CopyValue({ value, mono = true, secret = false }: { value: string; mono
   );
 }
 
-function ChevronRightIcon() {
+function CopyIconButton({ value }: { value: string }) {
+  const { t } = useTranslation();
+  const on_copy = async () => {
+    try {
+      await copy_text(value);
+      show_toast(t("copied_to_clipboard"), "success");
+    } catch {
+      show_toast(t("failed_to_copy"), "error");
+    }
+  };
   return (
-    <svg className="w-4 h-4 flex-shrink-0 text-txt-muted opacity-60 group-hover:opacity-100" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-      <path d="M9 5l7 7-7 7" strokeLinecap="round" strokeLinejoin="round" />
-    </svg>
+    <button
+      type="button"
+      onClick={on_copy}
+      title={t("copy_to_clipboard")}
+      aria-label={t("copy_to_clipboard")}
+      className="press_scale inline-flex items-center justify-center w-8 h-8 rounded-full text-txt-muted transition-colors hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary"
+    >
+      <CopyIcon />
+    </button>
   );
 }
 
-function SettingsGroup({ title, icon, hint, children }: { title?: string; icon?: ReactNode; hint?: ReactNode; children: ReactNode }) {
+function SettingsGroup({ title, description, hint, trailing, tone, search_group, children }: { title?: string; icon?: ReactNode; description?: ReactNode; hint?: ReactNode; trailing?: ReactNode; tone?: "default" | "danger" | "accent" | "warning" | "success"; search_group?: SettingsSearchGroup; children: ReactNode }) {
   return (
-    <section className="mb-6">
-      {title && (
-        <div className="mb-1">
-          <h3 className="text-base font-semibold text-txt-primary flex items-center gap-2">
-            {icon && <span className="w-[18px] h-[18px] flex-shrink-0 text-txt-primary [&>svg]:w-full [&>svg]:h-full">{icon}</span>}
-            {title}
-          </h3>
-        </div>
-      )}
-      <div>{children}</div>
-      {hint && <p className="text-[12px] text-txt-muted mt-2 leading-relaxed">{hint}</p>}
-    </section>
+    <IslandSection className="mb-6" data-search-group={search_group} description={description} divided footer={hint} title={title} tone={tone} trailing={trailing}>
+      {children}
+    </IslandSection>
   );
 }
 
-function ServerCard({ icon, title, hint, children }: { icon?: ReactNode; title: string; hint?: ReactNode; children: ReactNode }) {
+function IslandBlockRow({ children, className = "" }: { children: ReactNode; className?: string }) {
   return (
-    <section className="aster_island px-5 py-4">
-      <div className="flex items-center gap-2 mb-2.5">
-        {icon && <span className="w-[17px] h-[17px] flex-shrink-0 text-txt-secondary [&>svg]:w-full [&>svg]:h-full">{icon}</span>}
-        <h3 className="text-[14px] font-semibold text-txt-primary">{title}</h3>
-      </div>
-      <div>{children}</div>
-      {hint && <p className="text-[12px] text-txt-muted mt-2.5 leading-relaxed">{hint}</p>}
-    </section>
-  );
-}
-
-function SettingRow({ icon, label, sublabel, danger, children }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; danger?: boolean; children?: ReactNode }) {
-  return (
-    <div className="flex items-center gap-3 py-3">
-      {icon && <span className={`w-[18px] h-[18px] flex-shrink-0 ${danger ? "text-aster-danger" : "text-txt-muted"}`}>{icon}</span>}
-      <div className="min-w-0 flex-1">
-        <p className={`text-[14px] leading-tight ${danger ? "text-aster-danger" : "text-txt-primary"}`}>{label}</p>
-        {sublabel && <p className="text-[12px] text-txt-muted mt-0.5 leading-snug">{sublabel}</p>}
-      </div>
-      {children && <div className="flex-shrink-0">{children}</div>}
+    <div className={`aster_island_row aster_island_row_block px-[var(--aster-island-row-pad-x)] py-[var(--aster-island-row-pad-y)] ${className}`}>
+      {children}
     </div>
   );
 }
 
-function ActionRow({ icon, label, sublabel, on_click, disabled, right, danger }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; on_click: () => void; disabled?: boolean; right?: ReactNode; danger?: boolean }) {
+function ServerCard({ title, hint, search_group, children }: { icon?: ReactNode; title: string; hint?: ReactNode; search_group?: SettingsSearchGroup; children: ReactNode }) {
   return (
-    <button
-      type="button"
-      onClick={on_click}
-      disabled={disabled}
-      className="group w-full flex items-center gap-3 py-3 px-3 -mx-3 rounded-[var(--aster-radius-item)] text-start transition-colors duration-150 hover:bg-[var(--aster-field-bg)] focus:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-edge-primary disabled:opacity-50 disabled:pointer-events-none"
-    >
-      {icon && <span className={`w-[18px] h-[18px] flex-shrink-0 ${danger ? "text-aster-danger" : "text-txt-muted group-hover:text-txt-secondary"}`}>{icon}</span>}
-      <div className="min-w-0 flex-1">
-        <p className={`text-[14px] leading-tight ${danger ? "text-aster-danger" : "text-txt-primary"}`}>{label}</p>
-        {sublabel && <p className="text-[12px] text-txt-muted mt-0.5 leading-snug truncate">{sublabel}</p>}
-      </div>
-      {right !== undefined ? right : <ChevronRightIcon />}
-    </button>
+    <IslandSection className="mb-6" data-search-group={search_group} divided footer={hint} title={title}>
+      {children}
+    </IslandSection>
   );
+}
+
+function SettingRow({ icon, label, sublabel, danger, search_id, children }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; danger?: boolean; search_id?: string; children?: ReactNode }) {
+  return <IslandRow data-search-id={search_id} description={sublabel} destructive={danger} icon={icon} label={label} trailing={children} />;
+}
+
+function ActionRow({ icon, label, sublabel, on_click, disabled, right, danger, search_id }: { icon?: ReactNode; label: ReactNode; sublabel?: ReactNode; on_click: () => void; disabled?: boolean; right?: ReactNode; danger?: boolean; search_id?: string }) {
+  return <IslandRow chevron={right === undefined} data-search-id={search_id} description={sublabel} destructive={danger} disabled={disabled} icon={icon} label={label} on_press={on_click} trailing={right} />;
 }
 
 function Toggle({ checked, disabled, on_click }: { checked: boolean; disabled?: boolean; on_click: () => void }) {
-  return (
-    <button
-      type="button"
-      role="switch"
-      aria-checked={checked}
-      disabled={disabled}
-      onClick={on_click}
-      className={`relative w-9 h-5 rounded-full flex-shrink-0 transition-colors disabled:opacity-50 ${checked ? "bg-brand" : "bg-edge-secondary"}`}
-    >
-      <span className={`absolute top-0.5 start-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${checked ? "translate-x-4 rtl:-translate-x-4" : ""}`} />
-    </button>
-  );
+  return <Switch checked={checked} disabled={disabled} onCheckedChange={() => on_click()} />;
 }
 
-function InfoRow({ label, value, copy = true, mono = true, secret = false }: { label: string; value: string; copy?: boolean; mono?: boolean; secret?: boolean }) {
+function InfoRow({ label, value, copy = true, mono = true, secret = false, search_id }: { label: string; value: string; copy?: boolean; mono?: boolean; secret?: boolean; search_id?: string }) {
   return (
-    <div className="flex items-center justify-between gap-4 min-h-[40px] py-1">
-      <span className="text-[13px] text-txt-muted flex-shrink-0">{label}</span>
-      {copy
+    <IslandRow
+      data-search-id={search_id}
+      className="[&_.aster_island_row_text]:flex-none [&_.aster_island_row_trailing]:min-w-0 [&_.aster_island_row_trailing]:flex-1 [&_.aster_island_row_trailing]:justify-end"
+      label={label}
+      trailing={copy
         ? <CopyValue value={value} mono={mono} secret={secret} />
-        : <span className={`text-[13px] text-right text-txt-primary truncate ${mono ? "font-mono" : ""}`} title={value}>{value}</span>}
-    </div>
+        : <span className={`text-[14px] text-end text-txt-secondary truncate ${mono ? "font-mono" : ""}`} title={value}>{value}</span>}
+    />
   );
 }
 
@@ -720,7 +716,7 @@ function SetupBox({ children }: { children: ReactNode }) {
 }
 
 function SetupGroupLabel({ children }: { children: ReactNode }) {
-  return <p className="text-[11px] font-semibold uppercase tracking-wide text-txt-muted pt-1">{children}</p>;
+  return <p className="text-[13px] font-medium text-txt-secondary pt-1">{children}</p>;
 }
 
 function SetupRow({ label, value, hint, mono = true }: { label: string; value?: string; hint?: string; mono?: boolean }) {
@@ -732,21 +728,6 @@ function SetupRow({ label, value, hint, mono = true }: { label: string; value?: 
         : <span className="text-txt-tertiary text-xs italic text-right">{hint}</span>}
     </div>
   );
-}
-
-function UptimeCounter({ since }: { since: number }) {
-  const { t } = useTranslation();
-  const [, tick] = useState(0);
-  useEffect(() => {
-    const timer = setInterval(() => tick(n => n + 1), 30_000);
-    return () => clearInterval(timer);
-  }, []);
-  const ms = Date.now() - since;
-  const h = Math.floor(ms / 3_600_000);
-  const m = Math.floor((ms % 3_600_000) / 60_000);
-  if (h > 0) return <>{h}h {m}m</>;
-  if (m > 0) return <>{m}m</>;
-  return <>{t("time_just_now")}</>;
 }
 
 function UserAvatar({
@@ -784,24 +765,18 @@ function UserAvatar({
     );
   }
 
-  const color = profile_color || DEFAULT_PROFILE_COLOR;
-  const logo_size = Math.round(size * 0.55);
+  const bg = profile_color && HEX_COLOR.test(profile_color) ? profile_color : get_avatar_color(email, display_name);
+  const initials = get_initials(display_name, email);
+  const font_size = Math.round(size * (initials.length > 1 ? 0.36 : 0.44));
 
   return (
     <div
-      className="rounded-full flex-shrink-0 flex items-center justify-center"
-      style={{ width: size, height: size, minWidth: size, minHeight: size, background: profile_gradient_background(color) }}
+      aria-label={display_name || email || undefined}
+      className="rounded-full flex-shrink-0 flex items-center justify-center select-none font-semibold"
+      role="img"
+      style={{ width: size, height: size, minWidth: size, minHeight: size, backgroundColor: bg, color: get_contrast_text(bg), fontSize: font_size, letterSpacing: initials.length > 1 ? "-0.02em" : undefined }}
     >
-      <img
-        alt={email}
-        draggable={false}
-        src="/aster.webp"
-        style={{
-          width: logo_size, height: logo_size,
-          filter: "brightness(0) invert(1)",
-          objectFit: "contain" as const, userSelect: "none" as const, pointerEvents: "none" as const,
-        }}
-      />
+      {initials}
     </div>
   );
 }
@@ -919,9 +894,8 @@ function SetupView({
     <div className="fixed inset-0 overflow-y-auto" style={{ backgroundColor: "var(--bg-secondary)" }}>
       <div className="min-h-full flex items-center justify-center px-4 py-8">
         <div className="flex flex-col items-center w-full max-w-sm px-4">
-          <div className="flex items-center gap-3">
-            <img alt="" className="w-12 h-12 select-none rounded-[var(--aster-radius-item)]" decoding="async" draggable={false} src="/mail_logo.webp" />
-            <span className="text-[26px] font-bold tracking-tight text-txt-primary">{t("app_name")}</span>
+          <div className="flex justify-center">
+            <BridgeWordmark size="lg" />
           </div>
 
           {state === "idle" && (
@@ -932,7 +906,7 @@ function SetupView({
               </p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_get_started")}</Button>
               {can_go_back && (
-                <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>
+                <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>
                   {t("setup_back_to_dashboard")}
                 </button>
               )}
@@ -950,11 +924,11 @@ function SetupView({
               <div className="w-full mt-6">
                 <div className="flex items-center justify-between mb-3">
                   <span className="text-xs font-medium text-txt-muted">{t("setup_expires_in", { time: format_time(time_left) })}</span>
-                  <button type="button" aria-label={t("setup_copy_code")} className="p-1.5 rounded-[var(--aster-radius-item)] transition-colors hover:bg-[var(--aster-field-hover)] text-txt-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_code}>
+                  <button type="button" aria-label={t("setup_copy_code")} className="press_scale p-1.5 rounded-[var(--aster-radius-item)] transition-colors hover:bg-[var(--aster-field-hover)] text-txt-muted focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_code}>
                     <CopyIcon />
                   </button>
                 </div>
-                <div className="grid grid-cols-8 gap-2 cursor-pointer" onClick={handle_copy_code}>
+                <div data-ripple className="grid grid-cols-8 gap-2 cursor-pointer" onClick={handle_copy_code}>
                   {code_chars.map((char, i) => (
                     <div key={i} className="relative overflow-hidden rounded-[var(--aster-radius-item)] py-2.5 text-center transition-colors bg-[var(--aster-field-bg)] hover:bg-[var(--aster-field-hover)]">
                       <span className="text-base font-mono font-bold text-txt-primary">{char}</span>
@@ -973,7 +947,7 @@ function SetupView({
                 <Button className="flex-1" size="xl" variant="secondary" onClick={handle_copy_code}>{t("setup_copy_code")}</Button>
                 <Button className="flex-1" size="xl" variant="depth" onClick={() => api.open_url(LINK_DEVICE_URL)}>{t("setup_open_browser")}</Button>
               </div>
-              <button type="button" className="mt-4 flex items-center gap-1.5 rounded-[var(--aster-radius-item)] text-xs text-txt-muted hover:text-txt-tertiary transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_link}>
+              <button type="button" className="mt-4 flex items-center gap-1.5 rounded-[var(--aster-radius-item)] text-xs text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" onClick={handle_copy_link}>
                 <span className="underline underline-offset-2">{LINK_DEVICE_URL}</span>
                 <CopyIcon />
               </button>
@@ -982,7 +956,7 @@ function SetupView({
                 <span className="text-xs text-txt-muted">{t("setup_listening")}</span>
               </div>
               {can_go_back && (
-                <button className="mt-4 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("cancel")}</button>
+                <button className="mt-4 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("cancel")}</button>
               )}
             </>
           )}
@@ -992,7 +966,7 @@ function SetupView({
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("setup_expired_title")}</h1>
               <p className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("setup_expired_subtitle")}</p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_get_new_code")}</Button>
-              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
+              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
           )}
 
@@ -1001,7 +975,7 @@ function SetupView({
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("guard_denied_title")}</h1>
               <p role="status" className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("guard_denied")}</p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_get_new_code")}</Button>
-              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
+              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
           )}
 
@@ -1010,7 +984,7 @@ function SetupView({
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("setup_error_title")}</h1>
               <p className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("setup_error_subtitle")}</p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_try_again")}</Button>
-              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
+              {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
           )}
         </div>
@@ -1042,6 +1016,9 @@ function SidebarNavButton({
         color: active ? "var(--text-primary)" : "var(--text-secondary)",
       }}
       onClick={on_click}
+      onPointerDown={(event) => {
+        if (event.button === 0 && !active) on_click();
+      }}
     >
       <span
         className="w-4 h-4 flex-shrink-0 flex items-center justify-center"
@@ -1051,7 +1028,7 @@ function SidebarNavButton({
       </span>
       <span className="flex-1 text-start">{label}</span>
       {badge != null && badge > 0 && (
-        <span className="text-[10px] px-1.5 py-0.5 rounded-full bg-aster-danger/15 text-aster-danger font-mono font-medium min-w-[18px] text-center">
+        <span className="text-[13px] text-txt-muted tabular-nums">
           {badge}
         </span>
       )}
@@ -1059,145 +1036,246 @@ function SidebarNavButton({
   );
 }
 
-function Sidebar({
+function AccountMenu({
   email,
   display_name,
   profile_picture,
   profile_color,
-  bridge_running,
-  active_tab,
-  on_tab_change,
+  plan_code,
   on_sign_out,
-  outbox_count,
 }: {
   email: string | null;
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
-  bridge_running: boolean;
-  active_tab: Tab;
-  on_tab_change: (tab: Tab) => void;
+  plan_code: string | null;
   on_sign_out: () => void;
-  outbox_count: number;
 }) {
   const { t } = useTranslation();
   const [show_menu, set_show_menu] = useState(false);
   const [show_sign_out_modal, set_show_sign_out_modal] = useState(false);
+  const [greeting, set_greeting] = useState("");
   const menu_ref = useRef<HTMLDivElement>(null);
-  const trigger_ref = useRef<HTMLButtonElement>(null);
+  const pointer_close_ref = useRef(false);
+  const account_name = account_menu_name(display_name, email);
+  const plan_tier = plan_badge_tier(plan_code);
+  const plan_label_key = account_menu_plan_label_key(plan_tier);
+  const plan_label = plan_label_key ? t(plan_label_key) : "";
+
+  const open_account_settings = () => {
+    set_show_menu(false);
+    api.open_url(ACCOUNT_SETTINGS_URL);
+  };
+
+  const open_menu_link = (url: string) => {
+    set_show_menu(false);
+    api.open_url(url);
+  };
 
   useEffect(() => {
     if (!show_menu) return;
-    const handle_click_outside = (e: MouseEvent) => {
-      if (
-        menu_ref.current && !menu_ref.current.contains(e.target as Node) &&
-        trigger_ref.current && !trigger_ref.current.contains(e.target as Node)
-      ) {
-        set_show_menu(false);
-      }
-    };
-    document.addEventListener("mousedown", handle_click_outside);
-    return () => document.removeEventListener("mousedown", handle_click_outside);
-  }, [show_menu]);
+    const key = account_menu_greeting_key(new Date().getHours());
+    set_greeting(t("greeting_with_comma", { greeting: t(key) }));
+  }, [show_menu, t]);
+
+  const copy_email = () => {
+    if (!email) return;
+    navigator.clipboard.writeText(email).then(
+      () => show_toast(t("address_copied"), "success"),
+      () => show_toast(t("copy_failed"), "error"),
+    );
+  };
+
+  return (
+    <>
+      <Popover open={show_menu} onOpenChange={set_show_menu}>
+        <PopoverTrigger asChild>
+          <button
+            aria-label={t("account_menu")}
+            className="account_avatar_button flex flex-shrink-0 items-center justify-center w-9 h-9 rounded-full p-0 leading-none outline-none focus:outline-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-color)]"
+            type="button"
+          >
+            <span className={`account_avatar_ring inline-flex leading-none ${plan_tier ? "plan_ring" : ""}`}>
+              <UserAvatar
+                email={email || ""}
+                profile_picture={profile_picture}
+                profile_color={profile_color}
+                display_name={display_name}
+                size={32}
+              />
+            </span>
+          </button>
+        </PopoverTrigger>
+        <PopoverContent
+          ref={menu_ref}
+          align="end"
+          className="account_menu_surface w-[352px] max-w-[calc(100vw-24px)] p-2 rounded-[var(--aster-island-radius)] data-[state=closed]:animate-none data-[state=closed]:zoom-out-100 data-[state=closed]:slide-in-from-top-0"
+          sideOffset={8}
+          style={{ boxShadow: "0 18px 40px -12px rgba(0, 0, 0, 0.5), 0 4px 12px -4px rgba(0, 0, 0, 0.3)" }}
+          onCloseAutoFocus={(e) => {
+            if (pointer_close_ref.current) e.preventDefault();
+            pointer_close_ref.current = false;
+          }}
+          onOpenAutoFocus={(e) => {
+            e.preventDefault();
+            pointer_close_ref.current = false;
+            menu_ref.current?.focus();
+          }}
+          onPointerDownOutside={() => { pointer_close_ref.current = true; }}
+        >
+          <div className="account_menu_card rounded-[18px] px-4 py-4">
+            <div className="flex items-center gap-3.5">
+              <UserAvatar
+                email={email || ""}
+                profile_picture={profile_picture}
+                profile_color={profile_color}
+                display_name={display_name}
+                size={48}
+              />
+              <div className="flex flex-col min-w-0 flex-1 gap-0.5">
+                <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
+                  {greeting}
+                </span>
+                <span className="flex items-center gap-1.5 min-w-0">
+                  <span
+                    className="min-w-0 flex-1 text-[15px] font-semibold leading-tight truncate"
+                    style={{ color: "var(--text-primary)" }}
+                    title={account_name}
+                  >
+                    {account_name}
+                  </span>
+                  <PlanBadgeView
+                    aria_label={t("account_menu_plan_aria", { plan: plan_label })}
+                    label={plan_label}
+                    tier={plan_tier}
+                    title={t("account_menu_plan_title", { plan: plan_label })}
+                  />
+                </span>
+                <button
+                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
+                  style={{ color: "var(--text-muted)" }}
+                  title={t("copy_address")}
+                  type="button"
+                  onClick={copy_email}
+                >
+                  {email}
+                </button>
+              </div>
+            </div>
+
+            <button
+              className="account_menu_manage mt-3.5 w-full h-9 rounded-full text-[13px] font-medium transition-colors"
+              type="button"
+              onClick={open_account_settings}
+            >
+              {t("account_menu_account_settings")}
+            </button>
+          </div>
+
+          <div className="mt-2 flex flex-col gap-2">
+            <button
+              className="account_menu_tile"
+              type="button"
+              onClick={() => open_menu_link(HELP_CENTER_URL)}
+            >
+              <span className="account_menu_tile_icon">
+                <QuestionMarkCircleIcon className="w-[18px] h-[18px]" />
+              </span>
+              <span className="account_menu_tile_label">{t("help_center")}</span>
+            </button>
+            <button
+              className="account_menu_tile"
+              type="button"
+              onClick={() => open_menu_link(REPORT_BUG_URL)}
+            >
+              <span className="account_menu_tile_icon">
+                <ExclamationTriangleIcon className="w-[18px] h-[18px]" />
+              </span>
+              <span className="account_menu_tile_label">{t("report_bug")}</span>
+            </button>
+            <button
+              className="account_menu_tile"
+              type="button"
+              onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
+            >
+              <span className="account_menu_tile_icon">
+                <ArrowRightStartOnRectangleIcon className="w-[18px] h-[18px]" />
+              </span>
+              <span className="account_menu_tile_label">{t("sign_out")}</span>
+            </button>
+          </div>
+        </PopoverContent>
+      </Popover>
+      <Modal open={show_sign_out_modal} on_close={() => set_show_sign_out_modal(false)}>
+        <p className="text-base font-semibold text-txt-primary">{t("sign_out_title")}</p>
+        <ModalBody>{t("sign_out_body")}</ModalBody>
+        <ModalActions>
+          <Button variant="ghost" size="md" onClick={() => set_show_sign_out_modal(false)}>{t("cancel")}</Button>
+          <Button variant="destructive" size="md" onClick={() => { set_show_sign_out_modal(false); on_sign_out(); }}>{t("sign_out")}</Button>
+        </ModalActions>
+      </Modal>
+    </>
+  );
+}
+
+function TopBar({
+  email,
+  display_name,
+  profile_picture,
+  profile_color,
+  plan_code,
+  on_sign_out,
+  search,
+}: {
+  email: string | null;
+  display_name: string | null;
+  profile_picture: string | null;
+  profile_color: string | null;
+  plan_code: string | null;
+  on_sign_out: () => void;
+  search?: ReactNode;
+}) {
+  return (
+    <header
+      className="relative z-40 flex items-center h-14 pe-3 flex-shrink-0 select-none"
+      style={{ backgroundColor: "var(--bg-secondary)" }}
+    >
+      <div className="flex items-center flex-shrink-0 w-64 ps-[22px] pe-2.5">
+        <BridgeWordmark />
+      </div>
+      <div className="flex flex-1 min-w-0 items-center ps-2">
+        {search}
+      </div>
+      <div className="flex items-center flex-shrink-0 ms-auto ps-2">
+        <AccountMenu
+          email={email}
+          display_name={display_name}
+          profile_picture={profile_picture}
+          profile_color={profile_color}
+          plan_code={plan_code}
+          on_sign_out={on_sign_out}
+        />
+      </div>
+    </header>
+  );
+}
+
+function Sidebar({
+  active_tab,
+  on_tab_change,
+  outbox_count,
+}: {
+  active_tab: Tab;
+  on_tab_change: (tab: Tab) => void;
+  outbox_count: number;
+}) {
+  const { t } = useTranslation();
 
   return (
     <aside
       className="flex h-full flex-col flex-shrink-0 w-64 min-w-64 max-w-64"
       style={{ backgroundColor: "var(--sidebar-bg)" }}
     >
-      <div className="px-3 pt-4 pb-2 relative">
-        <button
-          ref={trigger_ref}
-          className="w-full flex items-center gap-3 group"
-          onClick={() => set_show_menu(!show_menu)}
-        >
-          <div className="w-9 h-9 flex-shrink-0">
-            <img alt="" className="w-full h-full select-none rounded-[var(--aster-radius-item)]" decoding="async" draggable={false} src="/mail_logo.webp" />
-          </div>
-          <div className="flex flex-col items-start min-w-0 flex-1">
-            <span className="text-[15px] font-semibold text-txt-primary">{t("app_name")}</span>
-            <span className="text-[11px] truncate w-full text-start text-txt-muted">
-              {display_name || email || t("not_connected")}
-            </span>
-          </div>
-          <svg
-            className={`h-4 w-4 flex-shrink-0 transition-transform duration-150 text-txt-muted ${show_menu ? "rotate-180" : ""}`}
-            fill="none"
-            stroke="currentColor"
-            strokeWidth={2}
-            viewBox="0 0 24 24"
-          >
-            <path d="M19.5 8.25l-7.5 7.5-7.5-7.5" strokeLinecap="round" strokeLinejoin="round" />
-          </svg>
-        </button>
-
-        {show_menu && (
-          <div
-            ref={menu_ref}
-            className="aster_floating absolute inset-x-3 mt-2 overflow-hidden z-50 animate-dropdown-in"
-          >
-            <div className="p-1.5 pb-0">
-              <button
-                className="w-full px-2.5 py-2 rounded-[var(--aster-radius-item)] text-start flex items-center gap-2.5 transition-colors hover:bg-[var(--aster-floating-hover)]"
-                onClick={() => {
-                  if (email) {
-                    navigator.clipboard.writeText(email).catch(() => {});
-                    show_toast(t("copied_to_clipboard"), "success");
-                  }
-                }}
-              >
-                <div className="relative">
-                  <UserAvatar
-                    email={email || ""}
-                    profile_picture={profile_picture}
-                    profile_color={profile_color}
-                    display_name={display_name}
-                    size={32}
-                  />
-                  {bridge_running && (
-                    <div
-                      className="absolute -bottom-0.5 -end-0.5 w-2.5 h-2.5 rounded-full border-2"
-                      style={{
-                        backgroundColor: "var(--color-success)",
-                        borderColor: "var(--dropdown-bg)",
-                      }}
-                    />
-                  )}
-                </div>
-                <div className="flex flex-col min-w-0 flex-1">
-                  <span className="text-[12px] font-medium truncate" style={{ color: "var(--text-primary)" }}>
-                    {display_name || email || ""}
-                  </span>
-                  <span className="text-[11px] truncate" style={{ color: "var(--text-muted)" }}>
-                    {email}
-                  </span>
-                </div>
-                <svg className="w-3.5 h-3.5 flex-shrink-0" fill="none" stroke="currentColor" strokeWidth={2} style={{ color: "var(--text-muted)" }} viewBox="0 0 24 24">
-                  <rect height="13" rx="2" width="13" x="9" y="9" />
-                  <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-              </button>
-            </div>
-
-            <div className="h-px my-1.5 mx-1.5" style={{ backgroundColor: "var(--aster-floating-divider)" }} />
-
-            <div className="p-1.5 pt-0 space-y-1">
-              <Button
-                size="sm"
-                variant="destructive"
-                className="w-full text-[12px]"
-                onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
-              >
-                <svg className="w-3.5 h-3.5" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
-                  <path d="M15.75 9V5.25A2.25 2.25 0 0 0 13.5 3h-6a2.25 2.25 0 0 0-2.25 2.25v13.5A2.25 2.25 0 0 0 7.5 21h6a2.25 2.25 0 0 0 2.25-2.25V15m3 0 3-3m0 0-3-3m3 3H9" strokeLinecap="round" strokeLinejoin="round" />
-                </svg>
-                {t("sign_out")}
-              </Button>
-            </div>
-          </div>
-        )}
-      </div>
-
       <nav className="flex-1 px-2.5 pt-0.5 pb-2 relative">
         <div
           className="sidebar-indicator absolute inset-x-2.5 rounded-[12px] pointer-events-none"
@@ -1211,7 +1289,7 @@ function Sidebar({
         <SidebarNavButton
           label={t("nav_configuration")}
           active={active_tab === "status"}
-          on_click={() => { set_show_menu(false); on_tab_change("status"); }}
+          on_click={() => on_tab_change("status")}
           icon={
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -1222,7 +1300,7 @@ function Sidebar({
         <SidebarNavButton
           label={t("nav_app_passwords")}
           active={active_tab === "passwords"}
-          on_click={() => { set_show_menu(false); on_tab_change("passwords"); }}
+          on_click={() => on_tab_change("passwords")}
           icon={
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -1232,7 +1310,7 @@ function Sidebar({
         <SidebarNavButton
           label={t("nav_settings")}
           active={active_tab === "settings"}
-          on_click={() => { set_show_menu(false); on_tab_change("settings"); }}
+          on_click={() => on_tab_change("settings")}
           badge={outbox_count}
           icon={
             <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
@@ -1242,27 +1320,61 @@ function Sidebar({
         />
       </nav>
 
-      <Modal open={show_sign_out_modal} on_close={() => set_show_sign_out_modal(false)}>
-        <p className="text-base font-semibold text-txt-primary">{t("sign_out_title")}</p>
-        <ModalBody>{t("sign_out_body")}</ModalBody>
-        <ModalActions>
-          <Button variant="ghost" size="md" onClick={() => set_show_sign_out_modal(false)}>{t("cancel")}</Button>
-          <Button variant="destructive" size="md" onClick={() => { set_show_sign_out_modal(false); on_sign_out(); }}>{t("sign_out")}</Button>
-        </ModalActions>
-      </Modal>
     </aside>
   );
 }
 
-function PortConflictNotice({
-  conflict,
+function ConnectedFor({ since }: { since: number }) {
+  const { t } = useTranslation();
+  const [now, set_now] = useState(() => Date.now());
+  useEffect(() => {
+    const timer = setInterval(() => set_now(Date.now()), 30_000);
+    return () => clearInterval(timer);
+  }, []);
+  const { hours, minutes } = uptime_parts(since, now);
+  if (hours === 0 && minutes === 0) return <>{t("status_card_connected_just_now")}</>;
+  const duration = hours > 0 ? t("status_card_duration_hours", { hours, minutes }) : t("status_card_duration_minutes", { minutes });
+  return <>{t("status_card_connected_for", { duration })}</>;
+}
+
+function ServiceStatus({ listening }: { listening: boolean }) {
+  const { t } = useTranslation();
+  return (
+    <span className={`inline-flex items-center gap-1.5 text-[13px] ${listening ? "text-txt-secondary" : "text-txt-muted"}`}>
+      <span
+        aria-hidden="true"
+        className="inline-block w-1.5 h-1.5 rounded-full flex-shrink-0"
+        style={{ backgroundColor: listening ? "var(--color-success)" : "var(--text-muted)" }}
+      />
+      {listening ? t("status_card_listening") : t("status_card_off")}
+    </span>
+  );
+}
+
+function ConnectionStatusCard({
+  conn_info,
+  bridge_running,
+  services,
+  connected_since,
+  port_conflict,
+  passwords,
+  on_toggle_bridge,
   on_use_alternate_ports,
 }: {
-  conflict: PortConflict;
+  conn_info: ConnectionInfo | null;
+  bridge_running: boolean;
+  services: BridgeServices;
+  connected_since: number | null;
+  port_conflict: PortConflict | null;
+  passwords: { last_used_at: number | null; last_client: string | null }[];
+  on_toggle_bridge: () => void;
   on_use_alternate_ports: () => Promise<void>;
 }) {
   const { t } = useTranslation();
   const [moving, set_moving] = useState(false);
+  const state = connection_card_state(bridge_running, port_conflict);
+  const lines = service_lines(conn_info, services);
+  const activity = latest_client_activity(passwords);
 
   const handle_use_alternate_ports = async () => {
     set_moving(true);
@@ -1273,30 +1385,80 @@ function PortConflictNotice({
     }
   };
 
+  const title = state === "connected"
+    ? t("status_card_connected_title")
+    : state === "error"
+      ? t("status_card_error_title")
+      : t("status_card_stopped_title");
+
+  const subtitle = state === "connected"
+    ? (connected_since ? <ConnectedFor since={connected_since} /> : t("connected"))
+    : state === "error" && port_conflict
+      ? (port_conflict.held_by_bridge
+          ? t("port_conflict_bridge_body", { port: port_conflict.port })
+          : t("port_conflict_body", { port: port_conflict.port, service: port_conflict.service }))
+      : t("status_card_stopped_body");
+
+  const icon_color = state === "connected" ? "var(--color-success)" : state === "error" ? "var(--color-danger)" : "var(--text-muted)";
+  const can_move_ports = state === "error" && port_conflict !== null && !port_conflict.held_by_bridge;
+
   return (
-    <div
-      role="alert"
-      className="flex items-start gap-3 rounded-xl border border-edge-primary bg-surf-primary px-5 py-4 mb-5"
-    >
-      <ExclamationTriangleIcon className="w-5 h-5 flex-shrink-0 mt-0.5" style={{ color: "var(--color-danger)" }} />
-      <div className="min-w-0 flex-1">
-        <p className="text-sm font-semibold text-txt-primary leading-tight">
-          {t("port_conflict_title", { port: conflict.port })}
-        </p>
-        <p className="text-[12px] text-txt-muted mt-1">
-          {conflict.held_by_bridge
-            ? t("port_conflict_bridge_body", { port: conflict.port })
-            : t("port_conflict_body", { port: conflict.port, service: conflict.service })}
-        </p>
-        {!conflict.held_by_bridge && (
-          <div className="flex justify-end mt-3">
-            <Button variant="depth" size="sm" disabled={moving} onClick={handle_use_alternate_ports}>
-              {moving ? t("saving") : t("port_conflict_use_other_ports")}
+    <IslandSection className="mb-6" data-search-group="connection" data-status-state={state} divided>
+      <IslandBlockRow>
+        <div className="flex items-start justify-between gap-4" role={state === "error" ? "alert" : "status"}>
+          <div className="flex items-start gap-3 min-w-0">
+            <span className="flex-shrink-0 mt-0.5" style={{ color: icon_color }}>
+              {state === "connected"
+                ? <SignalIcon className="w-5 h-5" />
+                : state === "error"
+                  ? <ExclamationTriangleIcon className="w-5 h-5" />
+                  : <SignalSlashIcon className="w-5 h-5" />}
+            </span>
+            <div className="min-w-0">
+              <p className="text-[15px] font-semibold text-txt-primary leading-tight">{title}</p>
+              {state === "error" && port_conflict && (
+                <p className="text-[13px] font-medium text-txt-secondary mt-1">{t("port_conflict_title", { port: port_conflict.port })}</p>
+              )}
+              <p className="text-[13px] text-txt-muted mt-1 leading-snug">{subtitle}</p>
+            </div>
+          </div>
+          <div className="flex flex-shrink-0 items-center gap-2">
+            {can_move_ports && (
+              <Button variant="depth" size="md" disabled={moving} onClick={handle_use_alternate_ports}>
+                {moving ? t("saving") : t("port_conflict_use_other_ports")}
+              </Button>
+            )}
+            <Button
+              variant={state === "connected" || can_move_ports ? "secondary" : "depth"}
+              size="md"
+              onClick={on_toggle_bridge}
+            >
+              {state === "connected" ? t("disconnect") : t("connect")}
             </Button>
           </div>
-        )}
-      </div>
-    </div>
+        </div>
+      </IslandBlockRow>
+      <IslandBlockRow>
+        <p className="text-[15px] text-txt-primary mb-2">{t("status_card_services")}</p>
+        <div className="grid grid-cols-[minmax(0,auto)_minmax(0,1fr)_auto] items-center gap-x-6 gap-y-2">
+          {lines.map((line) => (
+            <div key={line.name} className="contents" data-service={line.name}>
+              <span className="text-[13px] text-txt-secondary">{t(`status_card_service_${line.name}`)}</span>
+              <span className="text-[13px] text-txt-muted font-mono truncate">{line.address}</span>
+              <ServiceStatus listening={line.listening} />
+            </div>
+          ))}
+        </div>
+      </IslandBlockRow>
+      <IslandRow
+        label={t("status_card_last_client")}
+        value={activity
+          ? (activity.client
+              ? t("status_card_last_client_value", { client: activity.client, time: format_relative_time(activity.at) })
+              : format_relative_time(activity.at))
+          : t("status_card_no_client_yet")}
+      />
+    </IslandSection>
   );
 }
 
@@ -1311,12 +1473,12 @@ function InsecureSignInNotice({
   return (
     <div
       role="alert"
-      className="flex items-start gap-3 rounded-xl border border-edge-primary bg-surf-primary px-5 py-4 mb-5"
+      className="aster_island flex items-start gap-3 px-[var(--aster-island-row-pad-x)] py-3.5 mb-6"
     >
       <ExclamationTriangleIcon className="w-5 h-5 flex-shrink-0 mt-0.5" style={{ color: "var(--color-danger)" }} />
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-semibold text-txt-primary leading-tight">{t("insecure_sign_in_title")}</p>
-        <p className="text-[12px] text-txt-muted mt-1">
+        <p className="text-[15px] font-medium text-txt-primary leading-tight">{t("insecure_sign_in_title")}</p>
+        <p className="text-[13px] text-txt-muted mt-1">
           {t("insecure_sign_in_body", {
             protocol: attempt.protocol.toUpperCase(),
             date: new Date(attempt.at * 1000).toLocaleDateString(undefined, { dateStyle: "medium" }),
@@ -1324,7 +1486,7 @@ function InsecureSignInNotice({
           })}
         </p>
       </div>
-      <button type="button" onClick={on_dismiss} className="flex-shrink-0 text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
+      <button type="button" onClick={on_dismiss} className="press_scale flex-shrink-0 p-1 -m-1 rounded-full text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
         <XMarkIcon className="w-4 h-4" />
       </button>
     </div>
@@ -1342,14 +1504,14 @@ function UnverifiedKeysNotice({
   return (
     <div
       role="status"
-      className="flex items-start gap-3 rounded-xl border border-edge-primary bg-surf-primary px-5 py-4 mb-5"
+      className="aster_island flex items-start gap-3 px-[var(--aster-island-row-pad-x)] py-3.5 mb-6"
     >
       <InformationCircleIcon className="w-5 h-5 flex-shrink-0 mt-0.5 text-txt-muted" />
       <div className="min-w-0 flex-1">
-        <p className="text-sm font-semibold text-txt-primary leading-tight">{t("unverified_keys_title")}</p>
-        <p className="text-[12px] text-txt-muted mt-1">{t("unverified_keys_body", { count })}</p>
+        <p className="text-[15px] font-medium text-txt-primary leading-tight">{t("unverified_keys_title")}</p>
+        <p className="text-[13px] text-txt-muted mt-1">{t("unverified_keys_body", { count })}</p>
       </div>
-      <button type="button" onClick={on_dismiss} className="flex-shrink-0 text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
+      <button type="button" onClick={on_dismiss} className="press_scale flex-shrink-0 p-1 -m-1 rounded-full text-txt-muted hover:text-txt-primary" aria-label={t("dismiss")}>
         <XMarkIcon className="w-4 h-4" />
       </button>
     </div>
@@ -1363,6 +1525,8 @@ function ConfigPanel({
   profile_color,
   conn_info,
   bridge_running,
+  services,
+  passwords,
   on_toggle_bridge,
   connected_since,
   sync_progress,
@@ -1381,6 +1545,8 @@ function ConfigPanel({
   profile_color: string | null;
   conn_info: ConnectionInfo | null;
   bridge_running: boolean;
+  services: BridgeServices;
+  passwords: { last_used_at: number | null; last_client: string | null }[];
   on_toggle_bridge: () => void;
   connected_since: number | null;
   sync_progress: SyncProgress | null;
@@ -1417,63 +1583,33 @@ function ConfigPanel({
 
   const email_value = email || "-";
 
-  const avatar_letter = (display_name || email || "?")[0].toUpperCase();
-  const avatar_bg = profile_color && HEX_COLOR.test(profile_color) ? profile_color : DEFAULT_PROFILE_COLOR;
 
   return (
-    <div className="p-6">
-      <div className="flex items-center gap-3 mb-5">
-        <div className="w-10 h-10 rounded-[var(--aster-radius-item)] flex-shrink-0 overflow-hidden">
-          {profile_picture ? (
-            <img src={profile_picture} className="w-full h-full object-cover" alt="" draggable={false} />
-          ) : (
-            <div className="w-full h-full flex items-center justify-center text-white font-semibold text-sm" style={{ backgroundColor: avatar_bg }}>
-              {avatar_letter}
-            </div>
-          )}
-        </div>
+    <div className="p-6 mx-auto max-w-3xl">
+      <div className="flex items-center gap-3 mb-6">
+        <UserAvatar
+          email={email || ""}
+          profile_picture={profile_picture}
+          profile_color={profile_color}
+          display_name={display_name}
+          size={40}
+        />
         <div className="min-w-0 flex-1">
-          <p className="text-sm font-semibold text-txt-primary truncate">{display_name || email?.split("@")[0] || "-"}</p>
-          <p className="text-[11px] text-txt-muted truncate">{email_value}</p>
+          <p className="text-[15px] font-semibold text-txt-primary truncate">{display_name || email?.split("@")[0] || "-"}</p>
+          <p className="text-[13px] text-txt-muted truncate">{email_value}</p>
         </div>
       </div>
 
-      <div
-        className="aster_island flex items-center justify-between gap-4 px-5 py-4 mb-5"
-        title={bridge_running
-          ? (connected_since
-              ? `${t("connected_since_label")} ${new Date(connected_since).toLocaleString()}. ${t("connected_tooltip_servers")}`
-              : t("connected_tooltip_servers"))
-          : t("not_connected_tooltip")}
-      >
-        <div className="flex items-center gap-3 min-w-0">
-          <span
-            className="flex-shrink-0"
-            style={{ color: bridge_running ? "var(--accent-color)" : "var(--color-danger)" }}
-          >
-            {bridge_running
-              ? <SignalIcon className="w-6 h-6" />
-              : <SignalSlashIcon className="w-6 h-6" />}
-          </span>
-          <div className="min-w-0">
-            <p className="text-sm font-semibold text-txt-primary leading-tight truncate">
-              {bridge_running ? t("connected") : t("not_connected")}
-            </p>
-            {bridge_running && connected_since && (
-              <p className="text-[12px] text-txt-muted leading-tight mt-0.5 tabular-nums">
-                <UptimeCounter since={connected_since} />
-              </p>
-            )}
-          </div>
-        </div>
-        <Button variant={bridge_running ? "destructive" : "depth"} size="lg" className="flex-shrink-0" onClick={on_toggle_bridge}>
-          {bridge_running ? t("disconnect") : t("connect")}
-        </Button>
-      </div>
-
-      {!bridge_running && port_conflict && (
-        <PortConflictNotice conflict={port_conflict} on_use_alternate_ports={on_use_alternate_ports} />
-      )}
+      <ConnectionStatusCard
+        bridge_running={bridge_running}
+        conn_info={conn_info}
+        connected_since={connected_since}
+        on_toggle_bridge={on_toggle_bridge}
+        on_use_alternate_ports={on_use_alternate_ports}
+        passwords={passwords}
+        port_conflict={port_conflict}
+        services={services}
+      />
 
       {insecure_sign_in && (
         <InsecureSignInNotice attempt={insecure_sign_in} on_dismiss={on_dismiss_insecure_sign_in} />
@@ -1483,7 +1619,7 @@ function ConfigPanel({
       )}
 
       {bridge_running && sync_progress && (
-        <div className="aster_island px-4 py-3 mb-4">
+        <div className="aster_island px-[var(--aster-island-row-pad-x)] py-3.5 mb-6">
           <div className="flex items-end justify-between mb-1.5 gap-3">
             <span className="flex items-center gap-1.5 text-xs font-medium text-txt-primary truncate min-w-0">
               <svg className="w-3.5 h-3.5 text-brand animate-spin flex-shrink-0" fill="none" viewBox="0 0 24 24">
@@ -1511,62 +1647,54 @@ function ConfigPanel({
         <ImportPanel progress={import_progress} on_dismiss={on_dismiss_import} />
       )}
 
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
-        <ServerCard title={t("section_incoming")} icon={<InboxArrowDownIcon />}>
+      <div>
+        <ServerCard title={t("section_incoming")} icon={<InboxArrowDownIcon />} search_group="incoming">
           <InfoRow label={t("field_protocol")} value="IMAP" copy={false} />
-          <InfoRow label={t("field_hostname")} value={imap_host} />
-          <InfoRow label={t("field_port")} value={imap_port} />
-          <InfoRow label={t("field_connection_security")} value={imap_security} copy={false} mono={false} />
-          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={imap_implicit_tls_port} />}
-          <InfoRow label={t("field_auth_method")} value={t("field_normal_password")} copy={false} mono={false} />
-          <InfoRow label={t("field_username")} value={email_value} />
+          <InfoRow label={t("field_hostname")} value={imap_host} search_id="incoming_hostname" />
+          <InfoRow label={t("field_port")} value={imap_port} search_id="incoming_port" />
+          <InfoRow label={t("field_connection_security")} value={imap_security} copy={false} mono={false} search_id="incoming_security" />
+          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={imap_implicit_tls_port} search_id="incoming_implicit_tls_port" />}
+          <InfoRow label={t("field_auth_method")} value={t("field_normal_password")} copy={false} mono={false} search_id="incoming_auth_method" />
+          <InfoRow label={t("field_username")} value={email_value} search_id="incoming_username" />
         </ServerCard>
 
-        <ServerCard title={t("section_outgoing")} icon={<PaperAirplaneIcon />}>
-          <InfoRow label={t("field_hostname")} value={smtp_host} />
-          <InfoRow label={t("field_port")} value={smtp_port} />
-          <InfoRow label={t("field_connection_security")} value={smtp_security} copy={false} mono={false} />
-          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={smtp_implicit_tls_port} />}
+        <ServerCard title={t("section_outgoing")} icon={<PaperAirplaneIcon />} search_group="outgoing">
+          <InfoRow label={t("field_hostname")} value={smtp_host} search_id="outgoing_hostname" />
+          <InfoRow label={t("field_port")} value={smtp_port} search_id="outgoing_port" />
+          <InfoRow label={t("field_connection_security")} value={smtp_security} copy={false} mono={false} search_id="outgoing_security" />
+          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={smtp_implicit_tls_port} search_id="outgoing_implicit_tls_port" />}
         </ServerCard>
 
-        <ServerCard title={jmap_enabled ? t("section_jmap") : t("section_jmap_disabled")} icon={<GlobeAltIcon />} hint={t("jmap_hint")}>
+        <ServerCard title={jmap_enabled ? t("section_jmap") : t("section_jmap_disabled")} icon={<GlobeAltIcon />} hint={t("jmap_hint")} search_group="jmap">
           <InfoRow label={t("field_protocol")} value={t("field_jmap_protocol")} copy={false} mono={false} />
-          <InfoRow label={t("field_session_url")} value={jmap_url} />
-          <InfoRow label={t("field_hostname")} value={jmap_host} />
-          <InfoRow label={t("field_port")} value={jmap_port} />
+          <InfoRow label={t("field_session_url")} value={jmap_url} search_id="jmap_session_url" />
+          <InfoRow label={t("field_hostname")} value={jmap_host} search_id="jmap_hostname" />
+          <InfoRow label={t("field_port")} value={jmap_port} search_id="jmap_port" />
           <InfoRow label={t("field_authentication")} value={t("field_http_basic")} copy={false} mono={false} />
-          <InfoRow label={t("field_username")} value={email_value} />
-          <div className="flex items-center justify-between gap-4 py-2">
-            <span className="text-[13px] text-txt-muted flex-shrink-0">{t("field_password")}</span>
-            <span className="text-[13px] text-txt-tertiary text-right">{t("field_password_hint")}</span>
-          </div>
+          <InfoRow label={t("field_username")} value={email_value} search_id="jmap_username" />
+          <InfoRow label={t("field_password")} value={t("field_password_hint")} copy={false} mono={false} />
         </ServerCard>
 
-        <ServerCard title={carddav_enabled ? t("section_carddav") : t("section_carddav_disabled")} icon={<UserGroupIcon />} hint={t("carddav_hint")}>
+        <ServerCard title={carddav_enabled ? t("section_carddav") : t("section_carddav_disabled")} icon={<UserGroupIcon />} hint={t("carddav_hint")} search_group="carddav">
           <InfoRow label={t("field_protocol")} value={t("field_carddav_protocol")} copy={false} mono={false} />
-          <InfoRow label={t("field_carddav_url")} value={carddav_url} />
-          <InfoRow label={t("field_hostname")} value="127.0.0.1" />
-          <InfoRow label={t("field_port")} value={carddav_port} />
+          <InfoRow label={t("field_carddav_url")} value={carddav_url} search_id="carddav_url" />
+          <InfoRow label={t("field_hostname")} value="127.0.0.1" search_id="carddav_hostname" />
+          <InfoRow label={t("field_port")} value={carddav_port} search_id="carddav_port" />
           <InfoRow label={t("field_authentication")} value={t("field_http_basic")} copy={false} mono={false} />
-          <InfoRow label={t("field_username")} value={email_value} />
-          <div className="flex items-center justify-between gap-4 py-2">
-            <span className="text-[13px] text-txt-muted flex-shrink-0">{t("field_password")}</span>
-            <span className="text-[13px] text-txt-tertiary text-right">{t("field_password_hint")}</span>
-          </div>
+          <InfoRow label={t("field_username")} value={email_value} search_id="carddav_username" />
+          <InfoRow label={t("field_password")} value={t("field_password_hint")} copy={false} mono={false} />
         </ServerCard>
 
-        <ServerCard title={t("section_pop3")} icon={<ArrowDownTrayIcon />}>
-          <InfoRow label={t("field_hostname")} value={pop3_host} />
-          <InfoRow label={t("field_port")} value={pop3_port} />
-          <InfoRow label={t("field_connection_security")} value={t("field_none")} copy={false} mono={false} />
-          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={pop3s_port} />}
-          <InfoRow label={t("field_username")} value={email_value} />
+        <ServerCard title={t("section_pop3")} icon={<ArrowDownTrayIcon />} search_group="pop3">
+          <InfoRow label={t("field_hostname")} value={pop3_host} search_id="pop3_hostname" />
+          <InfoRow label={t("field_port")} value={pop3_port} search_id="pop3_port" />
+          <InfoRow label={t("field_connection_security")} value={t("field_none")} copy={false} mono={false} search_id="pop3_security" />
+          {tls_enabled && <InfoRow label={t("field_implicit_tls_port")} value={pop3s_port} search_id="pop3_implicit_tls_port" />}
+          <InfoRow label={t("field_username")} value={email_value} search_id="pop3_username" />
         </ServerCard>
 
         {tls_enabled && (
-          <div className="xl:col-span-2">
-            <TlsInfoBlock jmap_https_enabled={jmap_https_enabled} />
-          </div>
+          <TlsInfoBlock jmap_https_enabled={jmap_https_enabled} />
         )}
       </div>
     </div>
@@ -1588,24 +1716,19 @@ function TlsInfoBlock({
   const fingerprint = tls_info?.fingerprint_sha256 || t("tls_unavailable");
   const cert_path = tls_info?.cert_path || t("tls_unavailable");
   return (
-    <ServerCard title={t("section_tls")} icon={<LockClosedIcon />} hint={t("tls_hint")}>
+    <ServerCard title={t("section_tls")} icon={<LockClosedIcon />} hint={t("tls_hint")} search_group="tls">
       <InfoRow label={t("tls_status")} value={t("tls_enabled")} copy={false} mono={false} />
-      <InfoRow label={t("tls_cert_sha256")} value={fingerprint} copy={!!tls_info?.fingerprint_sha256} mono={!!tls_info?.fingerprint_sha256} />
-      <div className="flex items-center justify-between gap-4 min-h-[40px] py-1">
-        <span className="text-[13px] text-txt-muted flex-shrink-0">{t("tls_cert_path")}</span>
-        <span className="inline-flex items-center justify-end gap-2 min-w-0">
-          <span className={`text-[13px] text-txt-primary truncate max-w-[140px] ${tls_info?.cert_path ? "font-mono" : ""}`} title={cert_path}>{cert_path.split(/[/\\]/).pop() ?? cert_path}</span>
-          {tls_info?.cert_path && (
-            <button
-              type="button"
-              className="text-[11px] text-txt-muted hover:text-txt-primary underline underline-offset-2 transition-colors flex-shrink-0 rounded-[4px] focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary"
-              onClick={() => api.open_tls_cert().catch(() => {})}
-            >
-              {t("tls_open_cert_folder")}
-            </button>
-          )}
-        </span>
-      </div>
+      <InfoRow label={t("tls_cert_sha256")} value={fingerprint} copy={!!tls_info?.fingerprint_sha256} mono={!!tls_info?.fingerprint_sha256} search_id="tls_fingerprint" />
+      <IslandRow
+        data-search-id="tls_cert_path"
+        description={<span className={tls_info?.cert_path ? "font-mono" : ""} title={cert_path}>{cert_path.split(/[/\\]/).pop() ?? cert_path}</span>}
+        label={t("tls_cert_path")}
+        trailing={tls_info?.cert_path ? (
+          <Button size="sm" variant="secondary" onClick={() => api.open_tls_cert().catch(() => {})}>
+            {t("tls_open_cert_folder")}
+          </Button>
+        ) : undefined}
+      />
       <InfoRow label={t("tls_jmap_scheme")} value={jmap_https_enabled ? "https://" : "http://"} copy={false} />
     </ServerCard>
   );
@@ -1666,86 +1789,74 @@ function PasswordsPanel({
 
   return (
     <div className="p-6 mx-auto max-w-3xl">
-      <h2 className="text-base font-semibold text-txt-primary mb-0.5">{t("passwords_title")}</h2>
-      <p className="text-sm text-txt-tertiary mb-4">
-        {t("passwords_subtitle")}
-      </p>
+      <h2 className="text-[20px] font-semibold text-txt-primary mb-6">{t("passwords_title")}</h2>
 
       {generated_password && (
-        <div className="aster_island aster_island_tone_accent mb-4 p-4">
-          <div className="flex items-center justify-between mb-2">
-            <span className="text-sm font-medium text-txt-primary">{t("password_created_banner")}</span>
-            <button type="button" className="h-7 w-7 flex items-center justify-center rounded-full text-txt-muted transition-colors duration-150 hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" aria-label={t("dismiss")} onClick={() => set_generated_password(null)}>
-              <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
-                <path d="M6 18L18 6M6 6l12 12" strokeLinecap="round" strokeLinejoin="round" />
-              </svg>
+        <IslandSection className="mb-6" tone="accent" title={t("password_created_banner")} footer={t("password_copy_hint")}
+          trailing={
+            <button type="button" className="press_scale h-7 w-7 flex items-center justify-center rounded-full text-txt-muted transition-colors duration-150 hover:bg-[var(--aster-field-hover)] hover:text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" aria-label={t("dismiss")} onClick={() => set_generated_password(null)}>
+              <XMarkIcon className="w-4 h-4" />
             </button>
+          }
+        >
+          <IslandRow
+            className="[&_.aster_island_row_text]:min-w-0"
+            label={<code className="font-mono text-[15px] text-txt-primary select-all break-all">{generated_password}</code>}
+            trailing={<Button variant="depth" size="sm" onClick={() => void handle_copy(generated_password)}>{t("copy")}</Button>}
+          />
+        </IslandSection>
+      )}
+
+      <IslandSection className="mb-6" data-search-group="new_password" description={t("passwords_subtitle")} title={t("passwords_new_section")}>
+        <IslandBlockRow>
+          <div className="flex gap-2 items-stretch">
+            <input
+              className="bridge_field flex-1 h-9 px-3 text-[15px] text-txt-primary placeholder-txt-muted focus:outline-none"
+              placeholder={t("password_label_placeholder")}
+              type="text"
+              value={new_password_label}
+              onChange={(e) => set_new_password_label(e.target.value)}
+              onKeyDown={(e) => { if (e.key === "Enter") handle_generate(); }}
+            />
+            <Button is_loading={generating} variant="depth" size="md" onClick={handle_generate}>
+              {t("generate")}
+            </Button>
           </div>
-          <div className="flex items-center gap-2">
-            <code className="bridge_field flex-1 text-sm font-mono text-txt-primary px-3 py-2 select-all">
-              {generated_password}
-            </code>
-            <button type="button" className="bridge_field h-9 w-9 flex items-center justify-center text-txt-primary focus:outline-none focus-visible:ring-2 focus-visible:ring-edge-primary" aria-label={t("copy")} onClick={() => void handle_copy(generated_password)}>
-              <CopyIcon />
-            </button>
+          <div className="flex flex-wrap items-center gap-1.5 mt-3">
+            {["Thunderbird", "Outlook", "Apple Mail", "iPhone", "iPad", "Android"].map(s => (
+              <button
+                key={s}
+                type="button"
+                className="press_layer text-[13px] h-7 px-3 rounded-full bg-[var(--aster-field-bg)] text-txt-secondary transition-colors hover:bg-[var(--aster-field-hover)] hover:text-txt-primary"
+                onClick={() => set_new_password_label(s)}
+              >
+                {s}
+              </button>
+            ))}
           </div>
-          <p className="mt-2 text-xs text-txt-muted">{t("password_copy_hint")}</p>
-        </div>
-      )}
+        </IslandBlockRow>
+      </IslandSection>
 
-      <div className="flex gap-2 mb-2 items-stretch">
-        <input
-          className="bridge_field flex-1 h-9 px-3 text-sm text-txt-primary placeholder-txt-muted focus:outline-none"
-          placeholder={t("password_label_placeholder")}
-          type="text"
-          value={new_password_label}
-          onChange={(e) => set_new_password_label(e.target.value)}
-          onKeyDown={(e) => { if (e.key === "Enter") handle_generate(); }}
-        />
-        <Button is_loading={generating} variant="depth" size="lg" onClick={handle_generate}>
-          {t("generate")}
-        </Button>
-      </div>
-      <div className="flex flex-wrap items-center gap-1.5 mb-4">
-        <span className="text-[11px] text-txt-muted">{t("label_quick")}</span>
-        {["Thunderbird", "Outlook", "Apple Mail", "iPhone", "iPad", "Android"].map(s => (
-          <button
-            key={s}
-            type="button"
-            className="text-[11px] px-2 py-0.5 rounded-full bg-[var(--aster-field-bg)] transition-colors hover:bg-[var(--aster-field-hover)]"
-            style={{ color: "var(--text-secondary)" }}
-            onClick={() => set_new_password_label(s)}
-          >
-            {s}
-          </button>
-        ))}
-      </div>
-
-      {passwords.length === 0 && !generated_password && (
-        <p className="text-sm text-txt-muted py-8 text-center">{t("no_passwords")}</p>
-      )}
-
-      {passwords.length > 0 && (
-        <div className="space-y-2">
-          {passwords.map((pw) => {
-            const last_used_label = pw.last_used_at
-              ? pw.last_client
-                ? t("last_used_from", { time: format_relative_time(pw.last_used_at), client: pw.last_client })
-                : t("last_used", { time: format_relative_time(pw.last_used_at) })
-              : t("never_used");
-            return (
-              <div key={pw.id} className="aster_island flex items-center justify-between p-3">
-                <div className="min-w-0 pe-3">
-                  <p className="text-sm font-medium text-txt-primary truncate">{pw.label}</p>
-                  <p className="text-[11px] text-txt-muted mt-0.5">{t("created_date", { date: format_date(pw.created_at) })}</p>
-                  <p className="text-[11px] text-txt-muted mt-0.5 truncate" title={last_used_label}>{last_used_label}</p>
-                </div>
-                <Button variant="outline" size="sm" onClick={() => set_delete_target(pw)}>{t("delete")}</Button>
-              </div>
-            );
-          })}
-        </div>
-      )}
+      <IslandSection className="mb-6" data-search-group="saved_passwords" divided title={t("passwords_saved_section")}>
+        {passwords.length === 0 ? (
+          <IslandEmpty description={t("no_passwords_hint")} title={t("no_passwords")} />
+        ) : passwords.map((pw) => {
+          const last_used_label = pw.last_used_at
+            ? pw.last_client
+              ? t("last_used_from", { time: format_relative_time(pw.last_used_at), client: pw.last_client })
+              : t("last_used", { time: format_relative_time(pw.last_used_at) })
+            : t("never_used");
+          return (
+            <IslandRow
+              key={pw.id}
+              data-search-id={"app_password_" + pw.id}
+              description={<span title={last_used_label}>{t("created_date", { date: format_date(pw.created_at) })} - {last_used_label}</span>}
+              label={pw.label}
+              trailing={<Button variant="secondary" size="sm" onClick={() => set_delete_target(pw)}>{t("delete")}</Button>}
+            />
+          );
+        })}
+      </IslandSection>
 
       <Modal open={!!delete_target} on_close={() => set_delete_target(null)}>
         <p className="text-base font-semibold text-txt-primary">{t("delete_password_title")}</p>
@@ -1756,14 +1867,6 @@ function PasswordsPanel({
         </ModalActions>
       </Modal>
     </div>
-  );
-}
-
-function StarIcon({ filled }: { filled: boolean }) {
-  return (
-    <svg className="w-[18px] h-[18px]" viewBox="0 0 24 24" fill={filled ? "currentColor" : "none"} stroke="currentColor" strokeWidth={1.8}>
-      <path strokeLinecap="round" strokeLinejoin="round" d="M11.48 3.5a.56.56 0 0 1 1.04 0l2.12 5.11a.56.56 0 0 0 .48.34l5.52.45c.5.04.7.66.32.99l-4.2 3.6a.56.56 0 0 0-.18.56l1.28 5.38a.56.56 0 0 1-.84.61l-4.72-2.88a.56.56 0 0 0-.59 0l-4.72 2.88a.56.56 0 0 1-.84-.61l1.28-5.38a.56.56 0 0 0-.18-.56l-4.2-3.6a.56.56 0 0 1 .32-.99l5.52-.45a.56.56 0 0 0 .48-.34L11.48 3.5Z" />
-    </svg>
   );
 }
 
@@ -1830,7 +1933,7 @@ function BuiltinTagsGroup() {
   };
 
   return (
-    <SettingsGroup title={t("section_builtin_tags")} icon={<TagIcon />} hint={t("builtin_tags_hint")}>
+    <SettingsGroup title={t("section_builtin_tags")} icon={<TagIcon />} hint={t("builtin_tags_hint")} search_group="builtin_tags">
       {data.slots.map((entry) => {
         const matched = label_name(entry.matched_token);
         const value = entry.mode === "label" && entry.chosen_token ? `label:${entry.chosen_token}` : entry.mode === "off" ? "off" : "auto";
@@ -1840,26 +1943,25 @@ function BuiltinTagsGroup() {
             label={t("builtin_tag_slot", { slot: entry.slot })}
             sublabel={t("builtin_tag_default_name", { name: t(BUILTIN_TAG_DEFAULT_KEYS[entry.slot - 1] ?? "builtin_tag_later") })}
           >
-            <select
-              aria-label={t("builtin_tag_slot", { slot: entry.slot })}
-              value={value}
-              disabled={saving !== null}
-              onChange={(e) => void choose(entry.slot, e.target.value)}
-              className="bridge_field w-48 h-8 px-2 text-[13px] text-txt-primary"
-            >
-              <option value="auto">
-                {entry.mode === "auto" && matched ? t("builtin_tag_auto_matched", { label: matched }) : t("builtin_tag_auto")}
-              </option>
-              {data.labels.map((l) => (
-                <option key={l.tag_token} value={`label:${l.tag_token}`}>{l.name}</option>
-              ))}
-              <option value="create">{t("builtin_tag_new_label")}</option>
-              <option value="off">{t("builtin_tag_off")}</option>
-            </select>
+            <Select value={value} disabled={saving !== null} onValueChange={(v) => void choose(entry.slot, v)}>
+              <SelectTrigger aria-label={t("builtin_tag_slot", { slot: entry.slot })} className="w-auto max-w-[320px]">
+                <SelectValue />
+              </SelectTrigger>
+              <SelectContent align="end">
+                <SelectItem className="press_layer" value="auto">
+                  {entry.mode === "auto" && matched ? t("builtin_tag_auto_matched", { label: matched }) : t("builtin_tag_auto")}
+                </SelectItem>
+                {data.labels.map((l) => (
+                  <SelectItem className="press_layer" key={l.tag_token} value={`label:${l.tag_token}`}>{l.name}</SelectItem>
+                ))}
+                <SelectItem className="press_layer" value="create">{t("builtin_tag_new_label")}</SelectItem>
+                <SelectItem className="press_layer" value="off">{t("builtin_tag_off")}</SelectItem>
+              </SelectContent>
+            </Select>
           </SettingRow>
           {creating === entry.slot && (
             <form
-              className="flex items-center gap-2 pb-3"
+              className="flex items-center gap-2 px-[var(--aster-island-row-pad-x)] pb-3"
               onSubmit={(e) => { e.preventDefault(); void create_label(entry.slot); }}
             >
               <input
@@ -1909,9 +2011,6 @@ function IdentitiesGroup() {
   const all_sending_off = enabled.length > 0 && enabled.every((i) => i.sending_disabled);
   if (identities !== null && enabled.length <= 1 && !all_sending_off) return null;
 
-  // The default send-from is the identity whose sender_id matches the stored
-  // preference; if none is stored or it no longer exists, the primary account
-  // address is the default.
   const primary = enabled.find((i) => i.kind === "primary");
   const resolved_default =
     enabled.find((i) => i.sender_id === default_sender)?.sender_id
@@ -1938,11 +2037,6 @@ function IdentitiesGroup() {
     }
   };
 
-  const kind_badge = (k: string) => {
-    if (k === "primary") return <Badge color="blue">{t("identity_primary")}</Badge>;
-    if (k === "custom_domain") return <Badge color="green">{t("identity_custom_domain")}</Badge>;
-    return <Badge color="gray">{t("identity_alias")}</Badge>;
-  };
 
   const q = query.trim().toLowerCase();
   const filtered = q ? enabled.filter((i) => i.address.toLowerCase().includes(q)) : enabled;
@@ -1957,74 +2051,77 @@ function IdentitiesGroup() {
   };
 
   return (
-    <section className="mb-6">
-      <div className="flex items-center justify-between gap-2 mb-1">
-        <h3 className="text-base font-semibold text-txt-primary flex items-center gap-2">
-          <span className="w-[18px] h-[18px] flex-shrink-0 text-txt-primary [&>svg]:w-full [&>svg]:h-full"><AtSymbolIcon /></span>
-          {t("section_send_addresses")}
-          {identities !== null && <span className="text-[13px] font-normal text-txt-muted">({enabled.length})</span>}
-        </h3>
-        {enabled.length > 3 && (
-          <button type="button" onClick={copy_all} className="text-[11px] font-medium text-txt-muted hover:text-txt-primary">
-            {t("copy_all")}
-          </button>
-        )}
-      </div>
-
+    <IslandSection
+      className="mb-6"
+      data-search-group="send_addresses"
+      divided
+      footer={t("send_addresses_hint")}
+      title={identities !== null ? `${t("section_send_addresses")} (${enabled.length})` : t("section_send_addresses")}
+      trailing={enabled.length > 3 ? <Button variant="ghost" size="sm" onClick={copy_all}>{t("copy_all")}</Button> : undefined}
+    >
       {enabled.length > 6 && (
-        <input
-          type="text"
-          value={query}
-          onChange={(e) => set_query(e.target.value)}
-          placeholder={t("search_addresses")}
-          className="bridge_field w-full mb-2 h-8 px-3 text-[13px] text-txt-primary placeholder-txt-muted focus:outline-none"
-        />
+        <IslandBlockRow>
+          <input
+            type="text"
+            value={query}
+            onChange={(e) => set_query(e.target.value)}
+            placeholder={t("search_addresses")}
+            className="bridge_field w-full h-9 px-3 text-[15px] text-txt-primary placeholder-txt-muted focus:outline-none"
+          />
+        </IslandBlockRow>
       )}
-
       {all_sending_off && (
-        <p role="status" className="text-[12px] text-txt-primary mb-2 leading-relaxed">{t("all_sending_off")}</p>
+        <IslandBlockRow>
+          <SettingNote tone="warning">{t("all_sending_off")}</SettingNote>
+        </IslandBlockRow>
       )}
-
-      <div>
-        {identities === null ? (
-          <div className="py-2 text-[13px] text-txt-muted">{t("loading")}</div>
-        ) : filtered.length === 0 ? (
-          <div className="py-2 text-[13px] text-txt-muted">{t("no_matching_addresses")}</div>
-        ) : (
-          filtered.map((id) => {
-            const is_primary = id.sender_id === resolved_default;
-            const star_label = is_primary
-              ? t("primary_send_from")
-              : id.sending_disabled
-                ? t("identity_sending_off_hint")
-                : t("set_as_primary");
-            return (
-              <div key={`${id.kind}:${id.address}`} className="flex items-center gap-2.5 py-2">
-                <button
-                  type="button"
-                  title={star_label}
-                  aria-label={star_label}
-                  aria-pressed={is_primary}
-                  disabled={is_primary || saving || id.sending_disabled}
-                  onClick={() => make_primary(id.sender_id)}
-                  className={`flex-shrink-0 inline-flex items-center justify-center w-9 h-9 -ml-2 ${is_primary ? "text-brand" : "text-txt-muted"} disabled:cursor-default`}
-                >
-                  <StarIcon filled={is_primary} />
-                </button>
-                <span className="flex-shrink-0">{kind_badge(id.kind)}</span>
-                {id.sending_disabled && (
-                  <span className="flex-shrink-0" title={t("identity_sending_off_hint")}>
-                    <Badge color="gray">{t("identity_sending_off")}</Badge>
-                  </span>
-                )}
-                <CopyValue value={id.address} />
-              </div>
-            );
-          })
-        )}
-      </div>
-      <p className="text-[12px] text-txt-muted mt-2 leading-relaxed">{t("send_addresses_hint")}</p>
-    </section>
+      {identities === null ? (
+        <IslandRow description={t("loading")} label={t("section_send_addresses")} />
+      ) : filtered.length === 0 ? (
+        <IslandEmpty title={t("no_matching_addresses")} />
+      ) : (
+        filtered.map((id) => {
+          const is_primary = id.sender_id === resolved_default;
+          const kind_text = id.kind === "primary" ? t("identity_primary") : id.kind === "custom_domain" ? t("identity_custom_domain") : t("identity_alias");
+          return (
+            <IslandRow
+              key={`${id.kind}:${id.address}`}
+              description={id.sending_disabled ? `${kind_text} - ${t("identity_sending_off")}` : kind_text}
+              label={<span className="truncate">{id.address}</span>}
+              trailing={
+                <div className="flex items-center gap-2">
+                  {is_primary ? (
+                    <span
+                      className="text-[10px] font-semibold px-2 py-0.5 rounded-full uppercase tracking-wider flex-shrink-0"
+                      style={{
+                        color: "white",
+                        background:
+                          "linear-gradient(180deg, var(--accent-mix-w80, #629bf8) 0%, var(--accent-color) 50%, var(--accent-mix-b80, #2f68c5) 100%)",
+                        boxShadow:
+                          "0 1px 2px rgba(0,0,0,0.2), inset 0 1px 0 rgba(255,255,255,0.15)",
+                      }}
+                    >
+                      {t("identity_default")}
+                    </span>
+                  ) : (
+                    <Button
+                      disabled={saving || id.sending_disabled}
+                      size="sm"
+                      title={id.sending_disabled ? t("identity_sending_off_hint") : undefined}
+                      variant="secondary"
+                      onClick={() => make_primary(id.sender_id)}
+                    >
+                      {t("set_as_primary")}
+                    </Button>
+                  )}
+                  <CopyIconButton value={id.address} />
+                </div>
+              }
+            />
+          );
+        })
+      )}
+    </IslandSection>
   );
 }
 
@@ -2218,19 +2315,24 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     }
   }, [conn_info]);
 
-  useEffect(() => {
-    api.get_service_settings().then((s) => {
+  const sync_service_settings = useCallback(async () => {
+    try {
+      const s = await api.get_service_settings();
       set_autostart(s.autostart);
       set_close_to_tray(s.close_to_tray);
       set_service_mode(s.service_mode);
       set_require_post_quantum(s.require_post_quantum);
-      set_autostart_loading(false);
-      set_service_mode_loading(false);
-    }).catch(() => {
+    } catch {
+      return;
+    }
+  }, []);
+
+  useEffect(() => {
+    sync_service_settings().finally(() => {
       set_autostart_loading(false);
       set_service_mode_loading(false);
     });
-  }, []);
+  }, [sync_service_settings]);
 
   useEffect(() => {
     import("@tauri-apps/api/app").then(({ getVersion }) => getVersion()).then(set_app_version).catch(() => {});
@@ -2255,6 +2357,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
       set_full_history(!new_value);
       show_toast(t("toast_full_history_failed"), "error");
     }
+    await api.get_full_mail_history().then(set_full_history).catch(() => {});
     set_full_history_loading(false);
   };
 
@@ -2267,6 +2370,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     } catch {
       set_service_mode(!new_value);
       show_toast(t("toast_background_mode_failed"), "error");
+      await sync_service_settings();
     }
   };
 
@@ -2279,19 +2383,35 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     } catch {
       set_require_post_quantum(!new_value);
       show_toast(t("toast_require_post_quantum_failed"), "error");
+      await sync_service_settings();
     }
   };
 
   const handle_toggle_autostart = async () => {
     const new_value = !autostart;
     set_autostart(new_value);
+    set_autostart_loading(true);
     try {
-      await api.set_autostart_enabled(new_value);
-      show_toast(new_value ? t("toast_autolaunch_enabled") : t("toast_autolaunch_disabled"), "success");
-    } catch {
+      const enabled = await api.set_autostart_enabled(new_value);
+      set_autostart(enabled);
+      show_toast(enabled ? t("toast_autolaunch_enabled") : t("toast_autolaunch_disabled"), "success");
+    } catch (autostart_error) {
       set_autostart(!new_value);
-      show_toast(t("toast_autolaunch_failed"), "error");
+      const is_windows = navigator.userAgent.includes("Windows");
+      if (autostart_error === "autostart_machine_wide" && is_windows) {
+        show_toast(t("toast_autolaunch_failed_machine_wide"), "info", 8000);
+      } else {
+        show_toast(
+          autostart_error === "autostart_access_denied"
+            ? t("toast_autolaunch_failed_access_denied")
+            : t("toast_autolaunch_failed"),
+          "error",
+          5000,
+        );
+      }
+      await sync_service_settings();
     }
+    set_autostart_loading(false);
   };
 
   const handle_toggle_close_to_tray = async () => {
@@ -2303,6 +2423,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     } catch {
       set_close_to_tray(!new_value);
       show_toast(t("toast_close_to_tray_failed"), "error");
+      await sync_service_settings();
     }
   };
 
@@ -2379,22 +2500,22 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
 
   return (
     <div className="p-6 mx-auto max-w-3xl">
-      <h2 className="text-base font-semibold text-txt-primary mb-4">{t("settings_title")}</h2>
+      <h2 className="text-[20px] font-semibold text-txt-primary mb-6">{t("settings_title")}</h2>
 
-      <SettingsGroup title={t("section_general")} icon={<Cog6ToothIcon />}>
-        <SettingRow label={t("launch_on_startup")} sublabel={t("launch_on_startup_hint")}>
+      <SettingsGroup title={t("section_general")} icon={<Cog6ToothIcon />} search_group="general">
+        <SettingRow label={t("launch_on_startup")} search_id="launch_on_startup" sublabel={t("launch_on_startup_hint")}>
           <Toggle checked={autostart} disabled={autostart_loading} on_click={handle_toggle_autostart} />
         </SettingRow>
-        <SettingRow label={t("close_to_tray")} sublabel={t("close_to_tray_hint")}>
+        <SettingRow label={t("close_to_tray")} search_id="close_to_tray" sublabel={t("close_to_tray_hint")}>
           <Toggle checked={close_to_tray} disabled={autostart_loading} on_click={handle_toggle_close_to_tray} />
         </SettingRow>
-        <SettingRow label={t("run_in_background")} sublabel={t("run_in_background_hint")}>
+        <SettingRow label={t("run_in_background")} search_id="run_in_background" sublabel={t("run_in_background_hint")}>
           <Toggle checked={service_mode} disabled={service_mode_loading} on_click={handle_toggle_service_mode} />
         </SettingRow>
-        <SettingRow label={t("full_mail_history")} sublabel={t("full_mail_history_hint")}>
+        <SettingRow label={t("full_mail_history")} search_id="full_mail_history" sublabel={t("full_mail_history_hint")}>
           <Toggle checked={full_history} disabled={full_history_loading} on_click={handle_toggle_full_history} />
         </SettingRow>
-        <SettingRow label={t("require_post_quantum")} sublabel={t("require_post_quantum_hint")}>
+        <SettingRow label={t("require_post_quantum")} search_id="require_post_quantum" sublabel={t("require_post_quantum_hint")}>
           <Toggle checked={require_post_quantum} disabled={service_mode_loading} on_click={handle_toggle_require_post_quantum} />
         </SettingRow>
       </SettingsGroup>
@@ -2403,10 +2524,11 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
 
       <BuiltinTagsGroup />
 
-      <SettingsGroup title={t("section_email_client_setup")} icon={<EnvelopeIcon />}>
-        {["Thunderbird", "Outlook", "Apple Mail"].map((client) => (
+      <SettingsGroup title={t("section_email_client_setup")} icon={<EnvelopeIcon />} search_group="client_setup">
+        {SETTINGS_SEARCH_CLIENTS.map((client) => (
           <ActionRow
             key={client}
+            search_id={`setup_${client.toLowerCase().replace(/\s+/g, "_")}`}
             label={t("setup_with_client", { client })}
             on_click={() => set_setup_client(client)}
             icon={
@@ -2419,10 +2541,11 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         ))}
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_support")} icon={<LifebuoyIcon />}>
+      <SettingsGroup title={t("section_support")} icon={<LifebuoyIcon />} search_group="support">
         <ActionRow
+          search_id="help_center"
           label={t("help_center")}
-          on_click={() => api.open_url("https://astermail.org/help")}
+          on_click={() => api.open_url(HELP_CENTER_URL)}
           icon={
             <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M9.879 7.519c1.171-1.025 3.071-1.025 4.242 0 1.172 1.025 1.172 2.687 0 3.712-.203.179-.43.326-.67.442-.745.361-1.45.999-1.45 1.827v.75M21 12a9 9 0 1 1-18 0 9 9 0 0 1 18 0Zm-9 5.25h.008v.008H12v-.008Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -2430,8 +2553,9 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           }
         />
         <ActionRow
+          search_id="report_bug"
           label={t("report_bug")}
-          on_click={() => api.open_url("https://astermail.org/issue")}
+          on_click={() => api.open_url(REPORT_BUG_URL)}
           icon={
             <svg className="w-[18px] h-[18px]" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
               <path d="M12 9v3.75m-9.303 3.376c-.866 1.5.217 3.374 1.948 3.374h14.71c1.73 0 2.813-1.874 1.948-3.374L13.949 3.378c-.866-1.5-3.032-1.5-3.898 0L2.697 16.126ZM12 15.75h.007v.008H12v-.008Z" strokeLinecap="round" strokeLinejoin="round" />
@@ -2440,29 +2564,29 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         />
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_port_config")} icon={<ServerStackIcon />} hint={t("port_config_hint")}>
-        <SettingRow label={t("imap_port")}>
+      <SettingsGroup title={t("section_port_config")} icon={<ServerStackIcon />} hint={t("port_config_hint")} search_group="ports">
+        <SettingRow label={t("imap_port")} search_id="imap_port">
           <input
             type="text"
             inputMode="numeric"
             pattern="[0-9]*"
             value={imap_port}
             onChange={(e) => { const v = e.target.value.replace(/\D/g, ""); set_imap_port(v); set_ports_dirty(true); }}
-            className="bridge_field w-20 h-8 px-2.5 text-sm text-txt-primary text-center font-mono"
+            className="bridge_field w-20 h-8 px-2.5 text-[14px] text-txt-primary text-center font-mono"
           />
         </SettingRow>
-        <SettingRow label={t("smtp_port")}>
+        <SettingRow label={t("smtp_port")} search_id="smtp_port">
           <input
             type="text"
             inputMode="numeric"
             pattern="[0-9]*"
             value={smtp_port}
             onChange={(e) => { const v = e.target.value.replace(/\D/g, ""); set_smtp_port(v); set_ports_dirty(true); }}
-            className="bridge_field w-20 h-8 px-2.5 text-sm text-txt-primary text-center font-mono"
+            className="bridge_field w-20 h-8 px-2.5 text-[14px] text-txt-primary text-center font-mono"
           />
         </SettingRow>
         {ports_dirty && (
-          <div className="flex justify-end py-2.5">
+          <div className="flex justify-end px-[var(--aster-island-row-pad-x)] py-3">
             <Button variant="depth" size="sm" is_loading={saving_ports} onClick={handle_save_ports}>
               {t("save")}
             </Button>
@@ -2471,21 +2595,21 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
       </SettingsGroup>
 
       {outbox_items.length > 0 && (
-        <SettingsGroup title={t("section_outbox")} icon={<PaperAirplaneIcon />} hint={t("auto_sync_note")}>
+        <SettingsGroup title={t("section_outbox")} icon={<PaperAirplaneIcon />} hint={t("auto_sync_note")} search_group="outbox">
           {outbox_items.map((item) => (
-            <div key={item.id} className="flex items-start justify-between gap-3 py-3">
+            <div key={item.id} className="flex items-start justify-between gap-3 px-[var(--aster-island-row-pad-x)] py-[var(--aster-island-row-pad-y)]">
               <div className="min-w-0 flex-1">
-                <div className="text-[14px] text-txt-primary truncate">
+                <div className="text-[15px] text-txt-primary truncate">
                   {item.subject && item.subject.trim().length > 0 ? item.subject : t("no_subject")}
                 </div>
-                <div className="text-[12px] text-txt-muted truncate mt-0.5">
+                <div className="text-[13px] text-txt-muted truncate mt-0.5">
                   {t("outbox_to", { to: item.envelope_to || "-" })}
                 </div>
-                <div className="text-[12px] text-txt-muted mt-0.5">
+                <div className="text-[13px] text-txt-muted mt-0.5">
                   {t("outbox_status", { status: item.status, count: item.attempts })}
                 </div>
                 {item.last_error && (
-                  <div className="text-[12px] text-aster-danger mt-1 break-words">
+                  <div className="text-[13px] text-aster-danger mt-1 break-words">
                     {sanitize_error(item.last_error)}
                   </div>
                 )}
@@ -2505,13 +2629,13 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         </SettingsGroup>
       )}
 
-      <SettingsGroup title={t("section_diagnostics")} icon={<WrenchScrewdriverIcon />} hint={t("bundle_hint")}>
-        <SettingRow label={t("diagnostics_logs_label")} sublabel={t("diagnostics_logs_hint")}>
+      <SettingsGroup title={t("section_diagnostics")} icon={<WrenchScrewdriverIcon />} hint={t("bundle_hint")} search_group="diagnostics">
+        <SettingRow label={t("diagnostics_logs_label")} search_id="diagnostics_logs" sublabel={t("diagnostics_logs_hint")}>
           <Button variant="secondary" size="sm" onClick={handle_toggle_logs}>
             {logs_open ? t("hide") : t("show")}
           </Button>
         </SettingRow>
-        <SettingRow label={t("diagnostics_bundle_label")} sublabel={t("diagnostics_bundle_sub")}>
+        <SettingRow label={t("diagnostics_bundle_label")} search_id="diagnostics_bundle" sublabel={t("diagnostics_bundle_sub")}>
           <Button variant="secondary" size="sm" is_loading={copying_bundle} onClick={handle_copy_bundle}>
             <svg className={`w-3.5 h-3.5 ${copying_bundle ? "opacity-0" : ""}`} fill="none" stroke="currentColor" strokeWidth={2} viewBox="0 0 24 24">
               <rect height="13" rx="2" width="13" x="9" y="9" />
@@ -2521,9 +2645,9 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           </Button>
         </SettingRow>
         {logs_open && (
-          <div className="py-3">
+          <div className="px-[var(--aster-island-row-pad-x)] py-3">
             <div className="flex items-center justify-between mb-2">
-              <span className="text-[11px] font-medium uppercase tracking-wider text-txt-muted">{t("show_recent_logs")}</span>
+              <span className="text-[13px] font-medium text-txt-secondary">{t("show_recent_logs")}</span>
               <Button variant="ghost" size="sm" is_loading={logs_loading} onClick={handle_refresh_logs}>
                 {t("refresh")}
               </Button>
@@ -2543,10 +2667,10 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         )}
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_updates")} icon={<ArrowDownTrayIcon />}>
+      <SettingsGroup title={t("section_updates")} icon={<ArrowDownTrayIcon />} search_group="updates">
         {update_info && updates_supported() && (
-          <div className="py-3">
-            <div className="rounded-[var(--aster-radius-item,12px)] bg-brand/[0.07] p-3.5">
+          <div className="px-[var(--aster-island-row-pad-x)] py-3">
+            <div className="rounded-[var(--aster-radius-item,12px)] bg-[var(--aster-field-bg)] p-3.5">
               <UpdateCard
                 install={update_install_state}
                 notes={update_info.notes}
@@ -2557,7 +2681,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
             </div>
           </div>
         )}
-        <SettingRow label={t("updates_app_row")} sublabel={app_version ? `${t("app_version")} ${app_version}` : undefined}>
+        <SettingRow label={t("updates_app_row")} search_id="updates" sublabel={app_version ? `${t("app_version")} ${app_version}` : undefined}>
           {updates_supported() && (
             <Button variant="outline" size="sm" disabled={update_installing} is_loading={update_checking} onClick={handle_check_updates}>
               {t("update_check_now")}
@@ -2566,9 +2690,10 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         </SettingRow>
       </SettingsGroup>
 
-      <SettingsGroup title={t("section_advanced")} icon={<AdjustmentsHorizontalIcon />}>
+      <SettingsGroup title={t("section_advanced")} icon={<AdjustmentsHorizontalIcon />} search_group="advanced">
         {data_dir && (
           <ActionRow
+            search_id="open_data_folder"
             label={t("open_data_folder")}
             sublabel={data_dir}
             on_click={() => api.open_data_directory()}
@@ -2580,6 +2705,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           />
         )}
         <SettingRow
+          search_id="repair_cache"
           label={t("repair_cache")}
           sublabel={t("repair_cache_sub")}
           icon={
@@ -2593,6 +2719,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           </Button>
         </SettingRow>
         <SettingRow
+          search_id="recipient_key"
           label={t("recipient_key")}
           sublabel={t("recipient_key_sub")}
           icon={
@@ -2607,6 +2734,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         </SettingRow>
         <SettingRow
           danger
+          search_id="reset_bridge"
           label={t("reset_bridge")}
           sublabel={t("reset_bridge_sub")}
           icon={
@@ -2819,7 +2947,7 @@ function PlanGateFull({ on_retry }: { on_retry: () => void }) {
         <button
           onClick={handle_retry}
           disabled={retrying}
-          className="text-xs text-txt-muted hover:text-txt-secondary transition-colors disabled:opacity-50"
+          className="text-xs text-txt-muted hover:text-txt-secondary active:opacity-70 transition-colors disabled:opacity-50"
         >
           {retrying ? t("checking") : t("plan_gate_retry")}
         </button>
@@ -2829,7 +2957,7 @@ function PlanGateFull({ on_retry }: { on_retry: () => void }) {
 }
 
 function DashboardView({
-  email, display_name, profile_picture, profile_color, bridge_running, conn_info, passwords,
+  email, display_name, profile_picture, profile_color, plan_code, services, bridge_running, conn_info, passwords,
   on_toggle_bridge, on_generate_password, on_delete_password, on_sign_out, on_reset, on_retry_plan,
   has_bridge_access, plan_info_loaded, outbox_count, connected_since, sync_progress, is_online,
   import_progress, on_dismiss_import, port_conflict, on_use_alternate_ports,
@@ -2837,7 +2965,7 @@ function DashboardView({
   unverified_recipient_keys, on_dismiss_unverified_recipient_keys,
 }: {
   email: string | null; display_name: string | null; profile_picture: string | null;
-  profile_color: string | null; bridge_running: boolean; conn_info: ConnectionInfo | null;
+  profile_color: string | null; plan_code: string | null; services: BridgeServices; bridge_running: boolean; conn_info: ConnectionInfo | null;
   passwords: { id: string; label: string; created_at: string; last_used_at: number | null; last_client: string | null; use_count: number }[];
   on_toggle_bridge: () => void;
   on_generate_password: (label: string) => Promise<string | null>;
@@ -2863,6 +2991,13 @@ function DashboardView({
   const { t } = useTranslation();
   const show_upgrade_banner = plan_info_loaded && !has_bridge_access;
   const [active_tab, set_active_tab] = useState<Tab>("status");
+  const tls_enabled = conn_info?.tls_enabled ?? false;
+  const has_outbox = outbox_count > 0;
+  const search_available = useMemo(
+    () => ({ outbox: has_outbox, data_dir: true, tls: tls_enabled, bridge_access: !show_upgrade_banner }),
+    [has_outbox, tls_enabled, show_upgrade_banner],
+  );
+  const password_search_entries = useMemo(() => app_password_entries(passwords), [passwords]);
 
   useEffect(() => {
     const handler = (e: KeyboardEvent) => {
@@ -2885,19 +3020,23 @@ function DashboardView({
   }, []);
 
   return (
-    <div className="h-dvh w-screen flex overflow-hidden" style={{ backgroundColor: "var(--bg-secondary)" }}>
-      <Sidebar
+    <div className="h-dvh w-screen flex flex-col overflow-hidden" style={{ backgroundColor: "var(--bg-secondary)" }}>
+      <TopBar
         email={email}
         display_name={display_name}
         profile_picture={profile_picture}
         profile_color={profile_color}
-        bridge_running={bridge_running}
+        plan_code={plan_code}
+        on_sign_out={on_sign_out}
+        search={<HeaderSearch available={search_available} extra_entries={password_search_entries} on_navigate={set_active_tab} />}
+      />
+      <div className="flex flex-1 min-h-0 overflow-hidden">
+      <Sidebar
         active_tab={active_tab}
         on_tab_change={set_active_tab}
-        on_sign_out={on_sign_out}
         outbox_count={outbox_count}
       />
-      <div className="flex-1 p-2 min-h-0 min-w-0 flex flex-col overflow-hidden">
+      <div className="flex-1 px-2 pb-2 min-h-0 min-w-0 flex flex-col overflow-hidden">
         <SandboxBanner />
         {!is_online && (
           <div className="aster_island aster_island_tone_warning flex items-center gap-2 px-3 py-1.5 mb-1.5 text-[12px] font-medium text-txt-primary">
@@ -2912,13 +3051,13 @@ function DashboardView({
           style={{ backgroundColor: "var(--bg-primary)" }}
         >
           <div className="h-full overflow-y-auto">
-            <div className="mx-auto w-full max-w-5xl">
+            <div className="mx-auto w-full max-w-5xl" data-search-root>
             {show_upgrade_banner && active_tab !== "settings" ? (
               <PlanGateFull on_retry={on_retry_plan} />
             ) : (
               <>
                 {active_tab === "status" && (
-                  <ConfigPanel email={email} display_name={display_name} profile_picture={profile_picture} profile_color={profile_color} conn_info={conn_info} bridge_running={bridge_running} on_toggle_bridge={on_toggle_bridge} connected_since={connected_since} sync_progress={sync_progress} import_progress={import_progress} on_dismiss_import={on_dismiss_import} port_conflict={port_conflict} on_use_alternate_ports={on_use_alternate_ports} insecure_sign_in={insecure_sign_in} on_dismiss_insecure_sign_in={on_dismiss_insecure_sign_in} unverified_recipient_keys={unverified_recipient_keys} on_dismiss_unverified_recipient_keys={on_dismiss_unverified_recipient_keys} />
+                  <ConfigPanel email={email} display_name={display_name} profile_picture={profile_picture} profile_color={profile_color} conn_info={conn_info} bridge_running={bridge_running} services={services} passwords={passwords} on_toggle_bridge={on_toggle_bridge} connected_since={connected_since} sync_progress={sync_progress} import_progress={import_progress} on_dismiss_import={on_dismiss_import} port_conflict={port_conflict} on_use_alternate_ports={on_use_alternate_ports} insecure_sign_in={insecure_sign_in} on_dismiss_insecure_sign_in={on_dismiss_insecure_sign_in} unverified_recipient_keys={unverified_recipient_keys} on_dismiss_unverified_recipient_keys={on_dismiss_unverified_recipient_keys} />
                 )}
                 {active_tab === "passwords" && !plan_info_loaded && (
                   <div className="p-5 text-sm text-txt-muted text-center">{t("loading")}</div>
@@ -2935,6 +3074,7 @@ function DashboardView({
           </div>
         </div>
       </div>
+      </div>
     </div>
   );
 }
@@ -2947,6 +3087,8 @@ export function BridgeApp() {
   const [display_name, set_display_name] = useState<string | null>(null);
   const [profile_picture, set_profile_picture] = useState<string | null>(null);
   const [profile_color, set_profile_color] = useState<string | null>(null);
+  const [plan_code, set_plan_code] = useState<string | null>(null);
+  const [services, set_services] = useState<BridgeServices>(api.NO_BRIDGE_SERVICES);
   const [bridge_running, set_bridge_running] = useState(false);
   const [conn_info, set_conn_info] = useState<ConnectionInfo | null>(null);
   const [passwords, set_passwords] = useState<{ id: string; label: string; created_at: string; last_used_at: number | null; last_client: string | null; use_count: number }[]>([]);
@@ -3036,6 +3178,8 @@ export function BridgeApp() {
         set_profile_picture(state.profile_picture);
         set_profile_color(state.profile_color);
         set_bridge_running(state.running);
+        set_services(state.services);
+        set_plan_code(state.plan_code);
         set_passwords(state.passwords);
         set_has_bridge_access(state.has_bridge_access);
         set_plan_info_loaded(state.plan_info_loaded);
@@ -3242,6 +3386,8 @@ export function BridgeApp() {
     set_profile_picture(null);
     set_profile_color(null);
     set_bridge_running(false);
+    set_services(api.NO_BRIDGE_SERVICES);
+    set_plan_code(null);
     set_passwords([]);
     set_was_enrolled(false);
     set_has_bridge_access(false);
@@ -3389,7 +3535,7 @@ export function BridgeApp() {
     <>
       <DashboardView
         email={email} display_name={display_name} profile_picture={profile_picture}
-        profile_color={profile_color} bridge_running={bridge_running} conn_info={conn_info}
+        profile_color={profile_color} plan_code={plan_code} services={services} bridge_running={bridge_running} conn_info={conn_info}
         passwords={passwords} on_toggle_bridge={handle_toggle_bridge}
         on_generate_password={handle_generate_password} on_delete_password={handle_delete_password}
         on_sign_out={handle_sign_out} on_reset={handle_reset} on_retry_plan={load_state}
