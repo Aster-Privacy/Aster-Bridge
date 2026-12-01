@@ -32,7 +32,7 @@ use super::codec::{
     blob_revision, decode_calendar_payload, decode_event_payload, now_ms, BlobMap, CalendarCodec, IndexEntry,
     RowStamps, SecretBlob,
 };
-use super::crypto::{blob_format, decrypt_blob, Binding, CalendarCryptoError};
+use super::crypto::{blob_format, decrypt_blob, Binding, CalendarCryptoError, FORMAT_V3};
 use super::keys::CalendarKeyring;
 use crate::api_client::ApiClient;
 
@@ -657,6 +657,7 @@ pub struct CalendarCache {
     last_sync_ms: Option<i64>,
     event_floors: Floors,
     calendar_floors: Floors,
+    pq_seen: bool,
 }
 
 impl Default for CalendarCache {
@@ -679,7 +680,12 @@ impl CalendarCache {
             last_sync_ms: None,
             event_floors: Floors::default(),
             calendar_floors: Floors::default(),
+            pq_seen: false,
         }
+    }
+
+    pub fn pq_seen(&self) -> bool {
+        self.pq_seen
     }
 
     pub fn wipe(&mut self) {
@@ -689,9 +695,11 @@ impl CalendarCache {
     pub fn rebuild(&mut self) {
         let event_floors = std::mem::take(&mut self.event_floors);
         let calendar_floors = std::mem::take(&mut self.calendar_floors);
+        let pq_seen = self.pq_seen;
         *self = Self::new();
         self.event_floors = event_floors;
         self.calendar_floors = calendar_floors;
+        self.pq_seen = pq_seen;
     }
 
     pub fn epoch(&self) -> &str {
@@ -840,6 +848,9 @@ impl CalendarCache {
             }
         }
         for calendar in upserts {
+            if blob_format(&calendar.encrypted_blob) == Some(FORMAT_V3) {
+                self.pq_seen = true;
+            }
             if self.calendars.get(&calendar.id).map(|c| calendar.version < c.version).unwrap_or(false) {
                 stats.skipped += 1;
                 continue;
@@ -917,6 +928,9 @@ impl CalendarCache {
             }
         }
         for row in upserts {
+            if blob_format(&row.encrypted_blob) == Some(FORMAT_V3) {
+                self.pq_seen = true;
+            }
             if row.decode == RowDecode::Pending {
                 stats.skipped += 1;
                 continue;
@@ -2230,6 +2244,26 @@ mod tests {
         apply(&mut cache, &ring, vec![rehomed]);
         assert!(hrefs(&cache).is_empty());
         assert_eq!(cache.undecryptable_count(), 2);
+    }
+
+    #[test]
+    fn a_post_quantum_row_is_remembered_even_when_unreadable() {
+        use base64::Engine as _;
+        let ring = ring();
+        let classical = loaded(vec![sealed(&ring, id(1), 1, &at(1), json!({"uid": "a"}))]);
+        assert!(!classical.pq_seen());
+        let mut framed = vec![FORMAT_V3];
+        framed.extend_from_slice(&[1u8; 16]);
+        framed.extend_from_slice(&[2u8; 40]);
+        let mut row = sealed(&ring, id(2), 1, &at(2), json!({"uid": "b"}));
+        row.encrypted_blob = Some(base64::engine::general_purpose::STANDARD.encode(&framed));
+        let mut cache = loaded(vec![row]);
+        assert!(cache.pq_seen());
+        assert_eq!(cache.undecryptable_count(), 1);
+        cache.rebuild();
+        assert!(cache.pq_seen());
+        cache.wipe();
+        assert!(!cache.pq_seen());
     }
 
     #[test]

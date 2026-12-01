@@ -321,6 +321,20 @@ impl CalendarKeyring {
         self
     }
 
+    pub fn refusing_classical_writes(&self) -> Self {
+        Self {
+            v2_read: self.v2_read.clone(),
+            v2_write: self.v2_write.clone(),
+            has_pq: true,
+            v3_write: if self.has_pq {
+                self.v3_write.as_ref().map(V3Key::duplicate)
+            } else {
+                None
+            },
+            v3_read: self.v3_read.iter().map(V3Key::duplicate).collect(),
+        }
+    }
+
     pub fn without_pq_writes(mut self) -> Self {
         if !self.has_pq {
             self.has_pq = true;
@@ -378,6 +392,39 @@ fn identity_keys(
     (Zeroizing::new(identity), Zeroizing::new(previous))
 }
 
+async fn synced_pq_floor(
+    client: &ApiClient,
+    token: &str,
+    user_id: &uuid::Uuid,
+    identity_key: &str,
+    account_keys: &[AccountKey],
+) -> bool {
+    let response = match client.get_preferences(token).await {
+        Ok(response) => response,
+        Err(e) => {
+            tracing::debug!("calendar settings could not be read: {}", e);
+            return false;
+        }
+    };
+    let (Some(encrypted), Some(nonce)) = (response.encrypted_preferences, response.preferences_nonce) else {
+        return false;
+    };
+    let required = crate::crypto::preferences::decrypt_preferences_with_account_keys(
+        identity_key,
+        account_keys,
+        &encrypted,
+        &nonce,
+    )
+    .map(|preferences| preferences.calendar_v3_only == Some(true))
+    .unwrap_or(false);
+    if required {
+        if let Err(e) = crate::auth::vault_floor::record_pq(user_id) {
+            tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
+        }
+    }
+    required
+}
+
 pub async fn load_calendar_keyring(
     client: &ApiClient,
     session: &tokio::sync::RwLock<Session>,
@@ -426,6 +473,7 @@ pub async fn load_calendar_keyring(
     let vault_pq = vault_pq_secrets(&vault);
     let pq_floor = if vault_pq.is_empty() {
         crate::auth::vault_floor::pq_seen(&user_id).map_err(BridgeError::Crypto)?
+            || synced_pq_floor(client, &token, &user_id, &identity_key, &accounts.all).await
     } else {
         if let Err(e) = crate::auth::vault_floor::record_pq(&user_id) {
             tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
@@ -703,6 +751,20 @@ mod tests {
         assert!(rotated_without_pq.has_pq());
         assert!(rotated_without_pq.v3_write_key().is_none());
         assert!(rotated_without_pq.covers(&older));
+    }
+
+    #[test]
+    fn refusing_classical_writes_keeps_reads_and_blocks_v2() {
+        let plain = CalendarKeyring::from_secrets(&ring(Some([4u8; 32]), &[]), &[], &[]);
+        assert!(plain.can_write());
+        let guarded = plain.refusing_classical_writes();
+        assert!(guarded.has_pq());
+        assert!(!guarded.can_write());
+        assert_eq!(guarded.v2_read_keys().len(), plain.v2_read_keys().len());
+        let secret = calendar_pq_secret(None, Some(&seed(3))).unwrap();
+        let pq = CalendarKeyring::from_secrets(&ring(Some([4u8; 32]), &[]), &[secret], &[]);
+        let kept = pq.refusing_classical_writes();
+        assert!(kept.can_write());
     }
 
     #[test]

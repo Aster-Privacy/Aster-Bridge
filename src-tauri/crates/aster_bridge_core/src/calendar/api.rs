@@ -306,6 +306,16 @@ impl RouteKind {
     }
 }
 
+const LIMIT_REACHED_CODE: &str = "LIMIT_REACHED";
+
+fn is_limit_reached(body: &str) -> bool {
+    serde_json::from_str::<serde_json::Value>(body)
+        .ok()
+        .and_then(|parsed| parsed.get("error")?.as_str().map(str::to_ascii_lowercase))
+        .map(|message| message.trim_end().ends_with("limit reached"))
+        .unwrap_or(false)
+}
+
 fn error_code(body: &str) -> Option<String> {
     let parsed: serde_json::Value = serde_json::from_str(body).ok()?;
     let code = parsed.get("code")?.as_str()?;
@@ -365,6 +375,11 @@ pub(crate) fn classify_failure(
         return CalendarApiError::TooLarge;
     }
     if status == StatusCode::BAD_REQUEST || status == StatusCode::UNPROCESSABLE_ENTITY {
+        if is_limit_reached(body) {
+            return CalendarApiError::Invalid {
+                code: Some(LIMIT_REACHED_CODE.to_string()),
+            };
+        }
         return CalendarApiError::Invalid { code: error_code(body) };
     }
     match api_error_from_parts(status, body, retry_after) {
@@ -1142,6 +1157,20 @@ mod tests {
     fn errors_never_echo_bodies() {
         let err = c_invalid();
         assert_eq!(err.to_string(), "calendar request rejected");
+    }
+
+    #[test]
+    fn a_limit_message_becomes_a_fixed_code_without_the_body() {
+        let err = classify_failure(
+            RouteKind::Events,
+            StatusCode::BAD_REQUEST,
+            r#"{"error":"event limit reached","code":"VALIDATION_ERROR"}"#,
+            None,
+        );
+        assert!(matches!(&err, CalendarApiError::Invalid { code: Some(code) } if code == "LIMIT_REACHED"));
+        assert!(!err.to_string().contains("event"));
+        let plain = classify_failure(RouteKind::Events, StatusCode::BAD_REQUEST, "limit reached", None);
+        assert!(matches!(plain, CalendarApiError::Invalid { code: None }));
     }
 
     fn c_invalid() -> CalendarApiError {

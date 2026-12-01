@@ -19,6 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
 
@@ -45,7 +46,10 @@ use crate::dav::store::Preconditions;
 pub const MAX_OBJECT_BYTES: usize = 524_288;
 pub const MAX_RESOURCE_COMPONENTS: usize = 50;
 pub const DEFAULT_CALENDAR_NAME: &str = "Calendar";
-const UNAVAILABLE_RECHECK: Duration = Duration::from_secs(600);
+const UNAVAILABLE_RECHECK: Duration = Duration::from_secs(120);
+const KEYRING_RETRY: Duration = Duration::from_secs(120);
+const SYNC_WAIT: Duration = Duration::from_secs(40);
+const SYNC_BUSY_RETRY_SECS: u64 = 15;
 const KEY_RELOAD_INTERVAL: Duration = Duration::from_secs(600);
 pub const UNREADABLE_RETRY_SECS: u64 = 30;
 pub const MATCH_CHUNK_GROUPS: usize = 64;
@@ -218,11 +222,14 @@ pub struct CalendarStore {
     client: Arc<ApiClient>,
     session: Arc<RwLock<Session>>,
     codec: Arc<dyn CalendarCodec>,
-    sync: CalendarSync,
+    sync: Arc<CalendarSync>,
     keyring: RwLock<Option<(Arc<CalendarKeyring>, Instant)>>,
     fixed: Option<Arc<CalendarKeyring>>,
     locks: StdMutex<HashMap<Uuid, Arc<Mutex<()>>>>,
     down_until: StdMutex<Option<Instant>>,
+    keyring_retry_at: StdMutex<Option<Instant>>,
+    served: AtomicBool,
+    tasks: StdMutex<Vec<tokio::task::AbortHandle>>,
 }
 
 fn match_chunk<T>(
@@ -261,11 +268,14 @@ impl CalendarStore {
             client,
             session,
             codec,
-            sync: CalendarSync::new(),
+            sync: Arc::new(CalendarSync::new()),
             keyring: RwLock::new(None),
             fixed: None,
             locks: StdMutex::new(HashMap::new()),
             down_until: StdMutex::new(None),
+            keyring_retry_at: StdMutex::new(None),
+            served: AtomicBool::new(false),
+            tasks: StdMutex::new(Vec::new()),
         }
     }
 
@@ -303,11 +313,20 @@ impl CalendarStore {
     }
 
     pub async fn wipe(&self) {
+        if let Ok(mut tasks) = self.tasks.lock() {
+            for task in tasks.drain(..) {
+                task.abort();
+            }
+        }
         self.sync.wipe().await;
         *self.keyring.write().await = None;
         if let Ok(mut down) = self.down_until.lock() {
             *down = None;
         }
+        if let Ok(mut retry) = self.keyring_retry_at.lock() {
+            *retry = None;
+        }
+        self.served.store(false, Ordering::Relaxed);
     }
 
     fn is_down(&self) -> bool {
@@ -345,6 +364,13 @@ impl CalendarStore {
                 return Ok(ring.clone());
             }
         }
+        if slot.is_none() {
+            if let Some(wait) = self.keyring_wait() {
+                return Err(StoreError::Retry {
+                    retry_after: Some(wait.as_secs().max(1)),
+                });
+            }
+        }
         match load_calendar_keyring(&self.client, &self.session).await {
             Ok(ring) => {
                 let ring = match slot.as_ref() {
@@ -360,7 +386,15 @@ impl CalendarStore {
                     *at = Instant::now();
                     Ok(ring.clone())
                 }
-                None if matches!(error, crate::error::BridgeError::Crypto(_)) => Err(StoreError::Unavailable),
+                None if matches!(error, crate::error::BridgeError::Crypto(_)) => {
+                    tracing::warn!("calendar keys could not be opened, retrying later: {}", error);
+                    if let Ok(mut retry) = self.keyring_retry_at.lock() {
+                        *retry = Some(Instant::now() + KEYRING_RETRY);
+                    }
+                    Err(StoreError::Retry {
+                        retry_after: Some(KEYRING_RETRY.as_secs()),
+                    })
+                }
                 None => Err(StoreError::Retry {
                     retry_after: Some(UNREADABLE_RETRY_SECS),
                 }),
@@ -368,11 +402,46 @@ impl CalendarStore {
         }
     }
 
+    fn keyring_wait(&self) -> Option<Duration> {
+        let retry = self.keyring_retry_at.lock().ok()?;
+        retry.and_then(|at| at.checked_duration_since(Instant::now()))
+    }
+
     fn fail(&self, error: StoreError) -> StoreError {
         if matches!(error, StoreError::Unavailable) {
+            if self.served.load(Ordering::Relaxed) {
+                return StoreError::Retry {
+                    retry_after: Some(UNREADABLE_RETRY_SECS),
+                };
+            }
             self.mark_down();
         }
         error
+    }
+
+    async fn drive_sync(&self, ring: Arc<CalendarKeyring>, force: bool) -> Result<bool, SyncFailure> {
+        let sync = self.sync.clone();
+        let client = self.client.clone();
+        let codec = self.codec.clone();
+        let token = self.token().await;
+        let task = tokio::spawn(async move {
+            if force {
+                sync.refresh_now(&client, &token, ring, codec).await
+            } else {
+                sync.ensure_fresh(&client, &token, ring, codec).await
+            }
+        });
+        if let Ok(mut tasks) = self.tasks.lock() {
+            tasks.retain(|t| !t.is_finished());
+            tasks.push(task.abort_handle());
+        }
+        match tokio::time::timeout(SYNC_WAIT, task).await {
+            Ok(Ok(result)) => result,
+            Ok(Err(_)) => Err(SyncFailure::Stopped),
+            Err(_) => Err(SyncFailure::Retryable {
+                retry_after: Some(SYNC_BUSY_RETRY_SECS),
+            }),
+        }
     }
 
     pub async fn ready(&self) -> Result<Arc<CalendarKeyring>, StoreError> {
@@ -380,12 +449,7 @@ impl CalendarStore {
             return Err(StoreError::Unavailable);
         }
         let ring = self.load_keyring(false).await.map_err(|e| self.fail(e))?;
-        let token = self.token().await;
-        if let Err(failure) = self
-            .sync
-            .ensure_fresh(&self.client, &token, ring.clone(), self.codec.clone())
-            .await
-        {
+        if let Err(failure) = self.drive_sync(ring.clone(), false).await {
             let error = sync_error(failure);
             let stale_ok = matches!(error, StoreError::Retry { .. } | StoreError::Backend)
                 && self.sync.cache.read().await.last_sync_ms().is_some();
@@ -393,22 +457,43 @@ impl CalendarStore {
                 return Err(self.fail(error));
             }
         }
+        if self.sync.cache.read().await.last_sync_ms().is_some() {
+            self.served.store(true, Ordering::Relaxed);
+        }
         if self.fixed.is_none() && self.sync.cache.read().await.undecryptable_count() > 0 {
             if let Ok(fresh) = self.load_keyring(true).await {
                 if !Arc::ptr_eq(&fresh, &ring) {
                     let _ = self.sync.retry_undecryptable(fresh.clone(), self.codec.clone()).await;
-                    return Ok(fresh);
+                    return Ok(self.hold_pq_floor(fresh).await);
                 }
             }
         }
-        Ok(ring)
+        Ok(self.hold_pq_floor(ring).await)
+    }
+
+    async fn hold_pq_floor(&self, ring: Arc<CalendarKeyring>) -> Arc<CalendarKeyring> {
+        if ring.has_pq() || !self.sync.cache.read().await.pq_seen() {
+            return ring;
+        }
+        if self.fixed.is_none() {
+            let user_id = self.session.read().await.user_id;
+            if let Err(e) = crate::auth::vault_floor::record_pq(&user_id) {
+                tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
+            }
+        }
+        let guarded = Arc::new(ring.refusing_classical_writes());
+        let mut slot = self.keyring.write().await;
+        if let Some((cached, _)) = slot.as_mut() {
+            if Arc::ptr_eq(cached, &ring) {
+                *cached = guarded.clone();
+            }
+        }
+        guarded
     }
 
     async fn refresh(&self, ring: &Arc<CalendarKeyring>) -> Result<(), StoreError> {
         self.sync.freshness.invalidate().await;
-        let token = self.token().await;
-        self.sync
-            .refresh_now(&self.client, &token, ring.clone(), self.codec.clone())
+        self.drive_sync(ring.clone(), true)
             .await
             .map(|_| ())
             .map_err(|e| self.fail(sync_error(e)))
@@ -1119,6 +1204,107 @@ mod tests {
             assert!(matches!(store.ready().await, Err(StoreError::Retry { retry_after: Some(_) })));
         }
         assert!(!store.is_down());
+    }
+
+    #[tokio::test]
+    async fn a_lost_calendar_route_after_a_sync_is_retried_not_hidden() {
+        let session = Session {
+            data_kek: None,
+            user_id: Uuid::new_v4(),
+            username: "tester".to_string(),
+            email: "tester@aster.test".to_string(),
+            access_token: Zeroizing::new("stub".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery: Default::default(),
+            external_pgp_key: None,
+        };
+        let store = CalendarStore::new(
+            Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:9")),
+            Arc::new(RwLock::new(session)),
+            Arc::new(super::super::codec_ics::IcsCodec),
+        );
+        assert!(matches!(store.fail(StoreError::Unavailable), StoreError::Unavailable));
+        assert!(store.is_down());
+        store.wipe().await;
+        assert!(!store.is_down());
+        store.served.store(true, Ordering::Relaxed);
+        assert!(matches!(
+            store.fail(StoreError::Unavailable),
+            StoreError::Retry { retry_after: Some(_) }
+        ));
+        assert!(!store.is_down());
+        assert!(matches!(store.fail(StoreError::Revoked), StoreError::Revoked));
+        store.wipe().await;
+        assert!(!store.served.load(Ordering::Relaxed));
+    }
+
+    #[tokio::test]
+    async fn a_keyring_retry_window_skips_the_key_load() {
+        let session = Session {
+            data_kek: None,
+            user_id: Uuid::new_v4(),
+            username: "tester".to_string(),
+            email: "tester@aster.test".to_string(),
+            access_token: Zeroizing::new("stub".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery: Default::default(),
+            external_pgp_key: None,
+        };
+        let store = CalendarStore::new(
+            Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:9")),
+            Arc::new(RwLock::new(session)),
+            Arc::new(super::super::codec_ics::IcsCodec),
+        );
+        *store.keyring_retry_at.lock().unwrap() = Some(Instant::now() + Duration::from_secs(60));
+        assert!(matches!(
+            store.load_keyring(false).await,
+            Err(StoreError::Retry { retry_after: Some(secs) }) if (1..=60).contains(&secs)
+        ));
+        store.wipe().await;
+        assert!(store.keyring_wait().is_none());
+    }
+
+    #[test]
+    fn the_event_limit_maps_to_insufficient_storage() {
+        let limit = super::super::api::classify_failure(
+            super::super::api::RouteKind::Events,
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"event limit reached","code":"VALIDATION_ERROR"}"#,
+            None,
+        );
+        assert!(matches!(api_error(limit), StoreError::Quota));
+        let calendars = super::super::api::classify_failure(
+            super::super::api::RouteKind::Calendars,
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"Calendar limit reached","code":"VALIDATION_ERROR"}"#,
+            None,
+        );
+        assert!(matches!(api_error(calendars), StoreError::Quota));
+        let other = super::super::api::classify_failure(
+            super::super::api::RouteKind::Events,
+            reqwest::StatusCode::BAD_REQUEST,
+            r#"{"error":"title too long","code":"VALIDATION_ERROR"}"#,
+            None,
+        );
+        assert!(matches!(api_error(other), StoreError::Backend));
     }
 
     #[test]
