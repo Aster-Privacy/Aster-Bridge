@@ -294,6 +294,7 @@ pub struct LogEntry {
 pub struct CalendarIndex {
     pub groups: BTreeMap<String, GroupEntry>,
     pub task_uids: HashSet<String>,
+    pub unrendered_uids: HashSet<String>,
     seq: u64,
     floor: u64,
     log: VecDeque<LogEntry>,
@@ -743,10 +744,10 @@ impl CalendarCache {
         self.index.get(calendar_id)?.groups.get(href)
     }
 
-    pub fn uid_reserved_by_task(&self, calendar_id: &Uuid, uid: &str) -> bool {
+    pub fn uid_reserved(&self, calendar_id: &Uuid, uid: &str) -> bool {
         self.index
             .get(calendar_id)
-            .map(|index| index.task_uids.contains(uid))
+            .map(|index| index.task_uids.contains(uid) || index.unrendered_uids.contains(uid))
             .unwrap_or(false)
     }
 
@@ -1020,6 +1021,7 @@ impl CalendarCache {
                 continue;
             }
             let mut groups = BTreeMap::new();
+            let mut unrendered_uids = HashSet::new();
             for mut group in layout.groups {
                 if group.etag.is_empty() {
                     let Some(outcome) = rendered.remove(&(calendar_id, group.href.clone())) else {
@@ -1029,6 +1031,7 @@ impl CalendarCache {
                         continue;
                     }
                     let Some(ics) = outcome.rendered else {
+                        unrendered_uids.insert(group.uid.clone());
                         continue;
                     };
                     group.etag = etag_for(&ics);
@@ -1051,6 +1054,14 @@ impl CalendarCache {
             index.trim(now_ms);
             index.groups = groups;
             index.task_uids = layout.task_uids;
+            if !unrendered_uids.is_empty() {
+                tracing::warn!(
+                    kind = "caldav_render",
+                    objects = unrendered_uids.len(),
+                    "calendar objects could not be rendered"
+                );
+            }
+            index.unrendered_uids = unrendered_uids;
             let live: HashSet<(String, String)> = index
                 .groups
                 .values()
@@ -2016,7 +2027,22 @@ mod tests {
         assert_eq!(cache.undecryptable_count(), 0);
         assert_eq!(cache.dirty_calendars(), 0);
         assert!(cache.ctag(&cal()).is_some());
-        assert!(!cache.uid_reserved_by_task(&cal(), "meet@x"));
+        assert!(!cache.uid_reserved(&cal(), "meet@x"));
+    }
+
+    #[test]
+    fn unrendered_objects_keep_their_uid_reserved() {
+        let ring = ring();
+        let mut cache = loaded(vec![
+            sealed(&ring, id(1), 1, &at(1), json!({"uid": "ok"})),
+            sealed(&ring, id(2), 1, &at(2), json!({"uid": "broken", "render_fails": true})),
+        ]);
+        assert_eq!(hrefs(&cache), vec!["ok.ics".to_string()]);
+        assert!(cache.uid_reserved(&cal(), "broken"));
+        assert!(!cache.uid_reserved(&cal(), "ok"));
+        apply(&mut cache, &ring, vec![sealed(&ring, id(2), 2, &at(2), json!({"uid": "broken"}))]);
+        assert_eq!(hrefs(&cache), vec!["broken.ics".to_string(), "ok.ics".to_string()]);
+        assert!(!cache.uid_reserved(&cal(), "broken"));
     }
 
     #[test]

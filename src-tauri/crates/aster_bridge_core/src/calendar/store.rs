@@ -355,12 +355,15 @@ impl CalendarStore {
                 *slot = Some((ring.clone(), Instant::now()));
                 Ok(ring)
             }
-            Err(_) => match slot.as_mut() {
+            Err(error) => match slot.as_mut() {
                 Some((ring, at)) => {
                     *at = Instant::now();
                     Ok(ring.clone())
                 }
-                None => Err(StoreError::Unavailable),
+                None if matches!(error, crate::error::BridgeError::Crypto(_)) => Err(StoreError::Unavailable),
+                None => Err(StoreError::Retry {
+                    retry_after: Some(UNREADABLE_RETRY_SECS),
+                }),
             },
         }
     }
@@ -742,7 +745,7 @@ impl CalendarStore {
                 if let Some(other) = index.and_then(|i| i.href_for_uid(uid)) {
                     return Err(StoreError::UidConflict(Some(other.to_string())));
                 }
-                if cache.uid_reserved_by_task(&calendar_id, uid) {
+                if cache.uid_reserved(&calendar_id, uid) {
                     return Err(StoreError::UidConflict(None));
                 }
             }
@@ -1081,6 +1084,41 @@ mod tests {
         drop((held, again));
         drop(claim_lock(&mut locks, Uuid::new_v4()));
         assert!(!locks.contains_key(&held_id));
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_backend_is_retried_and_not_hidden() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let session = Session {
+            data_kek: None,
+            user_id: Uuid::new_v4(),
+            username: "tester".to_string(),
+            email: "tester@aster.test".to_string(),
+            access_token: Zeroizing::new("stub".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery: Default::default(),
+            external_pgp_key: None,
+        };
+        let store = CalendarStore::new(
+            Arc::new(ApiClient::new_with_base_url(&base)),
+            Arc::new(RwLock::new(session)),
+            Arc::new(super::super::codec_ics::IcsCodec),
+        );
+        for _ in 0..2 {
+            assert!(matches!(store.ready().await, Err(StoreError::Retry { retry_after: Some(_) })));
+        }
+        assert!(!store.is_down());
     }
 
     #[test]
