@@ -920,23 +920,21 @@ impl Shared {
                 Ok(json!({ "repaired": true, "synced": true }))
             }
             "recipient_key_show" => {
-                let (token, username) = self.token_and_username().await;
+                let token = self.access_token().await;
                 common::recipient_key_show(
                     &self.client,
                     &token,
-                    &username,
                     args.get("address").and_then(Value::as_str).unwrap_or_default(),
                 )
                 .await
             }
             "recipient_key_accept" | "recipient_key_accept_v2" => {
-                let (token, username) = self.token_and_username().await;
+                let token = self.access_token().await;
                 common::recipient_key_accept(
                     &self.db,
                     &state::load(&self.data_dir),
                     &self.client,
                     &token,
-                    &username,
                     args.get("address").and_then(Value::as_str).unwrap_or_default(),
                     args.get("fingerprint").and_then(Value::as_str).unwrap_or_default(),
                 )
@@ -1081,9 +1079,8 @@ impl Shared {
         Ok(json!({ "queued": ids }))
     }
 
-    async fn token_and_username(&self) -> (Zeroizing<String>, String) {
-        let session = self.session.read().await;
-        (session.access_token.clone(), session.username.clone())
+    async fn access_token(&self) -> Zeroizing<String> {
+        self.session.read().await.access_token.clone()
     }
 
     async fn refresh_plan(&self) -> CliResult<Value> {

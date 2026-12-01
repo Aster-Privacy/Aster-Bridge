@@ -31,6 +31,60 @@ pub(crate) use history::page_size_bytes;
 
 const KEYRING_DB_USER: &str = "db-encryption-key-v1";
 
+pub const SENDER_HELD_META_KEY: &str = "sender_held";
+pub const ACCOUNT_UNBOUND_SENDERS_KEPT: usize = 512;
+
+pub fn hold_sender_meta(meta: &mut serde_json::Map<String, serde_json::Value>) {
+    meta.insert(SENDER_HELD_META_KEY.to_string(), serde_json::json!(true));
+    meta.insert("sender_unverified".to_string(), serde_json::json!(true));
+    meta.remove("reply_to");
+    meta.remove("cc");
+    meta.remove(crate::crypto::sealed_details::SEALED_DETAILS_META_KEY);
+}
+
+pub fn meta_sender_held(meta: &serde_json::Value) -> bool {
+    meta.get(SENDER_HELD_META_KEY).and_then(serde_json::Value::as_bool).unwrap_or(false)
+}
+
+fn held_raw_headers(conn: &Connection, aster_id: &str, incoming: Option<&str>) -> rusqlite::Result<Option<String>> {
+    merged_raw_headers(conn, aster_id, incoming, true)
+}
+
+fn merged_raw_headers(
+    conn: &Connection,
+    aster_id: &str,
+    incoming: Option<&str>,
+    keep_unverified: bool,
+) -> rusqlite::Result<Option<String>> {
+    let current: Option<String> = conn
+        .query_row(
+            "SELECT raw_headers FROM message_cache WHERE aster_id = ?1",
+            rusqlite::params![aster_id],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .optional()?
+        .flatten();
+    let current = current
+        .as_deref()
+        .and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok());
+    let held = current.as_ref().is_some_and(meta_sender_held);
+    let unverified = keep_unverified
+        && current.as_ref().is_some_and(crate::message_render::sender_unverified);
+    if !held && !unverified {
+        return Ok(incoming.map(str::to_string));
+    }
+    let mut meta = match incoming.and_then(|text| serde_json::from_str::<serde_json::Value>(text).ok()) {
+        Some(serde_json::Value::Object(meta)) => meta,
+        _ => serde_json::Map::new(),
+    };
+    if held {
+        hold_sender_meta(&mut meta);
+    } else {
+        meta.insert("sender_unverified".to_string(), serde_json::json!(true));
+    }
+    Ok(Some(serde_json::Value::Object(meta).to_string()))
+}
+
 fn to_hex(bytes: &[u8]) -> String {
     let mut s = String::with_capacity(bytes.len() * 2);
     for b in bytes {
@@ -791,6 +845,8 @@ const USER_DATA_TABLES: &[&str] = &[
     "envelope_nonces",
     "envelope_nonce_superseded",
     "recipient_key_pin",
+    "account_bound_floor",
+    "account_unbound_opening",
     "outbox",
     "pending_flag_push",
     "sqlite_sequence",
@@ -1137,6 +1193,22 @@ impl Database {
         );
 
         conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS account_bound_floor (
+                pin_id TEXT NOT NULL,
+                address TEXT NOT NULL,
+                floor_at INTEGER NOT NULL,
+                PRIMARY KEY (pin_id, address)
+             );
+             CREATE TABLE IF NOT EXISTS account_unbound_opening (
+                pin_id TEXT NOT NULL,
+                address TEXT NOT NULL,
+                aster_id TEXT NOT NULL,
+                received_at INTEGER NOT NULL,
+                PRIMARY KEY (pin_id, address, aster_id)
+             );",
+        ).map_err(|e| e.to_string())?;
+
+        conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS message_attachment (
                 aster_id TEXT NOT NULL,
                 seq INTEGER NOT NULL,
@@ -1406,6 +1478,40 @@ impl WriteBatch<'_> {
     }
 }
 
+fn evict_quietest_unbound_sender(conn: &Connection, pin_id: &str, address: &str) -> rusqlite::Result<Vec<String>> {
+    let senders: i64 = conn.query_row(
+        "SELECT COUNT(*) FROM (SELECT 1 FROM account_unbound_opening GROUP BY pin_id, address)",
+        [],
+        |r| r.get(0),
+    )?;
+    if senders <= ACCOUNT_UNBOUND_SENDERS_KEPT as i64 {
+        return Ok(Vec::new());
+    }
+    let victim: Option<(String, String)> = conn
+        .query_row(
+            "SELECT pin_id, address FROM account_unbound_opening
+             WHERE NOT (pin_id = ?1 AND address = ?2)
+             GROUP BY pin_id, address
+             ORDER BY MAX(received_at) ASC, pin_id ASC, address ASC LIMIT 1",
+            rusqlite::params![pin_id, address],
+            |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+        )
+        .optional()?;
+    let Some((victim_pin, victim_address)) = victim else {
+        return Ok(Vec::new());
+    };
+    let displaced = {
+        let mut stmt = conn.prepare("SELECT aster_id FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2")?;
+        let rows = stmt.query_map(rusqlite::params![victim_pin, victim_address], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<String>, _>>()?
+    };
+    conn.execute(
+        "DELETE FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2",
+        rusqlite::params![victim_pin, victim_address],
+    )?;
+    Ok(displaced)
+}
+
 #[allow(clippy::too_many_arguments)]
 fn upsert_cached_message_on(
     conn: &Connection,
@@ -1444,6 +1550,7 @@ fn upsert_cached_message_on(
     )?;
     let was_inserted = conn.changes() > 0;
     if !was_inserted {
+        let raw_headers = held_raw_headers(conn, aster_id, raw_headers)?;
         conn.execute(
             "UPDATE message_cache SET folder=?2, subject=?3, sender=?4, recipients=?5, date=?6, size=?7, raw_headers=?8 WHERE aster_id=?1",
             rusqlite::params![aster_id, folder, subject, sender, recipients, date, size, raw_headers],
@@ -1726,6 +1833,7 @@ impl Database {
 
     pub fn set_cached_raw_headers(&self, aster_id: &str, raw_headers: &str) -> Result<(), String> {
         self.with_conn(|conn| {
+            let raw_headers = held_raw_headers(conn, aster_id, Some(raw_headers))?;
             conn.execute(
                 "UPDATE message_cache SET raw_headers = ?2 WHERE aster_id = ?1",
                 rusqlite::params![aster_id, raw_headers],
@@ -1754,13 +1862,32 @@ impl Database {
         body_text: &str,
         raw_headers: Option<&str>,
     ) -> Result<(), String> {
+        self.write_cached_body(aster_id, body_text, raw_headers, true)
+    }
+
+    pub fn update_opened_body(&self, aster_id: &str, body_text: &str, raw_headers: &str) -> Result<(), String> {
+        self.write_cached_body(aster_id, body_text, Some(raw_headers), false)
+    }
+
+    fn write_cached_body(
+        &self,
+        aster_id: &str,
+        body_text: &str,
+        raw_headers: Option<&str>,
+        keep_unverified: bool,
+    ) -> Result<(), String> {
         let body = strip_c0_controls(body_text);
         let size = crate::message_render::crlf_normalized_len(&body) as i64;
         self.with_conn(|conn| {
             match raw_headers {
                 Some(rh) => conn.execute(
                     "UPDATE message_cache SET body_cached=1, body_text=?2, size=?3, raw_headers=?4 WHERE aster_id=?1",
-                    rusqlite::params![aster_id, body, size, rh],
+                    rusqlite::params![
+                        aster_id,
+                        body,
+                        size,
+                        merged_raw_headers(conn, aster_id, Some(rh), keep_unverified)?
+                    ],
                 )?,
                 None => conn.execute(
                     "UPDATE message_cache SET body_cached=1, body_text=?2, size=?3 WHERE aster_id=?1",
@@ -2753,6 +2880,135 @@ impl Database {
         })
     }
 
+    pub fn earliest_account_bound_floor(&self, pin_id: &str) -> Result<Option<i64>, String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT MIN(floor_at) FROM account_bound_floor WHERE pin_id = ?1 AND floor_at > 0",
+                rusqlite::params![pin_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )
+        })
+    }
+
+    #[cfg(test)]
+    pub fn account_unbound_openings_after_any_address(
+        &self,
+        pin_id: &str,
+        floor_at: i64,
+    ) -> Result<Vec<(String, String)>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT address, aster_id FROM account_unbound_opening WHERE pin_id = ?1 AND received_at > ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![pin_id, floor_at], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<(String, String)>, _>>()
+        })
+    }
+
+    pub fn account_unbound_openings_past_floor(&self) -> Result<Vec<(String, String, String)>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT o.pin_id, o.address, o.aster_id FROM account_unbound_opening o
+                 JOIN (
+                    SELECT pin_id, MIN(floor_at) AS floor_at FROM account_bound_floor WHERE floor_at > 0 GROUP BY pin_id
+                 ) f ON f.pin_id = o.pin_id
+                 WHERE o.received_at > f.floor_at
+                 ORDER BY o.pin_id, o.address, o.aster_id",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+            })?;
+            rows.collect::<Result<Vec<(String, String, String)>, _>>()
+        })
+    }
+
+    pub fn record_account_bound_floor(&self, pin_id: &str, address: &str, floor_at: i64) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO account_bound_floor (pin_id, address, floor_at) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(pin_id, address) DO UPDATE SET floor_at = MIN(floor_at, excluded.floor_at)",
+                rusqlite::params![pin_id, address, floor_at],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn note_account_unbound_opening(
+        &self,
+        pin_id: &str,
+        address: &str,
+        aster_id: &str,
+        received_at: i64,
+        kept: usize,
+    ) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let floor_at: Option<i64> = conn.query_row(
+                "SELECT MIN(floor_at) FROM account_bound_floor WHERE pin_id = ?1 AND floor_at > 0",
+                rusqlite::params![pin_id],
+                |r| r.get::<_, Option<i64>>(0),
+            )?;
+            if floor_at.is_some_and(|floor_at| received_at > floor_at) {
+                return Ok(vec![aster_id.to_string()]);
+            }
+            let tracked: bool = conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2)",
+                rusqlite::params![pin_id, address],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "INSERT INTO account_unbound_opening (pin_id, address, aster_id, received_at) VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(pin_id, address, aster_id) DO UPDATE SET received_at = excluded.received_at",
+                rusqlite::params![pin_id, address, aster_id, received_at],
+            )?;
+            let mut evicted: Vec<String> = {
+                let mut stmt = conn.prepare(
+                    "SELECT aster_id FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2
+                     ORDER BY received_at DESC, aster_id DESC LIMIT -1 OFFSET ?3",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![pin_id, address, kept as i64], |r| r.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<String>, _>>()?
+            };
+            for id in &evicted {
+                conn.execute(
+                    "DELETE FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2 AND aster_id = ?3",
+                    rusqlite::params![pin_id, address, id],
+                )?;
+            }
+            if !tracked {
+                evicted.extend(evict_quietest_unbound_sender(conn, pin_id, address)?);
+            }
+            Ok(evicted)
+        })
+    }
+
+    #[cfg(test)]
+    pub fn account_unbound_openings_after(
+        &self,
+        pin_id: &str,
+        address: &str,
+        floor_at: i64,
+    ) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT aster_id FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2 AND received_at > ?3",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![pin_id, address, floor_at], |r| r.get::<_, String>(0))?;
+            rows.collect::<Result<Vec<String>, _>>()
+        })
+    }
+
+    pub fn forget_account_unbound_opening(&self, pin_id: &str, address: &str, aster_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM account_unbound_opening WHERE pin_id = ?1 AND address = ?2 AND aster_id = ?3",
+                rusqlite::params![pin_id, address, aster_id],
+            )?;
+            Ok(())
+        })
+    }
+
     pub fn set_sync_state(&self, key: &str, value: &str) -> Result<(), String> {
         self.with_conn(|conn| {
             conn.execute(
@@ -3351,6 +3607,7 @@ impl Database {
                  DELETE FROM uid_map;
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
+                 DELETE FROM account_unbound_opening;
                  DELETE FROM sync_state;",
             )?;
             conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
@@ -6190,6 +6447,61 @@ mod db_tests {
         assert_eq!(db.count_cached_messages("inbox").unwrap(), 0);
         assert_eq!(db.max_uid("inbox").unwrap(), 0);
         assert!(db.get_sync_state("k").unwrap().is_none());
+    }
+
+    #[test]
+    fn account_bound_floors_outlive_a_cache_repair() {
+        let (_d, db) = open_db();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), None);
+        db.record_account_bound_floor("pin", "me@astermail.org", 200).unwrap();
+        db.repair_cache().unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), Some(200));
+        assert_eq!(db.earliest_account_bound_floor("other").unwrap(), None);
+    }
+
+    #[test]
+    fn the_earliest_account_bound_floor_spans_every_address() {
+        let (_d, db) = open_db();
+        db.record_account_bound_floor("pin", "alias@astermail.org", 500).unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), Some(500));
+        db.record_account_bound_floor("pin", "me@astermail.org", 200).unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), Some(200));
+        db.record_account_bound_floor("pin", "old@astermail.org", 0).unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), Some(200));
+    }
+
+    #[test]
+    fn an_account_bound_floor_only_moves_earlier() {
+        let (_d, db) = open_db();
+        db.record_account_bound_floor("pin", "me@astermail.org", 200).unwrap();
+        db.record_account_bound_floor("pin", "me@astermail.org", 900).unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), Some(200));
+        db.record_account_bound_floor("pin", "me@astermail.org", 100).unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), Some(100));
+    }
+
+    #[test]
+    fn unbound_openings_are_kept_newest_first_until_forgotten() {
+        let (_d, db) = open_db();
+        for (id, at) in [("a", 100), ("b", 300), ("c", 200)] {
+            db.note_account_unbound_opening("pin", "me@astermail.org", id, at, 2).unwrap();
+        }
+        db.note_account_unbound_opening("other", "me@astermail.org", "d", 900, 2).unwrap();
+        let mut after = db.account_unbound_openings_after("pin", "me@astermail.org", 100).unwrap();
+        after.sort();
+        assert_eq!(after, vec!["b".to_string(), "c".to_string()]);
+        assert_eq!(db.account_unbound_openings_after("pin", "me@astermail.org", 250).unwrap(), vec!["b".to_string()]);
+        db.forget_account_unbound_opening("pin", "me@astermail.org", "b").unwrap();
+        assert_eq!(db.account_unbound_openings_after("pin", "me@astermail.org", 0).unwrap(), vec!["c".to_string()]);
+        assert_eq!(db.account_unbound_openings_after("other", "me@astermail.org", 0).unwrap(), vec!["d".to_string()]);
+    }
+
+    #[test]
+    fn account_bound_floors_are_wiped_with_user_data() {
+        let (_d, db) = open_db();
+        db.record_account_bound_floor("pin", "me@astermail.org", 200).unwrap();
+        db.clear_all_user_data().unwrap();
+        assert_eq!(db.earliest_account_bound_floor("pin").unwrap(), None);
     }
 
     #[test]
