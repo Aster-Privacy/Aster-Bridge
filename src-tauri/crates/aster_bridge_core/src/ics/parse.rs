@@ -47,6 +47,7 @@ impl Node {
         self.props.iter().filter(move |p| p.name == name)
     }
 
+    #[cfg(test)]
     pub(crate) fn first(&self, name: &str) -> Option<&ContentLine> {
         self.props.iter().find(|p| p.name == name)
     }

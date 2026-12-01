@@ -1497,7 +1497,7 @@ async fn query_matching_runs_off_the_request_thread_and_covers_every_group() {
     assert!(!threads.lock().unwrap().contains(&caller));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), total + 2);
     let names: Vec<&str> = hits.iter().map(|(name, _)| name.as_str()).collect();
-    assert_eq!(names.iter().filter(|name| name.starts_with("bulk-")).count(), (total + 1) / 2);
+    assert_eq!(names.iter().filter(|name| name.starts_with("bulk-")).count(), total.div_ceil(2));
     assert!(names.contains(&"split-1.ics"));
     assert!(!names.contains(&"web-1.ics"));
 

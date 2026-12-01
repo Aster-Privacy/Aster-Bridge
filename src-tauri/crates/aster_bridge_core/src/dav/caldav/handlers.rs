@@ -89,6 +89,7 @@ fn depth_header(headers: &HeaderMap) -> Option<String> {
         .map(|value| value.to_str().unwrap_or("invalid").trim().to_ascii_lowercase())
 }
 
+#[allow(clippy::result_large_err)]
 async fn read_xml(req: Request) -> Result<String, Response> {
     let bytes = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES)
         .await
@@ -121,6 +122,7 @@ fn declared_length(headers: &HeaderMap) -> Option<u64> {
         .and_then(|v| v.trim().parse().ok())
 }
 
+#[allow(clippy::result_large_err)]
 fn read_refused(error: StoreError, path: &CalPath) -> Result<Option<Arc<CalendarKeyring>>, Response> {
     match error {
         StoreError::Unavailable | StoreError::Revoked => match path {
@@ -131,6 +133,7 @@ fn read_refused(error: StoreError, path: &CalPath) -> Result<Option<Arc<Calendar
     }
 }
 
+#[allow(clippy::result_large_err)]
 async fn ready_for_read(store: &CalendarStore, path: &CalPath) -> Result<Option<Arc<CalendarKeyring>>, Response> {
     match store.ready().await {
         Ok(ring) => Ok(Some(ring)),
@@ -495,9 +498,9 @@ async fn query_hits(
     let codec = store.codec().clone();
     let range = filter.time_range;
     let props = filter.props.clone();
-    let wanted = move |group: &GroupEntry| range.as_ref().map_or(true, |r| prefilter(group, r));
+    let wanted = move |group: &GroupEntry| range.as_ref().is_none_or(|r| prefilter(group, r));
     let test = move |blobs: &[&BlobMap]| {
-        range.as_ref().map_or(true, |r| codec.overlaps(blobs, r)) && props.iter().all(|p| codec.text_match(blobs, p))
+        range.as_ref().is_none_or(|r| codec.overlaps(blobs, r)) && props.iter().all(|p| codec.text_match(blobs, p))
     };
     let mut hits = store.matching(ring, id, wanted, test).await?;
     hits.sort();

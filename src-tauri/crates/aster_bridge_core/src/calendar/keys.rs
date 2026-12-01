@@ -62,7 +62,7 @@ pub(crate) fn decode_forgiving(value: &str) -> Option<Zeroizing<Vec<u8>>> {
             .filter(|c| !c.is_ascii_whitespace())
             .collect(),
     );
-    if cleaned.len() % 4 == 0 {
+    if cleaned.len().is_multiple_of(4) {
         for _ in 0..2 {
             if cleaned.last() == Some(&b'=') {
                 cleaned.pop();

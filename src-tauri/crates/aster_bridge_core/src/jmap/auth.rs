@@ -166,6 +166,7 @@ fn register_peer_failure(key: FailureKey) -> u32 {
     entry.failures
 }
 
+#[cfg(test)]
 fn clear_peer_failures(key: FailureKey) {
     let mut table = peer_table();
     if let Some(entry) = table.get_mut(&key) {

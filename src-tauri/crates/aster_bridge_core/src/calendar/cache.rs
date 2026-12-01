@@ -428,6 +428,8 @@ pub struct Layout {
     pub task_uids: HashSet<String>,
 }
 
+type KnownEtags<'a> = HashMap<(&'a [(Uuid, i64)], Option<&'a str>), &'a str>;
+
 struct Candidate<'a> {
     row: &'a CachedRow,
     entry: &'a IndexEntry,
@@ -606,7 +608,7 @@ struct Floors(HashMap<Uuid, Floor>);
 impl Floors {
     fn admits(&self, id: &Uuid, format: u8, revision: Option<i64>) -> bool {
         match self.0.get(id) {
-            Some(floor) => format >= floor.format && revision.map_or(true, |r| r >= floor.revision),
+            Some(floor) => format >= floor.format && revision.is_none_or(|r| r >= floor.revision),
             None => true,
         }
     }
@@ -967,7 +969,7 @@ impl CalendarCache {
             }
             let rows = by_calendar.remove(&calendar_id).unwrap_or_default();
             let mut layout = layout_calendar(rows);
-            let known: HashMap<(&[(Uuid, i64)], Option<&str>), &str> = self
+            let known: KnownEtags<'_> = self
                 .index
                 .get(&calendar_id)
                 .map(|index| {
@@ -2230,7 +2232,7 @@ mod tests {
         let rows = (1..=5u128)
             .map(|n| sealed(&ring, id(n), 1, &at(n as u32), json!({"uid": format!("page-{n}")})))
             .collect();
-        let mut cache = loaded(rows);
+        let cache = loaded(rows);
         let all = cache.changes_since(&cal(), None).unwrap();
         assert_eq!(all.changed.len(), 5);
 
