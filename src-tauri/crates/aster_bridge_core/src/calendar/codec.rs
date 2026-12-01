@@ -362,10 +362,30 @@ pub fn decode_calendar_payload(plaintext: &[u8]) -> Result<SecretBlob, PayloadEr
     Ok(blob)
 }
 
+struct WipingWriter(Zeroizing<Vec<u8>>);
+
+impl std::io::Write for WipingWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        let needed = self.0.len().saturating_add(bytes.len());
+        if needed > self.0.capacity() {
+            let mut grown =
+                Zeroizing::new(Vec::with_capacity(needed.max(self.0.capacity().saturating_mul(2))));
+            grown.extend_from_slice(&self.0);
+            self.0 = grown;
+        }
+        self.0.extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 pub fn encode_payload(blob: &BlobMap) -> Zeroizing<Vec<u8>> {
-    let mut out = Zeroizing::new(Vec::with_capacity(256));
-    serde_json::to_writer(&mut *out, blob).unwrap_or_default();
-    out
+    let mut out = WipingWriter(Zeroizing::new(Vec::with_capacity(4096)));
+    serde_json::to_writer(&mut out, blob).unwrap_or_default();
+    out.0
 }
 
 pub fn read_revision(value: Option<&Value>) -> i64 {
@@ -456,6 +476,21 @@ mod tests {
         let bytes = serde_json::to_vec(&source).unwrap();
         let blob = decode_event_payload(&bytes).unwrap();
         let encoded = encode_payload(&blob);
+        let back: Value = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(back, source);
+    }
+
+    #[test]
+    fn large_payloads_encode_intact() {
+        let source = json!({
+            "starts_at": "2026-01-01T00:00:00.000Z",
+            "ends_at": "2026-01-01T01:00:00.000Z",
+            "description": "x".repeat(50_000)
+        });
+        let bytes = serde_json::to_vec(&source).unwrap();
+        let blob = decode_event_payload(&bytes).unwrap();
+        let encoded = encode_payload(&blob);
+        assert_eq!(encoded.len(), bytes.len());
         let back: Value = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(back, source);
     }
