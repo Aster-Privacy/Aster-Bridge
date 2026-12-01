@@ -398,31 +398,38 @@ async fn synced_pq_floor(
     user_id: &uuid::Uuid,
     identity_key: &str,
     account_keys: &[AccountKey],
-) -> bool {
-    let response = match client.get_preferences(token).await {
-        Ok(response) => response,
-        Err(e) => {
-            tracing::debug!("calendar settings could not be read: {}", e);
-            return false;
-        }
-    };
+) -> Result<bool> {
+    let response = client.get_preferences(token).await?;
     let (Some(encrypted), Some(nonce)) = (response.encrypted_preferences, response.preferences_nonce) else {
-        return false;
+        return Ok(false);
     };
-    let required = crate::crypto::preferences::decrypt_preferences_with_account_keys(
-        identity_key,
-        account_keys,
-        &encrypted,
-        &nonce,
-    )
-    .map(|preferences| preferences.calendar_v3_only == Some(true))
-    .unwrap_or(false);
-    if required {
-        if let Err(e) = crate::auth::vault_floor::record_pq(user_id) {
-            tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
+    Ok(preferences_floor(
+        crate::crypto::preferences::decrypt_preferences_with_account_keys(
+            identity_key,
+            account_keys,
+            &encrypted,
+            &nonce,
+        )
+        .ok()
+        .map(|preferences| preferences.calendar_v3_only == Some(true)),
+        user_id,
+    ))
+}
+
+fn preferences_floor(required: Option<bool>, user_id: &uuid::Uuid) -> bool {
+    match required {
+        Some(true) => {
+            if let Err(e) = crate::auth::vault_floor::record_pq(user_id) {
+                tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
+            }
+            true
+        }
+        Some(false) => false,
+        None => {
+            tracing::warn!("calendar settings could not be opened, so new events stay on the stronger format");
+            true
         }
     }
-    required
 }
 
 pub async fn load_calendar_keyring(
@@ -473,7 +480,7 @@ pub async fn load_calendar_keyring(
     let vault_pq = vault_pq_secrets(&vault);
     let pq_floor = if vault_pq.is_empty() {
         crate::auth::vault_floor::pq_seen(&user_id).map_err(BridgeError::Crypto)?
-            || synced_pq_floor(client, &token, &user_id, &identity_key, &accounts.all).await
+            || synced_pq_floor(client, &token, &user_id, &identity_key, &accounts.all).await?
     } else {
         if let Err(e) = crate::auth::vault_floor::record_pq(&user_id) {
             tracing::warn!("the saved record of this account's keys could not be updated: {}", e);
@@ -525,6 +532,13 @@ mod tests {
             current: current.map(Zeroizing::new),
             all,
         }
+    }
+
+    #[test]
+    fn unreadable_settings_keep_the_stronger_format() {
+        let user = uuid::Uuid::new_v4();
+        assert!(preferences_floor(None, &user));
+        assert!(!preferences_floor(Some(false), &user));
     }
 
     #[test]
