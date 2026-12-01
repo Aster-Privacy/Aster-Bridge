@@ -31,7 +31,7 @@ use super::lexer::{parse_content_line, quote_param_value, split_text_list, unesc
 use super::limits::{
     DAY_MS, MAX_ASTER_FIELDS_BYTES, MAX_ATTENDEES, MAX_ATTENDEE_PARAMS_JSON_BYTES, MAX_CONFERENCE_URL_UNITS,
     MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS, MAX_EMAIL_UNITS, MAX_EXTRA_DATES, MAX_EXTRA_ENTRIES,
-    MAX_BLOB_EXDATES, MAX_EXTRA_JSON_BYTES, MAX_EXTRA_LINE_BYTES, MAX_LOCATION_UNITS, MAX_OCCURRENCE_SPAN_MS,
+    MAX_BLOB_EXDATES, MAX_COMPONENT_BODIES_BYTES, MAX_EXTRA_JSON_BYTES, MAX_EXTRA_LINE_BYTES, MAX_LOCATION_UNITS, MAX_OCCURRENCE_SPAN_MS,
     MAX_REMINDER_MINUTES, MAX_TAGS, MAX_TAG_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_YEAR, MIN_YEAR, PRODID,
 };
 use super::parse::{parse_tree, Node};
@@ -194,10 +194,9 @@ pub(crate) fn build_ctx(root: &Node) -> Result<Ctx, IcsError> {
             }
             "METHOD" => {}
             _ => {
-                if prop.raw.len() > MAX_EXTRA_LINE_BYTES {
-                    return Err(IcsError::MaxResourceSize);
+                if prop.raw.len() <= MAX_EXTRA_LINE_BYTES {
+                    calendar_props.push(prop.raw.clone());
                 }
-                calendar_props.push(prop.raw.clone());
             }
         }
     }
@@ -614,11 +613,46 @@ pub(crate) fn aster_default(key: &str) -> Value {
 }
 
 fn push_extra_line(extra: &mut Extra, line: &ContentLine) -> Result<(), IcsError> {
-    if line.raw.len() > MAX_EXTRA_LINE_BYTES {
-        return Err(IcsError::MaxResourceSize);
+    if line.raw.len() <= MAX_EXTRA_LINE_BYTES {
+        extra.props.push(line.raw.clone());
     }
-    extra.props.push(line.raw.clone());
     Ok(())
+}
+
+fn extra_entries(extra: &Extra) -> usize {
+    extra.props.len()
+        + extra.components.iter().map(Vec::len).sum::<usize>()
+        + extra.reminder_alarm.len()
+        + usize::from(extra.conference_line.is_some())
+        + extra.calendar_props.len()
+}
+
+fn shed_extra(extra: &mut Extra) {
+    if check_extra(extra).is_ok() {
+        return;
+    }
+    let mut entries = extra_entries(extra);
+    let mut size = Zeroizing::new(extra_json_core(extra).to_string()).len();
+    for list in [&mut extra.props, &mut extra.calendar_props] {
+        let mut order: Vec<usize> = (0..list.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse(list[i].len()));
+        let mut dropped = BTreeSet::new();
+        for i in order {
+            if size <= MAX_EXTRA_JSON_BYTES && entries <= MAX_EXTRA_ENTRIES {
+                break;
+            }
+            let encoded = Zeroizing::new(Value::String(list[i].clone()).to_string());
+            size = size.saturating_sub(encoded.len() + 1);
+            entries = entries.saturating_sub(1);
+            dropped.insert(i);
+        }
+        let mut index = 0;
+        list.retain(|_| {
+            let keep = !dropped.contains(&index);
+            index += 1;
+            keep
+        });
+    }
 }
 
 fn add_categories(line: &ContentLine, tags: &mut Vec<String>, leftovers: &mut Vec<String>) -> Result<(), IcsError> {
@@ -642,12 +676,7 @@ fn add_categories(line: &ContentLine, tags: &mut Vec<String>, leftovers: &mut Ve
 }
 
 pub(crate) fn check_extra(extra: &Extra) -> Result<(), IcsError> {
-    let entries = extra.props.len()
-        + extra.components.iter().map(Vec::len).sum::<usize>()
-        + extra.reminder_alarm.len()
-        + usize::from(extra.conference_line.is_some())
-        + extra.calendar_props.len();
-    if entries > MAX_EXTRA_ENTRIES {
+    if extra_entries(extra) > MAX_EXTRA_ENTRIES {
         return Err(IcsError::MaxResourceSize);
     }
     let json = extra_json_core(extra).to_string();
@@ -872,10 +901,9 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
     if let Some((url, source)) = conference_source {
         conference_url = url;
         if let Some(line) = source {
-            if line.raw.len() > MAX_EXTRA_LINE_BYTES {
-                return Err(IcsError::MaxResourceSize);
+            if line.raw.len() <= MAX_EXTRA_LINE_BYTES {
+                extra.conference_line = Some(line.raw.clone());
             }
-            extra.conference_line = Some(line.raw.clone());
         }
     }
     for line in conference_lines.iter().chain(url_lines.iter()) {
@@ -886,10 +914,9 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
     if !leftovers.is_empty() {
         let escaped: Vec<String> = leftovers.iter().map(|t| super::lexer::escape_text(t)).collect();
         let raw = format!("CATEGORIES:{}", escaped.join(","));
-        if raw.len() > MAX_EXTRA_LINE_BYTES {
-            return Err(IcsError::MaxResourceSize);
+        if raw.len() <= MAX_EXTRA_LINE_BYTES {
+            extra.props.push(raw);
         }
-        extra.props.push(raw);
     }
     let uid = match uid {
         Some(line) => {
@@ -1005,7 +1032,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
         if !rrules.is_empty() || !rdates.is_empty() {
             let mut seen = BTreeSet::new();
             for line in &rdates {
-                stamp_list(line, ctx, &mut extra_dates, &mut seen, MAX_EXTRA_DATES, None)?;
+                stamp_list(line, ctx, &mut extra_dates, &mut seen, MAX_EXTRA_DATES, anchor)?;
             }
             let mut seen = BTreeSet::new();
             for line in &exdates {
@@ -1094,6 +1121,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
     if check_extra(&extra).is_err() && !extra.reminder_alarm.is_empty() {
         extra.reminder_alarm.clear();
     }
+    shed_extra(&mut extra);
     check_extra(&extra)?;
     Ok(Fields {
         uid,
@@ -1212,13 +1240,19 @@ pub(crate) fn parse_resource(body: &[u8]) -> Result<Resource, IcsError> {
     };
     let override_ids: Vec<String> = ids.into_iter().collect();
     let mut components = Vec::with_capacity(parsed.len());
+    let mut total = 0usize;
     for (index, recurrence_id) in parsed {
         let event = &root.children[index];
         let injected: &[String] = if recurrence_id.is_none() { &override_ids } else { &[] };
+        let body = component_body(&root, &ctx, event, injected)?;
+        total = total.saturating_add(body.len());
+        if total > MAX_COMPONENT_BODIES_BYTES {
+            return Err(IcsError::MaxResourceSize);
+        }
         components.push(Component {
             uid: uid.clone(),
             recurrence_id,
-            body: component_body(&root, &ctx, event, injected)?,
+            body,
         });
     }
     Ok(Resource { uid, components })

@@ -19,6 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 pub(crate) const MAX_BODY_BYTES: usize = 524_288;
+pub(crate) const MAX_COMPONENT_BODIES_BYTES: usize = 16 * MAX_BODY_BYTES;
 pub(crate) const MAX_LINE_BYTES: usize = 262_144;
 pub(crate) const MAX_LINES: usize = 10_000;
 pub(crate) const MAX_PROPS_PER_COMPONENT: usize = 512;

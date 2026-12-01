@@ -1605,6 +1605,18 @@ fn date_exdates_on_timed_series_use_the_start_time() {
     assert_eq!(back[0]["recurrence_exceptions"], json!(["2026-03-04T08:00:00.000Z"]));
 }
 
+#[test]
+fn date_rdates_on_timed_series_use_the_start_time() {
+    set_test_host(Some(chrono_tz::America::New_York));
+    let text = event("RRULE:FREQ=DAILY;COUNT=5\r\nRDATE;VALUE=DATE:20260320\r\n").replace(
+        "DTSTART:20260301T100000Z\r\nDTEND:20260301T110000Z",
+        "DTSTART;TZID=Europe/Berlin:20260302T090000\r\nDTEND;TZID=Europe/Berlin:20260302T100000",
+    );
+    let back = reimport(&text);
+    set_test_host(None);
+    assert_eq!(back[0]["recurrence"]["extra_dates"], json!(["2026-03-20T08:00:00.000Z"]));
+}
+
 fn daily_master() -> Map<String, Value> {
     let mut master = recurring_blob();
     master.insert(
@@ -1782,4 +1794,45 @@ fn lenient_inputs_are_accepted() {
     assert_eq!(uid[0]["uid"], json!("a;b"));
     let published = wrap("METHOD:PUBLISH\r\nBEGIN:VEVENT\r\nUID:u\r\nDTSTART:20260301T100000Z\r\nEND:VEVENT\r\n");
     assert_eq!(reimport(&published).len(), 1);
+}
+
+#[test]
+fn repeated_time_zones_cannot_inflate_a_resource() {
+    let zone = |pad: usize| -> String {
+        let filler: String = (0..pad).map(|i| format!("X-PAD-{i}:{}\r\n", "z".repeat(1_000))).collect();
+        format!(
+            "BEGIN:VTIMEZONE\r\nTZID:Europe/Berlin\r\n{filler}BEGIN:STANDARD\r\nDTSTART:19701025T030000\r\nTZOFFSETFROM:+0200\r\nTZOFFSETTO:+0100\r\nEND:STANDARD\r\nEND:VTIMEZONE\r\n"
+        )
+    };
+    let series = |pad: usize| -> String {
+        let mut inner = zone(pad);
+        inner.push_str("BEGIN:VEVENT\r\nUID:u1\r\nDTSTART;TZID=Europe/Berlin:20260301T100000\r\nRRULE:FREQ=DAILY\r\nEND:VEVENT\r\n");
+        for day in 2..=60 {
+            let month = 3 + (day - 1) / 28;
+            let dom = 1 + (day - 1) % 28;
+            inner.push_str(&format!(
+                "BEGIN:VEVENT\r\nUID:u1\r\nRECURRENCE-ID;TZID=Europe/Berlin:2026{month:02}{dom:02}T100000\r\nDTSTART;TZID=Europe/Berlin:2026{month:02}{dom:02}T110000\r\nEND:VEVENT\r\n"
+            ));
+        }
+        wrap(&inner)
+    };
+    let small = series(0);
+    assert_eq!(parse_resource(small.as_bytes()).map(|r| r.components.len()), Ok(60));
+    let padded = series(400);
+    assert!(padded.len() < 524_288);
+    assert_eq!(parse_resource(padded.as_bytes()).err(), Some(IcsError::MaxResourceSize));
+}
+
+#[test]
+fn oversized_unknown_properties_are_dropped_not_rejected() {
+    let html = format!("X-ALT-DESC;FMTTYPE=text/html:<html>{}</html>\r\n", "p".repeat(9_000));
+    let back = reimport(&event(&format!("{html}X-KEEP:yes\r\n")));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(!flat.contains("X-ALT-DESC"), "{flat}");
+    assert!(flat.contains("X-KEEP:yes\r\n"), "{flat}");
+    let many: String = (0..40).map(|i| format!("X-NOTE-{i}:{}\r\n", "n".repeat(1_000))).collect();
+    let back = reimport(&event(&format!("{many}X-SMALL:1\r\n")));
+    let flat = unfold(&render_one(&back[0]));
+    assert!(flat.contains("X-SMALL:1\r\n"), "{flat}");
+    assert!(flat.matches("X-NOTE-").count() < 40, "{flat}");
 }
