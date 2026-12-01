@@ -210,10 +210,23 @@ impl CalendarKeyring {
     }
 
     pub fn from_parts(accounts: &AccountKeyring, pq_secrets: &[PqSecret]) -> Self {
+        Self::from_secrets(accounts, pq_secrets, &[])
+    }
+
+    pub fn from_secrets(
+        accounts: &AccountKeyring,
+        pq_secrets: &[PqSecret],
+        read_only_secrets: &[PqSecret],
+    ) -> Self {
         let v2_read: Vec<AccountKey> = accounts.all.iter().map(|k| calendar_base_key(k)).collect();
         let v2_write = accounts.current.as_ref().map(|k| calendar_base_key(k));
         let salts: Vec<PqSalt> = pq_secrets
             .iter()
+            .filter_map(|secret| calendar_pq_salt(secret))
+            .collect();
+        let read_salts: Vec<PqSalt> = read_only_secrets
+            .iter()
+            .filter(|secret| !contains_secret_ct(pq_secrets, secret))
             .filter_map(|secret| calendar_pq_salt(secret))
             .collect();
         let has_pq = !salts.is_empty();
@@ -226,7 +239,7 @@ impl CalendarKeyring {
             v3_read.push(write.duplicate());
         }
         for base in &v2_read {
-            for salt in &salts {
+            for salt in salts.iter().chain(read_salts.iter()) {
                 let derived = V3Key::derive(base, salt);
                 if !v3_read.iter().any(|k| k.id == derived.id) {
                     v3_read.push(derived);
@@ -327,16 +340,6 @@ fn session_pq_secrets(session: &Session) -> Vec<PqSecret> {
     all
 }
 
-fn merged_pq_secrets(vault: Vec<PqSecret>, session: Vec<PqSecret>) -> Vec<PqSecret> {
-    let mut all = vault;
-    for secret in session {
-        if !contains_secret_ct(&all, &secret) {
-            all.push(secret);
-        }
-    }
-    all
-}
-
 fn identity_keys(
     session_identity: Option<&str>,
     session_previous: &[String],
@@ -405,8 +408,7 @@ pub async fn load_calendar_keyring(
     let accounts =
         load_account_keyring(client, &token, &identity_key, &previous_keys, &passphrase).await;
     tokio::task::spawn_blocking(move || {
-        let secrets = merged_pq_secrets(vault_pq_secrets(&vault), session_pq);
-        CalendarKeyring::from_parts(&accounts, &secrets)
+        CalendarKeyring::from_secrets(&accounts, &vault_pq_secrets(&vault), &session_pq)
     })
     .await
     .map_err(|_| BridgeError::Crypto("keyring task failed".to_string()))
@@ -587,6 +589,36 @@ mod tests {
         assert!(ring.v3_key(other.id()).is_some());
         assert!(!ring.is_write_id(other.id()));
         assert!(ring.v3_key(&[0u8; 16]).is_none());
+    }
+
+    #[test]
+    fn session_secrets_only_add_read_keys() {
+        let vault_secret = calendar_pq_secret(None, Some(&seed(1))).unwrap();
+        let session_secret = calendar_pq_secret(None, Some(&seed(2))).unwrap();
+        let accounts = ring(Some([1u8; 32]), &[]);
+        let session_only =
+            CalendarKeyring::from_secrets(&accounts, &[], std::slice::from_ref(&session_secret));
+        assert!(!session_only.has_pq());
+        assert!(session_only.v3_write_key().is_none());
+        assert!(session_only.v2_write_key().is_some());
+        let session_key = V3Key::derive(
+            &calendar_base_key(&[1u8; 32]),
+            &calendar_pq_salt(&session_secret).unwrap(),
+        );
+        assert!(session_only.v3_key(session_key.id()).is_some());
+        let both = CalendarKeyring::from_secrets(
+            &accounts,
+            std::slice::from_ref(&vault_secret),
+            &[session_secret, vault_secret.clone()],
+        );
+        let vault_key = V3Key::derive(
+            &calendar_base_key(&[1u8; 32]),
+            &calendar_pq_salt(&vault_secret).unwrap(),
+        );
+        assert!(both.has_pq());
+        assert_eq!(both.v3_write_key().unwrap().id(), vault_key.id());
+        assert!(both.v3_key(session_key.id()).is_some());
+        assert_eq!(both.v3_key_ids().len(), 2);
     }
 
     #[test]
