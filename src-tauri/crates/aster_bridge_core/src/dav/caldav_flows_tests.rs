@@ -867,6 +867,11 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     let remove_color = propertyupdate("<D:remove><D:prop><ICAL:calendar-color/></D:prop></D:remove>");
     let reply = h.xml("PROPPATCH", &h.collection(), None, &remove_color).await;
     assert!(reply.body.contains("403 Forbidden"));
+
+    let missing = format!("/calendars/user/{}/", Uuid::new_v4());
+    let order_only = propertyupdate("<D:set><D:prop><ICAL:calendar-order>3</ICAL:calendar-order></D:prop></D:set>");
+    assert_eq!(h.xml("PROPPATCH", &missing, None, &order_only).await.status, 404);
+    assert_eq!(h.xml("PROPPATCH", &missing, None, &propertyupdate("")).await.status, 404);
 }
 
 #[tokio::test]
@@ -890,7 +895,7 @@ async fn a_put_to_an_unusable_name_is_refused_with_a_reason() {
 }
 
 #[tokio::test]
-async fn thunderbird_sees_ctag_change_and_refetches() {
+async fn ctag_polling_client_sees_change_and_refetches() {
     let h = Harness::start().await;
     let before = h.calendar_tags().await;
     assert_eq!(before.status, 207);

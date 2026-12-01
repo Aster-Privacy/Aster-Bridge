@@ -671,13 +671,6 @@ async fn proppatch(store: &CalendarStore, id: Uuid, req: Request) -> Response {
         }
         return multistatus(&response_block(&href, &stats));
     }
-    if items.is_empty() {
-        return multistatus(&response_block(&href, &propstat("", STATUS_OK)));
-    }
-    if patch.name.is_none() && patch.color.is_none() {
-        let ok = element_list(items.iter().map(|(n, _)| n));
-        return multistatus(&response_block(&href, &propstat(&ok, STATUS_OK)));
-    }
     match store.patch_calendar(id, &patch).await {
         Ok(()) => {
             let ok = element_list(items.iter().map(|(n, _)| n));

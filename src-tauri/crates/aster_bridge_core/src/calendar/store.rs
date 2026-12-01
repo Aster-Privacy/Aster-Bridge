@@ -1056,6 +1056,9 @@ impl CalendarStore {
         if !ring.can_write() {
             return Err(StoreError::NoWriteKey);
         }
+        if patch.name.is_none() && patch.color.is_none() {
+            return Ok(());
+        }
         let lock = self.lock_for(calendar_id);
         let _guard = lock.lock().await;
         for attempt in 0..2 {
