@@ -395,6 +395,8 @@ pub fn build_envelope(sender_identity_key: &str, recipients: Vec<(String, Value)
     .to_string()
 }
 
+pub const SEALED_SERVER_SUBJECT: &str = "";
+
 pub fn apply_envelope(payload: &mut Value, envelope: String, has_external: bool) {
     if has_external {
         payload["internal_encrypted_body"] = json!(envelope);
@@ -402,6 +404,7 @@ pub fn apply_envelope(payload: &mut Value, envelope: String, has_external: bool)
         return;
     }
     payload["body"] = json!(envelope);
+    payload["subject"] = json!(SEALED_SERVER_SUBJECT);
     payload["is_e2e_encrypted"] = json!(true);
     payload["is_html"] = json!(false);
     if let Some(object) = payload.as_object_mut() {
@@ -1558,7 +1561,7 @@ mod tests {
         assert_eq!(payload["is_html"], json!(false));
         assert!(payload.get("body_html").is_none());
         assert!(payload.get("internal_encrypted_body").is_none());
-        assert_eq!(payload["subject"], json!("Hi"));
+        assert_eq!(payload["subject"], json!(""));
     }
 
     #[test]
@@ -1575,6 +1578,7 @@ mod tests {
         assert_eq!(payload["is_e2e_encrypted"], json!(false));
         assert_eq!(payload["internal_encrypted_body"], json!("SEALED"));
         assert_eq!(payload["is_html"], json!(true));
+        assert_eq!(payload["subject"], json!("Hi"));
     }
 
     #[test]
@@ -2954,6 +2958,103 @@ mod tests {
 
         let outside = seal(payload_to("carol@custom.example")).await.unwrap();
         assert!(outside.to_string().contains("carol@custom.example"));
+        assert_ne!(outside["is_e2e_encrypted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn an_aster_only_send_keeps_the_subject_inside_the_sealed_body() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account = owner("amy");
+        let mut amy = recipient();
+        sign_v2(&mut amy.bundle, &account);
+        directory.set_key(
+            "amy@astermail.org",
+            Some(json!({"public_key": account.public_key, "internal": true})),
+        );
+        directory.set_bundle("amy@astermail.org", Some(bundle_json(&amy.bundle)));
+
+        let build = |to: &[&str]| {
+            let to_header = to.join(", ");
+            let message = format!(
+                "From: sender@astermail.org
+To: {to_header}
+Subject: Quarterly plan
+
+secret body
+"
+            );
+            let mut payload = crate::smtp::server::build_send_payload(
+                message.as_bytes(),
+                Some("sender@astermail.org"),
+                &to.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                "sender@astermail.org",
+                None,
+                b"pass",
+            )
+            .unwrap();
+            crate::smtp::reply_thread::attach_sent_copy(
+                &mut payload,
+                "sender@astermail.org",
+                None,
+                Some("ik"),
+                b"vault-pass",
+                false,
+            );
+            payload
+        };
+        let seal = |mut payload: Value| {
+            let (session, client, db) = (&session, &client, &db);
+            async move {
+                seal_internal_body_with(&mut payload, session, client, db, "token", false, &AddressEntryDirectory::new())
+                    .await
+                    .map(|_| payload)
+            }
+        };
+        let sent_copy_subject = |payload: &Value| {
+            let opened = crate::crypto::envelope::decrypt_envelope(
+                payload["encrypted_envelope"].as_str().unwrap(),
+                payload["envelope_nonce"].as_str(),
+                b"vault-pass",
+                Some("ik"),
+                &[],
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(&opened).unwrap()["subject"].clone()
+        };
+
+        let internal = seal(build(&["amy@astermail.org"])).await.unwrap();
+        assert_eq!(internal["is_e2e_encrypted"], json!(true));
+        assert_eq!(internal["subject"], json!(SEALED_SERVER_SUBJECT));
+        assert!(!internal.to_string().contains("Quarterly plan"));
+        assert_eq!(sent_copy_subject(&internal), json!("Quarterly plan"));
+
+        let parsed: Value = serde_json::from_str(internal["body"].as_str().unwrap()).unwrap();
+        let mut message = parse_recipient_message(&parsed, "amy@astermail.org").expect("parsed");
+        message.pq_secret = Some(amy.pq_secret.clone());
+        let keys = RatchetReceiverKeys {
+            identity_secret_d: amy.identity.to_bytes().to_vec(),
+            signed_prekey_secret_d: amy.prekey.to_bytes().to_vec(),
+            signed_prekey_public: amy.prekey_public.clone(),
+        };
+        let opened = decrypt_bootstrap(&keys, &message).expect("decrypted");
+        let bundle = crate::crypto::ratchet_recovery::extract_subject_bundle(&opened);
+        assert_eq!(bundle.subject.as_deref(), Some("Quarterly plan"));
+        assert!(bundle.body.contains("secret body"));
+
+        let mixed = seal(build(&["amy@astermail.org", "carol@example.com"])).await.unwrap();
+        assert_eq!(mixed["is_e2e_encrypted"], json!(false));
+        assert_eq!(mixed["subject"], json!("Quarterly plan"));
+        assert!(mixed["internal_encrypted_body"].as_str().is_some_and(|b| !b.is_empty()));
+        assert_eq!(sent_copy_subject(&mixed), json!("Quarterly plan"));
+
+        let outside = seal(build(&["carol@example.com"])).await.unwrap();
+        assert_eq!(outside["subject"], json!("Quarterly plan"));
         assert_ne!(outside["is_e2e_encrypted"], json!(true));
     }
 
