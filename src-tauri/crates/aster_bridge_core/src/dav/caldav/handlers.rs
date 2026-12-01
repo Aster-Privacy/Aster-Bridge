@@ -527,17 +527,37 @@ async fn get_object(store: &CalendarStore, id: Uuid, name: &str, head: bool) -> 
     resp
 }
 
-async fn put_object(store: &CalendarStore, id: Uuid, name: &str, req: Request) -> Response {
-    if !charset_ok(req.headers()) {
-        return empty_status(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+fn expects_continue(headers: &HeaderMap) -> bool {
+    headers
+        .get(header::EXPECT)
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.trim().eq_ignore_ascii_case("100-continue"))
+}
+
+fn put_refusal(charset_accepted: bool) -> Response {
+    if charset_accepted {
+        caldav_error(StatusCode::FORBIDDEN, "max-resource-size")
+    } else {
+        empty_status(StatusCode::UNSUPPORTED_MEDIA_TYPE)
     }
-    if declared_length(req.headers()).is_some_and(|len| len > MAX_OBJECT_BYTES as u64) {
-        return caldav_error(StatusCode::FORBIDDEN, "max-resource-size");
+}
+
+async fn put_object(store: &CalendarStore, id: Uuid, name: &str, req: Request) -> Response {
+    let charset_accepted = charset_ok(req.headers());
+    let declared = declared_length(req.headers());
+    let refused = !charset_accepted || declared.is_some_and(|len| len > MAX_OBJECT_BYTES as u64);
+    let too_large_to_drain = declared.is_some_and(|len| len > MAX_BODY_BYTES as u64);
+    if refused && (too_large_to_drain || expects_continue(req.headers())) {
+        return put_refusal(charset_accepted);
     }
     let pre = preconditions(req.headers());
-    let body = match axum::body::to_bytes(req.into_body(), MAX_OBJECT_BYTES).await {
-        Ok(bytes) => Zeroizing::new(bytes.to_vec()),
-        Err(_) => return caldav_error(StatusCode::FORBIDDEN, "max-resource-size"),
+    let read = axum::body::to_bytes(req.into_body(), MAX_BODY_BYTES).await;
+    if !charset_accepted {
+        return put_refusal(false);
+    }
+    let body = match read {
+        Ok(bytes) if bytes.len() <= MAX_OBJECT_BYTES => Zeroizing::new(bytes.to_vec()),
+        _ => return put_refusal(true),
     };
     match store.put(id, name, &body, &pre).await {
         Ok(outcome) if outcome.created => empty_status(StatusCode::CREATED),

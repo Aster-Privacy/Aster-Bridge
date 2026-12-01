@@ -1423,7 +1423,7 @@ async fn a_large_first_sync_is_paged_instead_of_refused() {
     all.sort();
     assert_eq!(all.len(), 9);
     assert!(everything.response_for(&h.collection()).is_none());
-    assert!(!everything.body.contains("507"));
+    assert!(!everything.body.contains("HTTP/1.1 507"));
 
     let mut seen: Vec<String> = Vec::new();
     let mut token = String::new();
@@ -1611,6 +1611,17 @@ async fn oversize_and_malformed_bodies_are_refused() {
     let big = h.put_ics("big-1.ics", &huge, &[]).await;
     assert_eq!(big.status, 403);
     assert!(big.body.contains("max-resource-size"));
+
+    let latin = h
+        .call(
+            "PUT",
+            &h.object("latin-1.ics"),
+            &[("content-type", "text/calendar; charset=iso-8859-1")],
+            huge.clone().into_bytes(),
+            true,
+        )
+        .await;
+    assert_eq!(latin.status, 415);
 
     let truncated = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nBEGIN:VEVENT\r\nUID:cut-1\r\n";
     let cut = h.put_ics("cut-1.ics", truncated, &[]).await;
