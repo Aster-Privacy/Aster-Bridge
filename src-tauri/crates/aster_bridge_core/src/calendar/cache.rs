@@ -45,6 +45,10 @@ pub const CURSOR_MAX_AGE_MS: i64 = 20 * 24 * 60 * 60 * 1000;
 pub const FRESH_MAX_AGE: Duration = Duration::from_secs(5);
 pub const SYNC_TOKEN_PREFIX: &str = "https://aster.invalid/ns/sync/";
 const MAX_DELTA_PAGES: usize = 200;
+const BACKOFF_FIRST: Duration = Duration::from_secs(5);
+const BACKOFF_MAX: Duration = Duration::from_secs(600);
+const BACKOFF_REVOKED: Duration = Duration::from_secs(300);
+const RETRY_AFTER_MAX_SECS: u64 = 3600;
 const MAX_FULL_PAGES: usize = 400;
 const MAX_UID_NAME_LEN: usize = 200;
 const MAX_OBJECT_STEM_LEN: usize = 255;
@@ -710,6 +714,11 @@ impl CalendarCache {
         self.calendars_cursor = cursor;
     }
 
+    pub fn reset_cursors(&mut self) {
+        self.calendars_cursor = None;
+        self.events_cursor = None;
+    }
+
     pub fn last_sync_ms(&self) -> Option<i64> {
         self.last_sync_ms
     }
@@ -1022,16 +1031,23 @@ impl CalendarCache {
             }
             let mut groups = BTreeMap::new();
             let mut unrendered_uids = HashSet::new();
+            let mut failed_hrefs = HashSet::new();
+            let mut stale_render = false;
             for mut group in layout.groups {
                 if group.etag.is_empty() {
                     let Some(outcome) = rendered.remove(&(calendar_id, group.href.clone())) else {
+                        failed_hrefs.insert(group.href.clone());
+                        stale_render = true;
                         continue;
                     };
                     if outcome.fingerprint != group.fingerprint {
+                        failed_hrefs.insert(group.href.clone());
+                        stale_render = true;
                         continue;
                     }
                     let Some(ics) = outcome.rendered else {
                         unrendered_uids.insert(group.uid.clone());
+                        failed_hrefs.insert(group.href.clone());
                         continue;
                     };
                     group.etag = etag_for(&ics);
@@ -1039,6 +1055,7 @@ impl CalendarCache {
                 }
                 groups.insert(group.href.clone(), group);
             }
+            self.hold_unreadable_groups(calendar_id, &mut groups, &failed_hrefs);
             let index = self.index.entry(calendar_id).or_default();
             let old = std::mem::take(&mut index.groups);
             for (href, group) in &groups {
@@ -1069,7 +1086,40 @@ impl CalendarCache {
                 .collect();
             self.lru
                 .retain(|key| key.0 != calendar_id || live.contains(&(key.1.clone(), key.2.clone())));
-            self.dirty.remove(&calendar_id);
+            if !stale_render {
+                self.dirty.remove(&calendar_id);
+            }
+        }
+    }
+
+    fn hold_unreadable_groups(
+        &self,
+        calendar_id: Uuid,
+        groups: &mut BTreeMap<String, GroupEntry>,
+        failed_hrefs: &HashSet<String>,
+    ) {
+        let Some(previous) = self.index.get(&calendar_id) else {
+            return;
+        };
+        let live_uids: HashSet<&str> = groups.values().map(|g| g.uid.as_str()).collect();
+        let held: Vec<GroupEntry> = previous
+            .groups
+            .iter()
+            .filter(|(href, group)| {
+                if groups.contains_key(*href) || live_uids.contains(group.uid.as_str()) {
+                    return false;
+                }
+                failed_hrefs.contains(*href)
+                    || group.members.iter().any(|id| {
+                        self.rows
+                            .get(id)
+                            .is_some_and(|row| row.calendar_id == calendar_id && row.entry().is_none())
+                    })
+            })
+            .map(|(_, group)| group.clone())
+            .collect();
+        for group in held {
+            groups.insert(group.href.clone(), group);
         }
     }
 
@@ -1264,10 +1314,51 @@ impl SyncReport {
     }
 }
 
+#[derive(Debug, Default)]
+struct Backoff {
+    until: Option<Instant>,
+    failures: u32,
+    revoked: bool,
+}
+
+impl Backoff {
+    fn active(&self, now: Instant) -> Option<SyncFailure> {
+        let until = self.until?;
+        if now >= until {
+            return None;
+        }
+        if self.revoked {
+            return Some(SyncFailure::Revoked);
+        }
+        let left = until.saturating_duration_since(now).as_secs().max(1);
+        Some(SyncFailure::Retryable { retry_after: Some(left) })
+    }
+
+    fn record(&mut self, failure: &SyncFailure, now: Instant) {
+        self.failures = self.failures.saturating_add(1);
+        let shift = self.failures.saturating_sub(1).min(16);
+        let mut wait = BACKOFF_FIRST.saturating_mul(1u32 << shift).min(BACKOFF_MAX);
+        self.revoked = matches!(failure, SyncFailure::Revoked);
+        match failure {
+            SyncFailure::Revoked => wait = wait.max(BACKOFF_REVOKED),
+            SyncFailure::Retryable { retry_after: Some(secs) } => {
+                wait = wait.max(Duration::from_secs((*secs).min(RETRY_AFTER_MAX_SECS)));
+            }
+            _ => {}
+        }
+        self.until = Some(now + wait);
+    }
+
+    fn clear(&mut self) {
+        *self = Backoff::default();
+    }
+}
+
 pub struct CalendarSync {
     pub cache: tokio::sync::RwLock<CalendarCache>,
     pub freshness: Freshness,
     run: tokio::sync::Mutex<()>,
+    backoff: std::sync::Mutex<Backoff>,
 }
 
 impl Default for CalendarSync {
@@ -1331,6 +1422,7 @@ impl CalendarSync {
             cache: tokio::sync::RwLock::new(CalendarCache::new()),
             freshness: Freshness::default(),
             run: tokio::sync::Mutex::new(()),
+            backoff: std::sync::Mutex::new(Backoff::default()),
         }
     }
 
@@ -1339,6 +1431,11 @@ impl CalendarSync {
         let _running = self.run.lock().await;
         self.cache.write().await.wipe();
         *gate = None;
+        self.backoff_state().clear();
+    }
+
+    fn backoff_state(&self) -> std::sync::MutexGuard<'_, Backoff> {
+        self.backoff.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     pub async fn ensure_fresh(
@@ -1348,11 +1445,35 @@ impl CalendarSync {
         ring: Arc<CalendarKeyring>,
         codec: Arc<dyn CalendarCodec>,
     ) -> Result<bool, SyncFailure> {
-        self.freshness
+        if let Some(failure) = self.backoff_state().active(Instant::now()) {
+            return Err(failure);
+        }
+        self.refresh_now(api, access_token, ring, codec).await
+    }
+
+    pub async fn refresh_now(
+        &self,
+        api: &ApiClient,
+        access_token: &str,
+        ring: Arc<CalendarKeyring>,
+        codec: Arc<dyn CalendarCodec>,
+    ) -> Result<bool, SyncFailure> {
+        let result = self
+            .freshness
             .ensure_fresh(FRESH_MAX_AGE, || async {
                 self.sync_round(api, access_token, ring, codec).await.map(|_| ())
             })
-            .await
+            .await;
+        match &result {
+            Ok(true) => self.backoff_state().clear(),
+            Ok(false) => {}
+            Err(failure) => self.backoff_state().record(failure, Instant::now()),
+        }
+        if matches!(result, Err(SyncFailure::Revoked)) {
+            let _running = self.run.lock().await;
+            self.cache.write().await.wipe();
+        }
+        result
     }
 
     pub async fn sync_round(
@@ -1366,8 +1487,8 @@ impl CalendarSync {
         let mut report = SyncReport::default();
         match self.pull(api, access_token, &ring, &codec, &mut report).await {
             Err(SyncFailure::Api(error)) if error.needs_rebuild() => {
-                tracing::debug!(kind = "calendar_sync", "delta refused, rebuilding");
-                self.cache.write().await.rebuild();
+                tracing::debug!(kind = "calendar_sync", "delta refused, running a full sync");
+                self.cache.write().await.reset_cursors();
                 report = SyncReport {
                     rebuilt: true,
                     ..SyncReport::default()
@@ -1433,6 +1554,9 @@ impl CalendarSync {
         for _ in 0..MAX_DELTA_PAGES {
             let page = api.calendar_list_calendars(access_token, cursor.as_ref()).await?;
             let next = SyncCursor::after_calendar_page(&page);
+            if page.has_more && next.as_ref().is_none_or(|n| Some(n) == cursor.as_ref()) {
+                return Err(SyncFailure::Retryable { retry_after: None });
+            }
             let mut upserts = Vec::new();
             let mut deletes = Vec::new();
             for row in page.calendars {
@@ -1493,6 +1617,9 @@ impl CalendarSync {
             let page = api.calendar_list_events_delta(access_token, &cursor).await?;
             let next = SyncCursor::after_event_page(&page);
             let has_more = page.has_more;
+            if has_more && next.as_ref().is_none_or(|n| *n == cursor) {
+                return Err(SyncFailure::Retryable { retry_after: None });
+            }
             self.apply_event_page(ring, codec, page.events, report).await?;
             if let Some(next) = &next {
                 self.cache.write().await.set_events_cursor(Some(next.clone()));
@@ -2129,6 +2256,44 @@ mod tests {
     }
 
     #[test]
+    fn an_edit_that_cannot_render_keeps_the_last_good_copy() {
+        let ring = ring();
+        let mut cache = loaded(vec![sealed(&ring, id(1), 1, &at(1), json!({"uid": "a"}))]);
+        let etag = cache.group(&cal(), "a.ics").unwrap().etag.clone();
+        let token = cache.sync_token(&cal()).unwrap();
+        apply(&mut cache, &ring, vec![sealed(&ring, id(1), 2, &at(1), json!({"uid": "a", "render_fails": true}))]);
+        assert_eq!(hrefs(&cache), vec!["a.ics".to_string()]);
+        assert_eq!(cache.group(&cal(), "a.ics").unwrap().etag, etag);
+        let changes = cache.changes_since(&cal(), Some(&token)).unwrap();
+        assert!(changes.removed.is_empty());
+        apply(&mut cache, &ring, vec![sealed(&ring, id(1), 3, &at(1), json!({"uid": "a", "title": "fixed"}))]);
+        assert_ne!(cache.group(&cal(), "a.ics").unwrap().etag, etag);
+        apply(&mut cache, &ring, vec![tombstone(id(1), 4)]);
+        assert!(hrefs(&cache).is_empty());
+        let changes = cache.changes_since(&cal(), Some(&token)).unwrap();
+        assert_eq!(changes.removed, vec!["a.ics".to_string()]);
+    }
+
+    #[test]
+    fn a_row_that_stops_decrypting_is_not_reported_as_deleted() {
+        let ring = ring();
+        let mut cache = loaded(vec![
+            sealed(&ring, id(1), 1, &at(1), json!({"uid": "a"})),
+            sealed(&ring, id(2), 1, &at(2), json!({"uid": "b"})),
+        ]);
+        let token = cache.sync_token(&cal()).unwrap();
+        let mut tampered = sealed(&ring, id(1), 2, &at(1), json!({"uid": "a"}));
+        tampered.blob_nonce = Some("AAAAAAAAAAAAAAAA".into());
+        apply(&mut cache, &ring, vec![tampered]);
+        assert!(cache.row(&id(1)).unwrap().entry().is_none());
+        assert_eq!(hrefs(&cache), vec!["a.ics".to_string(), "b.ics".to_string()]);
+        let changes = cache.changes_since(&cal(), Some(&token)).unwrap();
+        assert!(changes.removed.is_empty());
+        apply(&mut cache, &ring, vec![tombstone(id(1), 3)]);
+        assert_eq!(hrefs(&cache), vec!["b.ics".to_string()]);
+    }
+
+    #[test]
     fn sync_log_reports_changes_and_removals() {
         let ring = ring();
         let mut cache = loaded(vec![sealed(&ring, id(1), 1, &at(1), json!({"uid": "a"}))]);
@@ -2657,7 +2822,7 @@ mod tests {
         assert!(report.rebuilt);
         {
             let cache = sync.cache.read().await;
-            assert_ne!(cache.epoch(), epoch);
+            assert_eq!(cache.epoch(), epoch);
             assert_eq!(hrefs(&cache), vec!["e1.ics", "e2.ics", "e3.ics"]);
         }
 
@@ -2687,6 +2852,102 @@ mod tests {
         assert_eq!(sync.cache.read().await.row_count(), 0);
         assert!(sync.ensure_fresh(&api, "tok", ring, codec).await.unwrap());
         assert_eq!(sync.cache.read().await.row_count(), 3);
+    }
+
+    #[test]
+    fn failed_syncs_back_off_and_reset_on_success() {
+        let now = Instant::now();
+        let mut backoff = Backoff::default();
+        assert!(backoff.active(now).is_none());
+        backoff.record(&SyncFailure::Unavailable, now);
+        assert!(matches!(backoff.active(now), Some(SyncFailure::Retryable { retry_after: Some(5) })));
+        assert!(backoff.active(now + Duration::from_secs(5)).is_none());
+        for _ in 0..30 {
+            backoff.record(&SyncFailure::Stopped, now);
+        }
+        assert!(backoff.active(now + BACKOFF_MAX - Duration::from_secs(1)).is_some());
+        assert!(backoff.active(now + BACKOFF_MAX).is_none());
+        backoff.clear();
+        backoff.record(&SyncFailure::Retryable { retry_after: Some(90) }, now);
+        assert!(backoff.active(now + Duration::from_secs(89)).is_some());
+        backoff.record(&SyncFailure::Retryable { retry_after: Some(u64::MAX) }, now);
+        assert!(backoff.active(now + Duration::from_secs(RETRY_AFTER_MAX_SECS)).is_none());
+        backoff.clear();
+        backoff.record(&SyncFailure::Revoked, now);
+        assert!(matches!(backoff.active(now + Duration::from_secs(60)), Some(SyncFailure::Revoked)));
+    }
+
+    #[tokio::test]
+    async fn a_failing_backend_is_not_hammered() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = Router::new().route(
+            "/calendar/v1/calendars",
+            get(move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    (AxumStatus::INTERNAL_SERVER_ERROR, "down").into_response()
+                }
+            }),
+        );
+        let api = serve(app).await;
+        let sync = CalendarSync::new();
+        let ring = Arc::new(ring());
+        let codec: Arc<dyn CalendarCodec> = Arc::new(FakeCodec);
+        for _ in 0..20 {
+            assert!(sync.ensure_fresh(&api, "tok", ring.clone(), codec.clone()).await.is_err());
+        }
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn losing_the_plan_clears_decrypted_events() {
+        let app = Router::new().route(
+            "/calendar/v1/calendars",
+            get(|| async {
+                (
+                    AxumStatus::FORBIDDEN,
+                    Json(json!({"error": "plan_upgrade_required", "message": "upgrade"})),
+                )
+                    .into_response()
+            }),
+        );
+        let api = serve(app).await;
+        let sync = CalendarSync::new();
+        let ring = Arc::new(ring());
+        *sync.cache.write().await = loaded(vec![sealed(&ring, id(1), 1, &at(1), json!({"uid": "a"}))]);
+        let codec: Arc<dyn CalendarCodec> = Arc::new(FakeCodec);
+        assert!(matches!(
+            sync.ensure_fresh(&api, "tok", ring.clone(), codec.clone()).await,
+            Err(SyncFailure::Revoked)
+        ));
+        let cache = sync.cache.read().await;
+        assert!(cache.row(&id(1)).is_none());
+        assert!(cache.index(&cal()).is_none());
+    }
+
+    #[tokio::test]
+    async fn a_delta_page_that_does_not_advance_stops() {
+        let hits = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = hits.clone();
+        let stuck = json!({"calendars": [], "server_time": "2026-11-30T00:00:00Z", "has_more": true});
+        let app = Router::new().route(
+            "/calendar/v1/calendars",
+            get(move || {
+                let counter = counter.clone();
+                let stuck = stuck.clone();
+                async move {
+                    counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    Json(stuck).into_response()
+                }
+            }),
+        );
+        let api = serve(app).await;
+        let sync = CalendarSync::new();
+        let result = sync.sync_round(&api, "tok", Arc::new(ring()), Arc::new(FakeCodec)).await;
+        assert!(matches!(result, Err(SyncFailure::Retryable { .. })));
+        assert!(hits.load(std::sync::atomic::Ordering::SeqCst) <= 2);
     }
 
     #[tokio::test]

@@ -408,7 +408,7 @@ impl CalendarStore {
         self.sync.freshness.invalidate().await;
         let token = self.token().await;
         self.sync
-            .ensure_fresh(&self.client, &token, ring.clone(), self.codec.clone())
+            .refresh_now(&self.client, &token, ring.clone(), self.codec.clone())
             .await
             .map(|_| ())
             .map_err(|e| self.fail(sync_error(e)))

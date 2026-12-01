@@ -1529,7 +1529,7 @@ async fn web_side_changes_reach_clients_after_refresh() {
 }
 
 #[tokio::test]
-async fn sync_tokens_from_another_epoch_are_invalid() {
+async fn sync_tokens_survive_a_full_resync() {
     let h = Harness::start().await;
     let forged = h.sync("https://aster.invalid/ns/sync/forged-1").await;
     assert_eq!(forged.status, 403);
@@ -1547,13 +1547,11 @@ async fn sync_tokens_from_another_epoch_are_invalid() {
     let expired_at = calls.iter().position(|call| call == "delta expired").expect("delta refused");
     assert!(calls[expired_at..].iter().any(|call| call == "full"));
     let rebuilt = tags.between("<D:sync-token>", "</D:sync-token>").unwrap();
-    assert_ne!(rebuilt, token);
+    assert_eq!(rebuilt, token);
 
     let old = h.sync(&token).await;
-    assert_eq!(old.status, 403);
-    assert!(old.body.contains("valid-sync-token"));
-    let current = h.sync(&rebuilt).await;
-    assert_eq!(current.status, 207);
+    assert_eq!(old.status, 207);
+    assert_eq!(old.between("<D:sync-token>", "</D:sync-token>").unwrap(), token);
 }
 
 fn wide_series(uid: &str, attendees: usize) -> String {
