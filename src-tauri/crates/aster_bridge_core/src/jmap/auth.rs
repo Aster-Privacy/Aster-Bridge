@@ -570,11 +570,11 @@ mod tests {
         assert!(!is_local_peer(mapped_lan));
         assert!(!is_local_peer("0.0.0.0".parse().unwrap()));
 
-        let thunderbird = failure_key(v4, "me@aster.test", "good-password");
-        assert_eq!(thunderbird, failure_key(v6, "ME@aster.test", "good-password"));
-        assert_eq!(thunderbird, failure_key(mapped, "me@aster.test", "good-password"));
-        assert_ne!(thunderbird, failure_key(v4, "me@aster.test", "stale-password"));
-        assert_ne!(thunderbird, failure_key(v4, "other@aster.test", "good-password"));
+        let signed_in_client = failure_key(v4, "me@aster.test", "good-password");
+        assert_eq!(signed_in_client, failure_key(v6, "ME@aster.test", "good-password"));
+        assert_eq!(signed_in_client, failure_key(mapped, "me@aster.test", "good-password"));
+        assert_ne!(signed_in_client, failure_key(v4, "me@aster.test", "stale-password"));
+        assert_ne!(signed_in_client, failure_key(v4, "other@aster.test", "good-password"));
         assert_ne!(
             failure_key(v4, "ab", "c"),
             failure_key(v4, "a", "bc"),
