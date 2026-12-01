@@ -241,6 +241,11 @@ where
         .collect()
 }
 
+fn claim_lock(locks: &mut HashMap<Uuid, Arc<Mutex<()>>>, calendar_id: Uuid) -> Arc<Mutex<()>> {
+    locks.retain(|id, lock| *id == calendar_id || Arc::strong_count(lock) > 1);
+    locks.entry(calendar_id).or_default().clone()
+}
+
 impl CalendarStore {
     pub fn new(client: Arc<ApiClient>, session: Arc<RwLock<Session>>, codec: Arc<dyn CalendarCodec>) -> Self {
         Self {
@@ -314,7 +319,7 @@ impl CalendarStore {
             Ok(locks) => locks,
             Err(poisoned) => poisoned.into_inner(),
         };
-        locks.entry(calendar_id).or_default().clone()
+        claim_lock(&mut locks, calendar_id)
     }
 
     async fn token(&self) -> Zeroizing<String> {
@@ -883,6 +888,9 @@ impl CalendarStore {
 
     pub async fn delete(&self, calendar_id: Uuid, name: &str, pre: &Preconditions) -> Result<(), StoreError> {
         let ring = self.ready().await?;
+        if self.sync.cache.read().await.calendar(&calendar_id).is_none() {
+            return Err(StoreError::NotFound);
+        }
         if !ring.can_write() {
             return Err(StoreError::NoWriteKey);
         }
@@ -944,6 +952,9 @@ impl CalendarStore {
 
     pub async fn patch_calendar(&self, calendar_id: Uuid, patch: &CalendarPatch) -> Result<(), StoreError> {
         let ring = self.ready().await?;
+        if self.sync.cache.read().await.calendar(&calendar_id).is_none() {
+            return Err(StoreError::NotFound);
+        }
         if !ring.can_write() {
             return Err(StoreError::NoWriteKey);
         }
@@ -1042,6 +1053,24 @@ mod tests {
         assert!(!preconditions_hold(&pre(Some(&["\"b\""]), None), Some("\"a\"")));
         assert!(!preconditions_hold(&pre(Some(&["W/\"a\""]), None), Some("\"a\"")));
         assert!(!preconditions_hold(&pre(None, Some(&["\"a\""])), Some("\"a\"")));
+    }
+
+    #[test]
+    fn idle_calendar_locks_are_released() {
+        let mut locks = HashMap::new();
+        for _ in 0..64 {
+            drop(claim_lock(&mut locks, Uuid::new_v4()));
+        }
+        assert!(locks.len() <= 1);
+        let held_id = Uuid::new_v4();
+        let held = claim_lock(&mut locks, held_id);
+        drop(claim_lock(&mut locks, Uuid::new_v4()));
+        assert!(locks.contains_key(&held_id));
+        let again = claim_lock(&mut locks, held_id);
+        assert!(Arc::ptr_eq(&held, &again));
+        drop((held, again));
+        drop(claim_lock(&mut locks, Uuid::new_v4()));
+        assert!(!locks.contains_key(&held_id));
     }
 
     #[test]
