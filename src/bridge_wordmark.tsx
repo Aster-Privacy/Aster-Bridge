@@ -21,7 +21,7 @@
 
 import { useTranslation } from "react-i18next";
 
-export const BRIDGE_MARK_SRC = "/bridge_mark.png";
+export const BRIDGE_MARK_SRC = "/bridge_mark.svg";
 
 type WordmarkSize = "sm" | "lg";
 
