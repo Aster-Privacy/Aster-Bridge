@@ -644,6 +644,17 @@ fn time_range_recurring_series() {
 }
 
 #[test]
+fn time_range_includes_series_with_period_dates() {
+    let body = "BEGIN:VEVENT\r\nUID:p1\r\nDTSTAMP:20260101T000000Z\r\nDTSTART:20260302T100000Z\r\nDTEND:20260302T110000Z\r\nRDATE;VALUE=PERIOD:20260601T100000Z/20260601T110000Z\r\nEND:VEVENT\r\n";
+    let resource = parse_resource(wrap(body).as_bytes()).expect("parse");
+    let blob = merge_component(None, &resource.components[0]).expect("merge");
+    let june_first = 1_780_308_000_000;
+    assert!(overlaps(&[&blob], Some(june_first), Some(june_first + 3_600_000)));
+    let plain = timed_blob();
+    assert!(!overlaps(&[&plain], Some(june_first), Some(june_first + 3_600_000)));
+}
+
+#[test]
 fn text_matching() {
     let blob = timed_blob();
     assert!(text_match(&[&blob], "SUMMARY", "TEAM", MatchMode::Contains, false));

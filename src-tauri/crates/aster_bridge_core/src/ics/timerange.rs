@@ -13,7 +13,7 @@ use super::limits::{MAX_BLOB_EXDATES, MAX_WINDOW_RESULTS};
 use super::rrule::{
     exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts, series_zone, Budget, Series,
 };
-use super::write::{blob_rule, max_ms, min_ms, normalize_identifier};
+use super::write::{blob_rule, extra_object, max_ms, min_ms, normalize_identifier};
 
 struct Span {
     starts_ms: i64,
@@ -33,6 +33,18 @@ fn span_of(blob: &Map<String, Value>) -> Option<Span> {
         ends_ms,
         all_day: blob.get("is_all_day") == Some(&Value::Bool(true)),
     })
+}
+
+fn has_period_dates(blob: &Map<String, Value>) -> bool {
+    extra_object(blob)
+        .and_then(|o| o.get("props"))
+        .and_then(Value::as_array)
+        .is_some_and(|props| {
+            props
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|raw| raw.get(..6).is_some_and(|head| head.eq_ignore_ascii_case("RDATE;")))
+        })
 }
 
 fn instance_overlaps(start: i64, end: i64, all_day: bool, range_start: i64, range_end: i64) -> bool {
@@ -61,6 +73,9 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
             continue;
         };
         let is_override = normalize_identifier(blob.get("recurrence_id")).is_some();
+        if !is_override && has_period_dates(blob) {
+            return true;
+        }
         let rule = if is_override { None } else { blob_rule(blob) };
         let Some(rule) = rule else {
             if instance_overlaps(span.starts_ms, span.ends_ms, span.all_day, range_start, range_end) {
