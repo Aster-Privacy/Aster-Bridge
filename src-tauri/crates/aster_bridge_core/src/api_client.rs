@@ -183,6 +183,26 @@ fn legacy_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
     }
     if status == reqwest::StatusCode::BAD_REQUEST {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
+            if parsed.get("code").and_then(|v| v.as_str()) == Some(crate::crypto::own_address::SELF_COPY_REQUIRED_CODE) {
+                let listed = parsed
+                    .get("self_addresses")
+                    .or_else(|| parsed.get("details").and_then(|d| d.get("self_addresses")))
+                    .and_then(|v| v.as_array())
+                    .map(|list| {
+                        list.iter()
+                            .filter_map(|v| v.as_str())
+                            .take(32)
+                            .collect::<Vec<_>>()
+                            .join(",")
+                    })
+                    .unwrap_or_default();
+                return BridgeError::Api(format!(
+                    "{}: {} {}",
+                    status,
+                    crate::crypto::own_address::SELF_COPY_REQUIRED_CODE,
+                    listed
+                ));
+            }
             if parsed.get("code").and_then(|v| v.as_str()) == Some("ATTACHMENTS_TOO_LARGE") {
                 let msg = parsed
                     .get("error")

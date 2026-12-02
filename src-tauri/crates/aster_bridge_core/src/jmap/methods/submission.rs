@@ -318,6 +318,7 @@ pub async fn set(
                 )
                 .await;
                 attach_sent_copy(ctx, &mut b).await;
+                let unsealed = b.clone();
                 if let Err(e) = crate::crypto::internal_send::seal_internal_body(
                     &mut b,
                     &ctx.session,
@@ -333,7 +334,7 @@ pub async fn set(
                     );
                     continue;
                 }
-                b
+                (b, unsealed)
             }
             Err(description) => {
                 not_created.insert(
@@ -344,7 +345,26 @@ pub async fn set(
             }
         };
 
-        match ctx.client.send_mail(&access_token, &body).await {
+        let (body, unsealed) = body;
+        let mut outcome = ctx.client.send_mail(&access_token, &body).await;
+        if let Err(error) = &outcome {
+            if crate::crypto::internal_send::learn_self_copy_required(&ctx.session, error).await {
+                let mut again = unsealed;
+                outcome = match crate::crypto::internal_send::seal_internal_body(
+                    &mut again,
+                    &ctx.session,
+                    &ctx.client,
+                    &ctx.db,
+                    &access_token,
+                )
+                .await
+                {
+                    Ok(()) => ctx.client.send_mail(&access_token, &again).await,
+                    Err(sealing_error) => Err(sealing_error),
+                };
+            }
+        }
+        match outcome {
             Ok(_) => {
                 let sub_id = format!("submission-{}", resolved_id);
                 created.insert(
