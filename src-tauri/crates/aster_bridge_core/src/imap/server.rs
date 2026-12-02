@@ -1788,13 +1788,18 @@ where
                         if null_parts.len() >= 3 {
                             let authcid = String::from_utf8_lossy(null_parts[1]);
                             let password = String::from_utf8_lossy(null_parts[2]);
-                            let username_ok = {
-                                let s = session.read().await;
-                                !s.email.is_empty()
-                                    && (authcid.is_empty() || s.accepts_login_name(&authcid))
-                            };
-                            if username_ok {
-                                match passwords.verify_mail_outcome(&authcid, &password).await {
+                            let signed_in = !session.read().await.email.is_empty();
+                            if signed_in {
+                                let outcome = match passwords.verify_mail_outcome(&authcid, &password).await {
+                                    VerifyOutcome::Matched(_)
+                                        if !authcid.is_empty()
+                                            && !session.read().await.accepts_login_name(&authcid) =>
+                                    {
+                                        VerifyOutcome::NoMatch
+                                    }
+                                    other => other,
+                                };
+                                match outcome {
                                     VerifyOutcome::Matched(pw_id) => {
                                         if let Some(text) = crate::sign_in_notice::pending_reply() {
                                             write_no(&mut writer, &tag, &format!("[UNAVAILABLE] {}", text)).await?;
@@ -3404,12 +3409,11 @@ async fn handle_login(
     };
     let (username, password) = (username.as_str(), password.as_str());
 
-    if !session.read().await.accepts_login_name(username) {
-        write_no(writer, tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT)).await?;
-        return Ok(false);
-    }
-
-    match passwords.verify_mail_outcome(username, password).await {
+    let outcome = match passwords.verify_mail_outcome(username, password).await {
+        VerifyOutcome::Matched(_) if !session.read().await.accepts_login_name(username) => VerifyOutcome::NoMatch,
+        other => other,
+    };
+    match outcome {
         VerifyOutcome::Matched(pw_id) => {
             if let Some(text) = crate::sign_in_notice::pending_reply() {
                 write_no(writer, tag, &format!("[UNAVAILABLE] {}", text)).await?;
