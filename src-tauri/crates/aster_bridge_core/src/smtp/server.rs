@@ -1262,18 +1262,28 @@ async fn send_via_api(
     recipients: &[String],
     raw_message: &[u8],
 ) -> std::result::Result<bool, crate::error::BridgeError> {
-    let (payload, access_token) = build_threaded_send_payload(
-        raw_message,
-        from.clone(),
-        recipients.to_vec(),
-        session,
-        client,
-        db,
-    )
-    .await?;
-    let stores_sent_copy = crate::smtp::reply_thread::stores_sent_copy(&payload);
-    client.send_mail(&access_token, &payload).await?;
-    Ok(stores_sent_copy)
+    let mut retried = false;
+    loop {
+        let (payload, access_token) = build_threaded_send_payload(
+            raw_message,
+            from.clone(),
+            recipients.to_vec(),
+            session,
+            client,
+            db,
+        )
+        .await?;
+        let stores_sent_copy = crate::smtp::reply_thread::stores_sent_copy(&payload);
+        match client.send_mail(&access_token, &payload).await {
+            Ok(()) => return Ok(stores_sent_copy),
+            Err(error)
+                if !retried && crate::crypto::internal_send::learn_self_copy_required(session, &error).await =>
+            {
+                retried = true;
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 pub(crate) fn log_send_failure(message: &str) {

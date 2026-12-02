@@ -453,6 +453,7 @@ async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> R
 
     guard.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
 
+    aster_bridge_core::crypto::own_address::clear_all_learned();
     guard.session = None;
     guard.passwords = None;
     guard.display_name = None;
@@ -492,6 +493,7 @@ async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> R
 async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
     let mut guard = state.0.lock().await;
     guard.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
+    aster_bridge_core::crypto::own_address::clear_all_learned();
     guard.db.clear_all_user_data().map_err(|e| e.to_string())?;
     if let Err(e) = auth::vault_floor::forget_all(&guard.config.data_dir) {
         tracing::warn!("the saved record of account keys was not removed: {}", e);
