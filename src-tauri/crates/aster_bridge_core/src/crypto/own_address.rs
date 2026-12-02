@@ -144,6 +144,12 @@ pub fn clear_learned(user_id: &Uuid) {
     }
 }
 
+pub fn clear_all_learned() {
+    if let Ok(mut map) = LEARNED.lock() {
+        map.clear();
+    }
+}
+
 pub fn dedupe_own_forms(addresses: &[String]) -> Vec<String> {
     let mut seen: Vec<String> = Vec::new();
     let mut out = Vec::new();
@@ -192,5 +198,13 @@ mod tests {
             "c@astermail.org".to_string(),
         ];
         assert_eq!(dedupe_own_forms(&list).len(), 2);
+    }
+
+    #[test]
+    fn signing_out_forgets_every_learned_address() {
+        let user = Uuid::new_v4();
+        LEARNED.lock().unwrap().insert(user, vec!["x@custom.example".to_string()]);
+        clear_all_learned();
+        assert!(LEARNED.lock().unwrap().get(&user).is_none());
     }
 }
