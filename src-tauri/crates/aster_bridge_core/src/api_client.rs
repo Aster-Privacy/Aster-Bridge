@@ -37,6 +37,8 @@ const USER_AGENT: &str = concat!("AsterBridge/", env!("CARGO_PKG_VERSION"));
 
 pub const VAULT_LEVEL_HEADER: &str = "x-aster-vault-level";
 pub const VAULT_LEVEL: &str = "2";
+pub const CRYPTO_VERSION_PARAM: &str = "crypto_version";
+pub const CRYPTO_VERSION: u32 = 1;
 
 fn default_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -1287,6 +1289,7 @@ impl ApiClient {
                 urlencoding_path(username)
             ))
             .query(&[("email", email)])
+            .query(&[(CRYPTO_VERSION_PARAM, CRYPTO_VERSION)])
             .bearer_auth(access_token)
             .send()
             .await?;
@@ -1325,6 +1328,7 @@ impl ApiClient {
                 urlencoding_path(username)
             ))
             .query(&query)
+            .query(&[(CRYPTO_VERSION_PARAM, CRYPTO_VERSION)])
             .bearer_auth(access_token)
             .send()
             .await?;
@@ -2659,6 +2663,47 @@ mod tests {
         let seen = seen.lock().await;
         assert_eq!(seen.len(), 3);
         assert!(seen.iter().all(|username| username == hostile));
+    }
+
+    #[tokio::test]
+    async fn every_prekey_bundle_fetch_names_the_crypto_version() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        let seen: Arc<TokioMutex<Vec<HashMap<String, String>>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let cap = seen.clone();
+        let app = Router::new().route(
+            "/crypto/v1/ratchet/prekey-bundle/:username",
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let cap = cap.clone();
+                async move {
+                    cap.lock().await.push(query);
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+        let base = spawn(app).await;
+        let client = ApiClient::new_with_base_url(&base);
+
+        let _ = client.get_prekey_bundle("tok", "bob", "bob@astermail.org").await;
+        let _ = client.find_prekey_bundle("tok", "bob", "bob@astermail.org").await;
+        let _ = client
+            .find_prekey_bundle_in_scope("tok", "bob", "bob@astermail.org", true)
+            .await;
+        let _ = client.find_prekey_bundle_in_scope("tok", "bob", "", true).await;
+
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 4);
+        for query in seen.iter() {
+            assert_eq!(
+                query.get(CRYPTO_VERSION_PARAM).map(String::as_str),
+                Some(CRYPTO_VERSION.to_string().as_str())
+            );
+        }
+        assert_eq!(seen[0].get("email").map(String::as_str), Some("bob@astermail.org"));
+        assert_eq!(seen[2].get("scope").map(String::as_str), Some("address"));
+        assert!(!seen[3].contains_key("scope"));
+        assert_eq!(CRYPTO_VERSION, 1);
     }
 
     #[test]
