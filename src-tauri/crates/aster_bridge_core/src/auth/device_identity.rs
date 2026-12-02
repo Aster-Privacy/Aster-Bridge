@@ -498,12 +498,18 @@ fn identity_from_stored(stored: StoredIdentity) -> Result<DeviceIdentity, String
     })
 }
 
+fn random_key_bytes() -> zeroize::Zeroizing<[u8; 32]> {
+    let mut bytes = zeroize::Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(&mut *bytes);
+    bytes
+}
+
 pub fn get_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, String> {
     if let Some(stored) = load_stored(data_dir)? {
         return identity_from_stored(stored);
     }
 
-    let ed25519_signing_key = SigningKey::generate(&mut OsRng);
+    let ed25519_signing_key = SigningKey::from_bytes(&random_key_bytes());
     let mut ed25519_sk_bytes = ed25519_signing_key.to_bytes();
 
     let (dk, ek): (MlKemDecapKey, MlKemEncapKey) = MlKem768::generate(&mut OsRng);
@@ -512,7 +518,7 @@ pub fn get_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, String>
     mlkem_sk_encoded.zeroize();
     let mlkem_pk_bytes = ek.as_bytes().to_vec();
 
-    let x25519_static_secret = StaticSecret::random_from_rng(OsRng);
+    let x25519_static_secret = StaticSecret::from(*random_key_bytes());
     let mut x25519_sk_bytes: [u8; 32] = x25519_static_secret.to_bytes();
     let x25519_public_bytes = *XPublicKey::from(&x25519_static_secret).as_bytes();
 
@@ -780,7 +786,7 @@ pub fn seal_vault_envelope(
         .as_slice()
         .try_into()
         .map_err(|_| "x25519 public size".to_string())?;
-    let eph_secret = StaticSecret::random_from_rng(OsRng);
+    let eph_secret = StaticSecret::from(*random_key_bytes());
     let eph_public = XPublicKey::from(&eph_secret);
     let ss_cl = eph_secret.diffie_hellman(&XPublicKey::from(x25519_bytes));
 
@@ -1306,9 +1312,9 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn test_identity() -> DeviceIdentity {
-        let ed25519_signing_key = SigningKey::generate(&mut OsRng);
+        let ed25519_signing_key = SigningKey::from_bytes(&random_key_bytes());
         let (dk, ek): (MlKemDecapKey, MlKemEncapKey) = MlKem768::generate(&mut OsRng);
-        let x25519_static_secret = StaticSecret::random_from_rng(OsRng);
+        let x25519_static_secret = StaticSecret::from(*random_key_bytes());
         let x25519_public_bytes = *XPublicKey::from(&x25519_static_secret).as_bytes();
         DeviceIdentity {
             device_id: None,
@@ -1395,7 +1401,7 @@ pub(crate) mod tests {
     fn a_v2_envelope_sealed_to_other_signing_key_is_refused() {
         let identity = test_identity();
         let (_, mlkem_pk, x25519_pk) = get_pubkeys(&identity);
-        let stranger = b64url(SigningKey::generate(&mut OsRng).verifying_key().as_bytes());
+        let stranger = b64url(SigningKey::from_bytes(&random_key_bytes()).verifying_key().as_bytes());
         let envelope =
             seal_vault_envelope(&stranger, &mlkem_pk, &x25519_pk, b"vault-passphrase", 2).unwrap();
         assert!(unseal_vault_envelope(&identity, &envelope).is_err());
