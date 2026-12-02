@@ -819,7 +819,7 @@ fn render_event(
     push_folded(out, "END:VEVENT");
 }
 
-fn timezone_window(members: &[&Member]) -> (i64, i64) {
+fn timezone_window(members: &[&Member]) -> (i64, i64, i64) {
     let earliest = members.iter().map(|m| m.starts_ms).min().unwrap_or(0);
     let mut latest = members.iter().map(|m| m.ends_ms).max().unwrap_or(earliest);
     for member in members {
@@ -831,7 +831,8 @@ fn timezone_window(members: &[&Member]) -> (i64, i64) {
     latest = latest.max(updated.saturating_add(TIMEZONE_TAIL_MS));
     let from = earliest.saturating_sub(TIMEZONE_LEAD_MS).clamp(min_ms(), max_ms());
     let to = latest.clamp(min_ms(), max_ms()).max(from);
-    (from, to)
+    let anchor = updated.max(earliest).clamp(from, to);
+    (from, to, anchor)
 }
 
 pub(crate) fn render_resource(
@@ -920,9 +921,9 @@ fn render_with_steps(
         }
     }
     if !zones.is_empty() {
-        let (from, to) = timezone_window(&all);
+        let (from, to, anchor) = timezone_window(&all);
         for tz in &zones {
-            render_vtimezone(&mut head, *tz, from, to);
+            render_vtimezone(&mut head, *tz, from, to, anchor);
         }
     }
     let override_ms: Vec<i64> = overrides.iter().filter_map(|m| m.recurrence_ms).collect();

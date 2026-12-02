@@ -637,7 +637,7 @@ fn find_transition(tz: Tz, low: i64, high: i64) -> i64 {
     hi * 1_000
 }
 
-pub(crate) fn render_vtimezone(out: &mut String, tz: Tz, from_ms: i64, to_ms: i64) {
+pub(crate) fn render_vtimezone(out: &mut String, tz: Tz, from_ms: i64, to_ms: i64, anchor_ms: i64) {
     push_folded(out, "BEGIN:VTIMEZONE");
     push_folded(out, &format!("TZID:{}", tz.name()));
     let step = DAY_MS / 2;
@@ -656,6 +656,10 @@ pub(crate) fn render_vtimezone(out: &mut String, tz: Tz, from_ms: i64, to_ms: i6
             };
             let after = zone_state(tz, at);
             if observances.len() + 1 >= MAX_OBSERVANCES {
+                let front_gap = observances.front().map_or(0, |o| anchor_ms.saturating_sub(o.0).max(0));
+                if at.saturating_sub(anchor_ms) > front_gap {
+                    break;
+                }
                 observances.pop_front();
             }
             observances.push_back((at, state.0, after.0, after.1, after.2.clone()));
@@ -719,13 +723,40 @@ mod tests {
         let mut body = String::from("BEGIN:VCALENDAR
 VERSION:2.0
 ");
-        render_vtimezone(&mut body, tz, wall_to_ms(&date_wall(1959, 1, 5)), wall_to_ms(&date_wall(2028, 6, 1)));
+        render_vtimezone(
+            &mut body,
+            tz,
+            wall_to_ms(&date_wall(1959, 1, 5)),
+            wall_to_ms(&date_wall(2028, 6, 1)),
+            wall_to_ms(&date_wall(2026, 6, 1)),
+        );
         body.push_str("END:VCALENDAR
 ");
         let tree = parse_tree(body.as_bytes()).expect("tree");
         assert!(tree.children[0].children.len() <= MAX_OBSERVANCES);
         let zone = CustomZone::from_node(&tree.children[0]).expect("zone");
         for (y, m, d) in [(1959, 2, 1), (2026, 1, 15), (2026, 7, 15), (2027, 12, 1)] {
+            let t = wall_to_ms(&date_wall(y, m, d));
+            assert_eq!(zone.offset_ms(t), named_offset_ms(tz, t), "{y}-{m}-{d}");
+        }
+    }
+
+    #[test]
+    fn long_future_windows_keep_the_transitions_near_the_anchor() {
+        let tz = Tz::America__New_York;
+        let mut body = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
+        render_vtimezone(
+            &mut body,
+            tz,
+            wall_to_ms(&date_wall(2025, 6, 1)),
+            wall_to_ms(&date_wall(2126, 6, 1)),
+            wall_to_ms(&date_wall(2026, 6, 1)),
+        );
+        body.push_str("END:VCALENDAR\r\n");
+        let tree = parse_tree(body.as_bytes()).expect("tree");
+        assert!(tree.children[0].children.len() <= MAX_OBSERVANCES);
+        let zone = CustomZone::from_node(&tree.children[0]).expect("zone");
+        for (y, m, d) in [(2025, 12, 15), (2026, 1, 15), (2026, 7, 15), (2040, 1, 15), (2040, 7, 15), (2080, 1, 15)] {
             let t = wall_to_ms(&date_wall(y, m, d));
             assert_eq!(zone.offset_ms(t), named_offset_ms(tz, t), "{y}-{m}-{d}");
         }
@@ -761,7 +792,7 @@ VERSION:2.0
         let from = wall_to_ms(&date_wall(2025, 1, 1));
         let to = wall_to_ms(&date_wall(2028, 1, 1));
         let mut out = String::from("BEGIN:VCALENDAR\r\nVERSION:2.0\r\n");
-        render_vtimezone(&mut out, tz, from, to);
+        render_vtimezone(&mut out, tz, from, to, from);
         out.push_str("END:VCALENDAR\r\n");
         assert_eq!(out.matches("BEGIN:DAYLIGHT").count(), 3);
         let tree = parse_tree(out.as_bytes()).expect("tree");
