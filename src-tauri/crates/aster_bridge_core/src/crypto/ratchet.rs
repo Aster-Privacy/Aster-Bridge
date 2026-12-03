@@ -69,7 +69,7 @@ const P256_PUBLIC_LEN: usize = 65;
 const KDF_INFO_ROOT: &[u8] = b"Aster Mail_Root_KDF";
 const KDF_INFO_CHAIN: &[u8] = b"Aster Mail_Chain_KDF";
 const RATCHET_HEADER_AD_PREFIX: &[u8] = b"astermail-ratchet-header-v2";
-pub(crate) const ZERO_SALT_32: [u8; 32] = [0u8; 32];
+const ZERO_SALT_32: [u8; 32] = [0u8; 32];
 
 pub const PQ_IDENTITY_KEY_ID: i32 = -1;
 

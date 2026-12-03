@@ -24,14 +24,19 @@ use serde_json::Value;
 use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
-use crate::crypto::ratchet::{hkdf_sha256, ZERO_SALT_32};
+use hkdf::Hkdf;
+use sha2::Sha256;
 
 const KEY_COMMITMENT_LABEL: &[u8] = b"aster-ratchet-key-commit-v1";
 const KEY_COMMITMENT_LEN: usize = 32;
 const ENCODED_COMMITMENT_MAX_LEN: usize = 48;
 
 pub fn derive_key_commitment(message_key: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
-    hkdf_sha256(message_key, &ZERO_SALT_32, KEY_COMMITMENT_LABEL, KEY_COMMITMENT_LEN).map(Zeroizing::new)
+    let mut okm = Zeroizing::new(vec![0u8; KEY_COMMITMENT_LEN]);
+    Hkdf::<Sha256>::new(None, message_key)
+        .expand(KEY_COMMITMENT_LABEL, &mut okm)
+        .map_err(|e| format!("hkdf expand: {}", e))?;
+    Ok(okm)
 }
 
 fn decode_key_commitment(encoded: &str) -> Option<Vec<u8>> {
