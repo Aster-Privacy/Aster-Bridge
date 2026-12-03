@@ -33,6 +33,7 @@ pub mod external_pgp_key;
 pub mod folder;
 pub mod inbound;
 pub mod internal_send;
+pub mod key_commitment;
 pub mod mail_legacy_retirement;
 pub mod one_time_prekeys;
 pub mod pgp_mime;
