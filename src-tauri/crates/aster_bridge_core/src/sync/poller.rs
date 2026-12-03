@@ -2702,7 +2702,6 @@ async fn try_decrypt_internal_mail(
     let mut opened_account_bound = false;
     let mut opened_with_account_keys = false;
     let mut opened_unbound_escrow = false;
-    let mut retired_sender_key = false;
     let mut trusted_bound_opening = false;
     let received_at_us = item_received_at_us(item);
     let mut failed_steps: Vec<&str> = Vec::new();
@@ -2730,7 +2729,7 @@ async fn try_decrypt_internal_mail(
                 BootstrapOutcome::Opened(bootstrap) => {
                     opened_with_account_keys = bootstrap.account_keys || derived_for_primary(ctx, &attempt.address);
                     let standing = sender_key_standing(ctx, &sender_email, sender_identity, received_at_us).await;
-                    retired_sender_key = standing.is_retired();
+                    let retired_sender_key = standing.is_retired();
                     let published = standing.confirms();
                     sender_unverified = match sender_pin(ctx, &sender_email) {
                         Ok(pin) => !bootstrap_sender_verified(pin.as_ref(), sender_identity, published),
