@@ -28,6 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::address_identity::AddressKeyring;
 use crate::crypto::inbound::decode_pq_decap_key;
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::one_time_prekeys::PrekeySeal;
 use crate::crypto::ratchet::{
     b64_decode, ecdh_p256, hkdf_sha256, jwk_d_bytes, ml_kem768_decapsulate, serialize_bound_header_ad,
@@ -405,6 +406,9 @@ fn header_u32(header: &Value, key: &str) -> Option<u32> {
 }
 
 pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option<String> {
+    if !key_commitment_holds(message_key, recipient.get("kc")) {
+        return None;
+    }
     let header = recipient.get("header")?;
     let version = match header.get("v") {
         None | Some(Value::Null) => 1,
@@ -1128,6 +1132,26 @@ mod tests {
         upgraded["header"]["v"] = json!(2);
         assert!(decrypt_with_message_key(&upgraded, &key).is_none());
         assert!(decrypt_with_message_key(&v2, &[8u8; 32]).is_none());
+    }
+
+    #[test]
+    fn message_key_decrypt_checks_the_key_commitment() {
+        let key = [9u8; 32];
+        let sealed = sealed_recipient(&key, Some(3), "committed");
+        let commitment = crate::crypto::key_commitment::derive_key_commitment(&key).unwrap();
+
+        let mut committed = sealed.clone();
+        committed["kc"] = json!(b64(commitment.as_slice()));
+        assert_eq!(decrypt_with_message_key(&committed, &key).as_deref(), Some("committed"));
+        let mut wrong = sealed.clone();
+        wrong["kc"] = json!(b64(&[3u8; 32]));
+        assert!(decrypt_with_message_key(&wrong, &key).is_none());
+        let mut malformed = sealed.clone();
+        malformed["kc"] = json!(7);
+        assert!(decrypt_with_message_key(&malformed, &key).is_none());
+        let mut null = sealed.clone();
+        null["kc"] = Value::Null;
+        assert_eq!(decrypt_with_message_key(&null, &key).as_deref(), Some("committed"));
     }
 
     #[test]
