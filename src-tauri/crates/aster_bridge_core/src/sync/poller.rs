@@ -3632,6 +3632,20 @@ fn page_needs_envelopes(
     })
 }
 
+pub(crate) fn note_system_messages(db: &Database, items: &[MailItem]) {
+    let ids: Vec<&str> = items
+        .iter()
+        .filter(|item| item.is_system_message() && is_valid_item_id(&item.id))
+        .map(|item| item.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(e) = db.mark_system_messages(&ids) {
+        tracing::warn!("sync: could not record message origin: {}", e);
+    }
+}
+
 const MESSAGE_ID_BACKFILL_KEY: &str = "message_id_backfill_v1";
 
 fn backfill_missing_message_ids(db: &Database) {
@@ -3832,6 +3846,7 @@ async fn run_sync_pass(
                     let owned_ids: Vec<String> = page_ids.iter().map(|id| id.to_string()).collect();
                     let tag_snapshot = db.message_tags(&owned_ids).unwrap_or_default();
                     let mut flag_updates: Vec<(&MailItem, i64, i64)> = Vec::new();
+                    note_system_messages(db, &resp.items);
                     for item in &resp.items {
                         seen_ids.insert(item.id.clone());
                         listed_ids.push(item.id.clone());
@@ -4592,6 +4607,26 @@ mod tests {
         crate::crypto::envelope::sealed_fixture(&json.to_string())
     }
 
+    #[test]
+    fn only_internal_system_items_are_remembered_as_system_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[3u8; 32]).unwrap();
+        let body = serde_json::json!({"subject": "Hello"});
+        let mut system = item_with_envelope("sys-p", &body);
+        system.system_origin = true;
+        system.is_external = false;
+        let mut imitation = item_with_envelope("ext-p", &body);
+        imitation.system_origin = true;
+        imitation.is_external = true;
+        let ordinary = item_with_envelope("plain-p", &body);
+
+        note_system_messages(&db, &[system, imitation, ordinary]);
+
+        assert!(db.is_system_message("sys-p"));
+        assert!(!db.is_system_message("ext-p"));
+        assert!(!db.is_system_message("plain-p"));
+    }
+
     fn item_with_envelope(id: &str, json: &serde_json::Value) -> MailItem {
         let (encrypted_envelope, envelope_nonce) = sealed(json);
         MailItem {
@@ -4604,6 +4639,7 @@ mod tests {
             sender_sealed: None,
             folder_token: "tok".to_string(),
             is_external: false,
+            system_origin: false,
             thread_token: None,
             thread_message_count: None,
             created_at: "2026-06-14T00:00:00Z".to_string(),
