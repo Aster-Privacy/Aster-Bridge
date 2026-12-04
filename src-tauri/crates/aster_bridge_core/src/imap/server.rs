@@ -874,6 +874,19 @@ async fn write_label_fetch(
         .await
 }
 
+const SYSTEM_JUNK_REFUSAL: &str = "[CANNOT] system messages cannot be moved to Junk";
+
+fn without_junk_exempt(
+    db: &Database,
+    target: &str,
+    mut selected: Vec<(usize, CachedMessage)>,
+) -> Vec<(usize, CachedMessage)> {
+    if target == "spam" {
+        selected.retain(|(_, m)| !db.is_system_message(&m.aster_id));
+    }
+    selected
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_label_store(
     writer: &mut (impl AsyncWrite + Unpin),
@@ -913,6 +926,10 @@ async fn handle_label_store(
         return write_no(writer, tag, "[CANNOT] cannot move messages into that mailbox").await;
     };
     let verb = if is_uid { "UID STORE" } else { "STORE" };
+    let selected = without_junk_exempt(db, target, selected);
+    if selected.is_empty() {
+        return write_no(writer, tag, SYSTEM_JUNK_REFUSAL).await;
+    }
     let moved = match move_selected(db, client, session, verb, folder, target, &flags, &selected).await {
         Ok(moved) => moved,
         Err(text) => return write_no(writer, tag, text).await,
@@ -4078,6 +4095,10 @@ async fn handle_copy_move(
     if selected.is_empty() {
         return write_ok(writer, tag, &format!("{} completed", verb)).await;
     }
+    let selected = without_junk_exempt(db, &target_internal, selected);
+    if selected.is_empty() {
+        return write_no(writer, tag, SYSTEM_JUNK_REFUSAL).await;
+    }
 
     let moved = match move_selected(db, client, session, verb, &source_folder, &target_internal, &flags, &selected).await {
         Ok(moved) => moved,
@@ -4176,6 +4197,9 @@ async fn handle_copy(
     };
     if selected.is_empty() {
         return write_ok(writer, tag, "COPY completed").await;
+    }
+    if target == "spam" && selected.iter().any(|m| db.is_system_message(&m.aster_id)) {
+        return write_no(writer, tag, SYSTEM_JUNK_REFUSAL).await;
     }
     if let Some(reason) = copy_refusal(db, &selected) {
         return write_no(writer, tag, &reason).await;
@@ -6388,6 +6412,96 @@ mod tests {
             }
         }
         out
+    }
+
+    async fn system_mail_session(
+        selected: &str,
+        system: &[&str],
+        ordinary: &[&str],
+    ) -> (
+        BufReader<tokio::net::tcp::OwnedReadHalf>,
+        tokio::net::tcp::OwnedWriteHalf,
+        Arc<Database>,
+        BackendCalls,
+        tempfile::TempDir,
+    ) {
+        let (addr, db, _tx, calls, dir) = start_test_server_mock(
+            MockOpts { bulk_metadata: true, ..Default::default() },
+            Some("test-ik"),
+        )
+        .await;
+        for id in system.iter().chain(ordinary) {
+            seed(&db, id, "inbox", id);
+        }
+        db.mark_system_messages(system).unwrap();
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "s0", &format!("SELECT {}", selected)).await;
+        assert!(resp.contains("s0 OK"), "{}", resp);
+        (reader, writer, db, calls, dir)
+    }
+
+    fn server_writes(log: &[(String, String)]) -> usize {
+        log.iter()
+            .filter(|(m, _)| matches!(m.as_str(), "PATCH" | "BULK_PATCH" | "ADD_LABEL" | "REMOVE_LABEL" | "DELETE"))
+            .count()
+    }
+
+    fn folder_of(db: &Database, id: &str) -> String {
+        db.get_cached_message(id).unwrap().unwrap().folder
+    }
+
+    #[tokio::test]
+    async fn move_to_junk_leaves_system_messages_in_place() {
+        let (mut reader, mut writer, db, calls, _dir) =
+            system_mail_session("INBOX", &["sys-1"], &["plain-1", "plain-2"]).await;
+
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "m1", "MOVE 1:3 Junk").await;
+
+        assert!(resp.contains("m1 OK"), "{}", resp);
+        assert_eq!(resp.matches(" EXPUNGE").count(), 2, "{}", resp);
+        assert_eq!(folder_of(&db, "sys-1"), "inbox");
+        assert_eq!(folder_of(&db, "plain-1"), "spam");
+        assert_eq!(folder_of(&db, "plain-2"), "spam");
+        let captured = calls.lock().await.clone();
+        assert!(
+            captured.iter().any(|(m, n)| m == "BULK_PATCH" && n == "2"),
+            "{:?}",
+            captured
+        );
+    }
+
+    #[tokio::test]
+    async fn junk_requests_for_only_system_messages_are_refused() {
+        let (mut reader, mut writer, db, calls, _dir) =
+            system_mail_session("INBOX", &["sys-1"], &[]).await;
+
+        for (tag, command) in [
+            ("m1", "MOVE 1 Junk"),
+            ("m2", "STORE 1 +X-GM-LABELS (\\Junk)"),
+            ("m3", "COPY 1 Junk"),
+        ] {
+            let resp = imap_cmd_lines(&mut reader, &mut writer, tag, command).await;
+            assert!(resp.contains(&format!("{} NO [CANNOT]", tag)), "{}: {}", command, resp);
+            assert!(!resp.contains("EXPUNGE"), "{}: {}", command, resp);
+        }
+
+        assert_eq!(folder_of(&db, "sys-1"), "inbox");
+        assert!(db.list_cached_messages("spam").unwrap().is_empty());
+        assert_eq!(server_writes(&calls.lock().await), 0);
+    }
+
+    #[tokio::test]
+    async fn system_messages_can_still_be_archived_and_trashed() {
+        let (mut reader, mut writer, db, _calls, _dir) =
+            system_mail_session("INBOX", &["sys-1", "sys-2"], &[]).await;
+
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "m1", "MOVE 1 Archive").await;
+        assert!(resp.contains("m1 OK"), "{}", resp);
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "m2", "MOVE 1 Trash").await;
+        assert!(resp.contains("m2 OK"), "{}", resp);
+
+        assert_eq!(folder_of(&db, "sys-1"), "archive");
+        assert_eq!(folder_of(&db, "sys-2"), "trash");
     }
 
     fn seed(db: &Database, id: &str, folder: &str, subject: &str) {

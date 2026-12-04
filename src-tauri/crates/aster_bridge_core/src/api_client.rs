@@ -671,6 +671,8 @@ pub struct MailItem {
     pub sender_sealed: Option<String>,
     pub folder_token: String,
     pub is_external: bool,
+    #[serde(default)]
+    pub system_origin: bool,
     pub thread_token: Option<String>,
     pub thread_message_count: Option<i16>,
     pub created_at: String,
@@ -694,6 +696,12 @@ pub struct MailItem {
     pub labels: Option<Vec<MailItemLabel>>,
     #[serde(default)]
     pub tag_tokens: Option<Vec<String>>,
+}
+
+impl MailItem {
+    pub fn is_system_message(&self) -> bool {
+        self.system_origin && !self.is_external
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
