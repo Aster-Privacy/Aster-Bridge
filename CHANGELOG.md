@@ -2,6 +2,12 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.21 - 2026-12-04
+
+### Fixed
+- Pictures placed in the body of a message appear in the body in your mail apps instead of as separate attachments.
+- System messages stay in place when your mail apps move messages to Junk.
+
 ## 1.0.20 - 2026-12-02
 
 ### What's new
