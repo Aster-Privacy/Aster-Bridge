@@ -306,16 +306,12 @@ name = "aster-crypto"
 version = "0.1.0"
 dependencies = [
  "argon2",
- "base64 0.23.1",
  "chrono",
  "getrandom 0.2.17",
  "hex",
  "pgp",
  "rand 0.8.6",
- "rand_core 0.6.4",
- "serde",
  "serde_json",
- "sha2 0.10.9",
  "smallvec",
  "thiserror 2.0.21",
  "zeroize",
