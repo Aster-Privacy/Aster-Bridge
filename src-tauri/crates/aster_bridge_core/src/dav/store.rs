@@ -379,12 +379,6 @@ impl ContactsStore {
             return Ok(PutOutcome::PreconditionFailed);
         }
 
-        if let Some(body_uid) = super::vcard::extract_uid(vcard) {
-            if body_uid != uid {
-                tracing::debug!("carddav put uid mismatch: href {} body {}", uid, body_uid);
-            }
-        }
-
         let mut payload = super::vcard::vcard_to_contact(vcard);
         payload.insert(DAV_UID_FIELD.to_string(), Value::from(uid));
 

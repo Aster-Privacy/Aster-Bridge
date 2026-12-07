@@ -24,7 +24,8 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use hkdf::Hkdf;
 use ml_kem::{EncodedSizeUser, KemCore, MlKem768};
-use sha2::Sha256;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::ratchet::{ecdh_p256, jwk_d_bytes, ml_kem768_decapsulate};
@@ -35,11 +36,14 @@ pub const INBOUND_ECDH_MARKER: u8 = 0x03;
 pub const INBOUND_PQ_HYBRID_MARKER: u8 = 0x04;
 pub const INBOUND_ECDH_BOUND_MARKER: u8 = 0x05;
 pub const INBOUND_PQ_HYBRID_BOUND_MARKER: u8 = 0x06;
-pub const BOUND_ENVELOPE_VERSION: i16 = 1;
+pub const INBOUND_PQ_TRANSCRIPT_MARKER: u8 = 0x07;
+pub const BOUND_ENVELOPE_VERSION: i16 = 2;
 
 const EPHEMERAL_POINT_LEN: usize = 65;
 const ML_KEM_768_CT_LEN: usize = 1088;
 const ML_KEM_768_DK_LEN: usize = 2400;
+const ML_KEM_768_EK_OFFSET: usize = 1152;
+const ML_KEM_768_EK_LEN: usize = 1184;
 const GCM_TAG_LEN: usize = 16;
 const NONCE_LEN: usize = 12;
 const MAX_INFLATED_BYTES: usize = 64 * 1024 * 1024;
@@ -48,6 +52,7 @@ const INFO_ECDH: &[u8] = b"aster-inbound-v1";
 const INFO_PQ: &[u8] = b"aster-inbound-pq-v1";
 const INFO_ECDH_BOUND: &[u8] = b"aster-inbound-v2";
 const INFO_PQ_BOUND: &[u8] = b"aster-inbound-pq-v2";
+const PQ_TRANSCRIPT_LABEL: &[u8] = b"aster-inbound-pq-v3";
 const BOUND_AAD_LABEL: &[u8] = b"aster-inbound-v2";
 
 #[derive(Zeroize, Clone)]
@@ -71,15 +76,22 @@ pub fn is_inbound_marker(marker: u8) -> bool {
             | INBOUND_PQ_HYBRID_MARKER
             | INBOUND_ECDH_BOUND_MARKER
             | INBOUND_PQ_HYBRID_BOUND_MARKER
+            | INBOUND_PQ_TRANSCRIPT_MARKER
     )
 }
 
 fn is_bound_marker(marker: u8) -> bool {
-    matches!(marker, INBOUND_ECDH_BOUND_MARKER | INBOUND_PQ_HYBRID_BOUND_MARKER)
+    matches!(
+        marker,
+        INBOUND_ECDH_BOUND_MARKER | INBOUND_PQ_HYBRID_BOUND_MARKER | INBOUND_PQ_TRANSCRIPT_MARKER
+    )
 }
 
 fn is_pq_marker(marker: u8) -> bool {
-    matches!(marker, INBOUND_PQ_HYBRID_MARKER | INBOUND_PQ_HYBRID_BOUND_MARKER)
+    matches!(
+        marker,
+        INBOUND_PQ_HYBRID_MARKER | INBOUND_PQ_HYBRID_BOUND_MARKER | INBOUND_PQ_TRANSCRIPT_MARKER
+    )
 }
 
 fn bound_aad(marker: u8, owner: &[u8; 16], header: &[u8]) -> Vec<u8> {
@@ -163,7 +175,11 @@ pub fn is_inbound_payload(encrypted_data_b64: &str, nonce_b64: &str) -> bool {
 }
 
 fn hkdf_aes_key(ikm: &[u8], info: &[u8]) -> Result<[u8; 32]> {
-    let hk = Hkdf::<Sha256>::new(None, ikm);
+    hkdf_aes_key_salted(ikm, None, info)
+}
+
+fn hkdf_aes_key_salted(ikm: &[u8], salt: Option<&[u8]>, info: &[u8]) -> Result<[u8; 32]> {
+    let hk = Hkdf::<Sha256>::new(salt, ikm);
     let mut key = [0u8; 32];
     hk.expand(info, &mut key)
         .map_err(|e| BridgeError::Crypto(format!("hkdf expand: {}", e)))?;
@@ -244,6 +260,64 @@ fn try_pq_candidate(
     decrypt_and_inflate(key?, nonce_bytes, ciphertext, aad)
 }
 
+fn pq_transcript_info(owner: &[u8; 16]) -> Vec<u8> {
+    let mut info = Vec::with_capacity(PQ_TRANSCRIPT_LABEL.len() + owner.len());
+    info.extend_from_slice(PQ_TRANSCRIPT_LABEL);
+    info.extend_from_slice(owner);
+    info
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_pq_transcript_candidate(
+    candidate: &InboundKeyCandidate,
+    owner: &[u8; 16],
+    ephemeral_point: &[u8],
+    kem_ciphertext: &[u8],
+    nonce_bytes: &[u8],
+    ciphertext: &[u8],
+    aad: &[u8],
+) -> Option<String> {
+    let pq_key = candidate.pq_decap_key.as_deref()?;
+    if pq_key.len() != ML_KEM_768_DK_LEN {
+        return None;
+    }
+    let recipient_point = p256::SecretKey::from_slice(&candidate.ecdh_secret_d)
+        .ok()?
+        .public_key()
+        .to_sec1_point(false);
+    if recipient_point.as_bytes().len() != EPHEMERAL_POINT_LEN {
+        return None;
+    }
+    let ek_hash = Sha256::digest(&pq_key[ML_KEM_768_EK_OFFSET..ML_KEM_768_EK_OFFSET + ML_KEM_768_EK_LEN]);
+    let mut shared_x = ecdh_p256(&candidate.ecdh_secret_d, ephemeral_point).ok()?;
+    let mut kem_ss = match ml_kem768_decapsulate(kem_ciphertext, pq_key) {
+        Ok(ss) => ss,
+        Err(_) => {
+            shared_x.zeroize();
+            return None;
+        }
+    };
+    let mut ikm = Zeroizing::new(Vec::with_capacity(
+        kem_ss.len()
+            + shared_x.len()
+            + kem_ciphertext.len()
+            + ephemeral_point.len()
+            + EPHEMERAL_POINT_LEN
+            + ek_hash.len(),
+    ));
+    ikm.extend_from_slice(&kem_ss);
+    ikm.extend_from_slice(&shared_x);
+    ikm.extend_from_slice(kem_ciphertext);
+    ikm.extend_from_slice(ephemeral_point);
+    ikm.extend_from_slice(recipient_point.as_bytes());
+    ikm.extend_from_slice(&ek_hash);
+    shared_x.zeroize();
+    kem_ss.zeroize();
+    let key = hkdf_aes_key_salted(&ikm, Some(PQ_TRANSCRIPT_LABEL), &pq_transcript_info(owner)).ok();
+    drop(ikm);
+    decrypt_and_inflate(key?, nonce_bytes, ciphertext, aad)
+}
+
 pub fn decrypt_inbound_envelope(
     payload: &[u8],
     nonce_bytes: &[u8],
@@ -289,7 +363,20 @@ pub fn decrypt_inbound_envelope(
             (true, Some(owner)) => bound_aad(marker, owner, &payload[1..header_len]),
             (true, None) => continue,
         };
-        let plaintext = if pq {
+        let plaintext = if marker == INBOUND_PQ_TRANSCRIPT_MARKER {
+            let Some(owner) = candidate.owner.as_ref() else {
+                continue;
+            };
+            try_pq_transcript_candidate(
+                candidate,
+                owner,
+                ephemeral_point,
+                kem_ciphertext,
+                nonce_bytes,
+                ciphertext,
+                &aad,
+            )
+        } else if pq {
             try_pq_candidate(
                 candidate,
                 ephemeral_point,
@@ -512,9 +599,11 @@ mod tests {
         let nonce1 = STANDARD.encode([0x01u8]);
         let ecdh = STANDARD.encode([INBOUND_ECDH_MARKER, 0, 0]);
         let pq = STANDARD.encode([INBOUND_PQ_HYBRID_MARKER, 0, 0]);
-        let other = STANDARD.encode([0x07u8, 0, 0]);
+        let transcript = STANDARD.encode([INBOUND_PQ_TRANSCRIPT_MARKER, 0, 0]);
+        let other = STANDARD.encode([0x08u8, 0, 0]);
         assert!(is_inbound_payload(&ecdh, &nonce12));
         assert!(is_inbound_payload(&pq, &nonce12));
+        assert!(is_inbound_payload(&transcript, &nonce12));
         assert!(!is_inbound_payload(&other, &nonce12));
         assert!(!is_inbound_payload(&ecdh, &nonce1));
         assert!(!is_inbound_payload("!!!", &nonce12));
@@ -716,10 +805,10 @@ mod tests {
 
     #[test]
     fn bound_markers_are_recognized_as_inbound_payloads() {
-        for marker in [0x03u8, 0x04, 0x05, 0x06] {
+        for marker in [0x03u8, 0x04, 0x05, 0x06, 0x07] {
             assert!(is_inbound_marker(marker));
         }
-        for marker in [0x00u8, 0x01, 0x02, 0x07] {
+        for marker in [0x00u8, 0x01, 0x02, 0x08] {
             assert!(!is_inbound_marker(marker));
         }
     }
@@ -781,5 +870,231 @@ mod tests {
                 .is_err());
             }
         }
+    }
+
+    fn backend_transcript_vectors() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/inbound_transcript_envelope_vectors.json"
+        ))
+        .unwrap()
+    }
+
+    fn transcript_vector_parts(vectors: &serde_json::Value) -> ([u8; 16], Vec<u8>, Vec<u8>, String) {
+        let owner = uuid::Uuid::parse_str(vectors["bound_owner_user_id"].as_str().unwrap())
+            .unwrap()
+            .into_bytes();
+        let payload = vector_bytes(vectors, &["pq_transcript", "envelope_b64"]);
+        let nonce = vector_bytes(vectors, &["pq_transcript", "nonce_b64"]);
+        let expected = vectors["plaintext_utf8"].as_str().unwrap().to_string();
+        (owner, payload, nonce, expected)
+    }
+
+    fn transcript_aes_key(
+        candidate: &InboundKeyCandidate,
+        owner: &[u8; 16],
+        payload: &[u8],
+        recipient_point: &[u8],
+    ) -> [u8; 32] {
+        let pq_key = candidate.pq_decap_key.as_deref().unwrap();
+        let ephemeral_point = &payload[1..1 + EPHEMERAL_POINT_LEN];
+        let kem_ct = &payload[1 + EPHEMERAL_POINT_LEN..1 + EPHEMERAL_POINT_LEN + ML_KEM_768_CT_LEN];
+        let shared_x = ecdh_p256(&candidate.ecdh_secret_d, ephemeral_point).unwrap();
+        let kem_ss = ml_kem768_decapsulate(kem_ct, pq_key).unwrap();
+        let mut ikm = kem_ss.to_vec();
+        ikm.extend_from_slice(&shared_x);
+        ikm.extend_from_slice(kem_ct);
+        ikm.extend_from_slice(ephemeral_point);
+        ikm.extend_from_slice(recipient_point);
+        ikm.extend_from_slice(&Sha256::digest(
+            &pq_key[ML_KEM_768_EK_OFFSET..ML_KEM_768_EK_OFFSET + ML_KEM_768_EK_LEN],
+        ));
+        hkdf_aes_key_salted(&ikm, Some(PQ_TRANSCRIPT_LABEL), &pq_transcript_info(owner)).unwrap()
+    }
+
+    fn encrypt_pq_transcript(
+        plaintext: &[u8],
+        recipient: &SecretKey,
+        recipient_ek: &<MlKem768 as KemCore>::EncapsulationKey,
+        nonce_bytes: &[u8; 12],
+        owner: &[u8; 16],
+        recipient_point: &[u8],
+    ) -> Vec<u8> {
+        let recipient_pub = recipient.public_key().to_sec1_point(false);
+        let ephemeral = <SecretKey as p256::elliptic_curve::Generate>::generate();
+        let eph_pub = ephemeral.public_key().to_sec1_point(false);
+        let shared_x =
+            ecdh_p256(ephemeral.to_bytes().as_slice(), recipient_pub.as_bytes()).unwrap();
+        let (kem_ct, kem_ss) = recipient_ek.encapsulate(&mut OsRng).unwrap();
+        let mut ikm = kem_ss.as_slice()[..32].to_vec();
+        ikm.extend_from_slice(&shared_x);
+        ikm.extend_from_slice(kem_ct.as_slice());
+        ikm.extend_from_slice(eph_pub.as_bytes());
+        ikm.extend_from_slice(recipient_point);
+        ikm.extend_from_slice(&Sha256::digest(recipient_ek.as_bytes().as_slice()));
+        let key =
+            hkdf_aes_key_salted(&ikm, Some(PQ_TRANSCRIPT_LABEL), &pq_transcript_info(owner)).unwrap();
+        let mut header = eph_pub.as_bytes().to_vec();
+        header.extend_from_slice(kem_ct.as_slice());
+        let aad = bound_aad(INBOUND_PQ_TRANSCRIPT_MARKER, owner, &header);
+        let ciphertext = seal_bound(&key, nonce_bytes, plaintext, &aad);
+        let mut out = vec![INBOUND_PQ_TRANSCRIPT_MARKER];
+        out.extend_from_slice(&header);
+        out.extend_from_slice(&ciphertext);
+        out
+    }
+
+    #[test]
+    fn opens_transcript_envelopes_produced_by_the_server() {
+        let vectors = backend_transcript_vectors();
+        let (owner, payload, nonce, expected) = transcript_vector_parts(&vectors);
+        assert_eq!(owner, OWNER);
+        assert_eq!(vectors["pq_transcript"]["marker"], 7);
+        assert_eq!(payload[0], INBOUND_PQ_TRANSCRIPT_MARKER);
+        let candidate = vector_candidate(&vectors, Some(owner));
+        let recipient_point = vector_bytes(&vectors, &["recipient_p256_public_sec1_b64"]);
+        assert_eq!(
+            p256::SecretKey::from_slice(&candidate.ecdh_secret_d)
+                .unwrap()
+                .public_key()
+                .to_sec1_point(false)
+                .as_bytes(),
+            recipient_point.as_slice()
+        );
+        assert_eq!(
+            &candidate.pq_decap_key.as_deref().unwrap()
+                [ML_KEM_768_EK_OFFSET..ML_KEM_768_EK_OFFSET + ML_KEM_768_EK_LEN],
+            vector_bytes(&vectors, &["recipient_ml_kem768_encapsulation_key_b64"]).as_slice()
+        );
+        let seed_b64 = vectors["recipient_ml_kem768_seed_b64"].as_str().unwrap();
+        assert_eq!(
+            decode_pq_decap_key(None, Some(seed_b64)),
+            candidate.pq_decap_key.clone()
+        );
+        assert_eq!(
+            transcript_aes_key(&candidate, &owner, &payload, &recipient_point).to_vec(),
+            vector_bytes(&vectors, &["pq_transcript", "aes_key_b64"])
+        );
+        let opened = decrypt_inbound_envelope(&payload, &nonce, &[candidate]).unwrap();
+        assert_eq!(opened, expected);
+    }
+
+    #[test]
+    fn transcript_envelope_fails_for_another_owner_or_none() {
+        let vectors = backend_transcript_vectors();
+        let (_, payload, nonce, _) = transcript_vector_parts(&vectors);
+        for wrong in [None, Some(OTHER_OWNER)] {
+            assert!(decrypt_inbound_envelope(&payload, &nonce, &[vector_candidate(&vectors, wrong)])
+                .is_err());
+        }
+    }
+
+    #[test]
+    fn transcript_envelope_fails_when_its_header_is_altered() {
+        let vectors = backend_transcript_vectors();
+        let (owner, payload, nonce, _) = transcript_vector_parts(&vectors);
+        let candidates = [vector_candidate(&vectors, Some(owner))];
+        for index in [
+            1 + 10,
+            1 + EPHEMERAL_POINT_LEN,
+            1 + EPHEMERAL_POINT_LEN + 500,
+            1 + EPHEMERAL_POINT_LEN + ML_KEM_768_CT_LEN - 1,
+            payload.len() - 1,
+        ] {
+            let mut tampered = payload.clone();
+            tampered[index] ^= 0x01;
+            assert!(decrypt_inbound_envelope(&tampered, &nonce, &candidates).is_err());
+        }
+    }
+
+    #[test]
+    fn transcript_envelope_binds_the_recipient_point() {
+        let recipient = <SecretKey as p256::elliptic_curve::Generate>::generate();
+        let (dk, ek) = MlKem768::generate(&mut OsRng);
+        let nonce = [12u8; 12];
+        let json = r#"{"subject":"transcript","body_text":"bound"}"#;
+        let candidates = [owned(
+            candidate_from(&recipient, Some(dk.as_bytes().to_vec())),
+            OWNER,
+        )];
+        let point = recipient.public_key().to_sec1_point(false).as_bytes().to_vec();
+        let payload = encrypt_pq_transcript(json.as_bytes(), &recipient, &ek, &nonce, &OWNER, &point);
+        assert_eq!(
+            decrypt_inbound_envelope(&payload, &nonce, &candidates).unwrap(),
+            json
+        );
+        let mut tampered_point = point;
+        tampered_point[40] ^= 0x01;
+        let other_point = <SecretKey as p256::elliptic_curve::Generate>::generate()
+            .public_key()
+            .to_sec1_point(false)
+            .as_bytes()
+            .to_vec();
+        for wrong_point in [tampered_point, other_point] {
+            let payload =
+                encrypt_pq_transcript(json.as_bytes(), &recipient, &ek, &nonce, &OWNER, &wrong_point);
+            assert!(decrypt_inbound_envelope(&payload, &nonce, &candidates).is_err());
+        }
+    }
+
+    #[test]
+    fn transcript_envelope_refuses_a_malformed_decapsulation_key() {
+        let vectors = backend_transcript_vectors();
+        let (owner, payload, nonce, _) = transcript_vector_parts(&vectors);
+        let dk = vector_bytes(&vectors, &["recipient_ml_kem768_decapsulation_key_b64"]);
+        let seed = vector_bytes(&vectors, &["recipient_ml_kem768_seed_b64"]);
+        let mut longer = dk.clone();
+        longer.push(0);
+        let wrong_keys = [None, Some(dk[..dk.len() - 1].to_vec()), Some(longer), Some(seed)];
+        for pq_decap_key in wrong_keys {
+            let candidate = InboundKeyCandidate {
+                pq_decap_key,
+                ..vector_candidate(&vectors, Some(owner))
+            };
+            assert!(decrypt_inbound_envelope(&payload, &nonce, &[candidate]).is_err());
+        }
+    }
+
+    #[test]
+    fn truncated_transcript_envelopes_are_rejected() {
+        let vectors = backend_transcript_vectors();
+        let (owner, payload, nonce, _) = transcript_vector_parts(&vectors);
+        let candidates = [vector_candidate(&vectors, Some(owner))];
+        for len in [
+            1usize,
+            1 + EPHEMERAL_POINT_LEN,
+            1 + EPHEMERAL_POINT_LEN + ML_KEM_768_CT_LEN,
+            1 + EPHEMERAL_POINT_LEN + ML_KEM_768_CT_LEN + GCM_TAG_LEN - 1,
+            1 + EPHEMERAL_POINT_LEN + ML_KEM_768_CT_LEN + GCM_TAG_LEN,
+            payload.len() - 1,
+        ] {
+            assert!(decrypt_inbound_envelope(&payload[..len], &nonce, &candidates).is_err());
+        }
+        assert!(decrypt_inbound_envelope(&payload, &nonce[..8], &candidates).is_err());
+    }
+
+    #[test]
+    fn transcript_and_bound_envelopes_cannot_be_relabeled() {
+        let vectors = backend_transcript_vectors();
+        let (owner, payload, nonce, _) = transcript_vector_parts(&vectors);
+        let candidates = [vector_candidate(&vectors, Some(owner))];
+        for marker in [INBOUND_PQ_HYBRID_MARKER, INBOUND_PQ_HYBRID_BOUND_MARKER] {
+            let mut relabeled = payload.clone();
+            relabeled[0] = marker;
+            assert!(decrypt_inbound_envelope(&relabeled, &nonce, &candidates).is_err());
+        }
+        let bound = backend_bound_vectors();
+        let mut bound_payload = vector_bytes(&bound, &["pq_hybrid_bound", "envelope_b64"]);
+        let bound_nonce = vector_bytes(&bound, &["pq_hybrid_bound", "nonce_b64"]);
+        let bound_candidates = [vector_candidate(&bound, Some(OWNER))];
+        assert!(decrypt_inbound_envelope(&bound_payload, &bound_nonce, &bound_candidates).is_ok());
+        bound_payload[0] = INBOUND_PQ_TRANSCRIPT_MARKER;
+        assert!(decrypt_inbound_envelope(&bound_payload, &bound_nonce, &bound_candidates).is_err());
+    }
+
+    #[test]
+    fn bound_envelope_version_reports_the_transcript_opener() {
+        assert_eq!(BOUND_ENVELOPE_VERSION, 2);
+        assert_eq!(INBOUND_PQ_TRANSCRIPT_MARKER, 0x07);
+        assert!(is_inbound_marker(INBOUND_PQ_TRANSCRIPT_MARKER));
     }
 }

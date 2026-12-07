@@ -469,14 +469,17 @@ fn normalize_fingerprint(value: &str) -> String {
 pub async fn fetch_recipient_account_key(
     client: &ApiClient,
     access_token: &str,
-    own_username: &str,
     address: &str,
 ) -> Result<Option<String>, BridgeError> {
-    let username = key_lookup_username(address, own_username).ok_or_else(|| {
+    let username = key_lookup_username(address).ok_or_else(|| {
         BridgeError::RecipientKey(format!("{} has no username to look up", address))
     })?;
     client
-        .get_recipient_public_key(access_token, &username, address)
+        .get_recipient_public_key(
+            access_token,
+            &username,
+            &crate::crypto::internal_send::recipient_lookup_address(address),
+        )
         .await
 }
 

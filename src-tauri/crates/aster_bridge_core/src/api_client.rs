@@ -37,6 +37,8 @@ const USER_AGENT: &str = concat!("AsterBridge/", env!("CARGO_PKG_VERSION"));
 
 pub const VAULT_LEVEL_HEADER: &str = "x-aster-vault-level";
 pub const VAULT_LEVEL: &str = "2";
+pub const CRYPTO_VERSION_PARAM: &str = "crypto_version";
+pub const CRYPTO_VERSION: u32 = 1;
 
 fn default_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
@@ -70,7 +72,13 @@ struct PublishedRatchetIdentity {
 #[derive(Debug, Deserialize)]
 struct PublishedRatchetIdentityHistory {
     #[serde(default)]
-    entries: Vec<PublishedRatchetIdentity>,
+    entries: Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
+}
+
+#[derive(Debug, Default)]
+pub struct PublishedRatchetIdentities {
+    pub current: Option<String>,
+    pub history: Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
 }
 
 fn urlencoding_path(segment: &str) -> String {
@@ -115,6 +123,14 @@ fn map_error_parts(status: reqwest::StatusCode, body: &str, retry_after: Option<
         return map_guard_signal(status, signal);
     }
     legacy_error_body(status, body)
+}
+
+pub(crate) fn api_error_from_parts(
+    status: reqwest::StatusCode,
+    body: &str,
+    retry_after: Option<u64>,
+) -> BridgeError {
+    map_error_parts(status, body, retry_after)
 }
 
 fn map_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
@@ -655,6 +671,8 @@ pub struct MailItem {
     pub sender_sealed: Option<String>,
     pub folder_token: String,
     pub is_external: bool,
+    #[serde(default)]
+    pub system_origin: bool,
     pub thread_token: Option<String>,
     pub thread_message_count: Option<i16>,
     pub created_at: String,
@@ -678,6 +696,12 @@ pub struct MailItem {
     pub labels: Option<Vec<MailItemLabel>>,
     #[serde(default)]
     pub tag_tokens: Option<Vec<String>>,
+}
+
+impl MailItem {
+    pub fn is_system_message(&self) -> bool {
+        self.system_origin && !self.is_external
+    }
 }
 
 #[derive(Debug, Deserialize, Clone, Default)]
@@ -945,6 +969,10 @@ impl ApiClient {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub(crate) fn http(&self) -> &Client {
+        &self.client
     }
 
     pub async fn generate_device_code(&self, req: &DeviceCodeRequest) -> Result<DeviceCodeResponse> {
@@ -1269,6 +1297,7 @@ impl ApiClient {
                 urlencoding_path(username)
             ))
             .query(&[("email", email)])
+            .query(&[(CRYPTO_VERSION_PARAM, CRYPTO_VERSION)])
             .bearer_auth(access_token)
             .send()
             .await?;
@@ -1307,6 +1336,7 @@ impl ApiClient {
                 urlencoding_path(username)
             ))
             .query(&query)
+            .query(&[(CRYPTO_VERSION_PARAM, CRYPTO_VERSION)])
             .bearer_auth(access_token)
             .send()
             .await?;
@@ -1326,7 +1356,7 @@ impl ApiClient {
         access_token: &str,
         username: &str,
         email: &str,
-    ) -> Result<Vec<String>> {
+    ) -> Result<PublishedRatchetIdentities> {
         let segment = urlencoding_path(username);
         let current: Option<PublishedRatchetIdentity> = self
             .find_directory_json(
@@ -1342,11 +1372,15 @@ impl ApiClient {
                 email,
             )
             .await?;
-        Ok(current
-            .into_iter()
-            .chain(history.into_iter().flat_map(|history| history.entries))
-            .map(|entry| entry.kem_identity_key)
-            .collect())
+        Ok(PublishedRatchetIdentities {
+            current: current.map(|entry| entry.kem_identity_key).filter(|key| !key.is_empty()),
+            history: history
+                .map(|history| history.entries)
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|entry| !entry.kem_identity_key.is_empty())
+                .collect(),
+        })
     }
 
     async fn find_directory_json<T: serde::de::DeserializeOwned>(
@@ -2637,6 +2671,47 @@ mod tests {
         let seen = seen.lock().await;
         assert_eq!(seen.len(), 3);
         assert!(seen.iter().all(|username| username == hostile));
+    }
+
+    #[tokio::test]
+    async fn every_prekey_bundle_fetch_names_the_crypto_version() {
+        use axum::extract::Query;
+        use std::collections::HashMap;
+
+        let seen: Arc<TokioMutex<Vec<HashMap<String, String>>>> = Arc::new(TokioMutex::new(Vec::new()));
+        let cap = seen.clone();
+        let app = Router::new().route(
+            "/crypto/v1/ratchet/prekey-bundle/:username",
+            get(move |Query(query): Query<HashMap<String, String>>| {
+                let cap = cap.clone();
+                async move {
+                    cap.lock().await.push(query);
+                    StatusCode::NOT_FOUND
+                }
+            }),
+        );
+        let base = spawn(app).await;
+        let client = ApiClient::new_with_base_url(&base);
+
+        let _ = client.get_prekey_bundle("tok", "bob", "bob@astermail.org").await;
+        let _ = client.find_prekey_bundle("tok", "bob", "bob@astermail.org").await;
+        let _ = client
+            .find_prekey_bundle_in_scope("tok", "bob", "bob@astermail.org", true)
+            .await;
+        let _ = client.find_prekey_bundle_in_scope("tok", "bob", "", true).await;
+
+        let seen = seen.lock().await;
+        assert_eq!(seen.len(), 4);
+        for query in seen.iter() {
+            assert_eq!(
+                query.get(CRYPTO_VERSION_PARAM).map(String::as_str),
+                Some(CRYPTO_VERSION.to_string().as_str())
+            );
+        }
+        assert_eq!(seen[0].get("email").map(String::as_str), Some("bob@astermail.org"));
+        assert_eq!(seen[2].get("scope").map(String::as_str), Some("address"));
+        assert!(!seen[3].contains_key("scope"));
+        assert_eq!(CRYPTO_VERSION, 1);
     }
 
     #[test]

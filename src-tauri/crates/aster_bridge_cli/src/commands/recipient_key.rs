@@ -64,14 +64,13 @@ async fn call(ctx: &Context, address: String, fingerprint: Option<String>) -> Cl
                 &offline.state,
                 &client,
                 &session.access_token,
-                &session.username,
                 &address,
                 &fingerprint,
             )
             .await
         }
         None => {
-            common::recipient_key_show(&client, &session.access_token, &session.username, &address)
+            common::recipient_key_show(&client, &session.access_token, &address)
                 .await
         }
     }
