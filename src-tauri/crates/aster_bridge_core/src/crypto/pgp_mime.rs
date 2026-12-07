@@ -56,6 +56,25 @@ impl DecryptedMime {
     }
 }
 
+const VERSION_PART_MAX_BYTES: i64 = 64;
+
+pub fn is_placeholder_part(filename: &str, content_type: &str, size: i64) -> bool {
+    let content_type = content_type
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let filename = filename.trim().to_lowercase();
+    if content_type == "application/pgp-encrypted" {
+        return true;
+    }
+    if filename == "encrypted.asc" {
+        return content_type == "application/octet-stream";
+    }
+    filename == "version.txt" && (1..=VERSION_PART_MAX_BYTES).contains(&size)
+}
+
 pub fn is_armored_message(body: &str) -> bool {
     body.trim_start().starts_with(PGP_MESSAGE_ARMOR)
 }
@@ -262,6 +281,56 @@ pub(crate) mod fixtures {
         .join("\r\n")
         .into_bytes()
     }
+
+    pub const SIGNED_PDF_NAME: &str = "invoice.pdf";
+    pub const SIGNED_PNG_NAME: &str = "scan.png";
+
+    pub fn signed_mixed_tree() -> Vec<u8> {
+        let png = wrapped_base64(PNG);
+        let pdf = wrapped_base64(PDF);
+        [
+            "Content-Type: multipart/signed; boundary=\"sig\"; micalg=pgp-sha256; protocol=\"application/pgp-signature\"",
+            "",
+            "--sig",
+            "Content-Type: multipart/mixed; boundary=\"mixed\"",
+            "",
+            "--mixed",
+            "Content-Type: multipart/alternative; boundary=\"alt\"",
+            "",
+            "--alt",
+            "Content-Type: text/plain; charset=utf-8",
+            "",
+            "Invoice and scan attached.",
+            "--alt",
+            "Content-Type: text/html; charset=utf-8",
+            "",
+            "<p>Invoice and scan attached.</p>",
+            "--alt--",
+            "--mixed",
+            "Content-Type: application/pdf; name=\"invoice.pdf\"",
+            "Content-Disposition: attachment; filename=\"invoice.pdf\"",
+            "Content-Transfer-Encoding: base64",
+            "",
+            &pdf,
+            "--mixed",
+            "Content-Type: image/png; name=\"scan.png\"",
+            "Content-Disposition: attachment; filename=\"scan.png\"",
+            "Content-Transfer-Encoding: base64",
+            "",
+            &png,
+            "--mixed--",
+            "--sig",
+            "Content-Type: application/pgp-signature; name=\"signature.asc\"",
+            "",
+            "-----BEGIN PGP SIGNATURE-----",
+            "c2lnbmF0dXJl",
+            "-----END PGP SIGNATURE-----",
+            "--sig--",
+            "",
+        ]
+        .join("\r\n")
+        .into_bytes()
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +378,41 @@ mod tests {
         let report = by_name(&opened.attachments, REPORT_NAME);
         assert_eq!(sha256_hex(&report.data), sha256_hex(&big));
         assert_eq!(report.size, big.len() as i64);
+    }
+
+    #[test]
+    fn placeholder_parts_match_the_outer_pgp_mime_rows_only() {
+        assert!(is_placeholder_part(
+            "version.txt",
+            "application/pgp-encrypted",
+            10
+        ));
+        assert!(is_placeholder_part(
+            "",
+            "Application/PGP-Encrypted; charset=us-ascii",
+            0
+        ));
+        assert!(is_placeholder_part(
+            " Encrypted.ASC ",
+            "application/octet-stream",
+            4096
+        ));
+        assert!(is_placeholder_part(
+            "encrypted.asc",
+            "application/pgp-encrypted",
+            4096
+        ));
+        assert!(is_placeholder_part("VERSION.TXT", "text/plain", 10));
+        assert!(is_placeholder_part("version.txt", "text/plain", 64));
+        assert!(!is_placeholder_part("version.txt", "text/plain", 0));
+        assert!(!is_placeholder_part("version.txt", "text/plain", 65));
+        assert!(!is_placeholder_part("encrypted.asc", "text/plain", 100));
+        assert!(!is_placeholder_part("report.pdf", "application/pdf", 10));
+        assert!(!is_placeholder_part(
+            "notes.asc",
+            "application/octet-stream",
+            10
+        ));
     }
 
     #[test]
