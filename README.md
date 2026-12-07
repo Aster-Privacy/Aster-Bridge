@@ -1,16 +1,19 @@
-<img width="200" alt="Aster Bridge" src="bridge_logo.png" />
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="public/aster_bridge_logo_dark@3x.png" />
+  <img width="213" alt="Aster Bridge" src="public/aster_bridge_logo_light@3x.png" />
+</picture>
 
 # Aster Bridge
 
-Aster Bridge is a free, open-source local mail relay for Aster Mail. It lets any standard desktop email client connect to your Aster account over IMAP, SMTP, and JMAP, and lets any contacts app sync your address book over CardDAV.
+Aster Bridge is a free, open-source local mail relay for Aster Mail. It lets any standard desktop email client connect to your Aster account over IMAP, SMTP, POP3, and JMAP. It also lets contacts and calendar apps sync your address book over CardDAV and your calendars over CalDAV.
 
-Your mail and contacts are stored encrypted on Aster's servers. The bridge decrypts them locally on your machine so your client can read them, and it encrypts mail that you send to other Aster users before it leaves your device. Mail to an outside address is handed to the Aster mail server for delivery, unless the bridge can encrypt it with the recipient's OpenPGP key.
+Your mail, contacts, and calendars are stored encrypted on Aster's servers. The bridge decrypts them locally on your machine so your client can read them, and it encrypts mail that you send to other Aster users before it leaves your device. Mail to an outside address is handed to the Aster mail server for delivery, unless the bridge can encrypt it with the recipient's OpenPGP key.
 
 You can sign up at [astermail.org](https://astermail.org). Aster Bridge requires a Star plan or higher.
 
 ## How it works
 
-The bridge runs silently in the background and exposes local IMAP, SMTP, JMAP, POP3, and CardDAV servers on 127.0.0.1. Your mail client and contacts app connect to these local ports using an app password you generate inside the bridge. If you run the bridge in Docker on a home server, it also serves other devices on your private network, and it requires TLS for every connection. All encryption and decryption happens locally, and the connection to Aster always uses TLS.
+The bridge runs silently in the background and exposes IMAP, SMTP, JMAP, POP3, CardDAV, and CalDAV servers. By default they listen on 127.0.0.1, so only apps on the same computer can connect. Your mail, contacts, and calendar apps connect to these ports using an app password you generate inside the bridge. If you run the bridge in Docker on a home server, or start the command-line tool with `--listen`, it also serves other devices on your private network. In that mode it requires TLS for every connection and accepts connections only from private addresses, unless you set other ranges with `--allow-from`. All encryption and decryption happens locally, and the connection to Aster always uses TLS.
 
 | Protocol | Default port |
 |---|---|
@@ -18,7 +21,7 @@ The bridge runs silently in the background and exposes local IMAP, SMTP, JMAP, P
 | IMAP (implicit TLS) | 1993 |
 | SMTP (STARTTLS) | 1025 |
 | JMAP | 1080 |
-| CardDAV | 1081 |
+| CardDAV and CalDAV | 1081 |
 | POP3 | 1110 |
 | POP3 (implicit TLS) | 1995 |
 
@@ -32,8 +35,11 @@ Ports shift automatically if something else is using them. The bridge UI always 
 4. Go to the **App Passwords** tab and generate a password for your mail client
 5. Add an IMAP/SMTP account in your client pointing at `127.0.0.1` with the ports and app password shown in the bridge
 6. To sync contacts, add a CardDAV account in your contacts app using the account URL shown on the **CardDAV Server** card, with the same username and app password
+7. To sync calendars, add a CalDAV account in your calendar app using the calendar URL shown on the same card, with the same username and app password
 
-CardDAV works with any client that speaks RFC 6352, including Contacts on macOS and iOS, DAVx5 on Android, and Thunderbird. Your contacts are decrypted on your device only, and the bridge serves them over the loopback interface, so they never travel over the network.
+CardDAV works with any client that speaks RFC 6352, including Contacts on macOS and iOS, DAVx5 on Android, and Thunderbird. CalDAV works with clients that speak RFC 4791. Your contacts and events are decrypted on your device only. By default the bridge serves them over the loopback interface, so they don't travel over the network in readable form.
+
+Over CalDAV you can read, create, change, and delete events in your existing calendars, and rename a calendar or change its color. To create or delete a calendar, or to send and answer invitations, use Aster Calendar. CalDAV serves events only, so tasks and journal entries aren't synced. Aster's servers can see some details that the calendar needs to work, such as when an event was changed, its encrypted size, and how many events each calendar holds. The bridge sends each event only as an encrypted blob, so its title, description, location, time, and attendees stay encrypted. If you turn on free/busy sharing or a booking page in Aster Calendar, the busy times and bookings you share are stored so that other people can see them. Aster's servers also fetch any outside calendar that you subscribe to.
 
 TLS is on by default using a self-signed certificate generated on your machine. Your mail client or contacts app warns the first time you connect; accept the certificate to continue. The bridge shows the certificate path and SHA-256 fingerprint on the TLS screen so you can verify it.
 
@@ -60,7 +66,7 @@ Aster Bridge draws its window with WebKitGTK, which every package expects to fin
 
 ## Run Aster Bridge from the command line
 
-The `aster-bridge` command-line tool runs the same IMAP, SMTP, POP3, JMAP, and CardDAV servers as the desktop app, without a window. Use it on servers, headless machines, and terminals over SSH. It needs the same Star plan or higher, and it checks your plan the same way the desktop app does.
+The `aster-bridge` command-line tool runs the same IMAP, SMTP, POP3, JMAP, CardDAV, and CalDAV servers as the desktop app, without a window. Use it on servers, headless machines, and terminals over SSH. It needs the same Star plan or higher, and it checks your plan the same way the desktop app does.
 
 ### Install the command-line tool
 

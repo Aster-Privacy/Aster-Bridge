@@ -54,6 +54,7 @@ pub struct UserPreferences {
     pub color_vision_mode: Option<String>,
     pub toast_position: Option<String>,
     pub show_aster_branding: Option<bool>,
+    pub calendar_v3_only: Option<bool>,
 }
 
 fn derive_preferences_key(identity_key: &str) -> [u8; 32] {

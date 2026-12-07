@@ -48,10 +48,21 @@ export interface InsecureSignIn {
   seq: number;
 }
 
+export interface BridgeServices {
+  imap: boolean;
+  smtp: boolean;
+  pop3: boolean;
+  jmap: boolean;
+  carddav: boolean;
+}
+
+export const NO_BRIDGE_SERVICES: BridgeServices = { imap: false, smtp: false, pop3: false, jmap: false, carddav: false };
+
 export interface BridgeState {
   enrolled: boolean;
   email: string | null;
   running: boolean;
+  services: BridgeServices;
   passwords: AppPassword[];
   display_name: string | null;
   profile_picture: string | null;
@@ -139,6 +150,13 @@ export async function get_bridge_state(): Promise<BridgeState> {
     enrolled: status.connected,
     email: status.email || null,
     running: status.imap_running || status.smtp_running || (status.jmap_running ?? false) || (status.pop3_running ?? false) || (status.carddav_running ?? false),
+    services: {
+      imap: status.imap_running,
+      smtp: status.smtp_running,
+      pop3: status.pop3_running ?? false,
+      jmap: status.jmap_running ?? false,
+      carddav: status.carddav_running ?? false,
+    },
     passwords,
     display_name: status.display_name,
     profile_picture: status.profile_picture,
@@ -250,6 +268,7 @@ export interface ConnectionInfo {
   pop3s_port: number;
   carddav_port: number;
   carddav_url: string;
+  caldav_url: string;
   carddav_enabled: boolean;
   carddav_https_enabled: boolean;
 }
@@ -325,8 +344,8 @@ export async function get_autostart_enabled(): Promise<boolean> {
   return s.autostart;
 }
 
-export async function set_autostart_enabled(enabled: boolean): Promise<void> {
-  return tauri_invoke("set_autostart", { enabled });
+export async function set_autostart_enabled(enabled: boolean): Promise<boolean> {
+  return tauri_invoke<boolean>("set_autostart", { enabled });
 }
 
 export async function set_close_to_tray(enabled: boolean): Promise<void> {
@@ -357,6 +376,7 @@ export interface ProvisionBundle {
   jmap_enabled: boolean;
   carddav_port: number;
   carddav_url: string;
+  caldav_url: string;
   carddav_enabled: boolean;
 }
 

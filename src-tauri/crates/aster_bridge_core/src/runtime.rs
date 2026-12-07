@@ -63,7 +63,7 @@ impl Service {
             Service::Smtp => "SMTP",
             Service::Smtps => "SMTPS",
             Service::Jmap => "JMAP",
-            Service::Carddav => "CardDAV",
+            Service::Carddav => "CardDAV/CalDAV",
             Service::Pop3 => "POP3",
             Service::Pop3s => "POP3S",
             Service::Sync => "sync",

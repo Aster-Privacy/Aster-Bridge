@@ -348,37 +348,52 @@ fn file_set(dir: &Path, key: &[u8; 32], user: &str, value: &str) -> Result<(), S
 }
 
 pub fn restrict_permissions(path: &Path, is_dir: bool) {
+    if let Err(e) = try_restrict_permissions(path, is_dir) {
+        tracing::warn!(error = %e, "could not limit access to {} to your account", path.display());
+    }
+}
+
+pub fn try_restrict_permissions(path: &Path, is_dir: bool) -> Result<(), String> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let mode = if is_dir { 0o700 } else { 0o600 };
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode));
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .map_err(|e| format!("could not restrict {}: {}", path.display(), e))
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
         let user = whoami::fallible::username()
             .unwrap_or_else(|_| std::env::var("USERNAME").unwrap_or_default());
-        if !user.is_empty() {
-            let grant = if is_dir {
-                format!("{}:(OI)(CI)F", user)
-            } else {
-                format!("{}:(F)", user)
-            };
-            let _ = crate::system_tools::icacls_command()
-                .args([
-                    path.to_string_lossy().as_ref(),
-                    "/inheritance:r",
-                    "/grant:r",
-                    &grant,
-                ])
-                .creation_flags(0x0800_0000)
-                .output();
+        if user.is_empty() {
+            return Err(format!("could not restrict {}: the account name is unknown", path.display()));
+        }
+        let grant = if is_dir {
+            format!("{}:(OI)(CI)F", user)
+        } else {
+            format!("{}:(F)", user)
+        };
+        let output = crate::system_tools::icacls_command()
+            .args([
+                path.to_string_lossy().as_ref(),
+                "/inheritance:r",
+                "/grant:r",
+                &grant,
+            ])
+            .creation_flags(0x0800_0000)
+            .output()
+            .map_err(|e| format!("could not restrict {}: {}", path.display(), e))?;
+        if output.status.success() {
+            Ok(())
+        } else {
+            Err(format!("could not restrict {}: icacls exited with {}", path.display(), output.status))
         }
     }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (path, is_dir);
+        Ok(())
     }
 }
 
@@ -480,6 +495,21 @@ mod tests {
         assert!(file_get(dir.path(), &key, "db-encryption-key-v1").is_err());
         assert!(file_get(dir.path(), &[8u8; 32], "vault-passphrase").is_err());
         assert_eq!(file_get(dir.path(), &key, "missing").unwrap(), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn restricting_a_folder_limits_it_to_the_owner_and_reports_failures() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("aster-bridge-restrict-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+        try_restrict_permissions(&dir, true).unwrap();
+        assert_eq!(std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777, 0o700);
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(try_restrict_permissions(&dir, true).is_err());
+        restrict_permissions(&dir, true);
     }
 
     #[test]

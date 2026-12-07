@@ -420,7 +420,16 @@ where
                         writer.write_all(b"-ERR USER required first\r\n").await?;
                         continue;
                     };
-                    let mut pw_match = passwords.verify_and_id_cached(&name, &args).await;
+                    let mut pw_match = match passwords.verify_mail_outcome(&name, &args).await {
+                        crate::auth::app_passwords::VerifyOutcome::Matched(id) => Some(id),
+                        crate::auth::app_passwords::VerifyOutcome::NoMatch => None,
+                        crate::auth::app_passwords::VerifyOutcome::Busy => {
+                            writer
+                                .write_all(format!("-ERR [SYS/TEMP] {}\r\n", crate::sign_in_notice::BUSY_TEXT).as_bytes())
+                                .await?;
+                            continue;
+                        }
+                    };
                     if pw_match.is_some() && !session.read().await.accepts_login_name(&name) {
                         if !refreshed_identities {
                             refreshed_identities = true;
@@ -712,6 +721,34 @@ mod tests {
             crate::sign_in_notice::last_insecure().map(|l| l.protocol),
             Some("pop3")
         );
+    }
+
+    #[tokio::test]
+    async fn pass_while_the_mail_lane_is_busy_is_temporary_and_never_counted() {
+        let (fixture, mail) = crate::sign_in_notice::test_support::busy_mail_fixture();
+        let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } = fixture;
+        let rounds = MAX_FAILED_AUTH as usize + 2;
+        let script = format!(
+            "{}QUIT\r\n",
+            "USER tester@aster.test\r\nPASS abcd-efgh-ijkl-mnop\r\n".repeat(rounds)
+        );
+        let started = std::time::Instant::now();
+        let out = crate::sign_in_notice::test_support::transcript(&script, move |stream| {
+            run_session(stream, session, db, client, passwords, None)
+        })
+        .await;
+        drop(dir);
+        assert!(out.ends_with("\r\n"), "{:?}", out);
+        assert!(!out.replace("\r\n", "").contains('\n'), "{:?}", out);
+        let lines: Vec<&str> = out.split("\r\n").filter(|l| !l.is_empty()).collect();
+        let busy = format!("-ERR [SYS/TEMP] {}", crate::sign_in_notice::BUSY_TEXT);
+        assert_eq!(lines.iter().filter(|l| **l == busy).count(), rounds, "{:?}", out);
+        assert_eq!(lines.iter().filter(|l| l.starts_with("-ERR")).count(), rounds, "{:?}", out);
+        assert!(!out.contains("Sign-in failed"), "{:?}", out);
+        assert!(!out.contains("maildrop ready"), "{:?}", out);
+        assert!(lines.last().is_some_and(|l| l.starts_with("+OK")), "{:?}", out);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(mail.runs(), 0);
     }
 
     #[tokio::test]

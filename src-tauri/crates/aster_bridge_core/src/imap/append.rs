@@ -1120,6 +1120,7 @@ async fn import_message(
         sender_sealed: None,
         folder_token: String::new(),
         is_external: true,
+        system_origin: false,
         thread_token: None,
         thread_message_count: None,
         created_at: received_at.clone(),

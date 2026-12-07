@@ -8,6 +8,9 @@ import "@/i18n";
 import "@aster/ui/styles";
 import "@fontsource/google-sans-flex";
 import "@/styles/global.css";
+import { install_press_ripple } from "@/press_ripple";
+
+install_press_ripple();
 
 ReactDOM.createRoot(document.getElementById("root")!).render(
   <React.StrictMode>
