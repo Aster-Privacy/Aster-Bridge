@@ -13,7 +13,7 @@
 //! be used interchangeably.
 
 use rand::{CryptoRng, Rng};
-use signature::{Signer as _, Verifier};
+use signature_next::{Signer as _, Verifier};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::ecc_curve::ECCCurve;

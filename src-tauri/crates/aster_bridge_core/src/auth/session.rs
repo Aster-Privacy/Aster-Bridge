@@ -501,7 +501,7 @@ pub async fn refresh_external_pgp_key(
     Ok(())
 }
 
-const EARLIER_VAULT: &str = "the server returned an earlier copy of this account's keys";
+pub(crate) const EARLIER_VAULT: &str = "the server returned an earlier copy of this account's keys";
 
 fn vault_refusal(user_id: &Uuid, material: &VaultKeyMaterial) -> Option<String> {
     match crate::auth::vault_floor::check_vault(user_id, material) {

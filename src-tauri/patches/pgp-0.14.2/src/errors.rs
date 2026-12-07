@@ -193,8 +193,8 @@ impl From<rsa::errors::Error> for Error {
     }
 }
 
-impl From<signature_next::Error> for Error {
-    fn from(_: signature_next::Error) -> Error {
+impl From<signature::Error> for Error {
+    fn from(_: signature::Error) -> Error {
         Error::SignatureError(SignatureError::new())
     }
 }

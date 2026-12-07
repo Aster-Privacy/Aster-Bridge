@@ -28,9 +28,11 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::address_identity::AddressKeyring;
 use crate::crypto::inbound::decode_pq_decap_key;
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::one_time_prekeys::PrekeySeal;
 use crate::crypto::ratchet::{
-    b64_decode, ecdh_p256, hkdf_sha256, jwk_d_bytes, ml_kem768_decapsulate, serialize_header_ad,
+    b64_decode, ecdh_p256, hkdf_sha256, jwk_d_bytes, ml_kem768_decapsulate, serialize_bound_header_ad,
+    serialize_header_ad, RATCHET_HEADER_VERSION_BOUND,
 };
 use crate::crypto::sealed_details::{
     parse_sealed_details, serialize_sealed_details, SealedMessageDetails, SEALED_DETAILS_FIELD,
@@ -404,6 +406,9 @@ fn header_u32(header: &Value, key: &str) -> Option<u32> {
 }
 
 pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option<String> {
+    if !key_commitment_holds(message_key, recipient.get("kc")) {
+        return None;
+    }
     let header = recipient.get("header")?;
     let version = match header.get("v") {
         None | Some(Value::Null) => 1,
@@ -411,7 +416,19 @@ pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option
     };
     let ciphertext = b64_decode(json_str(recipient, "ciphertext")?).ok()?;
     let nonce = b64_decode(json_str(recipient, "nonce")?).ok()?;
-    let aad = if version >= 2 {
+    let aad = if version >= u64::from(RATCHET_HEADER_VERSION_BOUND) {
+        let dh_public = b64_decode(json_str(header, "dh_public")?).ok()?;
+        let previous_chain_length = header_u32(header, "previous_chain_length")?;
+        let message_number = header_u32(header, "message_number")?;
+        let session_binding = b64_decode(json_str(header, "sb")?).ok().filter(|sb| !sb.is_empty())?;
+        serialize_bound_header_ad(
+            u8::try_from(version).ok()?,
+            &session_binding,
+            &dh_public,
+            previous_chain_length,
+            message_number,
+        )
+    } else if version >= 2 {
         let dh_public = b64_decode(json_str(header, "dh_public")?).ok()?;
         let previous_chain_length = header_u32(header, "previous_chain_length")?;
         let message_number = header_u32(header, "message_number")?;
@@ -468,6 +485,8 @@ pub struct BoundEscrow {
     pub conversation_id: String,
     pub plaintext: String,
     pub unconfirmed_sender: bool,
+    pub flagged: bool,
+    pub account_bound: bool,
 }
 
 fn bound_address(address: &str) -> String {
@@ -478,6 +497,14 @@ impl BoundEscrow {
     pub fn matches(&self, sender: &str, conversation_ids: &[String]) -> bool {
         bound_address(&self.sender) == bound_address(sender)
             && conversation_ids.contains(&self.conversation_id)
+    }
+
+    pub fn unconfirmed(&self) -> bool {
+        self.unconfirmed_sender || self.flagged
+    }
+
+    pub fn exempts_floor(&self) -> bool {
+        self.account_bound && !self.unconfirmed()
     }
 }
 
@@ -490,6 +517,8 @@ fn decode_bound_escrow(bytes: &[u8]) -> Option<BoundEscrow> {
         conversation_id: json_str(&header, "c")?.to_string(),
         plaintext: plaintext.to_string(),
         unconfirmed_sender: header.get("u").and_then(Value::as_i64) == Some(1),
+        flagged: header.get("m").and_then(Value::as_i64) == Some(1),
+        account_bound: header.get("b").and_then(Value::as_i64) == Some(1),
     })
 }
 
@@ -804,6 +833,7 @@ pub struct SubjectBundle {
     pub subject: Option<String>,
     pub body: String,
     pub sender_unverified: bool,
+    pub sender_held: bool,
     pub attachment_manifest: Option<Vec<Value>>,
     pub details: Option<SealedMessageDetails>,
 }
@@ -829,6 +859,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
             subject: None,
             body,
             sender_unverified: false,
+            sender_held: false,
             attachment_manifest: None,
             details: None,
         };
@@ -837,9 +868,53 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
         subject: Some(subject.unwrap_or_default()),
         body,
         sender_unverified: false,
+        sender_held: false,
         attachment_manifest,
         details,
     }
+}
+
+#[cfg(test)]
+pub(crate) fn seal_lane_recipient_for_tests(
+    lane_identity_public: &str,
+    conversation: &str,
+    sender_identity: &str,
+    plaintext: &str,
+) -> Value {
+    use p256::elliptic_curve::sec1::ToSec1Point;
+
+    let message_key = [5u8; 32];
+    let message_nonce = [3u8; 12];
+    let ciphertext = Aes256Gcm::new_from_slice(&message_key)
+        .unwrap()
+        .encrypt(Nonce::from_slice(&message_nonce), Payload { msg: plaintext.as_bytes(), aad: &[] })
+        .unwrap();
+    let ephemeral = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+    let epk = ephemeral.public_key().to_sec1_point(false).as_bytes().to_vec();
+    let recipient_public = STANDARD.decode(lane_identity_public).unwrap();
+    let dh = ecdh_p256(&ephemeral.to_bytes(), &recipient_public).unwrap();
+    let binding = lane_binding(conversation, sender_identity, lane_identity_public, "");
+    let key = lane_key(&[dh.as_slice()], &binding).unwrap();
+    let lane_nonce = [7u8; 12];
+    let lane_ciphertext = Aes256Gcm::new_from_slice(key.as_slice())
+        .unwrap()
+        .encrypt(
+            Nonce::from_slice(&lane_nonce),
+            Payload { msg: STANDARD.encode(message_key).as_bytes(), aad: &binding },
+        )
+        .unwrap();
+    serde_json::json!({
+        "header": {"dh_public": STANDARD.encode([4u8; 65]), "previous_chain_length": 2, "message_number": 5},
+        "ciphertext": STANDARD.encode(ciphertext),
+        "nonce": STANDARD.encode(message_nonce),
+        "recovery": {
+            "v": 1,
+            "epk": STANDARD.encode(epk),
+            "ciphertext": STANDARD.encode(lane_ciphertext),
+            "nonce": STANDARD.encode(lane_nonce),
+            "rid": lane_identity_public,
+        },
+    })
 }
 
 #[cfg(test)]
@@ -921,13 +996,18 @@ mod tests {
     fn sealed_recipient(message_key: &[u8; 32], version: Option<u64>, plaintext: &str) -> Value {
         let dh_public = vec![4u8; 65];
         let nonce = [3u8; 12];
+        let session_binding = [6u8; 32];
         let aad = match version {
+            Some(v) if v >= 3 => serialize_bound_header_ad(v as u8, &session_binding, &dh_public, 2, 5),
             Some(v) if v >= 2 => serialize_header_ad(v as u8, &dh_public, 2, 5),
             _ => Vec::new(),
         };
         let mut header = json!({ "dh_public": b64(&dh_public), "previous_chain_length": 2, "message_number": 5 });
         if let Some(v) = version {
             header["v"] = json!(v);
+        }
+        if version.is_some_and(|v| v >= 3) {
+            header["sb"] = json!(b64(&session_binding));
         }
         json!({
             "header": header,
@@ -1052,6 +1132,46 @@ mod tests {
         upgraded["header"]["v"] = json!(2);
         assert!(decrypt_with_message_key(&upgraded, &key).is_none());
         assert!(decrypt_with_message_key(&v2, &[8u8; 32]).is_none());
+    }
+
+    #[test]
+    fn message_key_decrypt_checks_the_key_commitment() {
+        let key = [9u8; 32];
+        let sealed = sealed_recipient(&key, Some(3), "committed");
+        let commitment = crate::crypto::key_commitment::derive_key_commitment(&key).unwrap();
+
+        let mut committed = sealed.clone();
+        committed["kc"] = json!(b64(commitment.as_slice()));
+        assert_eq!(decrypt_with_message_key(&committed, &key).as_deref(), Some("committed"));
+        let mut wrong = sealed.clone();
+        wrong["kc"] = json!(b64(&[3u8; 32]));
+        assert!(decrypt_with_message_key(&wrong, &key).is_none());
+        let mut malformed = sealed.clone();
+        malformed["kc"] = json!(7);
+        assert!(decrypt_with_message_key(&malformed, &key).is_none());
+        let mut null = sealed.clone();
+        null["kc"] = Value::Null;
+        assert_eq!(decrypt_with_message_key(&null, &key).as_deref(), Some("committed"));
+    }
+
+    #[test]
+    fn message_key_decrypt_binds_the_session_for_v3() {
+        let key = [9u8; 32];
+        let v3 = sealed_recipient(&key, Some(3), "hello v3");
+        assert_eq!(decrypt_with_message_key(&v3, &key).as_deref(), Some("hello v3"));
+
+        let mut unbound = v3.clone();
+        unbound["header"].as_object_mut().unwrap().remove("sb");
+        assert!(decrypt_with_message_key(&unbound, &key).is_none());
+        let mut rebound = v3.clone();
+        rebound["header"]["sb"] = json!(b64(&[7u8; 32]));
+        assert!(decrypt_with_message_key(&rebound, &key).is_none());
+        let mut empty = v3.clone();
+        empty["header"]["sb"] = json!("");
+        assert!(decrypt_with_message_key(&empty, &key).is_none());
+        let mut downgraded = v3.clone();
+        downgraded["header"]["v"] = json!(2);
+        assert!(decrypt_with_message_key(&downgraded, &key).is_none());
     }
 
     #[test]
@@ -1470,6 +1590,35 @@ mod tests {
         };
         assert!(mixed_case.matches("alice@astermail.org", &conversations));
 
+        assert!(!opened.flagged);
+        let marked_header = json!({ "s": "alice@astermail.org", "c": conversation, "u": 1, "m": 1 });
+        let marked = seal(format!("{}
+hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
+        let marked = open_bound_escrow_entry(&keys, dedupe, &marked, &nonce_b64).unwrap();
+        assert!(marked.flagged);
+        assert!(marked.unconfirmed_sender);
+        assert!(!opened.account_bound);
+        assert!(!marked.account_bound);
+
+        let bound_header = json!({ "s": "alice@astermail.org", "c": conversation, "b": 1 });
+        let bound_payload = format!("{}\nhello", bound_header);
+        let bound = seal(bound_payload.as_bytes(), &escrow_aad_v3(dedupe));
+        let bound_opened = open_bound_escrow_entry(&keys, dedupe, &bound, &nonce_b64).unwrap();
+        assert!(bound_opened.account_bound);
+        assert!(!bound_opened.unconfirmed_sender);
+        for loose in [json!("1"), json!(true), json!(0), json!(2)] {
+            let header = json!({ "s": "alice@astermail.org", "c": conversation, "b": loose });
+            let sealed = seal(format!("{}\nhello", header).as_bytes(), &escrow_aad_v3(dedupe));
+            assert!(!open_bound_escrow_entry(&keys, dedupe, &sealed, &nonce_b64).unwrap().account_bound);
+        }
+        let mut flipped = STANDARD.decode(&sealed).unwrap();
+        let position = payload.find("\"u\"").unwrap() + 1;
+        flipped[position] ^= b'u' ^ b'b';
+        assert!(open_bound_escrow_entry(&keys, dedupe, &STANDARD.encode(&flipped), &nonce_b64).is_none());
+        let mut grown = STANDARD.decode(&bound).unwrap();
+        grown[0] ^= 1;
+        assert!(open_bound_escrow_entry(&keys, dedupe, &STANDARD.encode(&grown), &nonce_b64).is_none());
+
         assert!(open_bound_escrow_entry(&keys, "mail-2:BAbc==:2", &sealed, &nonce_b64).is_none());
         let v2_sealed = seal(payload.as_bytes(), &escrow_aad_v2(dedupe));
         assert!(open_bound_escrow_entry(&keys, dedupe, &v2_sealed, &nonce_b64).is_none());
@@ -1479,6 +1628,71 @@ mod tests {
         assert!(open_bound_escrow_entry(&keys, dedupe, &headerless, &nonce_b64).is_none());
         assert_eq!(bound_escrow_key(dedupe), "v3:mail-1:BAbc==:2");
         assert_eq!(escrow_aad_v3("k"), b"aster.escrow.v3\0k".to_vec());
+    }
+
+    fn sealed_bound_header(header: &str, dedupe: &str) -> (Vec<Zeroizing<[u8; 32]>>, String, String) {
+        let keys = vec![Zeroizing::new([6u8; 32])];
+        let nonce = [4u8; 12];
+        let cipher = Aes256Gcm::new_from_slice(keys[0].as_slice()).unwrap();
+        let payload = format!("{}\nhello", header);
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&nonce), Payload { msg: payload.as_bytes(), aad: &escrow_aad_v3(dedupe) })
+            .unwrap();
+        (keys, STANDARD.encode(sealed), STANDARD.encode(nonce))
+    }
+
+    fn open_header(header: &str) -> BoundEscrow {
+        let dedupe = "mail-1:BAbc==:2";
+        let (keys, sealed, nonce) = sealed_bound_header(header, dedupe);
+        open_bound_escrow_entry(&keys, dedupe, &sealed, &nonce).unwrap()
+    }
+
+    const BOUND_BASE: &str = r#""s":"alice@astermail.org","c":"conv""#;
+
+    #[test]
+    fn only_the_integer_one_marks_a_bound_escrow_entry_as_account_bound() {
+        assert!(open_header(&format!("{{{},\"b\":1}}", BOUND_BASE)).account_bound);
+        for loose in ["1.0", "1e0", "\"1\"", "true", "0", "-1", "null", "[1]", "{\"v\":1}"] {
+            let opened = open_header(&format!("{{{},\"b\":{}}}", BOUND_BASE, loose));
+            assert!(!opened.account_bound, "b {} read as account bound", loose);
+            assert!(!opened.exempts_floor());
+        }
+    }
+
+    #[test]
+    fn a_repeated_bound_bit_decodes_as_its_last_value() {
+        let zero_then_one = open_header(&format!("{{{},\"b\":0,\"b\":1}}", BOUND_BASE));
+        assert!(zero_then_one.account_bound);
+        assert!(zero_then_one.exempts_floor());
+        let one_then_zero = open_header(&format!("{{{},\"b\":1,\"b\":0}}", BOUND_BASE));
+        assert!(!one_then_zero.account_bound);
+        assert!(!one_then_zero.exempts_floor());
+    }
+
+    #[test]
+    fn a_bound_entry_with_an_unconfirmed_or_flagged_sender_is_not_exempt_from_the_floor() {
+        let bound = open_header(&format!("{{{},\"b\":1}}", BOUND_BASE));
+        assert!(bound.exempts_floor() && !bound.unconfirmed());
+        let unconfirmed = open_header(&format!("{{{},\"b\":1,\"u\":1}}", BOUND_BASE));
+        assert!(unconfirmed.account_bound && unconfirmed.unconfirmed());
+        assert!(!unconfirmed.exempts_floor());
+        let flagged = open_header(&format!("{{{},\"b\":1,\"m\":1}}", BOUND_BASE));
+        assert!(flagged.account_bound && flagged.unconfirmed());
+        assert!(!flagged.exempts_floor());
+        let both = open_header(&format!("{{{},\"b\":1,\"u\":1,\"m\":1}}", BOUND_BASE));
+        assert!(!both.exempts_floor());
+    }
+
+    #[test]
+    fn a_bound_entry_sealed_for_one_message_does_not_open_for_another() {
+        let header = r#"{"s":"alice@astermail.org","c":"conv","b":1}"#;
+        let (keys, sealed, nonce) = sealed_bound_header(header, "mail-1:BAbc==:2");
+        assert!(open_bound_escrow_entry(&keys, "mail-1:BAbc==:2", &sealed, &nonce).unwrap().exempts_floor());
+        for other in ["mail-2:BAbc==:2", "mail-1:BAbd==:2", "mail-1:BAbc==:3", "mail-1:BAbc==:2 ", ""] {
+            assert!(open_bound_escrow_entry(&keys, other, &sealed, &nonce).is_none(), "opened under {:?}", other);
+        }
+        let wrong_keys = vec![Zeroizing::new([7u8; 32])];
+        assert!(open_bound_escrow_entry(&wrong_keys, "mail-1:BAbc==:2", &sealed, &nonce).is_none());
     }
 
     #[test]

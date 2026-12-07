@@ -33,6 +33,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::vault::VaultContents;
 
 type MlKemDecapKey = <MlKem768 as KemCore>::DecapsulationKey;
@@ -53,6 +54,16 @@ const X3DH_INFO_CLASSICAL_V4: &[u8] = b"Aster Mail_X3DH_v4";
 const X3DH_INFO_PQ_V4: &[u8] = b"Aster Mail_PQXDH_v4";
 const X3DH_INFO_PQ_IDENTITY_V4: &[u8] = b"Aster Mail_PQXDH_identity_v4";
 pub const X3DH_VERSION_ONE_TIME_BOUND: u8 = 4;
+const X3DH_INFO_CLASSICAL_V5: &[u8] = b"Aster Mail_X3DH_v5";
+const X3DH_INFO_PQ_V5: &[u8] = b"Aster Mail_PQXDH_v5";
+const X3DH_INFO_PQ_IDENTITY_V5: &[u8] = b"Aster Mail_PQXDH_identity_v5";
+pub const X3DH_VERSION_ACCOUNT_BOUND: u8 = 5;
+const HANDSHAKE_TRANSCRIPT_LABEL_V5: &[u8] = b"aster/handshake/transcript/v5";
+const RATCHET_HEADER_AD_BOUND_LABEL: &[u8] = b"aster/ratchet/header/v3";
+pub const RATCHET_HEADER_VERSION_BOUND: u8 = 3;
+const ML_KEM_768_EK_LEN: usize = 1184;
+const ML_KEM_768_DK_LEN: usize = 2400;
+const ML_KEM_768_DK_PKE_LEN: usize = 1152;
 pub const ONE_TIME_PREKEY_ID_MAX: u32 = 0x7fff_ffff;
 const P256_PUBLIC_LEN: usize = 65;
 const KDF_INFO_ROOT: &[u8] = b"Aster Mail_Root_KDF";
@@ -67,6 +78,13 @@ pub struct RatchetReceiverKeys {
     pub identity_secret_d: Vec<u8>,
     pub signed_prekey_secret_d: Vec<u8>,
     pub signed_prekey_public: Vec<u8>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HandshakeBinding {
+    pub initiator_fingerprint: Vec<u8>,
+    pub responder_fingerprint: Vec<u8>,
+    pub responder_pq_identity: Option<Vec<u8>>,
 }
 
 pub struct RatchetMessage {
@@ -85,6 +103,10 @@ pub struct RatchetMessage {
     pub opk_id: Option<u32>,
     pub spk_id: Option<String>,
     pub opk_secret: Option<Vec<u8>>,
+    pub initiator_fingerprint_hex: Option<String>,
+    pub session_binding: Option<Vec<u8>>,
+    pub binding: Option<HandshakeBinding>,
+    pub key_commitment: Option<Value>,
 }
 
 pub fn is_valid_one_time_prekey_id(key_id: u32) -> bool {
@@ -142,6 +164,60 @@ pub(crate) fn serialize_header_ad(version: u8, dh_public: &[u8], previous_chain_
     out.extend_from_slice(&previous_chain_length.to_be_bytes());
     out.extend_from_slice(&message_number.to_be_bytes());
     out
+}
+
+pub(crate) fn encode_fields(fields: &[Option<&[u8]>]) -> Vec<u8> {
+    let total: usize = fields.iter().map(|field| 5 + field.map_or(0, <[u8]>::len)).sum();
+    let mut out = Vec::with_capacity(total);
+    for (index, field) in fields.iter().enumerate() {
+        let field = field.unwrap_or(&[]);
+        out.push(u8::try_from(index + 1).unwrap_or(u8::MAX));
+        out.extend_from_slice(&u32::try_from(field.len()).unwrap_or(u32::MAX).to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out
+}
+
+pub(crate) fn serialize_bound_header_ad(
+    version: u8,
+    session_binding: &[u8],
+    dh_public: &[u8],
+    previous_chain_length: u32,
+    message_number: u32,
+) -> Vec<u8> {
+    encode_fields(&[
+        Some(RATCHET_HEADER_AD_BOUND_LABEL),
+        Some(&[version]),
+        Some(session_binding),
+        Some(dh_public),
+        Some(&previous_chain_length.to_be_bytes()),
+        Some(&message_number.to_be_bytes()),
+    ])
+}
+
+pub(crate) fn decode_fingerprint_hex(value: &str) -> Option<Vec<u8>> {
+    if value.len() % 2 != 0
+        || !(40..=64).contains(&value.len())
+        || !value.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    {
+        return None;
+    }
+    (0..value.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&value[i..i + 2], 16).ok())
+        .collect()
+}
+
+fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    use sha2::Digest;
+    let mut out = [0u8; 32];
+    out.copy_from_slice(Sha256::digest(bytes).as_slice());
+    out
+}
+
+pub(crate) fn ml_kem_public_from_secret(secret: &[u8]) -> Option<&[u8]> {
+    (secret.len() == ML_KEM_768_DK_LEN)
+        .then(|| &secret[ML_KEM_768_DK_PKE_LEN..ML_KEM_768_DK_PKE_LEN + ML_KEM_768_EK_LEN])
 }
 
 fn identity_public_sec1(secret_d: &[u8]) -> Result<Vec<u8>, String> {
@@ -255,6 +331,135 @@ fn x3dh_shared_secret(
     shared_secret
 }
 
+fn derive_account_bound_secret(
+    keys: &RatchetReceiverKeys,
+    msg: &RatchetMessage,
+) -> Result<(Vec<u8>, [u8; 32]), String> {
+    let binding = msg
+        .binding
+        .as_ref()
+        .ok_or_else(|| "account bound handshake needs its binding".to_string())?;
+    let claimed = msg
+        .initiator_fingerprint_hex
+        .as_deref()
+        .and_then(decode_fingerprint_hex)
+        .ok_or_else(|| "account bound handshake needs the sender fingerprint".to_string())?;
+    if binding.initiator_fingerprint.is_empty() || binding.responder_fingerprint.is_empty() {
+        return Err("account bound handshake needs both fingerprints".to_string());
+    }
+    if claimed != binding.initiator_fingerprint {
+        return Err("sender fingerprint does not match the owner key".to_string());
+    }
+    if !is_p256_public(&msg.sender_identity_public) || !is_p256_public(&msg.ephemeral_public) {
+        return Err("account bound handshake needs every public key".to_string());
+    }
+
+    let mut one_time: Option<(u32, Vec<u8>, [u8; 32])> = match msg.opk_id {
+        Some(key_id) => {
+            if !is_valid_one_time_prekey_id(key_id) {
+                return Err("one-time prekey id is out of range".to_string());
+            }
+            let secret = msg
+                .opk_secret
+                .as_deref()
+                .ok_or_else(|| "one-time prekey secret missing".to_string())?;
+            Some((
+                key_id,
+                identity_public_sec1(secret)?,
+                ecdh_p256(secret, &msg.ephemeral_public)?,
+            ))
+        }
+        None => None,
+    };
+
+    let pq_from_identity = msg.pq_key_id == Some(PQ_IDENTITY_KEY_ID);
+    let pq_one_time: Option<(u32, [u8; 32])> = match (&msg.pq_ciphertext, msg.pq_key_id) {
+        (Some(_), Some(key_id)) if !pq_from_identity => {
+            let key_id = u32::try_from(key_id).map_err(|_| "pq prekey id is out of range".to_string())?;
+            let public = msg
+                .pq_secret
+                .as_deref()
+                .and_then(ml_kem_public_from_secret)
+                .ok_or_else(|| "pq prekey secret missing".to_string())?;
+            Some((key_id, sha256_bytes(public)))
+        }
+        (Some(_), None) => return Err("pq prekey id missing".to_string()),
+        _ => None,
+    };
+    let mut pq_ss = match (&msg.pq_ciphertext, &msg.pq_secret) {
+        (Some(ct), Some(sk)) => Some(ml_kem768_decapsulate(ct, sk)?),
+        (Some(_), None) => return Err("pq prekey secret missing".to_string()),
+        _ => None,
+    };
+
+    let responder_identity = identity_public_sec1(&keys.identity_secret_d)?;
+    let responder_signed_prekey = identity_public_sec1(&keys.signed_prekey_secret_d)?;
+    let pq_identity_hash = binding
+        .responder_pq_identity
+        .as_deref()
+        .filter(|key| key.len() == ML_KEM_768_EK_LEN)
+        .map(sha256_bytes);
+    let kem_ct_hash = msg.pq_ciphertext.as_deref().map(sha256_bytes);
+    let opk_id_bytes = one_time.as_ref().map(|(key_id, _, _)| key_id.to_be_bytes());
+    let pq_opk_id_bytes = pq_one_time.as_ref().map(|(key_id, _)| key_id.to_be_bytes());
+
+    let transcript = encode_fields(&[
+        Some(HANDSHAKE_TRANSCRIPT_LABEL_V5),
+        Some(&[X3DH_VERSION_ACCOUNT_BOUND]),
+        Some(&binding.initiator_fingerprint),
+        Some(&binding.responder_fingerprint),
+        Some(&msg.sender_identity_public),
+        Some(&responder_identity),
+        Some(&responder_signed_prekey),
+        Some(&msg.ephemeral_public),
+        opk_id_bytes.as_ref().map(|bytes| bytes.as_slice()),
+        one_time.as_ref().map(|(_, public, _)| public.as_slice()),
+        pq_identity_hash.as_ref().map(|hash| hash.as_slice()),
+        pq_opk_id_bytes.as_ref().map(|bytes| bytes.as_slice()),
+        pq_one_time.as_ref().map(|(_, hash)| hash.as_slice()),
+        kem_ct_hash.as_ref().map(|hash| hash.as_slice()),
+    ]);
+
+    let mut dh1 = ecdh_p256(&keys.signed_prekey_secret_d, &msg.sender_identity_public)?;
+    let mut dh2 = ecdh_p256(&keys.identity_secret_d, &msg.ephemeral_public)?;
+    let mut dh3 = ecdh_p256(&keys.signed_prekey_secret_d, &msg.ephemeral_public)?;
+    let mut ikm = encode_fields(&[
+        Some(&dh1),
+        Some(&dh2),
+        Some(&dh3),
+        one_time.as_ref().map(|(_, _, dh4)| dh4.as_slice()),
+        pq_ss.as_ref().map(|ss| ss.as_slice()),
+        Some(&transcript),
+    ]);
+    let info = match (pq_ss.is_some(), pq_from_identity) {
+        (false, _) => X3DH_INFO_CLASSICAL_V5,
+        (true, true) => X3DH_INFO_PQ_IDENTITY_V5,
+        (true, false) => X3DH_INFO_PQ_V5,
+    };
+    let shared_secret = hkdf_sha256(&ikm, &ZERO_SALT_32, info, 32);
+    ikm.zeroize();
+    dh1.zeroize();
+    dh2.zeroize();
+    dh3.zeroize();
+    if let Some(secret) = pq_ss.as_mut() {
+        secret.zeroize();
+    }
+    if let Some((_, _, dh4)) = one_time.as_mut() {
+        dh4.zeroize();
+    }
+    Ok((shared_secret?, sha256_bytes(&transcript)))
+}
+
+pub(crate) fn derive_handshake(
+    keys: &RatchetReceiverKeys,
+    msg: &RatchetMessage,
+) -> Result<(Vec<u8>, Option<[u8; 32]>), String> {
+    if msg.x3dh_version == Some(X3DH_VERSION_ACCOUNT_BOUND) {
+        return derive_account_bound_secret(keys, msg).map(|(secret, sb)| (secret, Some(sb)));
+    }
+    derive_x3dh_shared_secret(keys, msg).map(|secret| (secret, None))
+}
+
 pub(crate) fn derive_x3dh_shared_secret(
     keys: &RatchetReceiverKeys,
     msg: &RatchetMessage,
@@ -335,7 +540,14 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
         return Err("ratchet nonce must be 12 bytes".to_string());
     }
 
-    let mut shared_secret = derive_x3dh_shared_secret(keys, msg)?;
+    let (mut shared_secret, session_binding) = derive_handshake(keys, msg)?;
+    let ad = match bootstrap_header_ad(msg, session_binding.as_ref()) {
+        Ok(ad) => ad,
+        Err(error) => {
+            shared_secret.zeroize();
+            return Err(error);
+        }
+    };
 
     let dh_root = ecdh_p256(&keys.signed_prekey_secret_d, &msg.header_dh_public)?;
     let mut root_out = hkdf_sha256(&dh_root, &shared_secret, KDF_INFO_ROOT, 64)?;
@@ -348,25 +560,25 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     message_key.copy_from_slice(&chain_out[32..64]);
     chain_out.zeroize();
 
+    if !key_commitment_holds(&message_key, msg.key_commitment.as_ref()) {
+        message_key.zeroize();
+        return Err("ratchet key commitment mismatch".to_string());
+    }
+
     let cipher = Aes256Gcm::new_from_slice(&message_key).map_err(|e| format!("aes init: {}", e))?;
     message_key.zeroize();
     let nonce = Nonce::from_slice(&msg.nonce);
 
-    let ad = serialize_header_ad(
-        msg.header_version.unwrap_or(1),
-        &msg.header_dh_public,
-        msg.previous_chain_length,
-        msg.message_number,
-    );
-
-    let header_bound = msg.header_version.map(|v| v >= 2).unwrap_or(false);
-    let order: &[bool] = if header_bound { &[true, false] } else { &[false] };
+    let order: &[bool] = match (&ad, msg.header_version) {
+        (Some(_), Some(version)) if version >= RATCHET_HEADER_VERSION_BOUND => &[true],
+        (Some(_), _) => &[true, false],
+        (None, _) => &[false],
+    };
 
     for &with_ad in order {
-        let result = if with_ad {
-            cipher.decrypt(nonce, Payload { msg: &msg.ciphertext, aad: &ad })
-        } else {
-            cipher.decrypt(nonce, msg.ciphertext.as_ref())
+        let result = match (&ad, with_ad) {
+            (Some(ad), true) => cipher.decrypt(nonce, Payload { msg: &msg.ciphertext, aad: ad }),
+            _ => cipher.decrypt(nonce, msg.ciphertext.as_ref()),
         };
         if let Ok(plaintext) = result {
             return String::from_utf8(plaintext).map_err(|e| format!("plaintext utf8: {}", e));
@@ -374,6 +586,41 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     }
 
     Err("ratchet message decryption failed".to_string())
+}
+
+fn bootstrap_header_ad(
+    msg: &RatchetMessage,
+    expected_binding: Option<&[u8; 32]>,
+) -> Result<Option<Vec<u8>>, String> {
+    let version = msg.header_version.unwrap_or(1);
+    if let Some(expected) = expected_binding {
+        if version < RATCHET_HEADER_VERSION_BOUND || msg.session_binding.as_deref() != Some(&expected[..]) {
+            return Err("ratchet header does not match the handshake".to_string());
+        }
+    }
+    if version >= RATCHET_HEADER_VERSION_BOUND {
+        let session_binding = msg
+            .session_binding
+            .as_deref()
+            .filter(|sb| !sb.is_empty())
+            .ok_or_else(|| "ratchet header needs its session binding".to_string())?;
+        return Ok(Some(serialize_bound_header_ad(
+            version,
+            session_binding,
+            &msg.header_dh_public,
+            msg.previous_chain_length,
+            msg.message_number,
+        )));
+    }
+    if version >= 2 {
+        return Ok(Some(serialize_header_ad(
+            version,
+            &msg.header_dh_public,
+            msg.previous_chain_length,
+            msg.message_number,
+        )));
+    }
+    Ok(None)
 }
 
 pub(crate) fn b64_decode(s: &str) -> Result<Vec<u8>, String> {
@@ -512,14 +759,25 @@ pub fn find_ratchet_object(envelope: &Value) -> Option<Value> {
 }
 
 pub fn parse_recipient_message(ratchet: &Value, our_email: &str) -> Option<RatchetMessage> {
-    let sender_identity_public = b64_decode(ratchet.get("sender_identity_key")?.as_str()?).ok()?;
     let recipients = ratchet.get("recipients")?.as_object()?;
-
     let our_lower = our_email.to_lowercase();
     let rec = recipients
         .iter()
         .find(|(k, _)| k.to_lowercase() == our_lower)
         .map(|(_, v)| v)?;
+    parse_recipient_entry(ratchet, rec)
+}
+
+pub fn has_case_duplicate_recipients(ratchet: &Value) -> bool {
+    let Some(recipients) = ratchet.get("recipients").and_then(Value::as_object) else {
+        return false;
+    };
+    let mut seen = std::collections::HashSet::new();
+    recipients.keys().any(|key| !seen.insert(key.trim().to_lowercase()))
+}
+
+pub fn parse_recipient_entry(ratchet: &Value, rec: &Value) -> Option<RatchetMessage> {
+    let sender_identity_public = b64_decode(ratchet.get("sender_identity_key")?.as_str()?).ok()?;
 
     let header = rec.get("header")?;
     let header_dh_public = b64_decode(header.get("dh_public")?.as_str()?).ok()?;
@@ -531,7 +789,14 @@ pub fn parse_recipient_message(ratchet: &Value, our_email: &str) -> Option<Ratch
         .get("message_number")
         .and_then(|v| v.as_u64())
         .unwrap_or(0) as u32;
-    let header_version = header.get("v").and_then(|v| v.as_u64()).map(|v| v as u8);
+    let header_version = header
+        .get("v")
+        .and_then(|v| v.as_u64())
+        .map(|v| u8::try_from(v).unwrap_or(u8::MAX));
+    let session_binding = header
+        .get("sb")
+        .and_then(|v| v.as_str())
+        .and_then(|s| b64_decode(s).ok());
 
     let ephemeral_public = b64_decode(rec.get("ephemeral_key")?.as_str()?).ok()?;
     let ciphertext = b64_decode(rec.get("ciphertext")?.as_str()?).ok()?;
@@ -546,7 +811,15 @@ pub fn parse_recipient_message(ratchet: &Value, our_email: &str) -> Option<Ratch
         .get("x3dh_v")
         .and_then(|v| v.as_u64())
         .map(|v| u8::try_from(v).unwrap_or(u8::MAX));
-    let one_time_bound = x3dh_version == Some(X3DH_VERSION_ONE_TIME_BOUND);
+    let one_time_bound = matches!(
+        x3dh_version,
+        Some(X3DH_VERSION_ONE_TIME_BOUND | X3DH_VERSION_ACCOUNT_BOUND)
+    );
+    let initiator_fingerprint_hex = rec
+        .get("ifp")
+        .and_then(|v| v.as_str())
+        .filter(|_| x3dh_version == Some(X3DH_VERSION_ACCOUNT_BOUND))
+        .map(str::to_string);
     let opk_id = rec
         .get("opk_id")
         .and_then(|v| v.as_u64())
@@ -574,6 +847,10 @@ pub fn parse_recipient_message(ratchet: &Value, our_email: &str) -> Option<Ratch
         opk_id,
         spk_id,
         opk_secret: None,
+        initiator_fingerprint_hex,
+        session_binding,
+        binding: None,
+        key_commitment: rec.get("kc").cloned(),
     })
 }
 
@@ -803,7 +1080,59 @@ fn seal_bootstrap(
         opk_id: one_time.map(|(key_id, _)| key_id),
         spk_id: one_time.map(|_| signed_prekey_id(recipient_signed_prekey_public)),
         opk_secret: None,
+        initiator_fingerprint_hex: None,
+        session_binding: None,
+        binding: None,
+        key_commitment: None,
     })
+}
+
+#[cfg(test)]
+pub(crate) fn seal_account_bound_for_tests(
+    keys: &RatchetReceiverKeys,
+    sender_identity_secret_d: &[u8],
+    binding: HandshakeBinding,
+    initiator_fingerprint_hex: &str,
+    plaintext: &str,
+) -> RatchetMessage {
+    let public = |key: &SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
+    let sender = SecretKey::from_slice(sender_identity_secret_d).unwrap();
+    let ephemeral = <SecretKey as p256::elliptic_curve::Generate>::generate();
+    let sender_ratchet = <SecretKey as p256::elliptic_curve::Generate>::generate();
+    let mut msg = RatchetMessage {
+        sender_identity_public: public(&sender),
+        ephemeral_public: public(&ephemeral),
+        header_dh_public: public(&sender_ratchet),
+        previous_chain_length: 0,
+        message_number: 0,
+        header_version: Some(RATCHET_HEADER_VERSION_BOUND),
+        ciphertext: Vec::new(),
+        nonce: vec![9u8; 12],
+        pq_ciphertext: None,
+        pq_key_id: None,
+        pq_secret: None,
+        x3dh_version: Some(X3DH_VERSION_ACCOUNT_BOUND),
+        opk_id: None,
+        spk_id: None,
+        opk_secret: None,
+        initiator_fingerprint_hex: Some(initiator_fingerprint_hex.to_string()),
+        session_binding: None,
+        binding: Some(binding),
+        key_commitment: None,
+    };
+    let (secret, session_binding) = derive_handshake(keys, &msg).unwrap();
+    let session_binding = session_binding.unwrap();
+    let dh_root = ecdh_p256(sender_ratchet.to_bytes().as_slice(), &keys.signed_prekey_public).unwrap();
+    let root_out = hkdf_sha256(&dh_root, &secret, KDF_INFO_ROOT, 64).unwrap();
+    let chain_out = hkdf_sha256(&root_out[32..64], &ZERO_SALT_32, KDF_INFO_CHAIN, 64).unwrap();
+    let cipher = Aes256Gcm::new_from_slice(&chain_out[32..64]).unwrap();
+    let ad = serialize_bound_header_ad(RATCHET_HEADER_VERSION_BOUND, &session_binding, &msg.header_dh_public, 0, 0);
+    msg.ciphertext = cipher
+        .encrypt(Nonce::from_slice(&msg.nonce), Payload { msg: plaintext.as_bytes(), aad: &ad })
+        .unwrap();
+    msg.session_binding = Some(session_binding.to_vec());
+    msg.binding = None;
+    msg
 }
 
 #[cfg(test)]
@@ -915,6 +1244,10 @@ mod tests {
                 opk_id: None,
                 spk_id: None,
                 opk_secret: None,
+                initiator_fingerprint_hex: None,
+                session_binding: None,
+                binding: None,
+                key_commitment: None,
             },
         }
     }
@@ -981,6 +1314,10 @@ mod tests {
             opk_id,
             spk_id: None,
             opk_secret,
+            initiator_fingerprint_hex: None,
+            session_binding: None,
+            binding: None,
+            key_commitment: None,
         };
 
         derive_x3dh_shared_secret(&keys, &msg).map(|secret| to_hex(&secret))
@@ -1006,6 +1343,227 @@ mod tests {
             Some(VECTOR_ONE_TIME_PREKEY_ID),
             Some(vector_one_time_secret()),
         )
+    }
+
+    const HANDSHAKE_V5_VECTORS: &str = include_str!("handshake_v5_vectors.json");
+
+    fn v5_vectors() -> Value {
+        serde_json::from_str(HANDSHAKE_V5_VECTORS).unwrap()
+    }
+
+    fn from_hex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    const V5_INITIATOR_HEX: &str = "a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1";
+
+    fn v5_vector_parts(mode: &str, with_opk: bool, initiator_hex: &str) -> (RatchetReceiverKeys, RatchetMessage) {
+        use ml_kem::EncapsulateDeterministic;
+
+        let seed: Vec<u8> = (0..64u32).map(|i| ((i * 13 + 5) & 0xff) as u8).collect();
+        let randomness: Vec<u8> = (0..32u32).map(|i| ((i * 17 + 9) & 0xff) as u8).collect();
+        let d = Array::try_from(&seed[..32]).unwrap();
+        let z = Array::try_from(&seed[32..]).unwrap();
+        let (dk, ek) = MlKem768::generate_deterministic(&d, &z);
+        let m = Array::try_from(&randomness[..]).unwrap();
+        let (ct, _) = ek.encapsulate_deterministic(&m).unwrap();
+        let pq = mode != "none";
+
+        let keys = RatchetReceiverKeys {
+            identity_secret_d: URL_SAFE_NO_PAD.decode(VECTOR_RECEIVER_IDENTITY_D).unwrap(),
+            signed_prekey_secret_d: URL_SAFE_NO_PAD.decode(VECTOR_RECEIVER_SIGNED_PREKEY_D).unwrap(),
+            signed_prekey_public: STANDARD.decode(VECTOR_RECEIVER_SIGNED_PREKEY).unwrap(),
+        };
+        let msg = RatchetMessage {
+            sender_identity_public: STANDARD.decode(VECTOR_SENDER_IDENTITY).unwrap(),
+            ephemeral_public: STANDARD.decode(VECTOR_SENDER_EPHEMERAL).unwrap(),
+            header_dh_public: Vec::new(),
+            previous_chain_length: 0,
+            message_number: 0,
+            header_version: None,
+            ciphertext: Vec::new(),
+            nonce: Vec::new(),
+            pq_ciphertext: pq.then(|| ct.as_slice().to_vec()),
+            pq_key_id: pq.then(|| if mode == "identity" { PQ_IDENTITY_KEY_ID } else { 7 }),
+            pq_secret: pq.then(|| dk.as_bytes().to_vec()),
+            x3dh_version: Some(X3DH_VERSION_ACCOUNT_BOUND),
+            opk_id: with_opk.then_some(VECTOR_ONE_TIME_PREKEY_ID),
+            spk_id: None,
+            opk_secret: with_opk.then(vector_one_time_secret),
+            initiator_fingerprint_hex: Some(initiator_hex.to_string()),
+            session_binding: None,
+            binding: Some(HandshakeBinding {
+                initiator_fingerprint: vec![0xa1; 20],
+                responder_fingerprint: vec![0xb2; 20],
+                responder_pq_identity: Some(ek.as_bytes().to_vec()),
+            }),
+            key_commitment: None,
+        };
+        (keys, msg)
+    }
+
+    #[test]
+    fn account_bound_secrets_match_the_cross_client_vectors() {
+        let vectors = v5_vectors();
+        let cases = vectors["v5"].as_array().unwrap();
+        assert_eq!(cases.len(), 4);
+        for case in cases {
+            let mode = case["mode"].as_str().unwrap();
+            let with_opk = case["one_time_prekey"].as_bool().unwrap();
+            let (keys, msg) = v5_vector_parts(mode, with_opk, V5_INITIATOR_HEX);
+            let (secret, sb) = derive_handshake(&keys, &msg).unwrap();
+            assert_eq!(to_hex(&secret), case["expected_output"].as_str().unwrap(), "{mode} {with_opk}");
+            let sb = sb.unwrap();
+            assert_eq!(to_hex(&sb), case["session_binding"].as_str().unwrap(), "{mode} {with_opk}");
+            let transcript = from_hex(case["transcript"].as_str().unwrap());
+            assert_eq!(sha256_bytes(&transcript), sb, "{mode} {with_opk}");
+        }
+    }
+
+    #[test]
+    fn an_account_bound_handshake_from_another_owner_key_does_not_open() {
+        let vectors = v5_vectors();
+        let wrong = &vectors["negative"]["wrong_account_fingerprint"];
+        let wrong_hex = wrong["initiator_fingerprint"].as_str().unwrap();
+
+        let (keys, msg) = v5_vector_parts("none", false, wrong_hex);
+        assert!(derive_handshake(&keys, &msg).is_err());
+
+        let (keys, mut msg) = v5_vector_parts("none", false, wrong_hex);
+        msg.binding.as_mut().unwrap().initiator_fingerprint = from_hex(wrong_hex);
+        let (secret, _) = derive_handshake(&keys, &msg).unwrap();
+        assert_eq!(to_hex(&secret), wrong["expected_output"].as_str().unwrap());
+    }
+
+    #[test]
+    fn an_account_bound_handshake_needs_its_binding_and_inputs() {
+        let (keys, mut msg) = v5_vector_parts("none", false, V5_INITIATOR_HEX);
+        msg.binding = None;
+        assert!(derive_handshake(&keys, &msg).is_err());
+
+        for bad in [None, Some(""), Some("a1a1"), Some("zz"), Some(" a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1"), Some("A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1A1")] {
+            let (keys, mut msg) = v5_vector_parts("none", false, V5_INITIATOR_HEX);
+            msg.initiator_fingerprint_hex = bad.map(str::to_string);
+            assert!(derive_handshake(&keys, &msg).is_err(), "{bad:?}");
+        }
+
+        let (keys, mut msg) = v5_vector_parts("none", true, V5_INITIATOR_HEX);
+        msg.opk_secret = None;
+        assert!(derive_handshake(&keys, &msg).is_err());
+
+        let (keys, mut msg) = v5_vector_parts("onetime", false, V5_INITIATOR_HEX);
+        msg.pq_key_id = None;
+        assert!(derive_handshake(&keys, &msg).is_err());
+
+        let (keys, mut msg) = v5_vector_parts("onetime", false, V5_INITIATOR_HEX);
+        msg.pq_secret = None;
+        assert!(derive_handshake(&keys, &msg).is_err());
+    }
+
+    #[test]
+    fn bound_header_ad_matches_the_cross_client_vectors() {
+        let vectors = v5_vectors();
+        let case = &vectors["negative"]["header_ad"];
+        let header = &case["header"];
+        let dh = STANDARD.decode(header["dh_public"].as_str().unwrap()).unwrap();
+        let sb = STANDARD.decode(header["sb"].as_str().unwrap()).unwrap();
+        let pcl = header["previous_chain_length"].as_u64().unwrap() as u32;
+        let mn = header["message_number"].as_u64().unwrap() as u32;
+        let version = header["v"].as_u64().unwrap() as u8;
+
+        assert_eq!(to_hex(&serialize_bound_header_ad(version, &sb, &dh, pcl, mn)), case["ad_v3"].as_str().unwrap());
+        assert_eq!(to_hex(&serialize_header_ad(2, &dh, pcl, mn)), case["ad_v2"].as_str().unwrap());
+        let tampered_mn = case["tampered_header"]["message_number"].as_u64().unwrap() as u32;
+        assert_ne!(
+            serialize_bound_header_ad(version, &sb, &dh, pcl, tampered_mn),
+            serialize_bound_header_ad(version, &sb, &dh, pcl, mn)
+        );
+    }
+
+    fn sealed_v5(plaintext: &str) -> (RatchetReceiverKeys, RatchetMessage) {
+        let (keys, mut msg) = v5_vector_parts("identity", true, V5_INITIATOR_HEX);
+        let (secret, sb) = derive_handshake(&keys, &msg).unwrap();
+        let sb = sb.unwrap();
+        let sender_ratchet = <SecretKey as p256::elliptic_curve::Generate>::generate();
+        let sender_ratchet_pub = pub_sec1(&sender_ratchet);
+        let dh_root = ecdh_p256(sender_ratchet.to_bytes().as_slice(), &keys.signed_prekey_public).unwrap();
+        let root_out = hkdf_sha256(&dh_root, &secret, KDF_INFO_ROOT, 64).unwrap();
+        let chain_out = hkdf_sha256(&root_out[32..64], &ZERO_SALT_32, KDF_INFO_CHAIN, 64).unwrap();
+        let cipher = Aes256Gcm::new_from_slice(&chain_out[32..64]).unwrap();
+        let nonce_bytes = [0x31u8; 12];
+        let ad = serialize_bound_header_ad(RATCHET_HEADER_VERSION_BOUND, &sb, &sender_ratchet_pub, 0, 0);
+        msg.ciphertext = cipher
+            .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: plaintext.as_bytes(), aad: &ad })
+            .unwrap();
+        msg.nonce = nonce_bytes.to_vec();
+        msg.header_dh_public = sender_ratchet_pub;
+        msg.header_version = Some(RATCHET_HEADER_VERSION_BOUND);
+        msg.session_binding = Some(sb.to_vec());
+        (keys, msg)
+    }
+
+    #[test]
+    fn an_account_bound_bootstrap_opens_only_with_its_header_binding() {
+        let pt = "account bound bootstrap";
+        let (keys, msg) = sealed_v5(pt);
+        assert_eq!(decrypt_bootstrap(&keys, &msg).unwrap(), pt);
+
+        let (keys, mut msg) = sealed_v5(pt);
+        msg.message_number = 1;
+        assert!(decrypt_bootstrap(&keys, &msg).is_err());
+
+        let (keys, mut msg) = sealed_v5(pt);
+        msg.session_binding = Some(vec![0u8; 32]);
+        assert!(decrypt_bootstrap(&keys, &msg).is_err());
+
+        let (keys, mut msg) = sealed_v5(pt);
+        msg.session_binding = None;
+        assert!(decrypt_bootstrap(&keys, &msg).is_err());
+
+        let (keys, mut msg) = sealed_v5(pt);
+        msg.header_version = Some(2);
+        assert!(decrypt_bootstrap(&keys, &msg).is_err());
+
+        let (keys, mut msg) = sealed_v5(pt);
+        msg.binding = None;
+        assert!(decrypt_bootstrap(&keys, &msg).is_err());
+
+        let (keys, mut msg) = sealed_v5(pt);
+        msg.binding.as_mut().unwrap().responder_fingerprint = vec![0xb3; 20];
+        assert!(decrypt_bootstrap(&keys, &msg).is_err());
+    }
+
+    #[test]
+    fn a_bound_header_without_its_session_binding_is_refused() {
+        let b = build_sealed_message("header three without binding", true, Some(RATCHET_HEADER_VERSION_BOUND), true);
+        assert!(decrypt_bootstrap(&b.keys, &b.msg).is_err());
+    }
+
+    #[test]
+    fn account_bound_fields_are_parsed_from_the_recipient_entry() {
+        let (case, _, _) = pq_identity_vector_parts();
+        let mut ratchet = find_ratchet_object(&case["envelope"]).unwrap();
+        let our_email = case["our_email"].as_str().unwrap();
+        let sb = STANDARD.encode([7u8; 32]);
+        for entry in ratchet["recipients"].as_object_mut().unwrap().values_mut() {
+            entry["x3dh_v"] = json!(5);
+            entry["ifp"] = json!(V5_INITIATOR_HEX);
+            entry["header"]["v"] = json!(3);
+            entry["header"]["sb"] = json!(sb);
+        }
+        let parsed = parse_recipient_message(&ratchet, our_email).unwrap();
+        assert_eq!(parsed.x3dh_version, Some(5));
+        assert_eq!(parsed.initiator_fingerprint_hex.as_deref(), Some(V5_INITIATOR_HEX));
+        assert_eq!(parsed.session_binding, Some(vec![7u8; 32]));
+        assert_eq!(parsed.header_version, Some(3));
+
+        for entry in ratchet["recipients"].as_object_mut().unwrap().values_mut() {
+            entry["x3dh_v"] = json!(4);
+            entry["header"]["v"] = json!(300);
+        }
+        let parsed = parse_recipient_message(&ratchet, our_email).unwrap();
+        assert_eq!(parsed.initiator_fingerprint_hex, None);
+        assert_eq!(parsed.header_version, Some(u8::MAX));
     }
 
     #[test]
@@ -1474,6 +2032,54 @@ mod tests {
 
         message.x3dh_version = Some(X3DH_VERSION_TRANSCRIPT_BOUND);
         assert!(decrypt_bootstrap(&recipient.keys, &message).is_err());
+    }
+
+    #[test]
+    fn a_bootstrap_checks_its_key_commitment() {
+        let sender = <SecretKey as p256::elliptic_curve::Generate>::generate();
+        let recipient = peer();
+        let mut message = encrypt_bootstrap(
+            sender.to_bytes().as_slice(),
+            &recipient.identity_public,
+            &recipient.keys.signed_prekey_public,
+            Some(recipient.pq_public.as_slice()),
+            Some(7),
+            "committed",
+        )
+        .unwrap();
+        message.pq_secret = Some(recipient.pq_secret.clone());
+
+        let (shared_secret, _) = derive_handshake(&recipient.keys, &message).unwrap();
+        let dh_root = ecdh_p256(&recipient.keys.signed_prekey_secret_d, &message.header_dh_public).unwrap();
+        let root_out = hkdf_sha256(&dh_root, &shared_secret, KDF_INFO_ROOT, 64).unwrap();
+        let chain_out = hkdf_sha256(&root_out[32..64], &ZERO_SALT_32, KDF_INFO_CHAIN, 64).unwrap();
+        let commitment = crate::crypto::key_commitment::derive_key_commitment(&chain_out[32..64]).unwrap();
+
+        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap(), "committed");
+        message.key_commitment = Some(Value::String(STANDARD.encode(commitment.as_slice())));
+        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap(), "committed");
+
+        message.key_commitment = Some(Value::String(STANDARD.encode([3u8; 32])));
+        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap_err(), "ratchet key commitment mismatch");
+        message.key_commitment = Some(Value::String("not base64".to_string()));
+        assert!(decrypt_bootstrap(&recipient.keys, &message).is_err());
+        message.key_commitment = Some(Value::Bool(true));
+        assert!(decrypt_bootstrap(&recipient.keys, &message).is_err());
+    }
+
+    #[test]
+    fn parses_the_key_commitment_from_the_recipient_entry() {
+        let (case, _, _) = pq_identity_vector_parts();
+        let mut ratchet = find_ratchet_object(&case["envelope"]).unwrap();
+        let our_email = case["our_email"].as_str().unwrap();
+        assert_eq!(parse_recipient_message(&ratchet, our_email).unwrap().key_commitment, None);
+        for entry in ratchet["recipients"].as_object_mut().unwrap().values_mut() {
+            entry["kc"] = Value::String("abc".to_string());
+        }
+        assert_eq!(
+            parse_recipient_message(&ratchet, our_email).unwrap().key_commitment,
+            Some(Value::String("abc".to_string()))
+        );
     }
 
     #[test]
