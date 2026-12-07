@@ -1527,12 +1527,23 @@ fn prepare_mail_item(
             decrypted_parts = opened.attachments;
         }
     }
-    let attachments = if unencrypted {
+    let mut attachments = if unencrypted {
         Vec::new()
     } else {
         parse_envelope_attachments(&parsed)
     };
-    let expected_attachments = expected_attachment_count(item, &attachments);
+    let mut expected_attachments = expected_attachment_count(item, &attachments);
+    if !decrypted_parts.is_empty() {
+        let listed = attachments.len();
+        attachments.retain(|a| !listed_placeholder(a));
+        expected_attachments = if attachments.is_empty() {
+            0
+        } else {
+            expected_attachments
+                .saturating_sub(listed - attachments.len())
+                .max(attachments.len())
+        };
+    }
     let attachments_unlisted = attachments_need_a_listing(origin_kind, &attachments, expected_attachments);
     const MAX_CACHED_BODY_BYTES: usize = 5 * 1024 * 1024;
     if let Some(b) = body_text.as_mut() {
@@ -1645,15 +1656,36 @@ fn on_demand_parts(entries: &[EnvelopeAttachment], count: usize) -> Vec<CachedAt
     parts
 }
 
+fn listed_placeholder(entry: &EnvelopeAttachment) -> bool {
+    crate::crypto::pgp_mime::is_placeholder_part(
+        entry.filename.as_deref().unwrap_or_default(),
+        &entry.content_type,
+        entry.size.unwrap_or(0),
+    )
+}
+
+fn stored_placeholder(part: &CachedAttachment) -> bool {
+    let size = if part.data.is_empty() {
+        part.size
+    } else {
+        part.data.len() as i64
+    };
+    crate::crypto::pgp_mime::is_placeholder_part(&part.name, &part.content_type, size)
+}
+
 fn merge_decrypted_parts(
     downloaded: Option<Vec<CachedAttachment>>,
     local: Vec<CachedAttachment>,
     server_count: usize,
 ) -> (Option<Vec<CachedAttachment>>, usize) {
     if local.is_empty() {
-        return (downloaded, 0);
+        return (downloaded, server_count);
     }
     let added = local.len();
+    let downloaded = downloaded.map(|mut list| {
+        list.retain(|part| !stored_placeholder(part));
+        list
+    });
     match downloaded {
         Some(mut list) if !list.is_empty() => {
             let next = list.iter().map(|a| a.seq).max().unwrap_or(-1) + 1;
@@ -1661,10 +1693,10 @@ fn merge_decrypted_parts(
                 part.seq = next + offset as i64;
                 part
             }));
-            (Some(list), added)
+            (Some(list), server_count + added)
         }
         _ if server_count == 0 => (Some(local), added),
-        other => (other, 0),
+        other => (other, server_count),
     }
 }
 
@@ -1751,9 +1783,8 @@ fn commit_prepared(
     on_demand: bool,
 ) -> CacheOutcome {
     let local_parts = std::mem::take(&mut prepared.decrypted_parts);
-    let (mut downloaded, local_count) =
+    let (mut downloaded, attachment_count) =
         merge_decrypted_parts(downloaded, local_parts, prepared.expected_attachments);
-    let attachment_count = prepared.expected_attachments + local_count;
     embed_images_in_body(db, &item.id, &mut prepared, &mut downloaded);
     let size = prepared
         .body_text
@@ -5190,6 +5221,162 @@ mod tests {
         assert!(rendered.text.contains("report.pdf"));
         assert!(rendered.text.contains("Content-ID: <chart@forward>"));
         assert!(!rendered.text.contains("BEGIN PGP MESSAGE"));
+    }
+
+    fn pgp_mime_item_with_outer_rows(id: &str) -> (MailItem, String) {
+        use crate::crypto::pgp_mime::fixtures::*;
+        let key = aster_crypto::generate_keypair("throwaway test key", "test-key@example.invalid")
+            .unwrap();
+        let secret = key.to_armored().unwrap();
+        let armored = aster_crypto::encrypt_and_sign_with_passphrase(
+            &signed_mixed_tree(),
+            &[&key.public_key()],
+            &key,
+            "",
+        )
+        .unwrap();
+        let fake_key = STANDARD.encode([7u8; 32]);
+        let json = serde_json::json!({
+            "subject": "Invoice",
+            "body_text": String::from_utf8(armored).unwrap(),
+            "attachment_keys": [
+                {"seq": 0, "filename": "version.txt", "content_type": "application/pgp-encrypted", "size": 10, "key": fake_key},
+                {"seq": 1, "filename": "encrypted.asc", "content_type": "application/octet-stream", "size": 4096, "key": fake_key}
+            ]
+        });
+        let mut item = item_with_envelope(id, &json);
+        item.has_attachments = Some(true);
+        item.attachment_count = Some(2);
+        (item, secret)
+    }
+
+    fn outer_rows_downloaded() -> Vec<CachedAttachment> {
+        vec![
+            CachedAttachment {
+                seq: 0,
+                name: "version.txt".to_string(),
+                content_type: "application/pgp-encrypted".to_string(),
+                content_id: None,
+                is_inline: false,
+                size: 10,
+                data: b"Version: 1".to_vec(),
+            },
+            CachedAttachment {
+                seq: 1,
+                name: "encrypted.asc".to_string(),
+                content_type: "application/octet-stream".to_string(),
+                content_id: None,
+                is_inline: false,
+                size: 27,
+                data: b"-----BEGIN PGP MESSAGE-----".to_vec(),
+            },
+        ]
+    }
+
+    fn assert_only_inner_files(db: &Database, id: &str) {
+        use crate::crypto::pgp_mime::fixtures::*;
+        let stored = db.get_message_attachments(id).unwrap();
+        let names: Vec<&str> = stored.iter().map(|a| a.name.as_str()).collect();
+        assert_eq!(names.len(), 2, "stored parts: {names:?}");
+        assert!(!names.contains(&"version.txt"), "stored parts: {names:?}");
+        assert!(!names.contains(&"encrypted.asc"), "stored parts: {names:?}");
+        let pdf = stored
+            .iter()
+            .find(|a| a.name == SIGNED_PDF_NAME)
+            .expect("pdf stored");
+        assert_eq!(pdf.content_type, "application/pdf");
+        assert_eq!(pdf.data, PDF);
+        let png = stored
+            .iter()
+            .find(|a| a.name == SIGNED_PNG_NAME)
+            .expect("png stored");
+        assert_eq!(png.content_type, "image/png");
+        assert_eq!(png.data, PNG);
+        let mut seqs: Vec<i64> = stored.iter().map(|a| a.seq).collect();
+        seqs.dedup();
+        assert_eq!(seqs.len(), 2);
+        assert_eq!(db.attachments_state(id).unwrap(), ATTACHMENTS_STORED);
+        assert!(db
+            .list_attachment_backlog(100)
+            .unwrap()
+            .iter()
+            .all(|(aster_id, _)| aster_id != id));
+
+        let cached = db.get_cached_message(id).unwrap().unwrap();
+        assert!(cached
+            .body_text
+            .clone()
+            .unwrap()
+            .contains("Invoice and scan attached."));
+        let raw = cached.raw_headers.clone().unwrap();
+        assert!(raw.contains("\"attachment_count\":2"), "{raw}");
+        assert!(!raw.contains("version.txt"), "{raw}");
+        assert!(!raw.contains("encrypted.asc"), "{raw}");
+        let rendered = crate::message_render::render(&cached, &stored, true);
+        assert!(rendered.text.contains(SIGNED_PDF_NAME));
+        assert!(rendered.text.contains(SIGNED_PNG_NAME));
+        assert!(!rendered.text.contains("version.txt"));
+        assert!(!rendered.text.contains("encrypted.asc"));
+    }
+
+    #[test]
+    fn pgp_mime_inner_files_replace_downloaded_outer_rows() {
+        let (_dir, db) = temp_db();
+        let (item, secret) = pgp_mime_item_with_outer_rows("msg-pgp-mime-live");
+        let secrets = [secret];
+        let Prepared::Ready(prepared) =
+            prepare_mail_item(&db, "inbox", &item, b"pass", IK, &secrets, &[], None)
+        else {
+            panic!("message was not prepared");
+        };
+        assert!(
+            commit_mail_item(&db, "inbox", &item, prepared, Some(outer_rows_downloaded())).was_new
+        );
+        assert_only_inner_files(&db, "msg-pgp-mime-live");
+    }
+
+    #[test]
+    fn pgp_mime_inner_files_stored_when_outer_rows_are_not_downloaded() {
+        let (_dir, db) = temp_db();
+        let (item, secret) = pgp_mime_item_with_outer_rows("msg-pgp-mime-cache");
+        assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[secret], &[]).was_new);
+        assert_only_inner_files(&db, "msg-pgp-mime-cache");
+    }
+
+    #[test]
+    fn pgp_mime_inner_files_stored_from_history_sync() {
+        let (_dir, db) = temp_db();
+        let (item, secret) = pgp_mime_item_with_outer_rows("msg-pgp-mime-history");
+        assert!(cache_history_item(&db, "inbox", &item, b"pass", IK, &[secret], &[], None).was_new);
+        assert_only_inner_files(&db, "msg-pgp-mime-history");
+    }
+
+    #[test]
+    fn pgp_mime_inner_files_keep_a_genuine_server_part() {
+        let local = vec![CachedAttachment {
+            seq: 0,
+            name: "invoice.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: 3,
+            data: b"pdf".to_vec(),
+        }];
+        let mut downloaded = outer_rows_downloaded();
+        downloaded.push(CachedAttachment {
+            seq: 2,
+            name: "extra.txt".to_string(),
+            content_type: "text/plain".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: 5,
+            data: b"extra".to_vec(),
+        });
+        let (merged, count) = merge_decrypted_parts(Some(downloaded), local, 1);
+        let merged = merged.unwrap();
+        let names: Vec<(&str, i64)> = merged.iter().map(|a| (a.name.as_str(), a.seq)).collect();
+        assert_eq!(names, vec![("extra.txt", 2), ("invoice.pdf", 3)]);
+        assert_eq!(count, 2);
     }
 
     #[test]
