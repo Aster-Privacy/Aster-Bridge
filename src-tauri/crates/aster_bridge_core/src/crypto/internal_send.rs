@@ -42,7 +42,7 @@ use crate::crypto::recipient_trust::{
     DirectoryTrust, Evaluation, PinRead, RatchetTarget, RecipientPin, SendRoute,
 };
 use crate::crypto::address_directory::{AddressEntryDirectory, AddressEntryState, ADDRESS_ENTRIES};
-use crate::crypto::address_identity::{address_entry_forms, is_primary_address, AddressKeyring, SignedAddressEntry};
+use crate::crypto::address_identity::{address_entry_forms, is_primary_address, SignedAddressEntry};
 use crate::db::Database;
 use crate::error::{BridgeError, Result};
 
@@ -666,21 +666,6 @@ fn is_same_entry(published: &PrekeyBundle, local: &SignedAddressEntry) -> bool {
         && present(published.pq_kem_public_key.as_deref()) == present(local.pq_kem_public_key.as_deref())
 }
 
-fn local_address_bundle(keyring: &AddressKeyring, address: &str) -> Option<PrekeyBundle> {
-    let form = address_entry_forms(address).into_iter().next()?;
-    let entry = keyring.sign_entry(&form)?;
-    Some(PrekeyBundle {
-        kem_identity_key: entry.kem_identity_key,
-        signed_prekey: entry.signed_prekey,
-        signed_prekey_signature: Some(entry.signed_prekey_signature),
-        pq_prekey: None,
-        pq_kem_public_key: entry.pq_kem_public_key,
-        x3dh_max_version: Some(2),
-        ec_one_time_prekey: None,
-        address_scoped: Some(true),
-    })
-}
-
 fn payload_addresses(payload: &Value, field: &str) -> Vec<String> {
     payload
         .get(field)
@@ -834,41 +819,6 @@ fn is_own_address(session: &Session, address: &str) -> bool {
             .send_identities
             .iter()
             .any(|identity| identity.address.trim().eq_ignore_ascii_case(address))
-}
-
-fn same_entry_address(left: &str, right: &str) -> bool {
-    let left = address_entry_forms(left);
-    !left.is_empty() && left.first() == address_entry_forms(right).first()
-}
-
-fn local_self_recipient(
-    session: &Session,
-    directory: &AddressEntryDirectory,
-    address: &str,
-    derived_sender: Option<&str>,
-) -> Option<RoutedRecipient> {
-    if !is_own_address(session, address) || is_primary_address(&session.email, address) {
-        return None;
-    }
-    let keyring = &session.ratchet_recovery.address_keys;
-    let active = derived_sender.is_some_and(|sender| same_entry_address(sender, address))
-        || directory.known_state(keyring, address) == Some(AddressEntryState::Active);
-    if !active {
-        return None;
-    }
-    let bundle = local_address_bundle(keyring, address)?;
-    let route = evaluate_address_entry(address, &bundle, DirectoryTrust::Entry, None, None)
-        .outcome
-        .ok()?;
-    let account_key = aster_crypto::import_secret_key(session.identity_key.as_deref()?)
-        .ok()?
-        .public_key_armored()
-        .ok()?;
-    Some(RoutedRecipient {
-        address: address.to_string(),
-        route,
-        account_key: Some(account_key),
-    })
 }
 
 async fn lookup_hosted_recipients(
