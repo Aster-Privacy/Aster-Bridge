@@ -72,16 +72,26 @@ pub async fn try_send_row(
         .filter(|s| !s.is_empty())
         .map(|s| s.to_string())
         .collect();
-    let (payload, access_token) = build_threaded_send_payload(
-        &row.raw_mime,
-        from_opt.map(|s| s.to_string()),
-        recipients,
-        session,
-        client,
-        db,
-    )
-    .await?;
-    client.send_mail(&access_token, &payload).await
+    let mut retried = false;
+    loop {
+        let (payload, access_token) = build_threaded_send_payload(
+            &row.raw_mime,
+            from_opt.map(|s| s.to_string()),
+            recipients.clone(),
+            session,
+            client,
+            db,
+        )
+        .await?;
+        match client.send_mail(&access_token, &payload).await {
+            Err(error)
+                if !retried && crate::crypto::internal_send::learn_self_copy_required(session, &error).await =>
+            {
+                retried = true;
+            }
+            result => return result,
+        }
+    }
 }
 
 const NOTICE_REASON_MAX_CHARS: usize = 300;

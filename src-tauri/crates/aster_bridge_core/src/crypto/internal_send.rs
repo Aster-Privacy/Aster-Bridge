@@ -42,7 +42,7 @@ use crate::crypto::recipient_trust::{
     DirectoryTrust, Evaluation, PinRead, RatchetTarget, RecipientPin, SendRoute,
 };
 use crate::crypto::address_directory::{AddressEntryDirectory, AddressEntryState, ADDRESS_ENTRIES};
-use crate::crypto::address_identity::{address_entry_forms, is_primary_address, AddressKeyring, SignedAddressEntry};
+use crate::crypto::address_identity::{address_entry_forms, is_primary_address, SignedAddressEntry};
 use crate::db::Database;
 use crate::error::{BridgeError, Result};
 
@@ -666,21 +666,6 @@ fn is_same_entry(published: &PrekeyBundle, local: &SignedAddressEntry) -> bool {
         && present(published.pq_kem_public_key.as_deref()) == present(local.pq_kem_public_key.as_deref())
 }
 
-fn local_address_bundle(keyring: &AddressKeyring, address: &str) -> Option<PrekeyBundle> {
-    let form = address_entry_forms(address).into_iter().next()?;
-    let entry = keyring.sign_entry(&form)?;
-    Some(PrekeyBundle {
-        kem_identity_key: entry.kem_identity_key,
-        signed_prekey: entry.signed_prekey,
-        signed_prekey_signature: Some(entry.signed_prekey_signature),
-        pq_prekey: None,
-        pq_kem_public_key: entry.pq_kem_public_key,
-        x3dh_max_version: Some(2),
-        ec_one_time_prekey: None,
-        address_scoped: Some(true),
-    })
-}
-
 fn payload_addresses(payload: &Value, field: &str) -> Vec<String> {
     payload
         .get(field)
@@ -834,41 +819,6 @@ fn is_own_address(session: &Session, address: &str) -> bool {
             .send_identities
             .iter()
             .any(|identity| identity.address.trim().eq_ignore_ascii_case(address))
-}
-
-fn same_entry_address(left: &str, right: &str) -> bool {
-    let left = address_entry_forms(left);
-    !left.is_empty() && left.first() == address_entry_forms(right).first()
-}
-
-fn local_self_recipient(
-    session: &Session,
-    directory: &AddressEntryDirectory,
-    address: &str,
-    derived_sender: Option<&str>,
-) -> Option<RoutedRecipient> {
-    if !is_own_address(session, address) || is_primary_address(&session.email, address) {
-        return None;
-    }
-    let keyring = &session.ratchet_recovery.address_keys;
-    let active = derived_sender.is_some_and(|sender| same_entry_address(sender, address))
-        || directory.known_state(keyring, address) == Some(AddressEntryState::Active);
-    if !active {
-        return None;
-    }
-    let bundle = local_address_bundle(keyring, address)?;
-    let route = evaluate_address_entry(address, &bundle, DirectoryTrust::Entry, None, None)
-        .outcome
-        .ok()?;
-    let account_key = aster_crypto::import_secret_key(session.identity_key.as_deref()?)
-        .ok()?
-        .public_key_armored()
-        .ok()?;
-    Some(RoutedRecipient {
-        address: address.to_string(),
-        route,
-        account_key: Some(account_key),
-    })
 }
 
 async fn lookup_hosted_recipients(
@@ -1147,19 +1097,20 @@ async fn seal_internal_body_with(
         sender.identity_secret_d = secret.to_vec();
         sender.signs_with_account_key = false;
     }
-    let derived_sender = (!sender.signs_with_account_key)
-        .then(|| payload.get("sender_email").and_then(Value::as_str))
-        .flatten();
     let mut routed: Vec<RoutedRecipient> = Vec::with_capacity(split.internal.len());
     let mut pending_pins = Vec::new();
 
+    let own_forms: Vec<String> = {
+        let guard = session.read().await;
+        split
+            .internal
+            .iter()
+            .filter(|address| crate::crypto::own_address::is_own_form(&guard, address))
+            .cloned()
+            .collect()
+    };
     for address in &split.internal {
-        let own_copy = {
-            let guard = session.read().await;
-            local_self_recipient(&guard, directory, address, derived_sender)
-        };
-        if let Some(own_copy) = own_copy {
-            routed.push(own_copy);
+        if own_forms.iter().any(|own| own.eq_ignore_ascii_case(address)) {
             continue;
         }
         let is_hosted = lookup.hosted.contains(address);
@@ -1220,12 +1171,13 @@ async fn seal_internal_body_with(
     }
 
     enforce_post_quantum(&routed, require_post_quantum)?;
+    let own_recipients = own_copy_recipients(session, &own_forms).await?;
     if split.has_external {
-        let everyone: Vec<&RoutedRecipient> = routed.iter().collect();
+        let everyone: Vec<&RoutedRecipient> = routed.iter().chain(own_recipients.iter()).collect();
         seal_attachment_metas(payload, &sender, &everyone, None)?;
     } else {
         let (private, shared): (Vec<&RoutedRecipient>, Vec<&RoutedRecipient>) =
-            routed.iter().partition(|recipient| {
+            routed.iter().chain(own_recipients.iter()).partition(|recipient| {
                 split
                     .hidden
                     .iter()
@@ -1233,7 +1185,31 @@ async fn seal_internal_body_with(
             });
         seal_attachment_metas(payload, &sender, &private, Some(&shared))?;
     }
-    let (envelope, hidden_bodies) = seal_shared_and_hidden(&sender, routed, &split.hidden, &plaintext)?;
+    let own_body = match own_recipients.first() {
+        Some(own) => Some(seal_for_account_keys(
+            &sender,
+            &plaintext,
+            &[recipient_account_key(own)?],
+            NO_ACCOUNT_KEY_FOR_MESSAGES,
+        )?),
+        None => None,
+    };
+    let (envelope, mut hidden_bodies) = if routed.is_empty() {
+        (own_body.clone().unwrap_or_default(), Vec::new())
+    } else {
+        let hidden_others: Vec<String> = split
+            .hidden
+            .iter()
+            .filter(|address| !own_forms.iter().any(|own| own.eq_ignore_ascii_case(address)))
+            .cloned()
+            .collect();
+        seal_shared_and_hidden(&sender, routed, &hidden_others, &plaintext)?
+    };
+    if let Some(body) = &own_body {
+        for own in &own_forms {
+            hidden_bodies.push((own.clone(), body.clone()));
+        }
+    }
     for (pin_key, pin) in &pending_pins {
         db.recipient_pin_put(pin_key, pin).map_err(|_| {
             BridgeError::RecipientKey(
@@ -1246,6 +1222,39 @@ async fn seal_internal_body_with(
     apply_hidden_bodies(payload, hidden_bodies);
     apply_hosted_recipients(payload, &lookup.hosted);
     Ok(())
+}
+
+async fn own_copy_recipients(
+    session: &Arc<RwLock<Session>>,
+    own_forms: &[String],
+) -> Result<Vec<RoutedRecipient>> {
+    if own_forms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let identity_key = session
+        .read()
+        .await
+        .identity_key
+        .clone()
+        .map(Zeroizing::new)
+        .ok_or_else(|| no_account_key(NO_ACCOUNT_KEY_FOR_MESSAGES))?;
+    let account_key = aster_crypto::import_secret_key(&identity_key)
+        .ok()
+        .and_then(|key| key.public_key_armored().ok())
+        .ok_or_else(|| no_account_key(NO_ACCOUNT_KEY_FOR_MESSAGES))?;
+    Ok(own_forms
+        .iter()
+        .map(|address| RoutedRecipient {
+            address: address.clone(),
+            route: SendRoute::AccountKey,
+            account_key: Some(account_key.clone()),
+        })
+        .collect())
+}
+
+pub async fn learn_self_copy_required(session: &Arc<RwLock<Session>>, error: &BridgeError) -> bool {
+    let guard = session.read().await;
+    crate::crypto::own_address::learn(&guard, error)
 }
 
 fn pin_to_save(
@@ -3674,5 +3683,65 @@ secret body
             .await
             .unwrap();
         assert_eq!(payload["is_e2e_encrypted"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn a_message_to_your_own_address_is_a_plain_sealed_copy() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let offline = ApiClient::new_with_base_url("http://127.0.0.1:9");
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        for address in ["sender@astermail.org", "Sen.Der+news@astermail.org"] {
+            let mut payload = payload_with(vec![address]);
+            seal_internal_body_with(&mut payload, &session, &offline, &db, "token", true, &AddressEntryDirectory::new())
+                .await
+                .unwrap();
+            let body = payload["body"].as_str().unwrap();
+            assert!(body.starts_with("-----BEGIN PGP MESSAGE-----"), "{address}");
+            assert!(!body.contains("double_ratchet"));
+            assert_eq!(payload["is_e2e_encrypted"], json!(true));
+        }
+    }
+
+    #[tokio::test]
+    async fn own_address_forms_in_a_mixed_send_get_one_sealed_copy_each() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, _directory) = start_directory().await;
+        let offline = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let mut payload = payload_with(vec!["sender@astermail.org", "friend@example.org"]);
+        payload["cc"] = json!(["Sen.der@astermail.org"]);
+        seal_internal_body_with(&mut payload, &session, &offline, &db, "token", false, &AddressEntryDirectory::new())
+            .await
+            .unwrap();
+        let bodies = payload["recipient_bodies"].as_object().unwrap();
+        assert_eq!(bodies.len(), 2);
+        for body in bodies.values() {
+            assert!(body.as_str().unwrap().starts_with("-----BEGIN PGP MESSAGE-----"));
+        }
+        assert!(!payload["internal_encrypted_body"].as_str().unwrap().contains("double_ratchet"));
+        assert!(!bodies.contains_key("friend@example.org"));
+    }
+
+    #[tokio::test]
+    async fn learning_follows_the_account_and_refuses_a_contact_on_a_shared_domain() {
+        use crate::crypto::own_address::{learn, parse_self_copy_required};
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let session = sending_session(&owner("sender"));
+        let other = sending_session(&owner("sender"));
+        let error = BridgeError::Api("400 Bad Request: SELF_COPY_REQUIRED friend@astermail.org,s.ender@astermail.org".to_string());
+        assert_eq!(parse_self_copy_required(&error).unwrap().len(), 2);
+        let guard = session.read().await;
+        assert!(!learn(&guard, &error));
+        assert!(!crate::crypto::own_address::is_own_form(&guard, "friend@astermail.org"));
+        assert!(crate::crypto::own_address::is_own_form(&guard, "s.ender@astermail.org"));
+        let other_guard = other.read().await;
+        assert!(!crate::crypto::own_address::is_own_form(&other_guard, "friend@astermail.org"));
     }
 }
