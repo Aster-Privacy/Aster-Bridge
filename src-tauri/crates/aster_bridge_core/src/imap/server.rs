@@ -25,7 +25,7 @@ use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader
 use tokio::sync::{broadcast, RwLock};
 
 use crate::api_client::ApiClient;
-use crate::auth::app_passwords::AppPasswords;
+use crate::auth::app_passwords::{AppPasswords, VerifyOutcome};
 use crate::auth::session::Session;
 use crate::db::{CachedMessage, Database};
 use crate::error::Result;
@@ -874,6 +874,19 @@ async fn write_label_fetch(
         .await
 }
 
+const SYSTEM_JUNK_REFUSAL: &str = "[CANNOT] system messages cannot be moved to Junk";
+
+fn without_junk_exempt(
+    db: &Database,
+    target: &str,
+    mut selected: Vec<(usize, CachedMessage)>,
+) -> Vec<(usize, CachedMessage)> {
+    if target == "spam" {
+        selected.retain(|(_, m)| !db.is_system_message(&m.aster_id));
+    }
+    selected
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn handle_label_store(
     writer: &mut (impl AsyncWrite + Unpin),
@@ -913,6 +926,10 @@ async fn handle_label_store(
         return write_no(writer, tag, "[CANNOT] cannot move messages into that mailbox").await;
     };
     let verb = if is_uid { "UID STORE" } else { "STORE" };
+    let selected = without_junk_exempt(db, target, selected);
+    if selected.is_empty() {
+        return write_no(writer, tag, SYSTEM_JUNK_REFUSAL).await;
+    }
     let moved = match move_selected(db, client, session, verb, folder, target, &flags, &selected).await {
         Ok(moved) => moved,
         Err(text) => return write_no(writer, tag, text).await,
@@ -1788,23 +1805,35 @@ where
                         if null_parts.len() >= 3 {
                             let authcid = String::from_utf8_lossy(null_parts[1]);
                             let password = String::from_utf8_lossy(null_parts[2]);
-                            let username_ok = {
-                                let s = session.read().await;
-                                !s.email.is_empty()
-                                    && (authcid.is_empty() || s.accepts_login_name(&authcid))
-                            };
-                            if username_ok {
-                                if let Some(pw_id) = passwords.verify_and_id_cached(&authcid, &password).await {
-                                    if let Some(text) = crate::sign_in_notice::pending_reply() {
-                                        write_no(&mut writer, &tag, &format!("[UNAVAILABLE] {}", text)).await?;
+                            let signed_in = !session.read().await.email.is_empty();
+                            if signed_in {
+                                let outcome = match passwords.verify_mail_outcome(&authcid, &password).await {
+                                    VerifyOutcome::Matched(_)
+                                        if !authcid.is_empty()
+                                            && !session.read().await.accepts_login_name(&authcid) =>
+                                    {
+                                        VerifyOutcome::NoMatch
+                                    }
+                                    other => other,
+                                };
+                                match outcome {
+                                    VerifyOutcome::Matched(pw_id) => {
+                                        if let Some(text) = crate::sign_in_notice::pending_reply() {
+                                            write_no(&mut writer, &tag, &format!("[UNAVAILABLE] {}", text)).await?;
+                                            continue;
+                                        }
+                                        conn.state = ImapState::Authenticated;
+                                        passwords.record_use(&pw_id, Some("imap"));
+                                        crate::sign_in_notice::record_signed_in("imap");
+                                        crate::sync::poller::try_kick_sync();
+                                        write_ok(&mut writer, &tag, "AUTHENTICATE completed").await?;
+                                        ok = true;
+                                    }
+                                    VerifyOutcome::Busy => {
+                                        write_no(&mut writer, &tag, &format!("[UNAVAILABLE] {}", crate::sign_in_notice::BUSY_TEXT)).await?;
                                         continue;
                                     }
-                                    conn.state = ImapState::Authenticated;
-                                    passwords.record_use(&pw_id, Some("imap"));
-                                    crate::sign_in_notice::record_signed_in("imap");
-                                    crate::sync::poller::try_kick_sync();
-                                    write_ok(&mut writer, &tag, "AUTHENTICATE completed").await?;
-                                    ok = true;
+                                    VerifyOutcome::NoMatch => {}
                                 }
                             }
                         }
@@ -3397,25 +3426,31 @@ async fn handle_login(
     };
     let (username, password) = (username.as_str(), password.as_str());
 
-    if !session.read().await.accepts_login_name(username) {
-        write_no(writer, tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT)).await?;
-        return Ok(false);
-    }
-
-    if let Some(pw_id) = passwords.verify_and_id_cached(username, password).await {
-        if let Some(text) = crate::sign_in_notice::pending_reply() {
-            write_no(writer, tag, &format!("[UNAVAILABLE] {}", text)).await?;
-            return Ok(true);
+    let outcome = match passwords.verify_mail_outcome(username, password).await {
+        VerifyOutcome::Matched(_) if !session.read().await.accepts_login_name(username) => VerifyOutcome::NoMatch,
+        other => other,
+    };
+    match outcome {
+        VerifyOutcome::Matched(pw_id) => {
+            if let Some(text) = crate::sign_in_notice::pending_reply() {
+                write_no(writer, tag, &format!("[UNAVAILABLE] {}", text)).await?;
+                return Ok(true);
+            }
+            conn.state = ImapState::Authenticated;
+            passwords.record_use(&pw_id, Some("imap"));
+            crate::sign_in_notice::record_signed_in("imap");
+            crate::sync::poller::try_kick_sync();
+            write_ok(writer, tag, "LOGIN completed").await?;
+            Ok(true)
         }
-        conn.state = ImapState::Authenticated;
-        passwords.record_use(&pw_id, Some("imap"));
-        crate::sign_in_notice::record_signed_in("imap");
-        crate::sync::poller::try_kick_sync();
-        write_ok(writer, tag, "LOGIN completed").await?;
-        Ok(true)
-    } else {
-        write_no(writer, tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT)).await?;
-        Ok(false)
+        VerifyOutcome::Busy => {
+            write_no(writer, tag, &format!("[UNAVAILABLE] {}", crate::sign_in_notice::BUSY_TEXT)).await?;
+            Ok(true)
+        }
+        VerifyOutcome::NoMatch => {
+            write_no(writer, tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT)).await?;
+            Ok(false)
+        }
     }
 }
 
@@ -4060,6 +4095,10 @@ async fn handle_copy_move(
     if selected.is_empty() {
         return write_ok(writer, tag, &format!("{} completed", verb)).await;
     }
+    let selected = without_junk_exempt(db, &target_internal, selected);
+    if selected.is_empty() {
+        return write_no(writer, tag, SYSTEM_JUNK_REFUSAL).await;
+    }
 
     let moved = match move_selected(db, client, session, verb, &source_folder, &target_internal, &flags, &selected).await {
         Ok(moved) => moved,
@@ -4158,6 +4197,9 @@ async fn handle_copy(
     };
     if selected.is_empty() {
         return write_ok(writer, tag, "COPY completed").await;
+    }
+    if target == "spam" && selected.iter().any(|m| db.is_system_message(&m.aster_id)) {
+        return write_no(writer, tag, SYSTEM_JUNK_REFUSAL).await;
     }
     if let Some(reason) = copy_refusal(db, &selected) {
         return write_no(writer, tag, &reason).await;
@@ -6370,6 +6412,96 @@ mod tests {
             }
         }
         out
+    }
+
+    async fn system_mail_session(
+        selected: &str,
+        system: &[&str],
+        ordinary: &[&str],
+    ) -> (
+        BufReader<tokio::net::tcp::OwnedReadHalf>,
+        tokio::net::tcp::OwnedWriteHalf,
+        Arc<Database>,
+        BackendCalls,
+        tempfile::TempDir,
+    ) {
+        let (addr, db, _tx, calls, dir) = start_test_server_mock(
+            MockOpts { bulk_metadata: true, ..Default::default() },
+            Some("test-ik"),
+        )
+        .await;
+        for id in system.iter().chain(ordinary) {
+            seed(&db, id, "inbox", id);
+        }
+        db.mark_system_messages(system).unwrap();
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "s0", &format!("SELECT {}", selected)).await;
+        assert!(resp.contains("s0 OK"), "{}", resp);
+        (reader, writer, db, calls, dir)
+    }
+
+    fn server_writes(log: &[(String, String)]) -> usize {
+        log.iter()
+            .filter(|(m, _)| matches!(m.as_str(), "PATCH" | "BULK_PATCH" | "ADD_LABEL" | "REMOVE_LABEL" | "DELETE"))
+            .count()
+    }
+
+    fn folder_of(db: &Database, id: &str) -> String {
+        db.get_cached_message(id).unwrap().unwrap().folder
+    }
+
+    #[tokio::test]
+    async fn move_to_junk_leaves_system_messages_in_place() {
+        let (mut reader, mut writer, db, calls, _dir) =
+            system_mail_session("INBOX", &["sys-1"], &["plain-1", "plain-2"]).await;
+
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "m1", "MOVE 1:3 Junk").await;
+
+        assert!(resp.contains("m1 OK"), "{}", resp);
+        assert_eq!(resp.matches(" EXPUNGE").count(), 2, "{}", resp);
+        assert_eq!(folder_of(&db, "sys-1"), "inbox");
+        assert_eq!(folder_of(&db, "plain-1"), "spam");
+        assert_eq!(folder_of(&db, "plain-2"), "spam");
+        let captured = calls.lock().await.clone();
+        assert!(
+            captured.iter().any(|(m, n)| m == "BULK_PATCH" && n == "2"),
+            "{:?}",
+            captured
+        );
+    }
+
+    #[tokio::test]
+    async fn junk_requests_for_only_system_messages_are_refused() {
+        let (mut reader, mut writer, db, calls, _dir) =
+            system_mail_session("INBOX", &["sys-1"], &[]).await;
+
+        for (tag, command) in [
+            ("m1", "MOVE 1 Junk"),
+            ("m2", "STORE 1 +X-GM-LABELS (\\Junk)"),
+            ("m3", "COPY 1 Junk"),
+        ] {
+            let resp = imap_cmd_lines(&mut reader, &mut writer, tag, command).await;
+            assert!(resp.contains(&format!("{} NO [CANNOT]", tag)), "{}: {}", command, resp);
+            assert!(!resp.contains("EXPUNGE"), "{}: {}", command, resp);
+        }
+
+        assert_eq!(folder_of(&db, "sys-1"), "inbox");
+        assert!(db.list_cached_messages("spam").unwrap().is_empty());
+        assert_eq!(server_writes(&calls.lock().await), 0);
+    }
+
+    #[tokio::test]
+    async fn system_messages_can_still_be_archived_and_trashed() {
+        let (mut reader, mut writer, db, _calls, _dir) =
+            system_mail_session("INBOX", &["sys-1", "sys-2"], &[]).await;
+
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "m1", "MOVE 1 Archive").await;
+        assert!(resp.contains("m1 OK"), "{}", resp);
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "m2", "MOVE 1 Trash").await;
+        assert!(resp.contains("m2 OK"), "{}", resp);
+
+        assert_eq!(folder_of(&db, "sys-1"), "archive");
+        assert_eq!(folder_of(&db, "sys-2"), "trash");
     }
 
     fn seed(db: &Database, id: &str, folder: &str, subject: &str) {
@@ -11201,5 +11333,187 @@ mod tests {
             let reply = login_reply(username).await;
             assert!(reply.starts_with("a1 NO"), "{} got {:?}", username, reply);
         }
+    }
+
+    fn gated_session() -> Arc<RwLock<Session>> {
+        Arc::new(RwLock::new(Session {
+            data_kek: None,
+            user_id: Uuid::new_v4(),
+            username: "tester".to_string(),
+            email: "tester@aster.test".to_string(),
+            access_token: zeroize::Zeroizing::new("stub".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery: Default::default(),
+            external_pgp_key: None,
+        }))
+    }
+
+    async fn gated_server(
+        web: Arc<crate::auth::app_passwords::HashGate>,
+        mail: Arc<crate::auth::app_passwords::HashGate>,
+    ) -> (
+        std::net::SocketAddr,
+        Arc<crate::jmap::auth::JmapAuth>,
+        tokio::task::JoinHandle<()>,
+        tempfile::TempDir,
+    ) {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        let _ = db.seed_jmap_mailboxes();
+        let passwords = Arc::new(AppPasswords::with_gates(db.clone(), web, mail));
+        passwords.store("test", "abcd-efgh-ijkl-mnop").unwrap();
+        let session = gated_session();
+        let auth = Arc::new(crate::jmap::auth::JmapAuth {
+            passwords: passwords.clone(),
+            session: session.clone(),
+        });
+        let client = Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1"));
+        let (state_tx, _state_rx) = broadcast::channel(16);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let _ = serve(listener, session, db, client, passwords, state_tx, None).await;
+        });
+        (addr, auth, task, dir)
+    }
+
+    async fn web_attempt(auth: Arc<crate::jmap::auth::JmapAuth>, port: u16, pass: &str) -> axum::http::StatusCode {
+        use axum::extract::FromRequestParts;
+        use base64::Engine;
+        let raw = base64::engine::general_purpose::STANDARD.encode(format!("nobody:{pass}").as_bytes());
+        let request = axum::http::Request::builder()
+            .header(axum::http::header::AUTHORIZATION, format!("Basic {raw}"))
+            .body(())
+            .unwrap();
+        let (mut parts, _) = request.into_parts();
+        let peer: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+        parts.extensions.insert(axum::extract::ConnectInfo(peer));
+        match crate::jmap::auth::AuthedAccount::from_request_parts(&mut parts, &auth).await {
+            Ok(_) => axum::http::StatusCode::OK,
+            Err(response) => response.status(),
+        }
+    }
+
+    async fn exchange(
+        reader: &mut BufReader<tokio::net::tcp::OwnedReadHalf>,
+        writer: &mut tokio::net::tcp::OwnedWriteHalf,
+        tag: &str,
+        command: &str,
+    ) -> Vec<String> {
+        writer.write_all(format!("{tag} {command}\r\n").as_bytes()).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(60), read_until_tag(reader, tag))
+            .await
+            .expect("no IMAP reply")
+    }
+
+    async fn open_gated(
+        addr: std::net::SocketAddr,
+    ) -> (BufReader<tokio::net::tcp::OwnedReadHalf>, tokio::net::tcp::OwnedWriteHalf) {
+        let stream = TcpStream::connect(addr).await.unwrap();
+        let (read_half, write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        let mut greeting = String::new();
+        reader.read_line(&mut greeting).await.unwrap();
+        (reader, write_half)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_busy_mail_hash_gate_answers_unavailable_and_never_counts_a_failure() {
+        use base64::Engine;
+        let web = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_secs(5)));
+        let mail = Arc::new(crate::auth::app_passwords::HashGate::new(0, Duration::from_millis(20)));
+        let (addr, _auth, task, _dir) = gated_server(web, mail.clone()).await;
+        let (mut reader, mut writer) = open_gated(addr).await;
+        let plain = base64::engine::general_purpose::STANDARD.encode(b"\0tester@aster.test\0abcd-efgh-ijkl-mnop");
+        for round in 0..(MAX_FAILED_AUTH as usize + 2) {
+            let tag = format!("b{round}");
+            let reply = exchange(&mut reader, &mut writer, &tag, "LOGIN tester@aster.test abcd-efgh-ijkl-mnop").await;
+            assert!(reply.last().is_some_and(|l| l.starts_with(&format!("{tag} NO [UNAVAILABLE]"))), "{reply:?}");
+            assert!(!reply.iter().any(|l| l.contains("AUTHENTICATIONFAILED") || l.contains("BYE")), "{reply:?}");
+            let tag = format!("c{round}");
+            let reply = exchange(&mut reader, &mut writer, &tag, &format!("AUTHENTICATE PLAIN {plain}")).await;
+            assert!(reply.last().is_some_and(|l| l.starts_with(&format!("{tag} NO [UNAVAILABLE]"))), "{reply:?}");
+            assert!(!reply.iter().any(|l| l.contains("AUTHENTICATIONFAILED") || l.contains("BYE")), "{reply:?}");
+        }
+        let reply = exchange(&mut reader, &mut writer, "d1", "NOOP").await;
+        assert!(reply.last().is_some_and(|l| l.starts_with("d1 OK")), "{reply:?}");
+        assert_eq!(mail.runs(), 0);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_wrong_password_still_fails_on_a_free_mail_lane() {
+        let web = Arc::new(crate::auth::app_passwords::HashGate::new(0, Duration::from_millis(20)));
+        let mail = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_secs(5)));
+        let (addr, auth, task, _dir) = gated_server(web, mail.clone()).await;
+        assert_eq!(
+            web_attempt(auth, 21_000, "wxyz-wxyz-wxyz-wxyz").await,
+            axum::http::StatusCode::SERVICE_UNAVAILABLE
+        );
+        let (mut reader, mut writer) = open_gated(addr).await;
+        let reply = exchange(&mut reader, &mut writer, "f1", "LOGIN tester@aster.test wxyz-wxyz-wxyz-wxyz").await;
+        assert!(reply.iter().any(|l| l.contains("AUTHENTICATIONFAILED")), "{reply:?}");
+        let reply = exchange(&mut reader, &mut writer, "f2", "LOGIN tester@aster.test abcd-efgh-ijkl-mnop").await;
+        assert!(reply.last().is_some_and(|l| l.starts_with("f2 OK")), "{reply:?}");
+        assert!(mail.runs() >= 1);
+        task.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
+    async fn a_flood_of_web_sign_ins_leaves_imap_login_working() {
+        let web = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_millis(1)));
+        let mail = Arc::new(crate::auth::app_passwords::HashGate::new(2, Duration::from_secs(5)));
+        let (addr, auth, task, _dir) = gated_server(web.clone(), mail.clone()).await;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let refused = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut flood = Vec::new();
+        for n in 0..256u16 {
+            let auth = auth.clone();
+            let stop = stop.clone();
+            let refused = refused.clone();
+            flood.push(tokio::spawn(async move {
+                let mut i = 0u32;
+                while !stop.load(std::sync::atomic::Ordering::SeqCst) {
+                    let status = web_attempt(auth.clone(), 20_000 + n, &format!("guess-{n}-{i}")).await;
+                    if status == axum::http::StatusCode::SERVICE_UNAVAILABLE {
+                        refused.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    i += 1;
+                }
+            }));
+        }
+        let started = std::time::Instant::now();
+        while refused.load(std::sync::atomic::Ordering::SeqCst) == 0 && started.elapsed() < Duration::from_secs(30) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let saturated = refused.load(std::sync::atomic::Ordering::SeqCst) > 0;
+        let mut replies = Vec::new();
+        for round in 0..3 {
+            let (mut reader, mut writer) = open_gated(addr).await;
+            let tag = format!("e{round}");
+            replies.push(exchange(&mut reader, &mut writer, &tag, "LOGIN tester@aster.test abcd-efgh-ijkl-mnop").await);
+        }
+        stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        for t in flood {
+            let _ = t.await;
+        }
+        task.abort();
+        assert!(saturated, "the web lane never filled up");
+        for (round, reply) in replies.iter().enumerate() {
+            assert!(reply.last().is_some_and(|l| l.starts_with(&format!("e{round} OK"))), "{reply:?}");
+            assert!(!reply.iter().any(|l| l.contains("AUTHENTICATIONFAILED")), "{reply:?}");
+        }
+        assert_eq!(web.peak(), 2);
+        assert!(mail.runs() >= 1);
+        assert!(mail.peak() <= 2);
     }
 }

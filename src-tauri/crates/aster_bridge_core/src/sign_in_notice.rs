@@ -27,6 +27,8 @@ pub const TLS_REQUIRED_TEXT: &str =
 pub const BAD_CREDENTIALS_TEXT: &str =
     "Sign-in failed. Use the username and app password shown in Aster Bridge";
 
+pub const BUSY_TEXT: &str = "Aster Bridge is busy. Try again in a moment.";
+
 pub const PENDING_TEXT: &str = "Your Aster Bridge sign-in is waiting for activation.";
 
 pub fn pending_text(activates_at: Option<chrono::DateTime<chrono::Utc>>) -> String {
@@ -151,7 +153,8 @@ pub(crate) mod test_support {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
         let _ = db.seed_jmap_mailboxes();
-        let passwords = Arc::new(AppPasswords::new(db.clone()));
+        let lane = || Arc::new(crate::auth::app_passwords::HashGate::new(2, std::time::Duration::from_secs(5)));
+        let passwords = Arc::new(AppPasswords::with_gates(db.clone(), lane(), lane()));
         passwords.store("test", APP_PASSWORD).unwrap();
         crate::tls::install_default_crypto_provider();
         let (certs, key) = crate::tls::ensure_cert(dir.path()).unwrap();
@@ -177,6 +180,17 @@ pub(crate) mod test_support {
         }));
         let client = Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1"));
         Fixture { session, db, client, passwords, tls, dir }
+    }
+
+    pub(crate) fn busy_mail_fixture() -> (Fixture, Arc<crate::auth::app_passwords::HashGate>) {
+        use crate::auth::app_passwords::HashGate;
+        let mut fixture = fixture();
+        let web = Arc::new(HashGate::new(2, std::time::Duration::from_secs(5)));
+        let mail = Arc::new(HashGate::new(0, std::time::Duration::from_millis(20)));
+        let passwords = Arc::new(AppPasswords::with_gates(fixture.db.clone(), web, mail.clone()));
+        passwords.store("busy", APP_PASSWORD).unwrap();
+        fixture.passwords = passwords;
+        (fixture, mail)
     }
 
     pub(crate) async fn transcript<F, Fut, T>(script: &str, serve: F) -> String
@@ -286,6 +300,7 @@ mod tests {
         let texts = [
             TLS_REQUIRED_TEXT.to_string(),
             BAD_CREDENTIALS_TEXT.to_string(),
+            BUSY_TEXT.to_string(),
             pending_text(Some(at)),
             pending_text(None),
         ];

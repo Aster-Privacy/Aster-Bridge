@@ -942,6 +942,12 @@ async fn apply_update_patch(
 
     if let Some(target) = &move_target {
         if target != &existing.folder {
+            if target == "spam" && ctx.db.is_system_message(id) {
+                return PatchOutcome::Rejected(json!({
+                    "type": "forbidden",
+                    "description": "system messages cannot be moved to this mailbox"
+                }));
+            }
             let target_token = crate::folders::token_of_label(target);
             let source_token = crate::folders::token_of_label(&existing.folder);
             let backend_flags = match (target_token, existing.folder.as_str()) {
@@ -2115,6 +2121,26 @@ mod tests {
         let res = ok(set(&ctx, args, &mut HashMap::new()).await);
         assert_eq!(res["notDestroyed"]["ghost"]["type"], json!("notFound"));
         assert!(calls.lock().await.is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_refuses_to_move_a_system_message_into_junk() {
+        let (ctx, calls, _d) = test_ctx_with_backend(false).await;
+        insert_msg(&ctx, &cached("sys-j", "inbox"));
+        insert_msg(&ctx, &cached("plain-j", "inbox"));
+        ctx.db.mark_system_messages(&["sys-j"]).unwrap();
+        let args = json!({"update": {
+            "sys-j": {"mailboxIds": {"mbx_spam": true}},
+            "plain-j": {"mailboxIds": {"mbx_spam": true}}
+        }});
+
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+
+        assert_eq!(res["notUpdated"]["sys-j"]["type"], json!("forbidden"));
+        assert!(res["updated"].as_object().unwrap().contains_key("plain-j"));
+        assert_eq!(ctx.db.get_cached_message("sys-j").unwrap().unwrap().folder, "inbox");
+        assert_eq!(ctx.db.get_cached_message("plain-j").unwrap().unwrap().folder, "spam");
+        assert!(!calls.lock().await.iter().any(|(_, id, _)| id == "sys-j"));
     }
 
     #[tokio::test]
