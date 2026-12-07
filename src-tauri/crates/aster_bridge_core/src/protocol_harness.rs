@@ -816,6 +816,7 @@ async fn serve_local() {
     println!("  SMTP : 127.0.0.1:{}", smtp_port);
     println!("  JMAP : http://127.0.0.1:{}/jmap/session", jmap_port);
     println!("  DAV  : http://127.0.0.1:{}/", carddav_port);
+    println!("  CAL  : http://127.0.0.1:{}/calendars/user/", carddav_port);
     println!("  user : {}", EMAIL);
     println!("  pass : {}", APP_PW);
     println!("  inbox: 2 seeded messages");

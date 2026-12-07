@@ -55,7 +55,6 @@ const INTERNAL_DOMAINS: [&str; 6] = [
     "realiased.me",
 ];
 
-const GHOST_DOMAIN: &str = "realiased.me";
 const LOOKUP_USERNAME_MAX: usize = 64;
 
 const ASTER_SYSTEM_ADDRESSES: [&str; 8] = [
@@ -296,16 +295,25 @@ pub fn apply_hidden_bodies(payload: &mut Value, hidden_bodies: Vec<(String, Stri
     payload["recipient_bodies"] = Value::Object(map);
 }
 
-pub fn key_lookup_username(address: &str, own_username: &str) -> Option<String> {
-    let (local, domain) = address.trim().rsplit_once('@')?;
-    if domain.eq_ignore_ascii_case(GHOST_DOMAIN) && !own_username.is_empty() {
-        return Some(own_username.to_string());
+pub fn recipient_lookup_address(address: &str) -> String {
+    let normalized = address.trim().to_lowercase();
+    let Some((local, domain)) = normalized.rsplit_once('@') else {
+        return normalized;
+    };
+    let base = local.split('+').next().unwrap_or_default();
+    if base.is_empty() {
+        return normalized;
     }
+    format!("{}@{}", base, domain)
+}
+
+pub fn key_lookup_username(address: &str) -> Option<String> {
+    let (local, _) = address.trim().rsplit_once('@')?;
     let local = local.split('+').next().unwrap_or_default();
     if local.is_empty() {
         return None;
     }
-    Some(local.to_string())
+    Some(local.to_lowercase())
 }
 
 fn hosted_lookup_username(address: &str) -> Option<String> {
@@ -319,7 +327,7 @@ fn hosted_lookup_username(address: &str) -> Option<String> {
         && local
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-    shaped.then(|| local.to_string())
+    shaped.then(|| local.to_ascii_lowercase())
 }
 
 pub fn apply_hosted_recipients(payload: &mut Value, hosted: &HostedRecipients) {
@@ -339,6 +347,9 @@ pub fn recipient_entry(message: &RatchetMessage) -> Value {
     if let Some(version) = message.header_version {
         header["v"] = json!(version);
     }
+    if let Some(session_binding) = message.session_binding.as_deref().filter(|sb| !sb.is_empty()) {
+        header["sb"] = json!(STANDARD.encode(session_binding));
+    }
     let mut entry = json!({
         "ephemeral_key": STANDARD.encode(&message.ephemeral_public),
         "header": header,
@@ -351,6 +362,14 @@ pub fn recipient_entry(message: &RatchetMessage) -> Value {
     }
     if let Some(version) = message.x3dh_version.filter(|version| *version > 1) {
         entry["x3dh_v"] = json!(version);
+    }
+    if message.x3dh_version == Some(crate::crypto::ratchet::X3DH_VERSION_ACCOUNT_BOUND) {
+        if let Some(fingerprint) = &message.initiator_fingerprint_hex {
+            entry["ifp"] = json!(fingerprint);
+        }
+        if let Some(key_id) = message.opk_id {
+            entry["opk_id"] = json!(key_id);
+        }
     }
     if message.x3dh_version == Some(X3DH_VERSION_ONE_TIME_BOUND) {
         if let Some(key_id) = message.opk_id {
@@ -376,6 +395,8 @@ pub fn build_envelope(sender_identity_key: &str, recipients: Vec<(String, Value)
     .to_string()
 }
 
+pub const SEALED_SERVER_SUBJECT: &str = "";
+
 pub fn apply_envelope(payload: &mut Value, envelope: String, has_external: bool) {
     if has_external {
         payload["internal_encrypted_body"] = json!(envelope);
@@ -383,6 +404,7 @@ pub fn apply_envelope(payload: &mut Value, envelope: String, has_external: bool)
         return;
     }
     payload["body"] = json!(envelope);
+    payload["subject"] = json!(SEALED_SERVER_SUBJECT);
     payload["is_e2e_encrypted"] = json!(true);
     payload["is_html"] = json!(false);
     if let Some(object) = payload.as_object_mut() {
@@ -392,7 +414,6 @@ pub fn apply_envelope(payload: &mut Value, envelope: String, has_external: bool)
 
 struct SenderKeys {
     identity_secret_d: Vec<u8>,
-    username: String,
     account_id: String,
     account_key: Option<Zeroizing<String>>,
     passphrase: Zeroizing<Vec<u8>>,
@@ -560,7 +581,6 @@ async fn sender_keys(session: &Arc<RwLock<Session>>) -> Result<SenderKeys> {
     })?;
     Ok(SenderKeys {
         identity_secret_d: keys.identity_secret_d.clone(),
-        username: guard.username.clone(),
         account_id: guard.user_id.to_string(),
         account_key: guard.identity_key.clone().map(Zeroizing::new),
         passphrase: Zeroizing::new(guard.vault_passphrase.clone()),
@@ -590,13 +610,9 @@ async fn address_sender_secret(
     else {
         return Ok(None);
     };
-    let (primary, username, keyring) = {
+    let (primary, keyring) = {
         let guard = session.read().await;
-        (
-            guard.email.clone(),
-            guard.username.clone(),
-            guard.ratchet_recovery.address_keys.clone(),
-        )
+        (guard.email.clone(), guard.ratchet_recovery.address_keys.clone())
     };
     if is_primary_address(&primary, sender_email) {
         return Ok(None);
@@ -614,7 +630,7 @@ async fn address_sender_secret(
             .map(|derived| Some(derived.scalar))
             .ok_or_else(sender_identity_failed),
         AddressEntryState::Unconfirmed => {
-            let Some(published) = published_sender_entry(client, access_token, &username, sender_email).await? else {
+            let Some(published) = published_sender_entry(client, access_token, sender_email).await? else {
                 return Ok(None);
             };
             let local = address_entry_forms(sender_email)
@@ -631,10 +647,9 @@ async fn address_sender_secret(
 async fn published_sender_entry(
     client: &ApiClient,
     access_token: &str,
-    username: &str,
     sender_email: &str,
 ) -> Result<Option<PrekeyBundle>> {
-    let lookup_username = key_lookup_username(sender_email, username).ok_or_else(sender_identity_failed)?;
+    let lookup_username = key_lookup_username(sender_email).ok_or_else(sender_identity_failed)?;
     Ok(client
         .find_prekey_bundle_in_scope(access_token, &lookup_username, sender_email, true)
         .await?
@@ -919,10 +934,10 @@ async fn fetch_hosted_keys(
     address: &str,
 ) -> Result<(Option<RecipientKeyLookup>, Option<PrekeyBundle>)> {
     let key_lookup = client
-        .lookup_recipient_key(access_token, username, address)
+        .lookup_recipient_key(access_token, username, &recipient_lookup_address(address))
         .await?;
     let bundle = client
-        .find_prekey_bundle_in_scope(access_token, username, address, true)
+        .find_prekey_bundle_in_scope(access_token, username, &recipient_lookup_address(address), true)
         .await?;
     let has_owner_key = key_lookup
         .as_ref()
@@ -952,7 +967,7 @@ async fn reviewed_legacy_root(
         Some(bundle) => bundle,
         None => {
             fetched = client
-                .find_prekey_bundle_in_scope(access_token, username, address, false)
+                .find_prekey_bundle_in_scope(access_token, username, &recipient_lookup_address(address), false)
                 .await
                 .ok()
                 .flatten()
@@ -983,7 +998,7 @@ async fn resolve_recipient_route(
         return Ok(evaluation);
     }
     let Ok(fresh) = client
-        .find_prekey_bundle_in_scope(access_token, username, address, true)
+        .find_prekey_bundle_in_scope(access_token, username, &recipient_lookup_address(address), true)
         .await
     else {
         return Ok(evaluation);
@@ -1052,7 +1067,7 @@ async fn route_with_pin(
                 return Ok(evaluate_address_entry(address, &bundle, trust, existing, owner_public_key));
             }
             let account_bundle = client
-                .find_prekey_bundle_in_scope(access_token, username, address, false)
+                .find_prekey_bundle_in_scope(access_token, username, &recipient_lookup_address(address), false)
                 .await?
                 .filter(|bundle| !is_address_scoped(bundle));
             Ok(evaluate_recipient(
@@ -1151,14 +1166,14 @@ async fn seal_internal_body_with(
         let (username, bundle, owner_public_key) = match lookup.take(address) {
             Some(known) => (known.username, known.bundle, known.owner_public_key),
             None => {
-                let username = key_lookup_username(address, &sender.username).ok_or_else(|| {
+                let username = key_lookup_username(address).ok_or_else(|| {
                     BridgeError::Crypto("recipient address has no username to look up".to_string())
                 })?;
                 let bundle = client
-                    .find_prekey_bundle_in_scope(access_token, &username, address, true)
+                    .find_prekey_bundle_in_scope(access_token, &username, &recipient_lookup_address(address), true)
                     .await?;
                 let owner_public_key = client
-                    .get_recipient_public_key(access_token, &username, address)
+                    .get_recipient_public_key(access_token, &username, &recipient_lookup_address(address))
                     .await?;
                 (username, bundle, owner_public_key)
             }
@@ -1493,16 +1508,26 @@ mod tests {
     }
 
     #[test]
-    fn ghost_addresses_look_up_the_own_username() {
-        assert_eq!(
-            key_lookup_username("abc123@realiased.me", "alice").as_deref(),
-            Some("alice")
-        );
-        assert_eq!(
-            key_lookup_username("bob@astermail.org", "alice").as_deref(),
-            Some("bob")
-        );
-        assert_eq!(key_lookup_username("nodomain", "alice"), None);
+    fn recipient_lookups_match_the_shared_table() {
+        let table: Value = serde_json::from_str(include_str!("testdata/recipient_lookup_vectors.json")).unwrap();
+        for case in table["cases"].as_array().unwrap() {
+            let input = case["input"].as_str().unwrap();
+            let address = case["address"].as_str().unwrap();
+            let username = case["username"].as_str();
+            let hosted = case["hosted"].as_str();
+            assert_eq!(recipient_lookup_address(input), address, "{input}");
+            assert_eq!(key_lookup_username(input).as_deref(), username, "{input}");
+            assert_eq!(key_lookup_username(&recipient_lookup_address(input)).as_deref(), username, "{input}");
+            assert_eq!(hosted_lookup_username(input).as_deref(), hosted, "{input}");
+            assert_eq!(hosted_lookup_username(&recipient_lookup_address(input)).as_deref(), hosted, "{input}");
+        }
+    }
+
+    #[test]
+    fn ghost_addresses_look_up_their_own_local_part() {
+        assert_eq!(key_lookup_username("abc123@realiased.me").as_deref(), Some("abc123"));
+        assert_eq!(key_lookup_username("bob@astermail.org").as_deref(), Some("bob"));
+        assert_eq!(key_lookup_username("nodomain"), None);
     }
 
     #[test]
@@ -1536,7 +1561,7 @@ mod tests {
         assert_eq!(payload["is_html"], json!(false));
         assert!(payload.get("body_html").is_none());
         assert!(payload.get("internal_encrypted_body").is_none());
-        assert_eq!(payload["subject"], json!("Hi"));
+        assert_eq!(payload["subject"], json!(""));
     }
 
     #[test]
@@ -1553,6 +1578,7 @@ mod tests {
         assert_eq!(payload["is_e2e_encrypted"], json!(false));
         assert_eq!(payload["internal_encrypted_body"], json!("SEALED"));
         assert_eq!(payload["is_html"], json!(true));
+        assert_eq!(payload["subject"], json!("Hi"));
     }
 
     #[test]
@@ -1685,7 +1711,6 @@ mod tests {
     fn sender(account: &crate::crypto::recipient_trust::tests::Owner) -> SenderKeys {
         SenderKeys {
             identity_secret_d: <SecretKey as p256::elliptic_curve::Generate>::generate().to_bytes().to_vec(),
-            username: "sender".to_string(),
             account_id: "account".to_string(),
             account_key: Some(Zeroizing::new(account.keypair.to_armored().unwrap())),
             passphrase: Zeroizing::new(Vec::new()),
@@ -2555,7 +2580,7 @@ mod tests {
         assert_eq!(hosted_lookup_username("+tag@custom.example"), None);
         assert_eq!(hosted_lookup_username(&format!("{}@custom.example", "a".repeat(65))), None);
         assert_eq!(
-            key_lookup_username("bob+news@astermail.org", "alice").as_deref(),
+            key_lookup_username("bob+news@astermail.org").as_deref(),
             Some("bob")
         );
     }
@@ -2936,6 +2961,103 @@ mod tests {
         assert_ne!(outside["is_e2e_encrypted"], json!(true));
     }
 
+    #[tokio::test]
+    async fn an_aster_only_send_keeps_the_subject_inside_the_sealed_body() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account = owner("amy");
+        let mut amy = recipient();
+        sign_v2(&mut amy.bundle, &account);
+        directory.set_key(
+            "amy@astermail.org",
+            Some(json!({"public_key": account.public_key, "internal": true})),
+        );
+        directory.set_bundle("amy@astermail.org", Some(bundle_json(&amy.bundle)));
+
+        let build = |to: &[&str]| {
+            let to_header = to.join(", ");
+            let message = format!(
+                "From: sender@astermail.org
+To: {to_header}
+Subject: Quarterly plan
+
+secret body
+"
+            );
+            let mut payload = crate::smtp::server::build_send_payload(
+                message.as_bytes(),
+                Some("sender@astermail.org"),
+                &to.iter().map(|t| t.to_string()).collect::<Vec<_>>(),
+                "sender@astermail.org",
+                None,
+                b"pass",
+            )
+            .unwrap();
+            crate::smtp::reply_thread::attach_sent_copy(
+                &mut payload,
+                "sender@astermail.org",
+                None,
+                Some("ik"),
+                b"vault-pass",
+                false,
+            );
+            payload
+        };
+        let seal = |mut payload: Value| {
+            let (session, client, db) = (&session, &client, &db);
+            async move {
+                seal_internal_body_with(&mut payload, session, client, db, "token", false, &AddressEntryDirectory::new())
+                    .await
+                    .map(|_| payload)
+            }
+        };
+        let sent_copy_subject = |payload: &Value| {
+            let opened = crate::crypto::envelope::decrypt_envelope(
+                payload["encrypted_envelope"].as_str().unwrap(),
+                payload["envelope_nonce"].as_str(),
+                b"vault-pass",
+                Some("ik"),
+                &[],
+            )
+            .unwrap();
+            serde_json::from_str::<Value>(&opened).unwrap()["subject"].clone()
+        };
+
+        let internal = seal(build(&["amy@astermail.org"])).await.unwrap();
+        assert_eq!(internal["is_e2e_encrypted"], json!(true));
+        assert_eq!(internal["subject"], json!(SEALED_SERVER_SUBJECT));
+        assert!(!internal.to_string().contains("Quarterly plan"));
+        assert_eq!(sent_copy_subject(&internal), json!("Quarterly plan"));
+
+        let parsed: Value = serde_json::from_str(internal["body"].as_str().unwrap()).unwrap();
+        let mut message = parse_recipient_message(&parsed, "amy@astermail.org").expect("parsed");
+        message.pq_secret = Some(amy.pq_secret.clone());
+        let keys = RatchetReceiverKeys {
+            identity_secret_d: amy.identity.to_bytes().to_vec(),
+            signed_prekey_secret_d: amy.prekey.to_bytes().to_vec(),
+            signed_prekey_public: amy.prekey_public.clone(),
+        };
+        let opened = decrypt_bootstrap(&keys, &message).expect("decrypted");
+        let bundle = crate::crypto::ratchet_recovery::extract_subject_bundle(&opened);
+        assert_eq!(bundle.subject.as_deref(), Some("Quarterly plan"));
+        assert!(bundle.body.contains("secret body"));
+
+        let mixed = seal(build(&["amy@astermail.org", "carol@example.com"])).await.unwrap();
+        assert_eq!(mixed["is_e2e_encrypted"], json!(false));
+        assert_eq!(mixed["subject"], json!("Quarterly plan"));
+        assert!(mixed["internal_encrypted_body"].as_str().is_some_and(|b| !b.is_empty()));
+        assert_eq!(sent_copy_subject(&mixed), json!("Quarterly plan"));
+
+        let outside = seal(build(&["carol@example.com"])).await.unwrap();
+        assert_eq!(outside["subject"], json!("Quarterly plan"));
+        assert_ne!(outside["is_e2e_encrypted"], json!(true));
+    }
+
     #[test]
     fn the_self_placeholder_is_dropped_only_when_every_other_recipient_is_sealed() {
         let hosted = HostedRecipients {
@@ -3277,6 +3399,61 @@ mod tests {
             .pin
             .unwrap();
         assert_eq!(kept.opk_grace_at, stored.opk_grace_at);
+    }
+
+    #[test]
+    fn a_lookup_address_drops_the_tag_and_keeps_untagged_input() {
+        assert_eq!(recipient_lookup_address("Amy+News@Astermail.org"), "amy@astermail.org");
+        assert_eq!(recipient_lookup_address("x+y+z@d.org"), "x@d.org");
+        assert_eq!(recipient_lookup_address("amy@a+b.org"), "amy@a+b.org");
+        assert_eq!(recipient_lookup_address("no-at+sign"), "no-at+sign");
+    }
+
+    #[test]
+    fn a_lookup_address_matches_the_canonical_lookup_normalization() {
+        assert_eq!(recipient_lookup_address("Amy+News@Astermail.ORG"), "amy@astermail.org");
+        assert_eq!(recipient_lookup_address("  amy+news@astermail.org \t"), "amy@astermail.org");
+        assert_eq!(recipient_lookup_address(" Amy@Astermail.org "), "amy@astermail.org");
+        assert_eq!(recipient_lookup_address("Amy@Astermail.org"), "amy@astermail.org");
+        assert_eq!(recipient_lookup_address("\"a@b\"+tag@aster.cx"), "\"a@b\"@aster.cx");
+        assert_eq!(recipient_lookup_address("x@y+tag@aster.cx"), "x@y@aster.cx");
+        assert_eq!(recipient_lookup_address("+tag@aster.cx"), "+tag@aster.cx");
+        assert_eq!(
+            recipient_lookup_address("Amy+News@Astermail.org"),
+            recipient_lookup_address("amy@astermail.org")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_tagged_recipient_is_sealed_with_the_primary_keys() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+
+        let amy = owner("amy");
+        let mut amy_keys = recipient();
+        sign_v2(&mut amy_keys.bundle, &amy);
+        directory.set_key("amy@astermail.org", Some(json!({"public_key": amy.public_key, "internal": true})));
+        directory.set_bundle("amy@astermail.org", Some(bundle_json(&amy_keys.bundle)));
+
+        let tagged = "amy+news@astermail.org";
+        let mut payload = payload_with(vec![tagged]);
+        seal_internal_body_with(&mut payload, &session, &client, &db, "token", false, &AddressEntryDirectory::new())
+            .await
+            .unwrap();
+        assert_eq!(payload["is_e2e_encrypted"], json!(true));
+
+        let account_id = session.read().await.user_id.to_string();
+        let stored = crate::crypto::recipient_trust::read_recipient_pin(&db, &account_id, tagged)
+            .unwrap()
+            .pin
+            .expect("the tagged address is pinned");
+        assert!(!stored.owner_fingerprint.is_empty());
+        assert!(!stored.flagged);
     }
 
     #[tokio::test]

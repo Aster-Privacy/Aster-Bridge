@@ -38,6 +38,7 @@ const sample_bundle = {
   jmap_enabled: false,
   carddav_port: 1180,
   carddav_url: "http://127.0.0.1:1180",
+  caldav_url: "http://127.0.0.1:1180/calendars/user/",
   carddav_enabled: false,
 };
 

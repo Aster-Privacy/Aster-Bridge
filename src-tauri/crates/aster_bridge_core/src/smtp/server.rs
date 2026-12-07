@@ -650,9 +650,19 @@ where
 
                 let mut ok = false;
                 if let Some((login_name, password)) = credentials_str {
-                    let mut pw_match = passwords
-                        .verify_and_id_cached(login_name.as_deref().unwrap_or(""), &password)
-                        .await;
+                    let mut pw_match = match passwords
+                        .verify_mail_outcome(login_name.as_deref().unwrap_or(""), &password)
+                        .await
+                    {
+                        crate::auth::app_passwords::VerifyOutcome::Matched(id) => Some(id),
+                        crate::auth::app_passwords::VerifyOutcome::NoMatch => None,
+                        crate::auth::app_passwords::VerifyOutcome::Busy => {
+                            writer
+                                .write_all(format!("454 4.7.0 {}\r\n", crate::sign_in_notice::BUSY_TEXT).as_bytes())
+                                .await?;
+                            continue;
+                        }
+                    };
                     if pw_match.is_some() {
                         if let Some(text) = crate::sign_in_notice::pending_reply() {
                             writer.write_all(format!("454 4.7.0 {}\r\n", text).as_bytes()).await?;
@@ -1684,6 +1694,37 @@ mod tests {
         )
         .await;
         assert!(out.contains("\r\n235 "), "{:?}", out);
+    }
+
+    #[tokio::test]
+    async fn auth_while_the_mail_lane_is_busy_is_temporary_and_never_counted() {
+        use crate::sign_in_notice::test_support::APP_PASSWORD;
+        let b64 = |s: &str| base64::Engine::encode(&base64::engine::general_purpose::STANDARD, s);
+        let (fixture, mail) = crate::sign_in_notice::test_support::busy_mail_fixture();
+        let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } = fixture;
+        let rounds = MAX_FAILED_AUTH as usize + 2;
+        let plain = b64(&format!("\0tester@aster.test\0{}", APP_PASSWORD));
+        let script = format!(
+            "EHLO client\r\n{}AUTH LOGIN\r\n{}\r\n{}\r\nQUIT\r\n",
+            format!("AUTH PLAIN {}\r\n", plain).repeat(rounds),
+            b64("tester@aster.test"),
+            b64(APP_PASSWORD)
+        );
+        let started = std::time::Instant::now();
+        let out = crate::sign_in_notice::test_support::transcript(&script, move |stream| {
+            handle_session(stream, session, client, passwords, db, None, true)
+        })
+        .await;
+        drop(dir);
+        assert!(out.ends_with("\r\n"), "{:?}", out);
+        assert!(!out.replace("\r\n", "").contains('\n'), "{:?}", out);
+        let lines: Vec<&str> = out.split("\r\n").collect();
+        let busy = format!("454 4.7.0 {}", crate::sign_in_notice::BUSY_TEXT);
+        assert_eq!(lines.iter().filter(|l| **l == busy).count(), rounds + 1, "{:?}", out);
+        assert!(!lines.iter().any(|l| l.starts_with("235") || l.starts_with("535") || l.starts_with("421")), "{:?}", out);
+        assert!(lines.iter().any(|l| l.starts_with("221")), "{:?}", out);
+        assert!(started.elapsed() < std::time::Duration::from_secs(5), "{:?}", started.elapsed());
+        assert_eq!(mail.runs(), 0);
     }
 
     #[tokio::test]

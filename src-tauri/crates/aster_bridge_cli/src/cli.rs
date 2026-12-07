@@ -27,7 +27,7 @@ use clap::{Args, Parser, Subcommand, ValueEnum};
     name = "aster-bridge",
     version,
     about = "Aster Bridge for servers and terminals",
-    long_about = "Aster Bridge connects email apps to your Aster Mail account over IMAP, SMTP, POP3, JMAP, and CardDAV on this computer.",
+    long_about = "Aster Bridge connects email apps to your Aster Mail account over IMAP, SMTP, POP3, JMAP, CardDAV, and CalDAV on this computer.",
     propagate_version = true,
     disable_help_subcommand = true
 )]

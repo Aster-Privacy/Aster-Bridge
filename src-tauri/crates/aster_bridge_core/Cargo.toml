@@ -55,13 +55,13 @@ async-stream = "0.3"
 percent-encoding = "2"
 ipnet = "2"
 
-ed25519-dalek = { version = "2", features = ["rand_core"] }
-x25519-dalek = { version = "2", features = ["static_secrets"] }
+ed25519-dalek = { version = "3", features = ["rand_core"] }
+x25519-dalek = { version = "3", features = ["static_secrets"] }
 p256 = { version = "0.14", features = ["ecdh", "ecdsa", "getrandom"] }
 ml-kem = { version = "0.2", features = ["deterministic", "zeroize"] }
 miniz_oxide = "0.8"
 chacha20poly1305 = "0.10"
-aes-gcm = "0.10"
+aes-gcm = { version = "0.10", features = ["zeroize"] }
 hkdf = "0.12"
 pbkdf2 = "0.12"
 sha2 = "0.10"
@@ -79,6 +79,8 @@ toml = "0.8"
 uuid = { version = "1", features = ["v4", "serde"] }
 base64 = "0.22"
 chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "=0.10.4", default-features = false }
+iana-time-zone = "=0.1.65"
 dirs = "5"
 whoami = { workspace = true }
 

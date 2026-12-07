@@ -33,6 +33,7 @@ pub mod external_pgp_key;
 pub mod folder;
 pub mod inbound;
 pub mod internal_send;
+pub mod key_commitment;
 pub mod mail_legacy_retirement;
 pub mod one_time_prekeys;
 pub mod pgp_mime;
@@ -45,6 +46,7 @@ mod ecc_interop_tests;
 #[cfg(test)]
 mod rsa_interop_tests;
 pub mod sealed_details;
+pub mod sender_key_retirement;
 pub mod sent_copy;
 #[cfg(test)]
 mod storage_key_call_sites;

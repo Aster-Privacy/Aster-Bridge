@@ -168,6 +168,70 @@ input[type="number"] {
   will-change: transform, opacity;
 }
 
+.sidebar-nav-btn:active,
+.account_menu_tile:active,
+.press_layer:active:not(:disabled),
+.aster_btn_secondary:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_outline:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_ghost:active:not(:disabled):not([aria-disabled="true"]) {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--text-primary) 8%, transparent),
+    color-mix(in srgb, var(--text-primary) 8%, transparent)
+  );
+}
+
+.dark .sidebar-nav-btn:active,
+.dark .account_menu_tile:active,
+.dark .press_layer:active:not(:disabled),
+.dark .aster_btn_secondary:active:not(:disabled):not([aria-disabled="true"]),
+.dark .aster_btn_outline:active:not(:disabled):not([aria-disabled="true"]),
+.dark .aster_btn_ghost:active:not(:disabled):not([aria-disabled="true"]) {
+  background-image: linear-gradient(
+    color-mix(in srgb, var(--text-primary) 9%, transparent),
+    color-mix(in srgb, var(--text-primary) 9%, transparent)
+  );
+}
+
+.aster_btn_primary:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_destructive:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_depth:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_depth_destructive:active:not(:disabled):not([aria-disabled="true"]),
+.aster_btn_upgrade:active:not(:disabled):not([aria-disabled="true"]) {
+  filter: brightness(0.9);
+}
+
+button.press_scale:active,
+.aster_modal_close:active {
+  background-color: rgb(0 0 0 / 0.12) !important;
+  opacity: 0.75;
+}
+
+.dark button.press_scale:active,
+.dark .aster_modal_close:active {
+  background-color: rgb(255 255 255 / 0.18) !important;
+}
+
+.aster_switch:active:not(:has(.aster_switch_input:disabled)) .aster_switch_track {
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--text-primary) 8%, transparent);
+}
+
+.dark .aster_switch:active:not(:has(.aster_switch_input:disabled)) .aster_switch_track {
+  box-shadow: 0 0 0 6px color-mix(in srgb, var(--text-primary) 9%, transparent);
+}
+
+.press_ripple {
+  position: fixed;
+  z-index: 2147483000;
+  pointer-events: none;
+  background-color: currentColor;
+  opacity: 0.14;
+  clip-path: circle(0px at 50% 50%);
+}
+
+.dark .press_ripple {
+  opacity: 0.2;
+}
+
 @keyframes panel-in {
   from {
     opacity: 0;
@@ -1507,4 +1571,34 @@ html {
   line-height: inherit !important;
   letter-spacing: inherit !important;
   word-spacing: inherit !important;
+}
+
+.settings_search_highlight[data-search-id],
+.settings_search_highlight[data-search-group] .aster_island {
+  --settings-search-fill: color-mix(in srgb, var(--accent-color) 14%, transparent);
+  animation: settings_search_flash 2.4s ease-out;
+}
+
+@keyframes settings_search_flash {
+  0%,
+  45% {
+    box-shadow: inset 0 0 0 100vmax var(--settings-search-fill);
+  }
+  100% {
+    box-shadow: inset 0 0 0 100vmax transparent;
+  }
+}
+
+.reduce-motion .settings_search_highlight[data-search-id],
+.reduce-motion .settings_search_highlight[data-search-group] .aster_island {
+  animation: none !important;
+  box-shadow: inset 0 0 0 100vmax var(--settings-search-fill);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .settings_search_highlight[data-search-id],
+  .settings_search_highlight[data-search-group] .aster_island {
+    animation: none;
+    box-shadow: inset 0 0 0 100vmax var(--settings-search-fill);
+  }
 }
