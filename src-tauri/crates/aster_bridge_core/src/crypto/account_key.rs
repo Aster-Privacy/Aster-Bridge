@@ -155,18 +155,32 @@ pub fn open_tokens(
 ) -> Vec<AccountKey> {
     let passphrase = match std::str::from_utf8(passphrase) {
         Ok(p) => Zeroizing::new(p.to_string()),
-        Err(_) => return Vec::new(),
+        Err(_) => {
+            log_opened_tokens(0, tokens.len());
+            return Vec::new();
+        }
     };
     let own_keys = own_key_pairs(identity_key, previous_keys);
     let mut opened: Vec<AccountKey> = Vec::new();
+    let mut opened_count = 0usize;
     for token in tokens {
         if let Some(key) = open_token(token, &own_keys, &passphrase) {
+            opened_count += 1;
             if !contains_key_ct(&opened, &key) {
                 opened.push(key);
             }
         }
     }
+    log_opened_tokens(opened_count, tokens.len());
     opened
+}
+
+fn log_opened_tokens(opened: usize, fetched: usize) {
+    if opened < fetched {
+        tracing::warn!("opened {} of {} account key tokens", opened, fetched);
+    } else {
+        tracing::debug!("opened {} of {} account key tokens", opened, fetched);
+    }
 }
 
 pub fn open_keyring(
@@ -178,21 +192,33 @@ pub fn open_keyring(
 ) -> AccountKeyring {
     let passphrase = match std::str::from_utf8(passphrase) {
         Ok(p) => Zeroizing::new(p.to_string()),
-        Err(_) => return AccountKeyring::empty(),
+        Err(_) => {
+            log_opened_tokens(
+                0,
+                usize::from(current_token.is_some()) + history_tokens.len(),
+            );
+            return AccountKeyring::empty();
+        }
     };
     let own_keys = own_key_pairs(identity_key, previous_keys);
     let current = current_token.and_then(|token| open_token(token, &own_keys, &passphrase));
     let mut all: Vec<AccountKey> = Vec::new();
+    let mut opened_count = usize::from(current.is_some());
     if let Some(key) = current.as_ref() {
         all.push(Zeroizing::new(**key));
     }
     for token in history_tokens {
         if let Some(key) = open_token(token, &own_keys, &passphrase) {
+            opened_count += 1;
             if !contains_key_ct(&all, &key) {
                 all.push(key);
             }
         }
     }
+    log_opened_tokens(
+        opened_count,
+        usize::from(current_token.is_some()) + history_tokens.len(),
+    );
     AccountKeyring { current, all }
 }
 
@@ -263,7 +289,7 @@ pub(crate) mod tests {
     use aes_gcm::aead::Aead;
     use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 
-    const PASSPHRASE: &str = "correct horse battery staple";
+    pub(crate) const PASSPHRASE: &str = "correct horse battery staple";
 
     fn test_account_key() -> AccountKey {
         let mut key = Zeroizing::new([0u8; ACCOUNT_KEY_LEN]);
@@ -277,14 +303,14 @@ pub(crate) mod tests {
         bytes.iter().map(|b| format!("{:02x}", b)).collect()
     }
 
-    fn payload(key: &[u8]) -> String {
+    pub(crate) fn payload(key: &[u8]) -> String {
         format!(
             r#"{{"type":"aster-account-key","version":1,"key":"{}"}}"#,
             STANDARD.encode(key)
         )
     }
 
-    fn keypair(name: &str) -> aster_crypto::KeyPair {
+    pub(crate) fn keypair(name: &str) -> aster_crypto::KeyPair {
         aster_crypto::generate_keypair(name, &format!("{}@astermail.org", name)).unwrap()
     }
 
@@ -315,7 +341,7 @@ pub(crate) mod tests {
         aster_crypto::import_secret_key(&armored).unwrap()
     }
 
-    fn seal(
+    pub(crate) fn seal(
         plaintext: &str,
         signer: &aster_crypto::KeyPair,
         recipient: &aster_crypto::KeyPair,

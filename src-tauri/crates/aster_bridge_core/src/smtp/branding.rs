@@ -28,9 +28,13 @@ use zeroize::Zeroizing;
 
 use crate::api_client::ApiClient;
 use crate::auth::session::Session;
-use crate::crypto::preferences::decrypt_preferences_with_account_keys;
+use crate::crypto::account_key::{load_account_keys, merge_account_keys, AccountKey};
+use crate::crypto::preferences::{
+    decrypt_preferences_with_candidates, is_usable_identity_key, PreferencesKeys, UserPreferences,
+};
 
-const BRANDING_SHOWN_BY_DEFAULT: bool = true;
+const BRANDING_SHOWN_WHEN_UNSET: bool = true;
+const BRANDING_SHOWN_WHEN_UNREADABLE: bool = false;
 
 fn last_known_choices() -> &'static Mutex<HashMap<Uuid, bool>> {
     static CHOICES: OnceLock<Mutex<HashMap<Uuid, bool>>> = OnceLock::new();
@@ -50,18 +54,83 @@ fn recall_choice(user_id: Uuid) -> Option<bool> {
         .and_then(|choices| choices.get(&user_id).copied())
 }
 
+struct PreferenceKeyMaterial {
+    identity_key: Option<Zeroizing<String>>,
+    previous_keys: Zeroizing<Vec<String>>,
+    storage_keys: Vec<Zeroizing<[u8; 32]>>,
+    account_keys: Vec<AccountKey>,
+    passphrase: Zeroizing<Vec<u8>>,
+}
+
+impl PreferenceKeyMaterial {
+    async fn capture(session: &Arc<RwLock<Session>>) -> Self {
+        let s = session.read().await;
+        Self {
+            identity_key: s.identity_key.clone().map(Zeroizing::new),
+            previous_keys: s.previous_keys.clone(),
+            storage_keys: s.ratchet_recovery.storage_keys.clone(),
+            account_keys: s.account_keys.clone(),
+            passphrase: Zeroizing::new(s.vault_passphrase.clone()),
+        }
+    }
+
+    fn usable_identity_key(&self) -> Option<&str> {
+        self.identity_key
+            .as_deref()
+            .map(String::as_str)
+            .filter(|k| is_usable_identity_key(k))
+    }
+
+    fn open(&self, encrypted: &str, nonce: &str) -> Result<UserPreferences, usize> {
+        let keys = PreferencesKeys {
+            identity_key: self.usable_identity_key(),
+            previous_keys: &self.previous_keys,
+            storage_keys: &self.storage_keys,
+            account_keys: &self.account_keys,
+        };
+        decrypt_preferences_with_candidates(&keys, encrypted, nonce).map_err(|failure| {
+            tracing::warn!(
+                "could not decrypt the watermark setting with {} candidate keys: {}",
+                failure.candidates_tried,
+                failure.error
+            );
+            failure.candidates_tried
+        })
+    }
+
+    async fn reload_account_keys(
+        &mut self,
+        session: &Arc<RwLock<Session>>,
+        client: &ApiClient,
+        access_token: &str,
+    ) -> bool {
+        let Some(identity_key) = self.usable_identity_key() else {
+            return false;
+        };
+        let loaded = load_account_keys(
+            client,
+            access_token,
+            identity_key,
+            &self.previous_keys,
+            &self.passphrase,
+        )
+        .await;
+        let before = self.account_keys.len();
+        merge_account_keys(&mut self.account_keys, loaded.clone());
+        merge_account_keys(&mut session.write().await.account_keys, loaded);
+        self.account_keys.len() > before
+    }
+}
+
 async fn read_branding_choice(
     session: &Arc<RwLock<Session>>,
     client: &ApiClient,
     access_token: &str,
 ) -> Option<bool> {
-    let (identity_key, account_keys) = {
-        let s = session.read().await;
-        (
-            Zeroizing::new(s.identity_key.clone()?),
-            s.account_keys.clone(),
-        )
-    };
+    let mut material = PreferenceKeyMaterial::capture(session).await;
+    if material.usable_identity_key().is_none() {
+        tracing::warn!("the session has no identity key; reading the watermark setting with fallback keys only");
+    }
     let response = match client.get_preferences(access_token).await {
         Ok(response) => response,
         Err(e) => {
@@ -72,19 +141,25 @@ async fn read_branding_choice(
     let (Some(encrypted), Some(nonce)) =
         (response.encrypted_preferences, response.preferences_nonce)
     else {
-        return Some(BRANDING_SHOWN_BY_DEFAULT);
+        return Some(BRANDING_SHOWN_WHEN_UNSET);
     };
-    match decrypt_preferences_with_account_keys(&identity_key, &account_keys, &encrypted, &nonce) {
-        Ok(preferences) => Some(
-            preferences
-                .show_aster_branding
-                .unwrap_or(BRANDING_SHOWN_BY_DEFAULT),
-        ),
-        Err(e) => {
-            tracing::warn!("could not decrypt the watermark setting: {}", e);
-            None
+    let preferences = match material.open(&encrypted, &nonce) {
+        Ok(preferences) => preferences,
+        Err(_) => {
+            if !material
+                .reload_account_keys(session, client, access_token)
+                .await
+            {
+                return None;
+            }
+            material.open(&encrypted, &nonce).ok()?
         }
-    }
+    };
+    Some(
+        preferences
+            .show_aster_branding
+            .unwrap_or(BRANDING_SHOWN_WHEN_UNSET),
+    )
 }
 
 pub async fn apply_branding_preference(
@@ -99,7 +174,10 @@ pub async fn apply_branding_preference(
             remember_choice(user_id, choice);
             choice
         }
-        None => recall_choice(user_id).unwrap_or(BRANDING_SHOWN_BY_DEFAULT),
+        None => recall_choice(user_id).unwrap_or_else(|| {
+            tracing::warn!("the watermark setting could not be read; sending without the footer");
+            BRANDING_SHOWN_WHEN_UNREADABLE
+        }),
     };
     if !shows_branding {
         payload["suppress_branding"] = json!(true);
@@ -206,17 +284,15 @@ mod tests {
 
     #[tokio::test]
     async fn an_unset_watermark_keeps_the_footer() {
-        let client =
-            serve_preferences(seal_preferences(IDENTITY_KEY, r#"{"theme":"dark"}"#)).await;
+        let client = serve_preferences(seal_preferences(IDENTITY_KEY, r#"{"theme":"dark"}"#)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut payload = outgoing();
         apply_branding_preference(&mut payload, &session, &client, "tok").await;
         assert!(payload.get("suppress_branding").is_none());
 
-        let client = serve_preferences(
-            json!({ "encrypted_preferences": null, "preferences_nonce": null }),
-        )
-        .await;
+        let client =
+            serve_preferences(json!({ "encrypted_preferences": null, "preferences_nonce": null }))
+                .await;
         let mut payload = outgoing();
         apply_branding_preference(&mut payload, &session, &client, "tok").await;
         assert!(payload.get("suppress_branding").is_none());
@@ -284,16 +360,126 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unreadable_setting_with_no_history_keeps_the_footer() {
-        let client = serve_preferences(seal_preferences("another-key", WATERMARK_OFF)).await;
+    async fn an_unreadable_setting_with_no_history_leaves_the_footer_off() {
+        let client = serve_preferences(seal_preferences("another-key", WATERMARK_ON)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut payload = outgoing();
         apply_branding_preference(&mut payload, &session, &client, "tok").await;
-        assert!(payload.get("suppress_branding").is_none());
+        assert_eq!(payload["suppress_branding"], true);
 
         let keyless = session_with(None);
         let mut payload = outgoing();
         apply_branding_preference(&mut payload, &keyless, &client, "tok").await;
+        assert_eq!(payload["suppress_branding"], true);
+    }
+
+    #[tokio::test]
+    async fn an_unreachable_setting_with_no_history_leaves_the_footer_off() {
+        let app = Router::new().route(
+            "/settings/v1/preferences",
+            get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "down").into_response() }),
+        );
+        let client = client_for(app).await;
+        let session = session_with(Some(IDENTITY_KEY));
+        let mut payload = outgoing();
+        apply_branding_preference(&mut payload, &session, &client, "tok").await;
+        assert_eq!(payload["suppress_branding"], true);
+    }
+
+    #[tokio::test]
+    async fn a_setting_saved_before_rotation_is_read_with_the_previous_key() {
+        let client =
+            serve_preferences(seal_preferences("key-before-rotation", WATERMARK_OFF)).await;
+        let session = session_with(Some(IDENTITY_KEY));
+        session.write().await.previous_keys =
+            Zeroizing::new(vec!["key-before-rotation".to_string()]);
+        let mut payload = outgoing();
+        apply_branding_preference(&mut payload, &session, &client, "tok").await;
+        assert_eq!(payload["suppress_branding"], true);
+
+        let client = serve_preferences(seal_preferences("key-before-rotation", WATERMARK_ON)).await;
+        let mut payload = outgoing();
+        apply_branding_preference(&mut payload, &session, &client, "tok").await;
         assert!(payload.get("suppress_branding").is_none());
+    }
+
+    #[tokio::test]
+    async fn a_setting_saved_before_rotation_is_read_with_the_vault_legacy_kek() {
+        let client = serve_preferences(seal_preferences("key-before-rotation", WATERMARK_ON)).await;
+        let session = session_with(Some(IDENTITY_KEY));
+        let mut hasher = Sha256::new();
+        hasher.update(b"key-before-rotation");
+        hasher.update(b"astermail-preferences-v1");
+        session
+            .write()
+            .await
+            .ratchet_recovery
+            .storage_keys
+            .push(Zeroizing::new(hasher.finalize().into()));
+        let mut payload = outgoing();
+        apply_branding_preference(&mut payload, &session, &client, "tok").await;
+        assert!(payload.get("suppress_branding").is_none());
+    }
+
+    #[tokio::test]
+    async fn account_keys_are_reloaded_once_when_the_setting_is_unreadable() {
+        use crate::crypto::account_key::tests::{
+            keypair, payload as token_payload, seal, PASSPHRASE,
+        };
+        use crate::crypto::account_key::{derive_context_key, PREFERENCES_CONTEXT};
+
+        let owner = keypair("owner");
+        let account_key = [4u8; 32];
+        let token = seal(&token_payload(&account_key), &owner, &owner, "");
+        let context_key = derive_context_key(&account_key, PREFERENCES_CONTEXT);
+        let cipher = Aes256Gcm::new_from_slice(&context_key[..]).unwrap();
+        let nonce = [6u8; 12];
+        let sealed = cipher
+            .encrypt(Nonce::from_slice(&nonce), WATERMARK_ON.as_bytes())
+            .unwrap();
+        let blob = json!({
+            "encrypted_preferences": STANDARD.encode(sealed),
+            "preferences_nonce": STANDARD.encode(nonce),
+        });
+        let token_fetches = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = token_fetches.clone();
+        let app = Router::new()
+            .route(
+                "/settings/v1/preferences",
+                get(move || {
+                    let blob = blob.clone();
+                    async move { Json(blob) }
+                }),
+            )
+            .route(
+                "/crypto/v1/keys/account-key",
+                get(move || {
+                    let token = token.clone();
+                    let counter = counter.clone();
+                    async move {
+                        counter.fetch_add(1, Ordering::SeqCst);
+                        Json(json!({ "token": token }))
+                    }
+                }),
+            )
+            .route(
+                "/crypto/v1/keys/account-key/history",
+                get(|| async { Json(json!({ "entries": [] })) }),
+            );
+        let client = client_for(app).await;
+        let armored = owner.to_armored().unwrap();
+        let session = session_with(Some(&armored));
+        session.write().await.vault_passphrase = PASSPHRASE.as_bytes().to_vec();
+
+        let mut payload = outgoing();
+        apply_branding_preference(&mut payload, &session, &client, "tok").await;
+        assert!(payload.get("suppress_branding").is_none());
+        assert_eq!(token_fetches.load(Ordering::SeqCst), 1);
+        assert_eq!(session.read().await.account_keys.len(), 1);
+
+        let mut payload = outgoing();
+        apply_branding_preference(&mut payload, &session, &client, "tok").await;
+        assert!(payload.get("suppress_branding").is_none());
+        assert_eq!(token_fetches.load(Ordering::SeqCst), 1);
     }
 }
