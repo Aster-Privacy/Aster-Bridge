@@ -494,4 +494,95 @@ mod tests {
         let ours = ours.to_armored().unwrap();
         assert!(open_armored_body(&armored, Some(&ours), &[], b"", None).is_none());
     }
+
+    fn forwarded_headers() -> Vec<String> {
+        let mut lines = vec![
+            "From: \"Store 'notices at sender.invalid'\" <shop+notices=sender.invalid@relay.invalid>".to_string(),
+            "To: shop@relay.invalid".to_string(),
+            "Subject: =?utf-8?Q?Store=C2=AE_status?=".to_string(),
+            "Feedback-ID: 1.sender:status".to_string(),
+            "Message-ID: <synthetic-1@sender.invalid>".to_string(),
+        ];
+        for hop in 0..6 {
+            lines.push(format!(
+                "Received: from relay{hop}.sender.invalid (relay{hop}.sender.invalid [192.0.2.{}])\r\n\tby mx{hop}.relay.invalid (Postfix) with ESMTPS id ABCDEF{hop}\r\n\tfor <shop@relay.invalid>; Mon, 7 Dec 2026 10:0{hop}:00 +0000 (UTC)",
+                hop + 10
+            ));
+        }
+        lines.extend(
+            [
+                "X-AnonAddy-Authentication-Results: dkim=pass; spf=pass; dmarc=pass",
+                "X-AnonAddy-Original-Sender: notices@sender.invalid",
+                "X-AnonAddy-Original-From-Header: Store <notices@sender.invalid>",
+                "Date: Mon, 07 Dec 2026 10:10:00 +0000",
+                "MIME-Version: 1.0",
+            ]
+            .map(str::to_string),
+        );
+        lines
+    }
+
+    fn assert_no_forwarded_headers(shown: &str) {
+        for leaked in ["Received: from", "X-AnonAddy-Original-Sender", "Feedback-ID", "=?utf-8?Q?"] {
+            assert!(!shown.contains(leaked), "{leaked} leaked into {shown}");
+        }
+    }
+
+    #[test]
+    fn protected_headers_forward_opens_to_its_html_body() {
+        let mut lines = forwarded_headers();
+        lines.extend(
+            [
+                "Content-Type: multipart/alternative;\r\n boundary=\"=_synthetic\";\r\n protected-headers=\"v1\"",
+                "",
+                "--=_synthetic",
+                "Content-Type: text/plain; charset=utf-8",
+                "Content-Transfer-Encoding: quoted-printable",
+                "",
+                "Your order is out for delivery.",
+                "--=_synthetic",
+                "Content-Type: text/html; charset=utf-8",
+                "Content-Transfer-Encoding: quoted-printable",
+                "",
+                "<div style=3D\"font-size:12px\">This email was sent to your alias</div>",
+                "<p>Your order is out for delivery.</p>",
+                "--=_synthetic--",
+                "",
+            ]
+            .map(str::to_string),
+        );
+        let raw = lines.join("\r\n");
+        let key = aster_crypto::generate_keypair("throwaway test key", "test-key@example.invalid").unwrap();
+        let armored = aster_crypto::encrypt_message(raw.as_bytes(), &[&key.public_key()]).unwrap();
+        let armored = String::from_utf8(armored).unwrap();
+        let secret = key.to_armored().unwrap();
+        let opened = open_armored_body(&armored, Some(&secret), &[], b"", None).unwrap();
+        let (body, is_html) = opened.body().unwrap();
+        assert!(is_html);
+        assert!(body.contains("<p>Your order is out for delivery.</p>"));
+        assert!(body.contains("<div style=\"font-size:12px\">"));
+        assert_no_forwarded_headers(&body);
+        assert!(opened.attachments.is_empty());
+    }
+
+    #[test]
+    fn protected_headers_text_only_forward_opens_to_its_text() {
+        let mut lines = forwarded_headers();
+        lines.extend(
+            [
+                "Content-Type: text/plain; charset=utf-8; protected-headers=\"v1\"",
+                "Content-Transfer-Encoding: quoted-printable",
+                "",
+                "Your order is out for delivery.",
+                "--",
+                "",
+            ]
+            .map(str::to_string),
+        );
+        let opened = parse_decrypted(lines.join("\r\n").as_bytes());
+        let (body, is_html) = opened.body().unwrap();
+        assert!(!is_html);
+        assert!(body.starts_with("Your order is out for delivery."));
+        assert_no_forwarded_headers(&body);
+    }
 }
