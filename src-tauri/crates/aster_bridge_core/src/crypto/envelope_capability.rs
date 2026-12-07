@@ -274,7 +274,7 @@ mod tests {
 
         assert_eq!(value["x3dh_max_version"], 3);
         assert_eq!(value["pgp_external_version"], 1);
-        assert_eq!(value["bound_envelope_version"], 1);
+        assert_eq!(value["bound_envelope_version"], 2);
         assert_eq!(value["address_identity_version"], 1);
     }
 
@@ -314,6 +314,27 @@ mod tests {
         let loaded = load_state(&path);
         assert!(loaded.last_reported_x3dh_max_version.is_empty());
         assert!(!reported_x3dh_version_is_stale(&loaded, "user", 3));
+    }
+
+    #[test]
+    fn a_report_from_before_the_transcript_opener_is_stale() {
+        assert_eq!(BOUND_ENVELOPE_VERSION, 2);
+        let mut state = CapabilityState::default();
+        state
+            .last_reported_pgp_external_version
+            .insert("user".to_string(), PGP_EXTERNAL_VERSION);
+        state
+            .last_reported_address_identity_version
+            .insert("user".to_string(), ADDRESS_IDENTITY_VERSION);
+        state
+            .last_reported_bound_envelope_version
+            .insert("user".to_string(), 1);
+        assert!(reported_capabilities_are_stale(&state, "user"));
+
+        state
+            .last_reported_bound_envelope_version
+            .insert("user".to_string(), BOUND_ENVELOPE_VERSION);
+        assert!(!reported_capabilities_are_stale(&state, "user"));
     }
 
     #[test]

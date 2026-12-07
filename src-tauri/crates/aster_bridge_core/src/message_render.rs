@@ -230,7 +230,7 @@ fn header_name_params(name: &str) -> (String, String) {
     }
 }
 
-fn clean_content_id(cid: &str) -> String {
+pub(crate) fn clean_content_id(cid: &str) -> String {
     sanitize_header(cid)
         .trim()
         .trim_start_matches('<')

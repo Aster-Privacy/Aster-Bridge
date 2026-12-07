@@ -827,6 +827,7 @@ const CLEAR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(
 
 const USER_DATA_TABLES: &[&str] = &[
     "message_cache",
+    "system_message",
     "message_keywords",
     "message_tag",
     "custom_tag",
@@ -1193,7 +1194,10 @@ impl Database {
         );
 
         conn.execute_batch(
-            "CREATE TABLE IF NOT EXISTS account_bound_floor (
+            "CREATE TABLE IF NOT EXISTS system_message (
+                aster_id TEXT PRIMARY KEY
+             );
+             CREATE TABLE IF NOT EXISTS account_bound_floor (
                 pin_id TEXT NOT NULL,
                 address TEXT NOT NULL,
                 floor_at INTEGER NOT NULL,
@@ -1368,6 +1372,31 @@ impl Database {
         }
 
         verify_required_columns(conn)
+    }
+
+    pub fn mark_system_messages(&self, aster_ids: &[&str]) -> Result<(), String> {
+        if aster_ids.is_empty() {
+            return Ok(());
+        }
+        self.with_conn(|conn| {
+            let mut stmt =
+                conn.prepare("INSERT OR IGNORE INTO system_message (aster_id) VALUES (?1)")?;
+            for aster_id in aster_ids {
+                stmt.execute([aster_id])?;
+            }
+            Ok(())
+        })
+    }
+
+    pub fn is_system_message(&self, aster_id: &str) -> bool {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM system_message WHERE aster_id = ?1)",
+                [aster_id],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .unwrap_or(false)
     }
 
     pub fn fts_search(&self, query: &str, limit: i64) -> Result<Vec<String>, String> {
@@ -3608,6 +3637,7 @@ impl Database {
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM account_unbound_opening;
+                 DELETE FROM system_message;
                  DELETE FROM sync_state;",
             )?;
             conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
@@ -3619,6 +3649,7 @@ impl Database {
         let result = self.with_conn(|conn| {
             conn.execute_batch(
                 "DELETE FROM message_cache;
+                 DELETE FROM system_message;
                  DELETE FROM message_keywords;
                  DELETE FROM message_tag;
                  DELETE FROM custom_tag;

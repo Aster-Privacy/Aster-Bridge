@@ -1668,6 +1668,80 @@ fn merge_decrypted_parts(
     }
 }
 
+fn replace_whole_data_url(body: &str, url: &str, replacement: &str) -> Option<String> {
+    let mut out = String::new();
+    let mut last = 0usize;
+    for (start, _) in body.match_indices(url) {
+        let end = start + url.len();
+        if body[end..].starts_with(|c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '/' | '=')) {
+            continue;
+        }
+        out.push_str(&body[last..start]);
+        out.push_str(replacement);
+        last = end;
+    }
+    if last == 0 {
+        return None;
+    }
+    out.push_str(&body[last..]);
+    Some(out)
+}
+
+fn point_data_urls_at_parts(body: &mut String, parts: &mut [CachedAttachment]) -> bool {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+    let mut changed = false;
+    for part in parts.iter_mut() {
+        let cid = part
+            .content_id
+            .as_deref()
+            .map(crate::message_render::clean_content_id)
+            .unwrap_or_default();
+        if cid.is_empty()
+            || cid.contains(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            || part.data.is_empty()
+            || !part.content_type.to_ascii_lowercase().starts_with("image/")
+        {
+            continue;
+        }
+        let url = format!("data:{};base64,{}", part.content_type, STANDARD.encode(&part.data));
+        if let Some(rewritten) = replace_whole_data_url(body, &url, &format!("cid:{}", cid)) {
+            *body = rewritten;
+            part.is_inline = true;
+            changed = true;
+        }
+    }
+    changed
+}
+
+fn embed_images_in_body(
+    db: &Database,
+    aster_id: &str,
+    prepared: &mut PreparedMessage,
+    downloaded: &mut Option<Vec<CachedAttachment>>,
+) {
+    if !prepared.is_html || prepared.unencrypted {
+        return;
+    }
+    let Some(body) = prepared.body_text.as_mut() else {
+        return;
+    };
+    match downloaded {
+        Some(list) if !list.is_empty() => {
+            point_data_urls_at_parts(body, list);
+        }
+        _ => {
+            if !body.contains("data:image/") {
+                return;
+            }
+            let mut stored = db.get_message_attachments(aster_id).unwrap_or_default();
+            if point_data_urls_at_parts(body, &mut stored) {
+                *downloaded = Some(stored);
+            }
+        }
+    }
+}
+
 fn commit_prepared(
     db: &Database,
     folder: &str,
@@ -1677,9 +1751,10 @@ fn commit_prepared(
     on_demand: bool,
 ) -> CacheOutcome {
     let local_parts = std::mem::take(&mut prepared.decrypted_parts);
-    let (downloaded, local_count) =
+    let (mut downloaded, local_count) =
         merge_decrypted_parts(downloaded, local_parts, prepared.expected_attachments);
     let attachment_count = prepared.expected_attachments + local_count;
+    embed_images_in_body(db, &item.id, &mut prepared, &mut downloaded);
     let size = prepared
         .body_text
         .as_ref()
@@ -2702,7 +2777,6 @@ async fn try_decrypt_internal_mail(
     let mut opened_account_bound = false;
     let mut opened_with_account_keys = false;
     let mut opened_unbound_escrow = false;
-    let mut retired_sender_key = false;
     let mut trusted_bound_opening = false;
     let received_at_us = item_received_at_us(item);
     let mut failed_steps: Vec<&str> = Vec::new();
@@ -2730,7 +2804,7 @@ async fn try_decrypt_internal_mail(
                 BootstrapOutcome::Opened(bootstrap) => {
                     opened_with_account_keys = bootstrap.account_keys || derived_for_primary(ctx, &attempt.address);
                     let standing = sender_key_standing(ctx, &sender_email, sender_identity, received_at_us).await;
-                    retired_sender_key = standing.is_retired();
+                    let retired_sender_key = standing.is_retired();
                     let published = standing.confirms();
                     sender_unverified = match sender_pin(ctx, &sender_email) {
                         Ok(pin) => !bootstrap_sender_verified(pin.as_ref(), sender_identity, published),
@@ -3633,6 +3707,20 @@ fn page_needs_envelopes(
     })
 }
 
+pub(crate) fn note_system_messages(db: &Database, items: &[MailItem]) {
+    let ids: Vec<&str> = items
+        .iter()
+        .filter(|item| item.is_system_message() && is_valid_item_id(&item.id))
+        .map(|item| item.id.as_str())
+        .collect();
+    if ids.is_empty() {
+        return;
+    }
+    if let Err(e) = db.mark_system_messages(&ids) {
+        tracing::warn!("sync: could not record message origin: {}", e);
+    }
+}
+
 const MESSAGE_ID_BACKFILL_KEY: &str = "message_id_backfill_v1";
 
 fn backfill_missing_message_ids(db: &Database) {
@@ -3833,6 +3921,7 @@ async fn run_sync_pass(
                     let owned_ids: Vec<String> = page_ids.iter().map(|id| id.to_string()).collect();
                     let tag_snapshot = db.message_tags(&owned_ids).unwrap_or_default();
                     let mut flag_updates: Vec<(&MailItem, i64, i64)> = Vec::new();
+                    note_system_messages(db, &resp.items);
                     for item in &resp.items {
                         seen_ids.insert(item.id.clone());
                         listed_ids.push(item.id.clone());
@@ -4593,6 +4682,26 @@ mod tests {
         crate::crypto::envelope::sealed_fixture(&json.to_string())
     }
 
+    #[test]
+    fn only_internal_system_items_are_remembered_as_system_messages() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[3u8; 32]).unwrap();
+        let body = serde_json::json!({"subject": "Hello"});
+        let mut system = item_with_envelope("sys-p", &body);
+        system.system_origin = true;
+        system.is_external = false;
+        let mut imitation = item_with_envelope("ext-p", &body);
+        imitation.system_origin = true;
+        imitation.is_external = true;
+        let ordinary = item_with_envelope("plain-p", &body);
+
+        note_system_messages(&db, &[system, imitation, ordinary]);
+
+        assert!(db.is_system_message("sys-p"));
+        assert!(!db.is_system_message("ext-p"));
+        assert!(!db.is_system_message("plain-p"));
+    }
+
     fn item_with_envelope(id: &str, json: &serde_json::Value) -> MailItem {
         let (encrypted_envelope, envelope_nonce) = sealed(json);
         MailItem {
@@ -4605,6 +4714,7 @@ mod tests {
             sender_sealed: None,
             folder_token: "tok".to_string(),
             is_external: false,
+            system_origin: false,
             thread_token: None,
             thread_message_count: None,
             created_at: "2026-06-14T00:00:00Z".to_string(),
@@ -10651,6 +10761,61 @@ mod tests {
             let _ = axum::serve(listener, with_empty_drafts(app)).await;
         });
         (format!("http://127.0.0.1:{}", port), hits)
+    }
+
+    #[tokio::test]
+    async fn an_image_embedded_in_the_body_is_served_as_a_related_part() {
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        let key = [42u8; 32];
+        let plain = b"not really a png".to_vec();
+        let other = b"another picture".to_vec();
+        let cid = "img_11111111-2222-3333-4444-555555555555@astermail.org";
+        let body_html = format!(
+            "<p>Hi</p><img src=\"data:image/png;base64,{}\"><img src=\"data:image/png;base64,{}\">",
+            STANDARD.encode(&plain),
+            STANDARD.encode(&other)
+        );
+        let envelope = serde_json::json!({
+            "subject": "picture",
+            "body_html": body_html,
+            "attachment_keys": [{
+                "seq": 0,
+                "key": STANDARD.encode(key),
+                "filename": "inline_1.png",
+                "content_type": "image/png",
+                "content_id": cid,
+                "size": plain.len()
+            }]
+        });
+        let item = server_item_with_envelope("mail-1", &envelope);
+        let row = sealed_attachment_row(0, &key, &plain, "inline_1.png", "image/png");
+        let (base, _hits) =
+            spawn_mock_attachment_server(vec![item.clone()], item, vec![row]).await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        let session = mock_session();
+        let expected = format!(
+            "<p>Hi</p><img src=\"cid:{}\"><img src=\"data:image/png;base64,{}\">",
+            cid,
+            STANDARD.encode(&other)
+        );
+
+        for _ in 0..2 {
+            run_sync_pass(&session, &client, &db, None, false)
+                .await
+                .unwrap();
+
+            let cached = db.get_cached_message("mail-1").unwrap().unwrap();
+            assert_eq!(cached.body_text.as_deref(), Some(expected.as_str()));
+            assert_eq!(cached.size, crate::message_render::crlf_normalized_len(&expected) as i64);
+            let stored = db.get_message_attachments("mail-1").unwrap();
+            assert_eq!(stored.len(), 1);
+            assert!(stored[0].is_inline);
+            assert_eq!(stored[0].data, plain);
+            let rendered = crate::message_render::render_text(&cached, &stored);
+            assert!(rendered.contains("Content-Type: multipart/related"));
+            assert!(rendered.contains(&format!("Content-ID: <{}>", cid)));
+        }
     }
 
     #[tokio::test]

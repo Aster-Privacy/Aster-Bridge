@@ -33,6 +33,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::vault::VaultContents;
 
 type MlKemDecapKey = <MlKem768 as KemCore>::DecapsulationKey;
@@ -105,6 +106,7 @@ pub struct RatchetMessage {
     pub initiator_fingerprint_hex: Option<String>,
     pub session_binding: Option<Vec<u8>>,
     pub binding: Option<HandshakeBinding>,
+    pub key_commitment: Option<Value>,
 }
 
 pub fn is_valid_one_time_prekey_id(key_id: u32) -> bool {
@@ -558,6 +560,11 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     message_key.copy_from_slice(&chain_out[32..64]);
     chain_out.zeroize();
 
+    if !key_commitment_holds(&message_key, msg.key_commitment.as_ref()) {
+        message_key.zeroize();
+        return Err("ratchet key commitment mismatch".to_string());
+    }
+
     let cipher = Aes256Gcm::new_from_slice(&message_key).map_err(|e| format!("aes init: {}", e))?;
     message_key.zeroize();
     let nonce = Nonce::from_slice(&msg.nonce);
@@ -843,6 +850,7 @@ pub fn parse_recipient_entry(ratchet: &Value, rec: &Value) -> Option<RatchetMess
         initiator_fingerprint_hex,
         session_binding,
         binding: None,
+        key_commitment: rec.get("kc").cloned(),
     })
 }
 
@@ -1075,6 +1083,7 @@ fn seal_bootstrap(
         initiator_fingerprint_hex: None,
         session_binding: None,
         binding: None,
+        key_commitment: None,
     })
 }
 
@@ -1109,6 +1118,7 @@ pub(crate) fn seal_account_bound_for_tests(
         initiator_fingerprint_hex: Some(initiator_fingerprint_hex.to_string()),
         session_binding: None,
         binding: Some(binding),
+        key_commitment: None,
     };
     let (secret, session_binding) = derive_handshake(keys, &msg).unwrap();
     let session_binding = session_binding.unwrap();
@@ -1237,6 +1247,7 @@ mod tests {
                 initiator_fingerprint_hex: None,
                 session_binding: None,
                 binding: None,
+                key_commitment: None,
             },
         }
     }
@@ -1306,6 +1317,7 @@ mod tests {
             initiator_fingerprint_hex: None,
             session_binding: None,
             binding: None,
+            key_commitment: None,
         };
 
         derive_x3dh_shared_secret(&keys, &msg).map(|secret| to_hex(&secret))
@@ -1385,6 +1397,7 @@ mod tests {
                 responder_fingerprint: vec![0xb2; 20],
                 responder_pq_identity: Some(ek.as_bytes().to_vec()),
             }),
+            key_commitment: None,
         };
         (keys, msg)
     }
@@ -2019,6 +2032,54 @@ mod tests {
 
         message.x3dh_version = Some(X3DH_VERSION_TRANSCRIPT_BOUND);
         assert!(decrypt_bootstrap(&recipient.keys, &message).is_err());
+    }
+
+    #[test]
+    fn a_bootstrap_checks_its_key_commitment() {
+        let sender = <SecretKey as p256::elliptic_curve::Generate>::generate();
+        let recipient = peer();
+        let mut message = encrypt_bootstrap(
+            sender.to_bytes().as_slice(),
+            &recipient.identity_public,
+            &recipient.keys.signed_prekey_public,
+            Some(recipient.pq_public.as_slice()),
+            Some(7),
+            "committed",
+        )
+        .unwrap();
+        message.pq_secret = Some(recipient.pq_secret.clone());
+
+        let (shared_secret, _) = derive_handshake(&recipient.keys, &message).unwrap();
+        let dh_root = ecdh_p256(&recipient.keys.signed_prekey_secret_d, &message.header_dh_public).unwrap();
+        let root_out = hkdf_sha256(&dh_root, &shared_secret, KDF_INFO_ROOT, 64).unwrap();
+        let chain_out = hkdf_sha256(&root_out[32..64], &ZERO_SALT_32, KDF_INFO_CHAIN, 64).unwrap();
+        let commitment = crate::crypto::key_commitment::derive_key_commitment(&chain_out[32..64]).unwrap();
+
+        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap(), "committed");
+        message.key_commitment = Some(Value::String(STANDARD.encode(commitment.as_slice())));
+        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap(), "committed");
+
+        message.key_commitment = Some(Value::String(STANDARD.encode([3u8; 32])));
+        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap_err(), "ratchet key commitment mismatch");
+        message.key_commitment = Some(Value::String("not base64".to_string()));
+        assert!(decrypt_bootstrap(&recipient.keys, &message).is_err());
+        message.key_commitment = Some(Value::Bool(true));
+        assert!(decrypt_bootstrap(&recipient.keys, &message).is_err());
+    }
+
+    #[test]
+    fn parses_the_key_commitment_from_the_recipient_entry() {
+        let (case, _, _) = pq_identity_vector_parts();
+        let mut ratchet = find_ratchet_object(&case["envelope"]).unwrap();
+        let our_email = case["our_email"].as_str().unwrap();
+        assert_eq!(parse_recipient_message(&ratchet, our_email).unwrap().key_commitment, None);
+        for entry in ratchet["recipients"].as_object_mut().unwrap().values_mut() {
+            entry["kc"] = Value::String("abc".to_string());
+        }
+        assert_eq!(
+            parse_recipient_message(&ratchet, our_email).unwrap().key_commitment,
+            Some(Value::String("abc".to_string()))
+        );
     }
 
     #[test]

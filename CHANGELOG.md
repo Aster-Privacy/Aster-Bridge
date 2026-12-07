@@ -2,6 +2,23 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.21 - 2026-12-04
+
+### Fixed
+- Pictures placed in the body of a message appear in the body in your mail apps instead of as separate attachments.
+- System messages stay in place when your mail apps move messages to Junk.
+
+## 1.0.20 - 2026-12-02
+
+### What's new
+- Aster Bridge runs a CalDAV server, so your calendar apps can sync with your Aster calendar.
+- App, tray, and header icons are sharper on every display.
+
+### Fixed
+- Themes and accent colors apply across every surface of the app.
+- Sign-in steps run in the right order, and time zone rules and period dates show correctly.
+- Messages you send to other Aster accounts keep their subject inside the sealed copy.
+
 ## 1.0.19 - 2026-11-26
 
 ### What's new

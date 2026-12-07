@@ -613,6 +613,7 @@ fn index_page(
     now: u64,
     light: bool,
 ) -> PageOutcome {
+    super::note_system_messages(db, items);
     let mut created: Vec<String> = Vec::new();
     let mut updated: Vec<String> = Vec::new();
     let mut prepared = 0usize;
