@@ -3174,19 +3174,12 @@ fn format_attachment_size(bytes: usize) -> String {
 fn draft_content_from_mime(raw_message: &[u8]) -> Option<crate::crypto::draft::DraftContent> {
     use mail_parser::MessageParser;
 
-    fn addr_list(a: Option<&mail_parser::Address<'_>>) -> Vec<String> {
-        a.map(|l| {
-            l.iter()
-                .filter_map(|x| x.address().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
-    }
+    use crate::imap::append::header_address_list;
 
     let parsed = MessageParser::default().parse(raw_message)?;
-    let to_recipients = addr_list(parsed.to());
-    let cc_recipients = addr_list(parsed.cc());
-    let bcc_recipients = addr_list(parsed.bcc());
+    let to_recipients = header_address_list(&parsed, mail_parser::HeaderName::To);
+    let cc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Cc);
+    let bcc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Bcc);
     let subject = parsed.subject().unwrap_or("").to_string();
     let message = parsed
         .body_html(0)

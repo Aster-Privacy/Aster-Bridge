@@ -937,18 +937,12 @@ pub fn build_send_payload_with_own_key(
 
     let subject = parsed.subject().unwrap_or("").to_string();
 
-    let header_to: Vec<String> = parsed
-        .to()
-        .map(|a| a.iter().filter_map(|x| x.address().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let header_cc: Vec<String> = parsed
-        .cc()
-        .map(|a| a.iter().filter_map(|x| x.address().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
-    let header_bcc: Vec<String> = parsed
-        .bcc()
-        .map(|a| a.iter().filter_map(|x| x.address().map(|s| s.to_string())).collect())
-        .unwrap_or_default();
+    let header_to =
+        crate::imap::append::header_address_list(&parsed, mail_parser::HeaderName::To);
+    let header_cc =
+        crate::imap::append::header_address_list(&parsed, mail_parser::HeaderName::Cc);
+    let header_bcc =
+        crate::imap::append::header_address_list(&parsed, mail_parser::HeaderName::Bcc);
 
     let envelope: std::collections::HashSet<String> =
         recipients.iter().map(|s| s.to_lowercase()).collect();
