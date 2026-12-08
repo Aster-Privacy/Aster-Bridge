@@ -273,21 +273,42 @@ fn claimed_ports() -> &'static Mutex<std::collections::HashSet<u16>> {
     CLAIMED.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
 }
 
+const HARNESS_PORT_FIRST: u16 = 20000;
+const HARNESS_PORT_LAST: u16 = 32000;
+
+fn harness_port_start() -> u16 {
+    let span = u32::from(HARNESS_PORT_LAST - HARNESS_PORT_FIRST);
+    let seed = (uuid::Uuid::new_v4().as_u128() % u128::from(span)) as u16;
+    HARNESS_PORT_FIRST + seed
+}
+
 fn reserve_ports(count: usize) -> Vec<u16> {
+    static NEXT: OnceLock<Mutex<u16>> = OnceLock::new();
     let mut claimed = claimed_ports().lock().unwrap();
-    let mut held: Vec<TcpListener> = Vec::new();
+    let mut next = NEXT
+        .get_or_init(|| Mutex::new(harness_port_start()))
+        .lock()
+        .unwrap();
     let mut ports: Vec<u16> = Vec::new();
-    let deadline = Instant::now() + Duration::from_secs(30);
+    let mut tried: u32 = 0;
+    let span = u32::from(HARNESS_PORT_LAST - HARNESS_PORT_FIRST);
     while ports.len() < count {
-        assert!(Instant::now() < deadline, "no free ports for the test harness");
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        if claimed.insert(port) {
+        assert!(tried < span, "no free ports for the test harness");
+        tried += 1;
+        let port = *next;
+        *next = if port + 1 >= HARNESS_PORT_LAST {
+            HARNESS_PORT_FIRST
+        } else {
+            port + 1
+        };
+        if claimed.contains(&port) {
+            continue;
+        }
+        if TcpListener::bind(("127.0.0.1", port)).is_ok() {
+            claimed.insert(port);
             ports.push(port);
         }
-        held.push(listener);
     }
-    drop(held);
     ports
 }
 
