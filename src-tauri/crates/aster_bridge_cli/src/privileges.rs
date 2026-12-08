@@ -107,15 +107,87 @@ fn take_ownership(dir: &Path, uid: u32, gid: u32) -> CliResult<Option<String>> {
 
 #[cfg(unix)]
 fn chown_tree(path: &Path, uid: u32, gid: u32, device: u64) -> std::io::Result<()> {
-    use std::os::unix::fs::MetadataExt;
-    let meta = std::fs::symlink_metadata(path)?;
-    if meta.dev() != device {
+    use std::os::unix::ffi::OsStrExt;
+    let c_path = std::ffi::CString::new(path.as_os_str().as_bytes())?;
+    let fd = unsafe {
+        libc::open(
+            c_path.as_ptr(),
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+        )
+    };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    chown_dir_fd(fd, uid, gid, device)
+}
+
+#[cfg(unix)]
+struct OpenDir(*mut libc::DIR);
+
+#[cfg(unix)]
+impl Drop for OpenDir {
+    fn drop(&mut self) {
+        unsafe {
+            libc::closedir(self.0);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn chown_dir_fd(fd: libc::c_int, uid: u32, gid: u32, device: u64) -> std::io::Result<()> {
+    let dir = unsafe { libc::fdopendir(fd) };
+    if dir.is_null() {
+        let err = std::io::Error::last_os_error();
+        unsafe {
+            libc::close(fd);
+        }
+        return Err(err);
+    }
+    let dir = OpenDir(dir);
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(fd, &mut st) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    if st.st_dev as u64 != device {
         return Ok(());
     }
-    std::os::unix::fs::lchown(path, Some(uid), Some(gid))?;
-    if meta.is_dir() {
-        for entry in std::fs::read_dir(path)? {
-            chown_tree(&entry?.path(), uid, gid, device)?;
+    if unsafe { libc::fchown(fd, uid, gid) } != 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    loop {
+        let entry = unsafe { libc::readdir(dir.0) };
+        if entry.is_null() {
+            break;
+        }
+        let name = unsafe { std::ffi::CStr::from_ptr((*entry).d_name.as_ptr()) };
+        let bytes = name.to_bytes();
+        if bytes == b"." || bytes == b".." {
+            continue;
+        }
+        let mut child: libc::stat = unsafe { std::mem::zeroed() };
+        if unsafe { libc::fstatat(fd, name.as_ptr(), &mut child, libc::AT_SYMLINK_NOFOLLOW) } != 0 {
+            return Err(std::io::Error::last_os_error());
+        }
+        if child.st_dev as u64 != device {
+            continue;
+        }
+        if child.st_mode & libc::S_IFMT == libc::S_IFDIR {
+            let child_fd = unsafe {
+                libc::openat(
+                    fd,
+                    name.as_ptr(),
+                    libc::O_RDONLY | libc::O_DIRECTORY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+                )
+            };
+            if child_fd < 0 {
+                return Err(std::io::Error::last_os_error());
+            }
+            chown_dir_fd(child_fd, uid, gid, device)?;
+        } else if unsafe {
+            libc::fchownat(fd, name.as_ptr(), uid, gid, libc::AT_SYMLINK_NOFOLLOW)
+        } != 0
+        {
+            return Err(std::io::Error::last_os_error());
         }
     }
     Ok(())
@@ -196,5 +268,48 @@ mod tests {
         assert!(id_from_env("PUID", Some("0".into())).is_err());
         assert!(id_from_env("PGID", Some("abc".into())).is_err());
         assert!(id_from_env("PGID", Some("-1".into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn chown_tree_stays_inside_the_folder() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let outside = tempfile::tempdir().unwrap();
+        let outside_file = outside.path().join("keep");
+        std::fs::write(&outside_file, b"x").unwrap();
+        std::fs::create_dir(outside.path().join("keep_dir")).unwrap();
+        let root = tempfile::tempdir().unwrap();
+        let nested = root.path().join("a").join("b");
+        std::fs::create_dir_all(&nested).unwrap();
+        std::fs::write(nested.join("file"), b"y").unwrap();
+        symlink(&outside_file, root.path().join("link_file")).unwrap();
+        symlink(outside.path().join("keep_dir"), nested.join("link_dir")).unwrap();
+        symlink(root.path().join("missing"), root.path().join("dangling")).unwrap();
+        let is_root = unsafe { libc::geteuid() } == 0;
+        let (uid, gid) = if is_root {
+            (4242, 4243)
+        } else {
+            unsafe { (libc::getuid(), libc::getgid()) }
+        };
+        let before_file = std::fs::metadata(&outside_file).unwrap();
+        let before_dir = std::fs::metadata(outside.path().join("keep_dir")).unwrap();
+        let device = std::fs::metadata(root.path()).unwrap().dev();
+        chown_tree(root.path(), uid, gid, device).unwrap();
+        for p in [root.path().to_path_buf(), nested.clone(), nested.join("file")] {
+            let m = std::fs::symlink_metadata(&p).unwrap();
+            assert_eq!((m.uid(), m.gid()), (uid, gid));
+        }
+        let link = std::fs::symlink_metadata(nested.join("link_dir")).unwrap();
+        assert_eq!((link.uid(), link.gid()), (uid, gid));
+        let after_file = std::fs::metadata(&outside_file).unwrap();
+        let after_dir = std::fs::metadata(outside.path().join("keep_dir")).unwrap();
+        assert_eq!(
+            (after_file.uid(), after_file.gid()),
+            (before_file.uid(), before_file.gid())
+        );
+        assert_eq!(
+            (after_dir.uid(), after_dir.gid()),
+            (before_dir.uid(), before_dir.gid())
+        );
     }
 }
