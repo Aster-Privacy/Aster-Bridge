@@ -82,7 +82,7 @@ jobs:
 
       - name: Setup MSVC environment (Windows, for vendored OpenSSL build)
         if: matrix.leg == 'win'
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Install NASM (Windows, for vendored OpenSSL / SQLCipher)
         if: matrix.leg == 'win'
@@ -418,7 +418,7 @@ jobs:
 
       - name: Setup MSVC environment (Windows, for vendored OpenSSL build)
         if: matrix.target == 'x86_64-pc-windows-msvc'
-        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1
+        uses: ilammy/msvc-dev-cmd@0b201ec74fa43914dc39ae48a89fd1d8cb592756 # v1.13.0
 
       - name: Install NASM (Windows, for vendored OpenSSL / SQLCipher)
         if: matrix.target == 'x86_64-pc-windows-msvc'
