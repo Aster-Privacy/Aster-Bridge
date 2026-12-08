@@ -12,11 +12,12 @@ on:
   release:
     types: [released, published]
 
-permissions:
-  contents: write
+permissions: {}
 
 jobs:
   verify:
+    permissions:
+      contents: write
     if: github.event.release.draft == false && github.event.release.prerelease == false
     runs-on: ubuntu-22.04
     steps:
