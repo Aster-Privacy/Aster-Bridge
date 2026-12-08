@@ -278,6 +278,37 @@ pub fn item_type_for_folder(folder: &str) -> &'static str {
     }
 }
 
+pub(crate) fn header_address_list<'a>(
+    parsed: &'a mail_parser::Message<'a>,
+    name: mail_parser::HeaderName<'a>,
+) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut list = Vec::new();
+    for value in parsed.header_values(name) {
+        let mail_parser::HeaderValue::Address(address) = value else {
+            continue;
+        };
+        for entry in address.iter() {
+            let email = entry
+                .address()
+                .map(|s| s.trim().to_string())
+                .or_else(|| {
+                    entry
+                        .name()
+                        .map(|s| s.trim().to_string())
+                        .filter(|s| s.contains('@') && !s.contains(' '))
+                })
+                .filter(|s| !s.is_empty());
+            if let Some(email) = email {
+                if seen.insert(email.to_lowercase()) {
+                    list.push(email);
+                }
+            }
+        }
+    }
+    list
+}
+
 pub fn build_imported_message(
     raw_message: &[u8],
     folder: &str,
@@ -286,14 +317,6 @@ pub fn build_imported_message(
 ) -> Option<ImportedMessage> {
     use mail_parser::MessageParser;
 
-    fn addr_list(a: Option<&mail_parser::Address<'_>>) -> Vec<String> {
-        a.map(|l| {
-            l.iter()
-                .filter_map(|x| x.address().map(|s| s.to_string()))
-                .collect()
-        })
-        .unwrap_or_default()
-    }
 
     fn header_text(parsed: &mail_parser::Message<'_>, name: &str) -> Option<String> {
         let header = parsed.header(name)?;
@@ -325,9 +348,9 @@ pub fn build_imported_message(
         })
         .unwrap_or_default();
 
-    let to = addr_list(parsed.to());
-    let cc = addr_list(parsed.cc());
-    let bcc = addr_list(parsed.bcc());
+    let to = header_address_list(&parsed, mail_parser::HeaderName::To);
+    let cc = header_address_list(&parsed, mail_parser::HeaderName::Cc);
+    let bcc = header_address_list(&parsed, mail_parser::HeaderName::Bcc);
     let subject = parsed.subject().unwrap_or("").to_string();
 
     let header_date = parsed
@@ -1456,6 +1479,70 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("prev@old.example")));
+    }
+
+    fn envelope_list(raw: &str, key: &str) -> Vec<String> {
+        let msg = build_imported_message(raw.as_bytes(), "inbox", None, ts("2026-08-11T00:00:00Z"))
+            .unwrap();
+        let envelope: serde_json::Value = serde_json::from_str(&msg.envelope_json).unwrap();
+        envelope[key]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn recipient_eml(to: &str, cc: &str) -> String {
+        format!(
+            "Message-ID: <four@old.example>
+From: Ana Ruiz <ana@old.example>
+{to}{cc}Subject: Plan
+Date: Fri, 12 Jul 2024 13:04:05 +0000
+Content-Type: text/plain; charset=utf-8
+
+Hi
+"
+        )
+    }
+
+    #[test]
+    fn append_keeps_four_addresses_across_to_and_cc() {
+        let raw = recipient_eml(
+            "To: shop@aster.cx, Ben Ode <ben@old.example>
+",
+            "Cc: \"Cal, Ray\" <cal@old.example>,
+ =?UTF-8?B?RMOpYQ==?= <dea@old.example>
+",
+        );
+        assert_eq!(envelope_list(&raw, "to"), vec!["shop@aster.cx", "ben@old.example"]);
+        assert_eq!(envelope_list(&raw, "cc"), vec!["cal@old.example", "dea@old.example"]);
+    }
+
+    #[test]
+    fn append_keeps_recipients_from_repeated_to_and_cc_lines() {
+        let raw = recipient_eml(
+            "To: shop@aster.cx
+To: ben@old.example
+",
+            "Cc: cal@old.example
+Cc: dea@old.example
+",
+        );
+        assert_eq!(envelope_list(&raw, "to"), vec!["shop@aster.cx", "ben@old.example"]);
+        assert_eq!(envelope_list(&raw, "cc"), vec!["cal@old.example", "dea@old.example"]);
+    }
+
+    #[test]
+    fn append_keeps_recipients_inside_groups() {
+        let raw = recipient_eml(
+            "To: Team: shop@aster.cx, ben@old.example;
+",
+            "Cc: cal@old.example, Desk: dea@old.example;
+",
+        );
+        assert_eq!(envelope_list(&raw, "to"), vec!["shop@aster.cx", "ben@old.example"]);
+        assert_eq!(envelope_list(&raw, "cc"), vec!["cal@old.example", "dea@old.example"]);
     }
 
     #[test]
