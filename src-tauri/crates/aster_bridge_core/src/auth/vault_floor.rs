@@ -233,18 +233,23 @@ fn check_vault_with(
     })
 }
 
-pub fn check_vault_contents(user_id: &Uuid, vault: &VaultContents) -> Result<bool, String> {
-    check_vault_contents_with(user_id, vault, crate::config::enforce_vault_binding_floor())
+pub fn check_vault_contents(
+    user_id: &Uuid,
+    vault: &VaultContents,
+    recovered_write_count: Option<i64>,
+) -> Result<bool, String> {
+    check_vault_contents_with(user_id, vault, crate::config::enforce_vault_binding_floor(), recovered_write_count)
 }
 
 fn check_vault_contents_with(
     user_id: &Uuid,
     vault: &VaultContents,
     enforce_binding: bool,
+    recovered_write_count: Option<i64>,
 ) -> Result<bool, String> {
     with_floor(user_id, |floor| {
         floor.admits_keys(&vault.identity_key, vault.data_kek.as_deref())
-            && floor.admits_binding(vault.vault_bound, enforce_binding, &vault.vault_digest, None)
+            && floor.admits_binding(vault.vault_bound, enforce_binding, &vault.vault_digest, recovered_write_count)
     })
 }
 
@@ -406,12 +411,25 @@ pub(crate) mod tests {
         let (_serial, _dir) = isolated_root();
         let user = Uuid::new_v4();
         let mut contents: VaultContents = serde_json::from_str(r#"{"identity_key":"id"}"#).unwrap();
-        assert!(check_vault_contents_with(&user, &contents, true).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, true, None).unwrap());
         record_vault_with(&user, &bound_material("id", None), true, false).unwrap();
-        assert!(!check_vault_contents_with(&user, &contents, true).unwrap());
-        assert!(check_vault_contents_with(&user, &contents, false).unwrap());
+        assert!(!check_vault_contents_with(&user, &contents, true, None).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, false, None).unwrap());
         contents.vault_bound = true;
-        assert!(check_vault_contents_with(&user, &contents, true).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, true, None).unwrap());
+    }
+
+    #[test]
+    fn unbound_vault_contents_open_after_a_new_reset_is_reported() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let contents: VaultContents = serde_json::from_str(r#"{"identity_key":"id"}"#).unwrap();
+        let mut bound = bound_material("id", None);
+        bound.recovered_write_count = Some(2);
+        record_vault_with(&user, &bound, true, false).unwrap();
+        assert!(!check_vault_contents_with(&user, &contents, true, Some(2)).unwrap());
+        assert!(!check_vault_contents_with(&user, &contents, true, None).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, true, Some(3)).unwrap());
     }
 
     fn unbound_from(identity: &str, vault_digest: &str) -> VaultKeyMaterial {
@@ -502,7 +520,7 @@ pub(crate) mod tests {
         let mut contents: VaultContents =
             serde_json::from_str(r#"{"identity_key":"after-reset"}"#).unwrap();
         contents.vault_digest = "reset-vault".to_string();
-        assert!(check_vault_contents_with(&user, &contents, true).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, true, None).unwrap());
     }
 
     #[test]

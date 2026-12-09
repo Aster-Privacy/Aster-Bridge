@@ -438,6 +438,7 @@ pub async fn load_calendar_keyring(
         return Ok(CalendarKeyring::empty());
     };
     let vault_passphrase = passphrase.clone();
+    let recovered_write_count = record.vault_recovered_write_count;
     let vault = tokio::task::spawn_blocking(move || {
         decrypt_vault_with_iterations(
             &record.encrypted_vault,
@@ -448,7 +449,7 @@ pub async fn load_calendar_keyring(
     })
     .await
     .map_err(|_| BridgeError::Crypto("vault task failed".to_string()))??;
-    match crate::auth::vault_floor::check_vault_contents(&user_id, &vault) {
+    match crate::auth::vault_floor::check_vault_contents(&user_id, &vault, recovered_write_count) {
         Ok(true) => {}
         Ok(false) => {
             return Err(BridgeError::Crypto(

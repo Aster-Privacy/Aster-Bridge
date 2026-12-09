@@ -931,11 +931,14 @@ async fn sign_in_and_reload_vault(
     };
     let material = admitted_vault(
         &session_user,
-        decrypt_vault_key_material(
-            &login_resp.encrypted_vault,
-            &login_resp.vault_nonce,
-            login_resp.vault_kdf_iterations,
-            &passphrase,
+        reported_recovery(
+            decrypt_vault_key_material(
+                &login_resp.encrypted_vault,
+                &login_resp.vault_nonce,
+                login_resp.vault_kdf_iterations,
+                &passphrase,
+            ),
+            login_resp.vault_recovered_write_count,
         ),
     );
     let loaded_account_keys = match &material {
