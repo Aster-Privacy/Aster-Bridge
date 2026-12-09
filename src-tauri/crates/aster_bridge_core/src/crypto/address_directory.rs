@@ -26,6 +26,7 @@ use crate::crypto::address_identity::{address_entry_forms, AddressKeyring};
 
 const ACTIVE_REFRESH: Duration = Duration::from_secs(6 * 60 * 60);
 const INACTIVE_RETRY: Duration = Duration::from_secs(10 * 60);
+const REFUSAL_HOLD: Duration = Duration::from_secs(6 * 60 * 60);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AddressEntryState {
@@ -154,9 +155,8 @@ impl AddressEntryDirectory {
         let entry = keyring.sign_entry(form)?;
         match client.put_address_bundle(access_token, &entry).await {
             Ok(AddressBundleUpload::Active) => Some((AddressEntryState::Active, ACTIVE_REFRESH)),
-            Ok(AddressBundleUpload::Inactive) | Ok(AddressBundleUpload::Rejected) => {
-                Some((AddressEntryState::Inactive, INACTIVE_RETRY))
-            }
+            Ok(AddressBundleUpload::Inactive) => Some((AddressEntryState::Inactive, INACTIVE_RETRY)),
+            Ok(AddressBundleUpload::Rejected) => Some((AddressEntryState::Inactive, REFUSAL_HOLD)),
             Ok(AddressBundleUpload::Unsupported) => {
                 self.mark_unsupported();
                 Some((AddressEntryState::Inactive, INACTIVE_RETRY))
@@ -304,6 +304,63 @@ mod tests {
             directory.entry_state(&offline, "token", &keyring, "alias@example.org").await,
             AddressEntryState::Unconfirmed
         );
+    }
+
+    fn held_for(directory: &AddressEntryDirectory, address: &str) -> Duration {
+        directory.with_state(|state| {
+            state
+                .published
+                .iter()
+                .find(|known| known.address == address)
+                .map(|known| known.retry_at.saturating_duration_since(Instant::now()))
+                .unwrap_or_default()
+        })
+    }
+
+    #[tokio::test]
+    async fn a_refused_entry_is_held_for_hours_before_the_next_upload() {
+        for status in [400u16, 403, 409] {
+            let (client, server) = start_server(status, true).await;
+            let directory = AddressEntryDirectory::new();
+            let keyring = fixed_keyring();
+            assert_eq!(
+                directory.entry_state(&client, "token", &keyring, "alias@example.org").await,
+                AddressEntryState::Inactive
+            );
+            assert!(held_for(&directory, "alias@example.org") > Duration::from_secs(5 * 60 * 60));
+            assert_eq!(
+                directory.entry_state(&client, "token", &keyring, "alias@example.org").await,
+                AddressEntryState::Inactive
+            );
+            assert_eq!(uploaded(&server).len(), 1);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_upload_is_retried_on_the_next_send() {
+        for status in [401u16, 408, 429] {
+            let (client, server) = start_server(status, true).await;
+            let directory = AddressEntryDirectory::new();
+            let keyring = fixed_keyring();
+            assert_eq!(
+                directory.entry_state(&client, "token", &keyring, "alias@example.org").await,
+                AddressEntryState::Unconfirmed
+            );
+            assert_eq!(directory.known_state(&keyring, "alias@example.org"), None);
+            directory.entry_state(&client, "token", &keyring, "alias@example.org").await;
+            assert_eq!(uploaded(&server).len(), 2);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_inactive_entry_is_checked_again_after_minutes() {
+        let (client, _server) = start_server(200, false).await;
+        let directory = AddressEntryDirectory::new();
+        assert_eq!(
+            directory.entry_state(&client, "token", &fixed_keyring(), "alias@example.org").await,
+            AddressEntryState::Inactive
+        );
+        assert!(held_for(&directory, "alias@example.org") <= INACTIVE_RETRY);
     }
 
     #[tokio::test]
