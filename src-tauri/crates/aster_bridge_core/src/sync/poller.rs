@@ -8510,6 +8510,59 @@ mod tests {
         assert_eq!(pq_hits.load(Ordering::SeqCst), 1);
     }
 
+    #[tokio::test]
+    async fn a_pq_secret_uploaded_after_a_miss_is_fetched_once_the_time_limit_passes() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let secret = vec![0x24u8; 2400];
+        let row = seal_under_vault_key("pq", 257_852, &secret);
+        let uploaded = Arc::new(AtomicBool::new(false));
+        let hits = Arc::new(AtomicUsize::new(0));
+        let (ready, counted) = (uploaded.clone(), hits.clone());
+        let app = axum::Router::new().route(
+            "/crypto/v1/ratchet/pq-secret/:key_id",
+            axum::routing::get(move || {
+                counted.fetch_add(1, Ordering::SeqCst);
+                let present = ready.load(Ordering::SeqCst);
+                let (encrypted_secret, secret_nonce) = row.clone();
+                async move {
+                    if !present {
+                        return axum::http::StatusCode::NOT_FOUND.into_response();
+                    }
+                    axum::Json(serde_json::json!({
+                        "key_id": 257_852,
+                        "encrypted_secret": encrypted_secret,
+                        "secret_nonce": secret_nonce,
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port));
+        let (_dir, db) = temp_db();
+        let recovery = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), false);
+        let ctx = lookup_context(&client, &db, &recovery);
+        let ttl = std::time::Duration::from_millis(300);
+        let missing = crate::crypto::sender_key_directory::PqSecretMissCache::with_generation(ttl, unchanged_generation);
+
+        assert!(fetch_pq_secrets_in(&missing, &ctx, 257_852).await.is_empty());
+        uploaded.store(true, Ordering::SeqCst);
+        assert!(fetch_pq_secrets_in(&missing, &ctx, 257_852).await.is_empty());
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+
+        tokio::time::sleep(ttl + std::time::Duration::from_millis(100)).await;
+        let opened = fetch_pq_secrets_in(&missing, &ctx, 257_852).await;
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].as_slice(), secret.as_slice());
+        assert_eq!(hits.load(Ordering::SeqCst), 2);
+    }
+
     #[test]
     fn bootstrap_sender_is_not_verified_by_the_directory_alone() {
         let identity_b64 = STANDARD.encode([7u8; 65]);

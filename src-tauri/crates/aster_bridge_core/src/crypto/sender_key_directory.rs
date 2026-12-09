@@ -32,7 +32,7 @@ use crate::crypto::sender_key_retirement::{
 };
 
 pub const LOOKUP_TTL: Duration = Duration::from_secs(5 * 60);
-pub const PQ_MISSING_TTL: Duration = Duration::from_secs(24 * 60 * 60);
+pub const PQ_MISSING_TTL: Duration = Duration::from_secs(15 * 60);
 const BACKOFF_BASE: Duration = Duration::from_secs(2);
 const BACKOFF_MAX: Duration = Duration::from_secs(5 * 60);
 const RETRY_AFTER_MAX: Duration = Duration::from_secs(60 * 60);
@@ -615,7 +615,7 @@ mod tests {
     }
 
     #[tokio::test(start_paused = true)]
-    async fn a_missing_pq_secret_is_remembered_for_a_day() {
+    async fn a_missing_pq_secret_is_remembered_until_the_time_limit() {
         let cache = PqSecretMissCache::with_generation(PQ_MISSING_TTL, fixed_generation);
         assert!(!cache.is_missing("u1", 257_852));
         cache.mark_missing("u1", 257_852);
