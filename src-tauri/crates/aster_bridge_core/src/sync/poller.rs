@@ -4043,6 +4043,13 @@ async fn run_sync_pass(
                                 None => {}
                             }
                         }
+                        let flags_held;
+                        let item = if db.flags_set_since(&item.id, listed_at) {
+                            flags_held = MailItem { is_read: None, is_starred: None, ..item.clone() };
+                            &flags_held
+                        } else {
+                            item
+                        };
                         let Some(prepared) =
                             db.unless_listing_predates_append(&item.id, &item_folder, listed_at, || {
                                 prepare_mail_item(
@@ -4157,7 +4164,9 @@ async fn run_sync_pass(
                             }
                         }
                     }
-                    flag_updates.retain(|(_, expected, flags)| expected != flags);
+                    flag_updates.retain(|(item, expected, flags)| {
+                        expected != flags && !db.flags_set_since(&item.id, listed_at)
+                    });
                     let writes: Vec<(String, i64, i64)> = flag_updates
                         .iter()
                         .map(|(item, expected, flags)| (item.id.clone(), *expected, *flags))
@@ -4167,7 +4176,9 @@ async fn run_sync_pass(
                         Err(_) => writes.into_iter().map(|(id, _, _)| id).collect(),
                     };
                     for (item, _, _) in &flag_updates {
-                        if !stale.contains(&item.id) || reconcile_server_flags(db, item) {
+                        if !stale.contains(&item.id)
+                            || (!db.flags_set_since(&item.id, listed_at) && reconcile_server_flags(db, item))
+                        {
                             updated_ids.push(item.id.clone());
                         }
                     }
@@ -10457,6 +10468,59 @@ mod tests {
         assert!(
             db.get_cached_message("stale-3").unwrap().is_some(),
             "failed sync must never prune"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_listing_taken_before_the_server_accepts_a_read_change_does_not_undo_it() {
+        use axum::{routing::get, Json, Router};
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        let item = item_with_envelope("read-local", &serde_json::json!({"subject": "s", "body_text": "b"}));
+        assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).was_new);
+        let base_flags = db.get_message_flags_by_id("read-local").unwrap() & !1;
+        db.set_message_flags_by_id("read-local", base_flags | 1).unwrap();
+        db.record_pending_flag_pushes(&[("read-local".to_string(), true)], 1).unwrap();
+
+        let mut stale = server_item_json("read-local", "s");
+        stale["is_read"] = serde_json::json!(false);
+        let body = serde_json::json!({
+            "items": [stale],
+            "total": 1,
+            "has_more": false,
+            "next_cursor": serde_json::Value::Null
+        });
+        let accepting_db = db.clone();
+        let app = Router::new()
+            .route(
+                "/bridge/v1/messages",
+                get(move || {
+                    let body = body.clone();
+                    let db = accepting_db.clone();
+                    async move {
+                        let _ = db.clear_pending_flag_pushes(&["read-local".to_string()], 1, true);
+                        Json(body)
+                    }
+                }),
+            )
+            .route(
+                "/mail/v1/attachments/by-mail/:id",
+                get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, with_empty_drafts(app)).await;
+        });
+        let client = Arc::new(ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port)));
+        let session = mock_session();
+
+        run_sync_pass(&session, &client, &db, None, false).await.unwrap();
+
+        assert_eq!(
+            db.get_message_flags_by_id("read-local").unwrap() & 1,
+            1,
+            "a listing from before the server accepted the change flipped the message back to unread"
         );
     }
 
