@@ -863,6 +863,7 @@ pub struct Database {
     append_pin_sweep_len: std::sync::atomic::AtomicUsize,
     sync_passes: Mutex<Vec<std::time::Instant>>,
     append_pins_dropped_until: Mutex<Option<std::time::Instant>>,
+    flag_pins: Mutex<HashMap<String, std::time::Instant>>,
     aster_sender_scope: Mutex<Option<crate::crypto::internal_send::AsterSenderScope>>,
 }
 
@@ -951,6 +952,7 @@ impl Database {
             append_pin_sweep_len: std::sync::atomic::AtomicUsize::new(APPEND_PIN_SWEEP_LEN),
             sync_passes: Mutex::new(Vec::new()),
             append_pins_dropped_until: Mutex::new(None),
+            flag_pins: Mutex::new(HashMap::new()),
             aster_sender_scope: Mutex::new(None),
         })
     }
@@ -2260,6 +2262,28 @@ impl Database {
         Some(write())
     }
 
+    pub(crate) fn pin_flags(&self, aster_ids: &[String]) {
+        if aster_ids.is_empty() {
+            return;
+        }
+        let mut pins = self.flag_pins.lock().unwrap_or_else(|e| e.into_inner());
+        let now = std::time::Instant::now();
+        if pins.len() >= APPEND_PIN_SWEEP_LEN {
+            pins.retain(|_, at| now.duration_since(*at) < APPEND_PIN_TTL);
+        }
+        for aster_id in aster_ids {
+            pins.insert(aster_id.clone(), now);
+        }
+    }
+
+    pub(crate) fn flags_set_since(&self, aster_id: &str, since: std::time::Instant) -> bool {
+        self.flag_pins
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(aster_id)
+            .is_some_and(|at| *at >= since)
+    }
+
     pub(crate) fn unless_appended_since<T>(
         &self,
         aster_id: &str,
@@ -2403,6 +2427,7 @@ impl Database {
         if aster_ids.is_empty() {
             return Ok(());
         }
+        self.pin_flags(aster_ids);
         self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
             {
@@ -4485,6 +4510,7 @@ impl Database {
             self.append_pin_sweep_len
                 .store(APPEND_PIN_SWEEP_LEN, std::sync::atomic::Ordering::Relaxed);
         }
+        self.flag_pins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         *self.aster_sender_scope.lock().unwrap_or_else(|e| e.into_inner()) = None;
         result?;
         self.scrub_free_space()?;

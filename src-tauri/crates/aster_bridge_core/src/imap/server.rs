@@ -3109,6 +3109,33 @@ async fn push_read_status_chunk(
         .await;
 }
 
+const EXPUNGED_PIN: &str = ":expunged";
+
+fn expunged_destination(folder: &str, copied_out: bool) -> &'static str {
+    if copied_out || matches!(folder, "trash" | "spam" | "drafts") {
+        EXPUNGED_PIN
+    } else {
+        "trash"
+    }
+}
+
+fn apply_local_expunge(
+    db: &Database,
+    folder: &str,
+    copied_out: &std::collections::HashSet<String>,
+    expunged: &[(u32, String)],
+) -> Vec<u32> {
+    for (_, aster_id) in expunged {
+        db.pin_appended(aster_id, expunged_destination(folder, copied_out.contains(aster_id)));
+    }
+    db.write_batch(|batch| {
+        for (uid, _) in expunged {
+            let _ = batch.delete_message_by_uid(*uid as i64, folder);
+        }
+    });
+    expunged.iter().map(|(uid, _)| *uid).collect()
+}
+
 async fn expunge_targets(
     writer: &mut (impl AsyncWrite + Unpin),
     db: &Arc<Database>,
@@ -3118,17 +3145,13 @@ async fn expunge_targets(
     folder: &str,
     targets: Vec<(u32, String)>,
 ) -> std::io::Result<()> {
-    let mut deleted: Vec<u32> = Vec::new();
+    let mut expunged: Vec<(u32, String)> = Vec::new();
     for (uid, aster_id) in &targets {
         if expunge_on_server(db, client, session, folder, aster_id, &conn.copied_out).await {
-            deleted.push(*uid);
+            expunged.push((*uid, aster_id.clone()));
         }
     }
-    db.write_batch(|batch| {
-        for uid in &deleted {
-            let _ = batch.delete_message_by_uid(*uid as i64, folder);
-        }
-    });
+    let deleted = apply_local_expunge(db, folder, &conn.copied_out, &expunged);
     for uid in deleted {
         if let Some(seq) = conn.expunged(uid) {
             writer.write_all(format!("* {} EXPUNGE\r\n", seq).as_bytes()).await?;
@@ -3145,17 +3168,13 @@ async fn expunge_targets_silent(
     copied_out: &std::collections::HashSet<String>,
     targets: Vec<(u32, String)>,
 ) {
-    let mut deleted: Vec<u32> = Vec::new();
+    let mut expunged: Vec<(u32, String)> = Vec::new();
     for (uid, aster_id) in &targets {
         if expunge_on_server(db, client, session, folder, aster_id, copied_out).await {
-            deleted.push(*uid);
+            expunged.push((*uid, aster_id.clone()));
         }
     }
-    db.write_batch(|batch| {
-        for uid in &deleted {
-            let _ = batch.delete_message_by_uid(*uid as i64, folder);
-        }
-    });
+    apply_local_expunge(db, folder, copied_out, &expunged);
 }
 
 fn format_attachment_size(bytes: usize) -> String {
@@ -3904,6 +3923,45 @@ fn move_flags_between(source_folder: &str, target_internal: &str) -> Option<serd
     }
 }
 
+fn apply_local_move(
+    db: &Database,
+    folder: &str,
+    target: &str,
+    entries: &[(usize, CachedMessage)],
+) -> (Vec<u32>, Vec<u32>, bool) {
+    for (_, m) in entries {
+        db.pin_appended(&m.aster_id, target);
+    }
+    db.write_batch(|batch| {
+        let mut src: Vec<u32> = Vec::new();
+        let mut tgt: Vec<u32> = Vec::new();
+        let mut all_assigned = true;
+        for (_, m) in entries {
+            let _ = batch.upsert_cached_message(
+                &m.aster_id,
+                target,
+                m.subject.as_deref(),
+                m.sender.as_deref(),
+                m.recipients.as_deref(),
+                m.date.as_deref(),
+                m.size,
+                m.body_text.as_deref(),
+                m.raw_headers.as_deref(),
+            );
+            let _ = batch.remove_uid_mapping(m.imap_uid as i64, folder);
+            src.push(m.imap_uid);
+            match batch.assign_uid_if_missing(target, &m.aster_id) {
+                Ok(uid) => tgt.push(uid),
+                Err(e) => {
+                    tracing::warn!("MOVE could not assign a target UID to {}: {}", m.aster_id, e);
+                    all_assigned = false;
+                }
+            }
+        }
+        (src, tgt, all_assigned)
+    })
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn move_selected(
     db: &Arc<Database>,
@@ -3971,36 +4029,7 @@ async fn move_selected(
         let folder = source_folder.to_string();
         let target = target_internal.to_string();
         let entries = selected.to_vec();
-        crate::shutdown::spawn_blocking_held(move || {
-            db.write_batch(|batch| {
-                let mut src: Vec<u32> = Vec::new();
-                let mut tgt: Vec<u32> = Vec::new();
-                let mut all_assigned = true;
-                for (_, m) in &entries {
-                    let _ = batch.upsert_cached_message(
-                        &m.aster_id,
-                        &target,
-                        m.subject.as_deref(),
-                        m.sender.as_deref(),
-                        m.recipients.as_deref(),
-                        m.date.as_deref(),
-                        m.size,
-                        m.body_text.as_deref(),
-                        m.raw_headers.as_deref(),
-                    );
-                    let _ = batch.remove_uid_mapping(m.imap_uid as i64, &folder);
-                    src.push(m.imap_uid);
-                    match batch.assign_uid_if_missing(&target, &m.aster_id) {
-                        Ok(uid) => tgt.push(uid),
-                        Err(e) => {
-                            tracing::warn!("MOVE could not assign a target UID to {}: {}", m.aster_id, e);
-                            all_assigned = false;
-                        }
-                    }
-                }
-                (src, tgt, all_assigned)
-            })
-        })
+        crate::shutdown::spawn_blocking_held(move || apply_local_move(&db, &folder, &target, &entries))
         .await
     };
     let (src_uids, tgt_uids, all_assigned) = match assigned {
@@ -11508,5 +11537,67 @@ mod tests {
         assert_eq!(web.peak(), 2);
         assert!(mail.runs() >= 1);
         assert!(mail.peak() <= 2);
+    }
+
+    fn cached_in(db: &Database, id: &str, folder: &str) -> CachedMessage {
+        db.upsert_cached_message(id, folder, Some("plans"), Some("a@example.com"), Some("b@example.com"), None, 10, Some("body"), None)
+            .unwrap();
+        let _ = db.assign_uid_if_missing(folder, id);
+        db.get_cached_message(id).unwrap().unwrap()
+    }
+
+    #[test]
+    fn a_moved_message_is_not_refiled_by_a_listing_taken_before_the_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let message = cached_in(&db, "msg-moved", "inbox");
+        let listed_at = std::time::Instant::now();
+
+        let (_, tgt, all_assigned) = apply_local_move(&db, "inbox", "archive", &[(0, message)]);
+        assert!(all_assigned);
+        assert_eq!(tgt.len(), 1);
+
+        assert!(db.unless_listing_predates_append("msg-moved", "inbox", listed_at, || ()).is_none());
+        assert!(db.unless_appended_since("msg-moved", listed_at, || ()).is_none());
+        assert!(db.unless_listing_predates_append("msg-moved", "archive", listed_at, || ()).is_some());
+        assert_eq!(db.get_cached_message("msg-moved").unwrap().unwrap().folder, "archive");
+    }
+
+    #[test]
+    fn a_deleted_message_is_not_restored_by_a_listing_taken_before_the_delete() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let message = cached_in(&db, "msg-deleted", "inbox");
+        let listed_at = std::time::Instant::now();
+
+        let deleted = apply_local_expunge(
+            &db,
+            "inbox",
+            &std::collections::HashSet::new(),
+            &[(message.imap_uid, "msg-deleted".to_string())],
+        );
+        assert_eq!(deleted, vec![message.imap_uid]);
+
+        assert!(db.unless_listing_predates_append("msg-deleted", "inbox", listed_at, || ()).is_none());
+        assert!(db.unless_listing_predates_append("msg-deleted", "trash", listed_at, || ()).is_some());
+    }
+
+    #[test]
+    fn a_permanently_deleted_message_is_not_restored_to_any_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let message = cached_in(&db, "msg-purged", "trash");
+        let listed_at = std::time::Instant::now();
+
+        apply_local_expunge(
+            &db,
+            "trash",
+            &std::collections::HashSet::new(),
+            &[(message.imap_uid, "msg-purged".to_string())],
+        );
+
+        for folder in ["trash", "inbox", "archive"] {
+            assert!(db.unless_listing_predates_append("msg-purged", folder, listed_at, || ()).is_none());
+        }
     }
 }
