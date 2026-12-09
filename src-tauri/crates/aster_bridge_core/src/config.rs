@@ -58,6 +58,10 @@ pub struct BridgeConfig {
     pub full_mail_history: bool,
     #[serde(default)]
     pub require_post_quantum: bool,
+    #[serde(default)]
+    pub enforce_vault_binding_floor: bool,
+    #[serde(default)]
+    pub enforce_remembered_handshake_floor: bool,
     #[serde(skip)]
     pub data_dir: PathBuf,
 }
@@ -136,6 +140,8 @@ impl Default for BridgeConfig {
             poll_interval_secs: 30,
             full_mail_history: default_full_mail_history(),
             require_post_quantum: false,
+            enforce_vault_binding_floor: false,
+            enforce_remembered_handshake_floor: false,
             data_dir: PathBuf::new(),
         }
     }
@@ -157,13 +163,29 @@ pub fn load_config() -> Result<BridgeConfig, String> {
 }
 
 pub fn require_post_quantum() -> bool {
+    config_switch(|config| config.require_post_quantum)
+}
+
+pub fn enforce_vault_binding_floor() -> bool {
+    config_switch(|config| config.enforce_vault_binding_floor)
+}
+
+pub fn enforce_remembered_handshake_floor() -> bool {
+    config_switch(|config| config.enforce_remembered_handshake_floor)
+}
+
+fn config_switch(read: fn(&BridgeConfig) -> bool) -> bool {
     match data_dir() {
-        Ok(dir) => require_post_quantum_in(&dir),
+        Ok(dir) => config_switch_in(&dir, read),
         Err(_) => true,
     }
 }
 
 fn require_post_quantum_in(dir: &std::path::Path) -> bool {
+    config_switch_in(dir, |config| config.require_post_quantum)
+}
+
+fn config_switch_in(dir: &std::path::Path, read: fn(&BridgeConfig) -> bool) -> bool {
     let config_path = dir.join("config.toml");
     if !config_path.exists() {
         return false;
@@ -171,7 +193,7 @@ fn require_post_quantum_in(dir: &std::path::Path) -> bool {
     std::fs::read_to_string(&config_path)
         .ok()
         .and_then(|contents| toml::from_str::<BridgeConfig>(&contents).ok())
-        .map(|config| config.require_post_quantum)
+        .map(|config| read(&config))
         .unwrap_or(true)
 }
 
@@ -334,6 +356,48 @@ mod tests {
 
         std::fs::write(dir.path().join("config.toml"), "not toml at all [").unwrap();
         assert!(require_post_quantum_in(dir.path()));
+    }
+
+    #[test]
+    fn floor_switches_are_off_unless_set_and_old_files_still_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let vault_floor = |config: &BridgeConfig| config.enforce_vault_binding_floor;
+        let handshake_floor = |config: &BridgeConfig| config.enforce_remembered_handshake_floor;
+        assert!(!BridgeConfig::default().enforce_vault_binding_floor);
+        assert!(!BridgeConfig::default().enforce_remembered_handshake_floor);
+        assert!(!config_switch_in(dir.path(), vault_floor));
+        assert!(!config_switch_in(dir.path(), handshake_floor));
+
+        std::fs::write(
+            dir.path().join("config.toml"),
+            "imap_port = 1143
+smtp_port = 1025
+poll_interval_secs = 30
+require_post_quantum = true
+",
+        )
+        .unwrap();
+        let loaded = load_config_from(dir.path().to_path_buf()).unwrap();
+        assert!(loaded.require_post_quantum);
+        assert!(!loaded.enforce_vault_binding_floor);
+        assert!(!loaded.enforce_remembered_handshake_floor);
+        assert!(!config_switch_in(dir.path(), vault_floor));
+        assert!(!config_switch_in(dir.path(), handshake_floor));
+
+        let mut c = loaded;
+        c.enforce_vault_binding_floor = true;
+        save_config(&c).unwrap();
+        assert!(config_switch_in(dir.path(), vault_floor));
+        assert!(!config_switch_in(dir.path(), handshake_floor));
+
+        c.enforce_remembered_handshake_floor = true;
+        save_config(&c).unwrap();
+        assert!(config_switch_in(dir.path(), handshake_floor));
+        assert!(
+            load_config_from(dir.path().to_path_buf())
+                .unwrap()
+                .enforce_remembered_handshake_floor
+        );
     }
 
     #[test]

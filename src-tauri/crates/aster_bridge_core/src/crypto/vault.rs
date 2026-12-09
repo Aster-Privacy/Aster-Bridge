@@ -160,6 +160,9 @@ pub struct VaultContents {
     #[serde(default, deserialize_with = "lenient_retired_marker")]
     #[zeroize(skip)]
     pub mail_legacy_retired: bool,
+    #[serde(skip)]
+    #[zeroize(skip)]
+    pub vault_bound: bool,
 }
 
 pub fn vault_kdf_iterations(stored: Option<u32>) -> Result<u32> {
@@ -234,26 +237,30 @@ pub fn decrypt_vault_with_iterations(
     let cipher = vault_cipher(passphrase, salt, iterations)?;
 
     let nonce = Nonce::from_slice(&nonce_bytes);
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext)
-        .or_else(|_| {
-            cipher.decrypt(
-                nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: VAULT_AAD,
-                },
-            )
-        })
-        .map_err(|_| BridgeError::Crypto("vault decrypt failed".to_string()))?;
+    let bound_payload = Payload {
+        msg: ciphertext,
+        aad: VAULT_AAD,
+    };
+    let (plaintext, vault_bound) = match cipher.decrypt(nonce, bound_payload) {
+        Ok(plaintext) => (plaintext, true),
+        Err(_) => (
+            cipher
+                .decrypt(nonce, ciphertext)
+                .map_err(|_| BridgeError::Crypto("vault decrypt failed".to_string()))?,
+            false,
+        ),
+    };
 
     let mut vault_json = String::from_utf8(plaintext)
         .map_err(|e| BridgeError::Crypto(format!("vault utf8 decode: {}", e)))?;
 
-    let parsed = serde_json::from_str(&vault_json)
+    let parsed = serde_json::from_str::<VaultContents>(&vault_json)
         .map_err(|e| BridgeError::Crypto(format!("vault json parse: {}", e)));
     vault_json.zeroize();
-    parsed
+    parsed.map(|mut contents| {
+        contents.vault_bound = vault_bound;
+        contents
+    })
 }
 
 #[cfg(test)]
@@ -391,6 +398,7 @@ mod tests {
         )
         .unwrap();
         assert_vector_contents(&vault);
+        assert!(!vault.vault_bound);
     }
 
     #[test]
@@ -403,6 +411,26 @@ mod tests {
         )
         .unwrap();
         assert_vector_contents(&vault);
+        assert!(vault.vault_bound);
+    }
+
+    #[test]
+    fn a_vault_reports_whether_it_was_sealed_bound_to_its_context() {
+        let json = br#"{"identity_key":"bound-ik"}"#;
+        let (bound_data, bound_nonce) =
+            test_support::seal_bound_vault_with_iterations(json, b"p", PBKDF2_ITERATIONS);
+        let bound = decrypt_vault(&bound_data, &bound_nonce, b"p").unwrap();
+        assert_eq!(bound.identity_key, "bound-ik");
+        assert!(bound.vault_bound);
+
+        let (plain_data, plain_nonce) =
+            test_support::seal_vault_with_iterations(json, b"p", PBKDF2_ITERATIONS);
+        let plain = decrypt_vault(&plain_data, &plain_nonce, b"p").unwrap();
+        assert_eq!(plain.identity_key, "bound-ik");
+        assert!(!plain.vault_bound);
+
+        assert!(decrypt_vault(&bound_data, &bound_nonce, b"q").is_err());
+        assert!(decrypt_vault(&plain_data, &plain_nonce, b"q").is_err());
     }
 
     #[test]
@@ -411,6 +439,7 @@ mod tests {
             decrypt_vault_with_iterations(VECTOR_310K_NO_AAD, VECTOR_NONCE, VECTOR_PASSWORD, None)
                 .unwrap();
         assert_vector_contents(&from_null);
+        assert!(!from_null.vault_bound);
         let explicit = decrypt_vault_with_iterations(
             VECTOR_310K_NO_AAD,
             VECTOR_NONCE,
@@ -459,6 +488,31 @@ pub(crate) mod test_support {
         key.zeroize();
         let ciphertext = cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+            .unwrap();
+        let mut combined = salt.to_vec();
+        combined.extend_from_slice(&ciphertext);
+        (STANDARD.encode(&combined), STANDARD.encode(nonce_bytes))
+    }
+
+    pub(crate) fn seal_bound_vault_with_iterations(
+        plaintext: &[u8],
+        passphrase: &[u8],
+        iterations: u32,
+    ) -> (String, String) {
+        let salt: [u8; SALT_LEN] = rand::random();
+        let nonce_bytes: [u8; 12] = rand::random();
+        let mut key = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<Sha256>(passphrase, &salt, iterations, &mut key);
+        let cipher = Aes256Gcm::new_from_slice(&key).unwrap();
+        key.zeroize();
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce_bytes),
+                Payload {
+                    msg: plaintext,
+                    aad: VAULT_AAD,
+                },
+            )
             .unwrap();
         let mut combined = salt.to_vec();
         combined.extend_from_slice(&ciphertext);

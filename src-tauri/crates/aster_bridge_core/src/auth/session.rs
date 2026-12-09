@@ -401,6 +401,7 @@ pub struct VaultKeyMaterial {
     pub previous_keys: Zeroizing<Vec<String>>,
     pub ratchet_recovery: crate::crypto::ratchet_recovery::RecoveryMaterial,
     pub mail_legacy_retired: bool,
+    pub vault_bound: bool,
 }
 
 pub fn decrypt_vault_key_material(
@@ -430,6 +431,7 @@ pub fn decrypt_vault_key_material(
         previous_keys: Zeroizing::new(collect_previous_identity_keys(&v)),
         ratchet_recovery,
         mail_legacy_retired: v.mail_legacy_retired,
+        vault_bound: v.vault_bound,
     })
 }
 
