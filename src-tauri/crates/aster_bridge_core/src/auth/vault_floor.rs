@@ -242,7 +242,15 @@ pub fn record_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<(), S
 }
 
 pub fn check_paired_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<bool, String> {
-    with_floor(user_id, |floor| floor.admits(material))
+    check_paired_vault_with(user_id, material, crate::config::enforce_vault_binding_floor())
+}
+
+fn check_paired_vault_with(
+    user_id: &Uuid,
+    material: &VaultKeyMaterial,
+    enforce_binding: bool,
+) -> Result<bool, String> {
+    check_vault_with(user_id, material, enforce_binding)
 }
 
 pub fn record_paired_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<(), String> {
@@ -256,9 +264,10 @@ fn record_vault_with(
     paired: bool,
 ) -> Result<(), String> {
     with_floor(user_id, |floor| {
+        let first_unbound = enforce_binding && paired && !material.vault_bound && !floor.bound_seen;
         let mut next = floor.clone();
         next.advance(material, enforce_binding);
-        if enforce_binding && paired && !material.vault_bound {
+        if first_unbound {
             next.admit_unbound(&material.vault_digest);
         }
         if next == *floor {
@@ -391,15 +400,27 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_paired_unbound_vault_is_admitted_after_a_bound_one_was_seen() {
-        let (_serial, dir) = isolated_root();
+    fn a_paired_unbound_vault_is_refused_once_a_bound_one_was_seen() {
+        let (_serial, _dir) = isolated_root();
         let user = Uuid::new_v4();
         record_vault_with(&user, &bound_material("id", Some([3u8; 32])), true, false).unwrap();
-        let reset = unbound_from("after-reset", "reset-vault");
-        assert!(!check_vault_with(&user, &reset, true).unwrap());
+        let unbound = unbound_from("other", "unbound-vault");
+        assert!(!check_paired_vault_with(&user, &unbound, true).unwrap());
+        record_vault_with(&user, &unbound, true, true).unwrap();
+        assert!(load_floor(&user).unwrap().admitted_unbound.is_empty());
+        assert!(!check_vault_with(&user, &unbound, true).unwrap());
+        assert!(!check_paired_vault_with(&user, &unbound, true).unwrap());
+        assert!(check_paired_vault_with(&user, &unbound, false).unwrap());
+    }
 
-        assert!(with_floor(&user, |floor| floor.admits(&reset)).unwrap());
+    #[test]
+    fn a_paired_unbound_vault_is_kept_when_no_bound_one_was_seen() {
+        let (_serial, dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let reset = unbound_from("after-reset", "reset-vault");
+        assert!(check_paired_vault_with(&user, &reset, true).unwrap());
         record_vault_with(&user, &reset, true, true).unwrap();
+        record_vault_with(&user, &bound_material("after-reset", Some([3u8; 32])), true, false).unwrap();
         assert!(check_vault_with(&user, &reset, true).unwrap());
         assert!(!check_vault_with(&user, &unbound_from("after-reset", "other-vault"), true).unwrap());
 
@@ -410,11 +431,20 @@ pub(crate) mod tests {
             serde_json::from_str(r#"{"identity_key":"after-reset"}"#).unwrap();
         contents.vault_digest = "reset-vault".to_string();
         assert!(check_vault_contents_with(&user, &contents, true).unwrap());
+    }
 
+    #[test]
+    fn only_the_latest_paired_unbound_vaults_are_kept() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let first = unbound_from("id", "first-vault");
+        record_vault_with(&user, &first, true, true).unwrap();
         for n in 0..MAX_ADMITTED_UNBOUND {
-            record_vault_with(&user, &unbound_from("after-reset", &format!("later-{n}")), true, true).unwrap();
+            record_vault_with(&user, &unbound_from("id", &format!("later-{n}")), true, true).unwrap();
         }
-        assert!(!check_vault_with(&user, &reset, true).unwrap());
+        record_vault_with(&user, &bound_material("id", Some([3u8; 32])), true, false).unwrap();
+        assert!(!check_vault_with(&user, &first, true).unwrap());
+        assert!(check_vault_with(&user, &unbound_from("id", "later-0"), true).unwrap());
     }
 
     #[test]
