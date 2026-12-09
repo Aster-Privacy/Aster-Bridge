@@ -261,7 +261,7 @@ pub async fn poll_device_sign_in(
             check_unsealed_passphrase(&passphrase)?;
             crate::auth::vault_floor::use_data_dir(data_dir);
             crate::crypto::mail_legacy_retirement::set_mail_legacy_pin_dir(data_dir);
-            let session = match session::login_with_passphrase(
+            let session = match session::login_after_pairing(
                 identity,
                 device_id,
                 passphrase.to_vec(),

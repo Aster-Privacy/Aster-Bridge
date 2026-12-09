@@ -402,6 +402,7 @@ pub struct VaultKeyMaterial {
     pub ratchet_recovery: crate::crypto::ratchet_recovery::RecoveryMaterial,
     pub mail_legacy_retired: bool,
     pub vault_bound: bool,
+    pub vault_digest: String,
 }
 
 pub fn decrypt_vault_key_material(
@@ -432,6 +433,7 @@ pub fn decrypt_vault_key_material(
         ratchet_recovery,
         mail_legacy_retired: v.mail_legacy_retired,
         vault_bound: v.vault_bound,
+        vault_digest: v.vault_digest.clone(),
     })
 }
 
@@ -506,7 +508,11 @@ pub async fn refresh_external_pgp_key(
 pub(crate) const EARLIER_VAULT: &str = "the server returned an earlier copy of this account's keys";
 
 fn vault_refusal(user_id: &Uuid, material: &VaultKeyMaterial) -> Option<String> {
-    match crate::auth::vault_floor::check_vault(user_id, material) {
+    floor_refusal(crate::auth::vault_floor::check_vault(user_id, material))
+}
+
+fn floor_refusal(checked: std::result::Result<bool, String>) -> Option<String> {
+    match checked {
         Ok(true) => None,
         Ok(false) => Some(EARLIER_VAULT.to_string()),
         Err(e) => Some(format!(
@@ -527,15 +533,29 @@ fn admitted_vault(user_id: &Uuid, material: Result<VaultKeyMaterial>) -> Result<
     Ok(material)
 }
 
-fn signed_in_vault(user_id: &Uuid, material: Result<VaultKeyMaterial>) -> Result<VaultKeyMaterial> {
+fn signed_in_vault(
+    user_id: &Uuid,
+    material: Result<VaultKeyMaterial>,
+    paired: bool,
+) -> Result<VaultKeyMaterial> {
     let material = material?;
-    if let Some(reason) = vault_refusal(user_id, &material) {
+    let refusal = if paired {
+        floor_refusal(crate::auth::vault_floor::check_paired_vault(user_id, &material))
+    } else {
+        vault_refusal(user_id, &material)
+    };
+    if let Some(reason) = refusal {
         return Err(BridgeError::Auth(format!(
             "{}, so Aster Bridge did not sign in. To sign in with these keys, reset Aster Bridge and set it up again.",
             reason
         )));
     }
-    if let Err(e) = crate::auth::vault_floor::record_vault(user_id, &material) {
+    let recorded = if paired {
+        crate::auth::vault_floor::record_paired_vault(user_id, &material)
+    } else {
+        crate::auth::vault_floor::record_vault(user_id, &material)
+    };
+    if let Err(e) = recorded {
         tracing::warn!("the record of this account's keys was not saved: {}", e);
     }
     Ok(material)
@@ -638,6 +658,25 @@ pub async fn login_with_passphrase(
     passphrase: Vec<u8>,
     client: &ApiClient,
 ) -> Result<Session> {
+    sign_in_with_passphrase(identity, device_id, passphrase, client, false).await
+}
+
+pub async fn login_after_pairing(
+    identity: &DeviceIdentity,
+    device_id: Uuid,
+    passphrase: Vec<u8>,
+    client: &ApiClient,
+) -> Result<Session> {
+    sign_in_with_passphrase(identity, device_id, passphrase, client, true).await
+}
+
+async fn sign_in_with_passphrase(
+    identity: &DeviceIdentity,
+    device_id: Uuid,
+    passphrase: Vec<u8>,
+    client: &ApiClient,
+    paired: bool,
+) -> Result<Session> {
     let challenge = client.device_challenge(device_id).await?;
 
     let signature = device_identity::sign_challenge(identity, &challenge.nonce)
@@ -662,7 +701,7 @@ pub async fn login_with_passphrase(
     );
     let vault_opened = decrypted.is_ok();
     let (identity_key, data_kek, ratchet_identity_public, ratchet_keys, inbound_keys, previous_keys, ratchet_recovery) =
-        match signed_in_vault(&login_resp.user_id, decrypted) {
+        match signed_in_vault(&login_resp.user_id, decrypted, paired) {
             Err(e) if vault_opened => return Err(e),
             Ok(m) => {
                 record_mail_legacy_retirement(m.mail_legacy_retired, &login_resp.user_id)?;
@@ -1007,7 +1046,7 @@ pub async fn first_time_setup(
                 );
                 let vault_opened = decrypted.is_ok();
                 let (identity_key, data_kek, ratchet_identity_public, ratchet_keys, inbound_keys, previous_keys, ratchet_recovery) =
-                    match signed_in_vault(&login_resp.user_id, decrypted) {
+                    match signed_in_vault(&login_resp.user_id, decrypted, true) {
                         Ok(m) => {
                             if let Err(e) = record_mail_legacy_retirement(m.mail_legacy_retired, &login_resp.user_id) {
                                 passphrase.zeroize();
@@ -1502,14 +1541,14 @@ mod tests {
         use crate::auth::vault_floor::tests::material;
         let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let user = Uuid::new_v4();
-        let first = signed_in_vault(&user, Ok(material("first", &[], None))).unwrap();
+        let first = signed_in_vault(&user, Ok(material("first", &[], None)), false).unwrap();
         assert_eq!(first.identity_key, "first");
-        signed_in_vault(&user, Ok(material("second", &["first"], None))).unwrap();
+        signed_in_vault(&user, Ok(material("second", &["first"], None)), false).unwrap();
         assert!(admitted_vault(&user, Ok(material("first", &[], None))).is_err());
-        assert!(signed_in_vault(&user, Ok(material("first", &[], None))).is_err());
+        assert!(signed_in_vault(&user, Ok(material("first", &[], None)), false).is_err());
         assert!(admitted_vault(&user, Ok(material("second", &["first"], None))).is_ok());
-        assert!(signed_in_vault(&user, Ok(material("second", &["first"], None))).is_ok());
-        assert!(signed_in_vault(&user, Err(BridgeError::Crypto("bad".to_string()))).is_err());
+        assert!(signed_in_vault(&user, Ok(material("second", &["first"], None)), false).is_ok());
+        assert!(signed_in_vault(&user, Err(BridgeError::Crypto("bad".to_string())), false).is_err());
     }
 
     #[test]
@@ -1520,7 +1559,7 @@ mod tests {
         let floor_dir = dir.path().join("vault_floor");
         std::fs::create_dir_all(&floor_dir).unwrap();
         std::fs::write(floor_dir.join(format!("{}.json", user.simple())), b"{\"retired\": [").unwrap();
-        let signed_in = signed_in_vault(&user, Ok(material("any", &[], None)))
+        let signed_in = signed_in_vault(&user, Ok(material("any", &[], None)), false)
             .err()
             .map(|e| e.to_string())
             .unwrap_or_default();

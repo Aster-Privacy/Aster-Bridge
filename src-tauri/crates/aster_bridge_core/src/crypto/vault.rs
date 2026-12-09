@@ -23,7 +23,7 @@ use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::Deserialize;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{BridgeError, Result};
@@ -163,6 +163,9 @@ pub struct VaultContents {
     #[serde(skip)]
     #[zeroize(skip)]
     pub vault_bound: bool,
+    #[serde(skip)]
+    #[zeroize(skip)]
+    pub vault_digest: String,
 }
 
 pub fn vault_kdf_iterations(stored: Option<u32>) -> Result<u32> {
@@ -257,8 +260,13 @@ pub fn decrypt_vault_with_iterations(
     let parsed = serde_json::from_str::<VaultContents>(&vault_json)
         .map_err(|e| BridgeError::Crypto(format!("vault json parse: {}", e)));
     vault_json.zeroize();
+    let vault_digest: String = Sha256::digest(&combined)
+        .iter()
+        .map(|b| format!("{:02x}", b))
+        .collect();
     parsed.map(|mut contents| {
         contents.vault_bound = vault_bound;
+        contents.vault_digest = vault_digest;
         contents
     })
 }
