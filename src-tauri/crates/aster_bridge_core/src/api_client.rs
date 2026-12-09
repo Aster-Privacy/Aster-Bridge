@@ -1486,7 +1486,13 @@ impl ApiClient {
         if status == reqwest::StatusCode::NOT_FOUND || status == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Ok(AddressBundleUpload::Unsupported);
         }
-        if status.is_client_error() {
+        let transient = matches!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED
+                | reqwest::StatusCode::REQUEST_TIMEOUT
+                | reqwest::StatusCode::TOO_MANY_REQUESTS
+        );
+        if status.is_client_error() && !transient {
             return Ok(AddressBundleUpload::Rejected);
         }
         if !status.is_success() {
