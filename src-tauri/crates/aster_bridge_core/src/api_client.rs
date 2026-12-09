@@ -75,12 +75,6 @@ struct PublishedRatchetIdentityHistory {
     entries: Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
 }
 
-#[derive(Debug, Default)]
-pub struct PublishedRatchetIdentities {
-    pub current: Option<String>,
-    pub history: Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
-}
-
 fn urlencoding_path(segment: &str) -> String {
     percent_encoding::utf8_percent_encode(segment, percent_encoding::NON_ALPHANUMERIC).to_string()
 }
@@ -1371,59 +1365,87 @@ impl ApiClient {
         resp.json().await.map(Some).map_err(BridgeError::from)
     }
 
-    pub async fn published_ratchet_identity_keys(
+    pub async fn lookup_ratchet_identity_key(
         &self,
         access_token: &str,
         username: &str,
         email: &str,
-    ) -> Result<PublishedRatchetIdentities> {
-        let segment = urlencoding_path(username);
+    ) -> std::result::Result<Option<String>, crate::crypto::sender_key_directory::LookupFailure> {
         let current: Option<PublishedRatchetIdentity> = self
-            .find_directory_json(
+            .lookup_directory_json(
                 access_token,
-                format!("{}/crypto/v1/ratchet/identity/{}", self.base_url, segment),
+                format!("{}/crypto/v1/ratchet/identity/{}", self.base_url, urlencoding_path(username)),
                 email,
             )
             .await?;
-        let history: Option<PublishedRatchetIdentityHistory> = self
-            .find_directory_json(
-                access_token,
-                format!("{}/crypto/v1/ratchet/prekey-bundle/{}/history", self.base_url, segment),
-                email,
-            )
-            .await?;
-        Ok(PublishedRatchetIdentities {
-            current: current.map(|entry| entry.kem_identity_key).filter(|key| !key.is_empty()),
-            history: history
-                .map(|history| history.entries)
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|entry| !entry.kem_identity_key.is_empty())
-                .collect(),
-        })
+        Ok(current.map(|entry| entry.kem_identity_key).filter(|key| !key.is_empty()))
     }
 
-    async fn find_directory_json<T: serde::de::DeserializeOwned>(
+    pub async fn lookup_ratchet_identity_history(
+        &self,
+        access_token: &str,
+        username: &str,
+        email: &str,
+    ) -> std::result::Result<
+        Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
+        crate::crypto::sender_key_directory::LookupFailure,
+    > {
+        let history: Option<PublishedRatchetIdentityHistory> = self
+            .lookup_directory_json(
+                access_token,
+                format!(
+                    "{}/crypto/v1/ratchet/prekey-bundle/{}/history",
+                    self.base_url,
+                    urlencoding_path(username)
+                ),
+                email,
+            )
+            .await?;
+        Ok(history
+            .map(|history| history.entries)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|entry| !entry.kem_identity_key.is_empty())
+            .collect())
+    }
+
+    async fn lookup_directory_json<T: serde::de::DeserializeOwned>(
         &self,
         access_token: &str,
         url: String,
         email: &str,
-    ) -> Result<Option<T>> {
-        let resp = self.client
+    ) -> std::result::Result<Option<T>, crate::crypto::sender_key_directory::LookupFailure> {
+        use crate::crypto::sender_key_directory::LookupFailure;
+        let resp = self
+            .client
             .get(url)
             .query(&[("email", email)])
             .bearer_auth(access_token)
             .send()
-            .await?;
-
-        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            .await
+            .map_err(|_| LookupFailure::Failed)?;
+        let status = resp.status();
+        if status == reqwest::StatusCode::NOT_FOUND {
             return Ok(None);
         }
-        if !resp.status().is_success() {
-            return Err(map_response_error(resp).await);
+        if status == reqwest::StatusCode::TOO_MANY_REQUESTS {
+            let header = crate::guard::error::parse_retry_after_header(
+                resp.headers()
+                    .get(reqwest::header::RETRY_AFTER)
+                    .and_then(|value| value.to_str().ok()),
+            );
+            let body = resp.text().await.unwrap_or_default();
+            let hinted = match crate::guard::error::parse_guard_signal(&body, header) {
+                Some(crate::guard::error::GuardSignal::Throttled { retry_after_secs, .. }) => retry_after_secs,
+                _ => header,
+            };
+            return Err(LookupFailure::Throttled(hinted));
         }
-
-        resp.json().await.map(Some).map_err(BridgeError::from)
+        if !status.is_success() {
+            tracing::debug!("directory lookup failed: {}", map_response_error(resp).await);
+            return Err(LookupFailure::Failed);
+        }
+        resp.json().await.map(Some).map_err(|_| LookupFailure::Failed)
     }
 
     pub async fn get_recipient_public_key(
@@ -1494,6 +1516,7 @@ impl ApiClient {
         }
 
         let body: AddressBundleUploadResponse = resp.json().await.map_err(BridgeError::from)?;
+        crate::crypto::sender_key_directory::invalidate_all();
         Ok(if body.active {
             AddressBundleUpload::Active
         } else {
@@ -1781,17 +1804,26 @@ impl ApiClient {
     }
 
     pub async fn get_pq_secret(&self, access_token: &str, key_id: u32) -> Result<PqSecretResponse> {
+        self.find_pq_secret(access_token, key_id)
+            .await?
+            .ok_or_else(|| BridgeError::Api(format!("{}: pq secret not found", reqwest::StatusCode::NOT_FOUND)))
+    }
+
+    pub async fn find_pq_secret(&self, access_token: &str, key_id: u32) -> Result<Option<PqSecretResponse>> {
         let resp = self.client
             .get(format!("{}/crypto/v1/ratchet/pq-secret/{}", self.base_url, key_id))
             .bearer_auth(access_token)
             .send()
             .await?;
 
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(None);
+        }
         if !resp.status().is_success() {
             return Err(map_response_error(resp).await);
         }
 
-        resp.json().await.map_err(BridgeError::from)
+        resp.json().await.map(Some).map_err(BridgeError::from)
     }
 
     pub async fn get_ec_prekey_secret(
