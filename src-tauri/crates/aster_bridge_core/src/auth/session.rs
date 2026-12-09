@@ -403,6 +403,17 @@ pub struct VaultKeyMaterial {
     pub mail_legacy_retired: bool,
     pub vault_bound: bool,
     pub vault_digest: String,
+    pub recovered_write_count: Option<i64>,
+}
+
+pub fn reported_recovery(
+    material: Result<VaultKeyMaterial>,
+    recovered_write_count: Option<i64>,
+) -> Result<VaultKeyMaterial> {
+    material.map(|mut opened| {
+        opened.recovered_write_count = recovered_write_count;
+        opened
+    })
 }
 
 pub fn decrypt_vault_key_material(
@@ -434,6 +445,7 @@ pub fn decrypt_vault_key_material(
         mail_legacy_retired: v.mail_legacy_retired,
         vault_bound: v.vault_bound,
         vault_digest: v.vault_digest.clone(),
+        recovered_write_count: None,
     })
 }
 
@@ -693,11 +705,14 @@ async fn sign_in_with_passphrase(
         .access_token
         .ok_or_else(|| BridgeError::Auth("no access token in login response".to_string()))?);
 
-    let decrypted = decrypt_vault_key_material(
-        &login_resp.encrypted_vault,
-        &login_resp.vault_nonce,
-        login_resp.vault_kdf_iterations,
-        &passphrase,
+    let decrypted = reported_recovery(
+        decrypt_vault_key_material(
+            &login_resp.encrypted_vault,
+            &login_resp.vault_nonce,
+            login_resp.vault_kdf_iterations,
+            &passphrase,
+        ),
+        login_resp.vault_recovered_write_count,
     );
     let vault_opened = decrypted.is_ok();
     let (identity_key, data_kek, ratchet_identity_public, ratchet_keys, inbound_keys, previous_keys, ratchet_recovery) =
@@ -1038,11 +1053,14 @@ pub async fn first_time_setup(
                     .ok_or_else(|| BridgeError::Auth("no access token".to_string()))?);
 
                 crate::auth::vault_floor::use_data_dir(&config.data_dir);
-                let decrypted = decrypt_vault_key_material(
-                    &login_resp.encrypted_vault,
-                    &login_resp.vault_nonce,
-                    login_resp.vault_kdf_iterations,
-                    &passphrase,
+                let decrypted = reported_recovery(
+                    decrypt_vault_key_material(
+                        &login_resp.encrypted_vault,
+                        &login_resp.vault_nonce,
+                        login_resp.vault_kdf_iterations,
+                        &passphrase,
+                    ),
+                    login_resp.vault_recovered_write_count,
                 );
                 let vault_opened = decrypted.is_ok();
                 let (identity_key, data_kek, ratchet_identity_public, ratchet_keys, inbound_keys, previous_keys, ratchet_recovery) =

@@ -221,6 +221,8 @@ pub struct VaultRecord {
     pub vault_nonce: String,
     #[serde(default)]
     pub vault_kdf_iterations: Option<u32>,
+    #[serde(default)]
+    pub vault_recovered_write_count: Option<i64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -588,6 +590,8 @@ pub struct DeviceLoginResponse {
     pub vault_nonce: String,
     #[serde(default)]
     pub vault_kdf_iterations: Option<u32>,
+    #[serde(default)]
+    pub vault_recovered_write_count: Option<i64>,
 }
 
 #[derive(Debug, Serialize)]

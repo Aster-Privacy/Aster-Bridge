@@ -148,6 +148,7 @@ async fn refresh(
     }
 
     let decrypt_passphrase = passphrase.clone();
+    let recovered_write_count = vault.vault_recovered_write_count;
     let material = tokio::task::spawn_blocking(move || {
         decrypt_vault_key_material(
             &vault.encrypted_vault,
@@ -157,7 +158,8 @@ async fn refresh(
         )
     })
     .await
-    .map_err(|e| BridgeError::Crypto(format!("vault decrypt task: {}", e)))??;
+    .map_err(|e| BridgeError::Crypto(format!("vault decrypt task: {}", e)))?;
+    let material = crate::auth::session::reported_recovery(material, recovered_write_count)?;
     let admitted = match crate::auth::vault_floor::check_vault(&user_id, &material) {
         Ok(admitted) => {
             if !admitted {
