@@ -2116,6 +2116,15 @@ async fn fetch_pq_secrets(
     ctx: &InternalDecryptContext<'_>,
     key_id: i32,
 ) -> Vec<Zeroizing<Vec<u8>>> {
+    let missing = crate::crypto::sender_key_directory::PqSecretMissCache::shared();
+    fetch_pq_secrets_in(missing, ctx, key_id).await
+}
+
+async fn fetch_pq_secrets_in(
+    missing: &crate::crypto::sender_key_directory::PqSecretMissCache,
+    ctx: &InternalDecryptContext<'_>,
+    key_id: i32,
+) -> Vec<Zeroizing<Vec<u8>>> {
     if key_id == crate::crypto::ratchet::PQ_IDENTITY_KEY_ID {
         let mut secrets: Vec<Zeroizing<Vec<u8>>> = Vec::new();
         let inbound = ctx.inbound_keys.iter().filter_map(|c| c.pq_decap_key.as_ref());
@@ -2135,8 +2144,16 @@ async fn fetch_pq_secrets(
     if !seal.has_key() && legacy_keys.is_empty() {
         return Vec::new();
     }
-    let resp = match ctx.client.get_pq_secret(ctx.access_token, wire_key_id).await {
-        Ok(resp) => resp,
+    let scope = sender_key_scope(ctx);
+    if missing.is_missing(&scope, wire_key_id) {
+        return Vec::new();
+    }
+    let resp = match ctx.client.find_pq_secret(ctx.access_token, wire_key_id).await {
+        Ok(Some(resp)) => resp,
+        Ok(None) => {
+            missing.mark_missing(&scope, wire_key_id);
+            return Vec::new();
+        }
         Err(e) => {
             tracing::debug!("ratchet pq secret {} unavailable: {}", key_id, e);
             return Vec::new();
@@ -2744,13 +2761,57 @@ fn bootstrap_sender_verified(
     published && crate::crypto::recipient_trust::pin_vouches_for_identity(pin, sender_identity)
 }
 
+struct PublishedSenderKeys<'a> {
+    client: &'a ApiClient,
+    access_token: &'a str,
+    username: String,
+}
+
+impl crate::crypto::sender_key_directory::SenderKeySource for PublishedSenderKeys<'_> {
+    async fn current_key(
+        &self,
+        email: &str,
+    ) -> std::result::Result<Option<String>, crate::crypto::sender_key_directory::LookupFailure> {
+        self.client
+            .lookup_ratchet_identity_key(self.access_token, &self.username, email)
+            .await
+    }
+
+    async fn history(
+        &self,
+        email: &str,
+    ) -> std::result::Result<
+        Vec<crate::crypto::sender_key_retirement::IdentityHistoryEntry>,
+        crate::crypto::sender_key_directory::LookupFailure,
+    > {
+        self.client
+            .lookup_ratchet_identity_history(self.access_token, &self.username, email)
+            .await
+    }
+}
+
+fn sender_key_scope(ctx: &InternalDecryptContext<'_>) -> String {
+    format!("{}|{}", ctx.client.base_url(), ctx.account_id)
+}
+
 async fn sender_key_standing(
     ctx: &InternalDecryptContext<'_>,
     sender_email: &str,
     sender_identity: &str,
     received_at_us: Option<i64>,
 ) -> crate::crypto::sender_key_retirement::SenderKeyStanding {
-    use crate::crypto::sender_key_retirement::{current_standing, history_standing, SenderKeyStanding};
+    let directory = crate::crypto::sender_key_directory::SenderKeyDirectory::shared();
+    sender_key_standing_in(directory, ctx, sender_email, sender_identity, received_at_us).await
+}
+
+async fn sender_key_standing_in(
+    directory: &crate::crypto::sender_key_directory::SenderKeyDirectory,
+    ctx: &InternalDecryptContext<'_>,
+    sender_email: &str,
+    sender_identity: &str,
+    received_at_us: Option<i64>,
+) -> crate::crypto::sender_key_retirement::SenderKeyStanding {
+    use crate::crypto::sender_key_retirement::SenderKeyStanding;
     let address = sender_email.trim().to_lowercase();
     let Some(username) = crate::crypto::internal_send::key_lookup_username(&address) else {
         return SenderKeyStanding::Unavailable;
@@ -2758,20 +2819,14 @@ async fn sender_key_standing(
     if sender_identity.is_empty() {
         return SenderKeyStanding::Unavailable;
     }
-    match ctx
-        .client
-        .published_ratchet_identity_keys(ctx.access_token, &username, &address)
+    let source = PublishedSenderKeys {
+        client: ctx.client,
+        access_token: ctx.access_token,
+        username,
+    };
+    directory
+        .standing(&sender_key_scope(ctx), &address, sender_identity, received_at_us, &source)
         .await
-    {
-        Ok(published) if published.current.as_deref() == Some(sender_identity) => {
-            current_standing(sender_identity, &published.history, received_at_us)
-        }
-        Ok(published) => history_standing(sender_identity, &published.history, received_at_us),
-        Err(e) => {
-            tracing::debug!("sender identity lookup failed: {}", e);
-            SenderKeyStanding::Unavailable
-        }
-    }
 }
 
 async fn try_decrypt_internal_mail(
@@ -8307,6 +8362,152 @@ mod tests {
             root_evidence: crate::crypto::recipient_trust::ROOT_EVIDENCE_USER_CONFIRMED,
             ..Default::default()
         }
+    }
+
+    async fn counting_directory(
+        identity_status: u16,
+        retry_after: Option<&'static str>,
+    ) -> (ApiClient, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::http::StatusCode;
+        use axum::response::IntoResponse;
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+
+        let identity_hits = Arc::new(AtomicUsize::new(0));
+        let history_hits = Arc::new(AtomicUsize::new(0));
+        let pq_hits = Arc::new(AtomicUsize::new(0));
+        let (identity, history, pq) = (identity_hits.clone(), history_hits.clone(), pq_hits.clone());
+        let app = Router::new()
+            .route(
+                "/crypto/v1/ratchet/identity/:username",
+                get(move || {
+                    identity.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        let status = StatusCode::from_u16(identity_status).unwrap();
+                        let mut response =
+                            (status, Json(serde_json::json!({"user_id": "u", "kem_identity_key": "current-key", "signed_prekey": "spk"})))
+                                .into_response();
+                        if let Some(value) = retry_after {
+                            response
+                                .headers_mut()
+                                .insert(axum::http::header::RETRY_AFTER, axum::http::HeaderValue::from_static(value));
+                        }
+                        response
+                    }
+                }),
+            )
+            .route(
+                "/crypto/v1/ratchet/prekey-bundle/:username/history",
+                get(move || {
+                    history.fetch_add(1, Ordering::SeqCst);
+                    async move { Json(serde_json::json!({"user_id": "u", "entries": [], "history_complete": true})) }
+                }),
+            )
+            .route(
+                "/crypto/v1/ratchet/pq-secret/:key_id",
+                get(move || {
+                    pq.fetch_add(1, Ordering::SeqCst);
+                    async move { StatusCode::NOT_FOUND.into_response() }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (
+            ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port)),
+            identity_hits,
+            history_hits,
+            pq_hits,
+        )
+    }
+
+    fn unchanged_generation() -> u64 {
+        0
+    }
+
+    fn isolated_sender_keys() -> crate::crypto::sender_key_directory::SenderKeyDirectory {
+        crate::crypto::sender_key_directory::SenderKeyDirectory::with_generation(
+            crate::crypto::sender_key_directory::LOOKUP_TTL,
+            unchanged_generation,
+        )
+    }
+
+    fn lookup_context<'a>(
+        client: &'a ApiClient,
+        db: &'a Database,
+        recovery: &'a crate::crypto::ratchet_recovery::RecoveryMaterial,
+    ) -> InternalDecryptContext<'a> {
+        InternalDecryptContext {
+            our_email: "me@astermail.org",
+            passphrase: b"pass",
+            identity_key: IK,
+            previous_keys: &[],
+            ratchet_keys: &[],
+            inbound_keys: &[],
+            recovery,
+            sync_keys: &[],
+            escrow_keys: &[],
+            client,
+            access_token: "tok",
+            db,
+            account_id: "account-1",
+        }
+    }
+
+    #[tokio::test]
+    async fn many_messages_from_one_sender_look_up_the_sender_key_once() {
+        use crate::crypto::sender_key_retirement::SenderKeyStanding;
+        use std::sync::atomic::Ordering;
+        let (client, identity_hits, history_hits, _) = counting_directory(200, None).await;
+        let (_dir, db) = temp_db();
+        let recovery = prekey_seal_recovery(None, false);
+        let ctx = lookup_context(&client, &db, &recovery);
+        let directory = isolated_sender_keys();
+        for _ in 0..10 {
+            let standing = sender_key_standing_in(&directory, &ctx, "Bob@AsterMail.org", "current-key", Some(1_790_000_000_000_000)).await;
+            assert_eq!(standing, SenderKeyStanding::Current);
+        }
+        let checks = (0..10).map(|_| sender_key_standing_in(&directory, &ctx, "bob@astermail.org", "current-key", None));
+        futures_util::future::join_all(checks).await;
+        assert_eq!(identity_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(history_hits.load(Ordering::SeqCst), 1);
+    }
+
+    #[tokio::test]
+    async fn a_rate_limited_sender_key_lookup_waits_before_asking_again() {
+        use crate::crypto::sender_key_retirement::SenderKeyStanding;
+        use std::sync::atomic::Ordering;
+        let (client, identity_hits, history_hits, _) = counting_directory(429, Some("30")).await;
+        let (_dir, db) = temp_db();
+        let recovery = prekey_seal_recovery(None, false);
+        let ctx = lookup_context(&client, &db, &recovery);
+        let directory = isolated_sender_keys();
+        for _ in 0..5 {
+            let standing = sender_key_standing_in(&directory, &ctx, "bob@astermail.org", "current-key", None).await;
+            assert_eq!(standing, SenderKeyStanding::Unavailable);
+        }
+        assert_eq!(identity_hits.load(Ordering::SeqCst), 1);
+        assert_eq!(history_hits.load(Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test]
+    async fn a_missing_pq_secret_is_requested_once() {
+        use std::sync::atomic::Ordering;
+        let (client, _, _, pq_hits) = counting_directory(200, None).await;
+        let (_dir, db) = temp_db();
+        let recovery = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), false);
+        let ctx = lookup_context(&client, &db, &recovery);
+        let missing = crate::crypto::sender_key_directory::PqSecretMissCache::with_generation(
+            crate::crypto::sender_key_directory::PQ_MISSING_TTL,
+            unchanged_generation,
+        );
+        for _ in 0..5 {
+            assert!(fetch_pq_secrets_in(&missing, &ctx, 257_852).await.is_empty());
+        }
+        assert_eq!(pq_hits.load(Ordering::SeqCst), 1);
     }
 
     #[test]
