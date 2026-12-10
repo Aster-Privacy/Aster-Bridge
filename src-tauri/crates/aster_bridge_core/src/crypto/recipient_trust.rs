@@ -589,6 +589,18 @@ fn downgraded(address: &str) -> BridgeError {
     ))
 }
 
+fn older_handshake(address: &str) -> BridgeError {
+    BridgeError::RecipientKey(format!(
+        "The keys that {} publishes start an encrypted conversation in an older way than Aster Bridge expects for this recipient, so the message was not sent. Ask the recipient to sign in to an up-to-date Aster app.",
+        address
+    ))
+}
+
+fn required_handshake_version(base: &RecipientPin) -> i64 {
+    base.x3dh_floor
+        .max(i64::from(X3DH_VERSION_TRANSCRIPT_BOUND))
+}
+
 fn stale_binding(address: &str) -> BridgeError {
     BridgeError::RecipientKey(format!(
         "The encryption keys that {} publishes now are older than the keys Aster Bridge already trusts for this recipient, so the message was not sent. This can mean that old keys are being replayed. Accepting the key does not fix this. Ask the recipient to sign in to an up-to-date Aster app so their current keys are published again.",
@@ -753,6 +765,24 @@ pub fn evaluate_recipient_at(
     existing: Option<&RecipientPin>,
     now: i64,
 ) -> Evaluation {
+    evaluate_recipient_with_floor(
+        address,
+        bundle,
+        owner_public_key,
+        existing,
+        now,
+        crate::config::enforce_remembered_handshake_floor(),
+    )
+}
+
+pub fn evaluate_recipient_with_floor(
+    address: &str,
+    bundle: Option<&PrekeyBundle>,
+    owner_public_key: Option<&str>,
+    existing: Option<&RecipientPin>,
+    now: i64,
+    enforce_floor: bool,
+) -> Evaluation {
     let base = existing.cloned().unwrap_or_default();
     let owner_fingerprint = owner_public_key
         .and_then(|key| aster_crypto::public_key_fingerprint_hex(key.as_bytes()));
@@ -840,12 +870,30 @@ pub fn evaluate_recipient_at(
             None => target.key_bound = target.key_bound || base.x3dh_floor >= key_bound_floor,
         }
         let x3dh_floor = match &signed {
+            Some(signed) if enforce_floor => i64::from(signed.x3dh_version)
+                .min(key_bound_floor)
+                .max(base.x3dh_floor),
             Some(signed) => i64::from(signed.x3dh_version).min(key_bound_floor),
             None => base.x3dh_floor,
         };
         target.transcript_bound = match &signed {
             Some(signed) => signed.x3dh_version >= i16::from(X3DH_VERSION_TRANSCRIPT_BOUND),
             None => target.transcript_bound || base.transcript_bound,
+        };
+        if enforce_floor && i64::from(target.x3dh_version()) < required_handshake_version(&base) {
+            return Evaluation {
+                one_time_withheld: false,
+                pin: None,
+                outcome: Err(older_handshake(address)),
+            };
+        }
+        let pinned_transcript_bound = match &signed {
+            Some(signed) if enforce_floor => {
+                signed.x3dh_version >= i16::from(X3DH_VERSION_TRANSCRIPT_BOUND)
+                    || base.transcript_bound
+            }
+            None if enforce_floor => base.transcript_bound,
+            _ => target.transcript_bound,
         };
         let (binding_epoch, binding_fingerprint) = match signed {
             Some(signed) => (signed.epoch, signed.fingerprint),
@@ -872,7 +920,7 @@ pub fn evaluate_recipient_at(
             owner_fingerprint,
             pq_seen: base.pq_seen || advertises_pq,
             pq_fingerprint,
-            transcript_bound: target.transcript_bound,
+            transcript_bound: pinned_transcript_bound,
             binding_epoch,
             binding_fingerprint,
             hosted: base.hosted,
@@ -1043,6 +1091,26 @@ pub fn evaluate_address_entry_at(
     owner_public_key: Option<&str>,
     now: i64,
 ) -> Evaluation {
+    evaluate_address_entry_with_floor(
+        address,
+        bundle,
+        trust,
+        existing,
+        owner_public_key,
+        now,
+        crate::config::enforce_remembered_handshake_floor(),
+    )
+}
+
+pub fn evaluate_address_entry_with_floor(
+    address: &str,
+    bundle: &PrekeyBundle,
+    trust: DirectoryTrust,
+    existing: Option<&RecipientPin>,
+    owner_public_key: Option<&str>,
+    now: i64,
+    enforce_floor: bool,
+) -> Evaluation {
     let base = existing.cloned().unwrap_or_default();
     let refused = !matches!(
         trust,
@@ -1116,6 +1184,13 @@ pub fn evaluate_address_entry_at(
             }
         }
     };
+    if enforce_floor && i64::from(target.x3dh_version()) < required_handshake_version(&base) {
+        return Evaluation {
+            one_time_withheld: false,
+            pin: None,
+            outcome: Err(older_handshake(address)),
+        };
+    }
     let first_contact = trust == DirectoryTrust::Unverified;
     let (address_rooted, root_evidence) = if first_contact {
         (false, ROOT_EVIDENCE_FIRST_CONTACT)
@@ -1143,7 +1218,11 @@ pub fn evaluate_address_entry_at(
             .as_ref()
             .map(|pq| hex(&Sha256::digest(&pq.public_key)))
             .unwrap_or_default(),
-        transcript_bound: target.transcript_bound,
+        transcript_bound: if enforce_floor {
+            base.transcript_bound
+        } else {
+            target.transcript_bound
+        },
         binding_epoch: base.binding_epoch,
         binding_fingerprint: base.binding_fingerprint.clone(),
         hosted: base.hosted,
@@ -3055,5 +3134,144 @@ X1OEWHpsCOAO
         assert_eq!(unscoped_trust(None), DirectoryTrust::Account);
         let loose = pinned_to(&STANDARD.encode([0x04u8; 65]), false);
         assert_eq!(unscoped_trust(Some(&loose)), DirectoryTrust::Account);
+    }
+
+    fn with_floor(
+        bundle: &PrekeyBundle,
+        owner: &Owner,
+        existing: Option<&RecipientPin>,
+        enforce_floor: bool,
+    ) -> Evaluation {
+        evaluate_recipient_with_floor(
+            BOB,
+            Some(bundle),
+            Some(&owner.public_key),
+            existing,
+            0,
+            enforce_floor,
+        )
+    }
+
+    fn entry_with_floor(
+        bundle: &PrekeyBundle,
+        trust: DirectoryTrust,
+        existing: Option<&RecipientPin>,
+        enforce_floor: bool,
+    ) -> Evaluation {
+        evaluate_address_entry_with_floor(ALIAS, bundle, trust, existing, None, 0, enforce_floor)
+    }
+
+    #[test]
+    fn with_the_handshake_floor_switch_a_first_handshake_below_version_two_is_refused() {
+        let alice = owner("alice");
+        let legacy = signed_v1_bundle(&alice, Some(vec![0x22; ML_KEM_768_PUBLIC_KEY_BYTES]));
+        assert_eq!(
+            ratchet(with_floor(&legacy, &alice, None, false)).x3dh_version(),
+            1
+        );
+        let refused = with_floor(&legacy, &alice, None, true);
+        assert!(refused.pin.is_none());
+        assert!(refused.outcome.is_err());
+
+        let signed_one = signed_v3_bundle(&alice, 1, 1);
+        assert!(with_floor(&signed_one, &alice, None, false).outcome.is_ok());
+        assert!(with_floor(&signed_one, &alice, None, true).outcome.is_err());
+
+        let signed_two = signed_v3_bundle(&alice, 2, 1);
+        assert_eq!(
+            ratchet(with_floor(&signed_two, &alice, None, true)).x3dh_version(),
+            2
+        );
+    }
+
+    #[test]
+    fn with_the_handshake_floor_switch_a_signed_binding_cannot_lower_the_remembered_version() {
+        let alice = owner("alice");
+        let first = with_floor(&signed_v3_bundle(&alice, 3, 4), &alice, None, true);
+        let pin = first.pin.clone().unwrap();
+        assert_eq!(pin.x3dh_floor, 3);
+        assert_eq!(ratchet(first).x3dh_version(), 3);
+
+        let lower = signed_v3_bundle(&alice, 2, 5);
+        let refused = with_floor(&lower, &alice, Some(&pin), true);
+        assert!(refused.pin.is_none());
+        assert!(refused.outcome.is_err());
+
+        let allowed = with_floor(&lower, &alice, Some(&pin), false);
+        assert_eq!(allowed.pin.clone().unwrap().x3dh_floor, 2);
+        assert_eq!(ratchet(allowed).x3dh_version(), 2);
+
+        let same = with_floor(&signed_v3_bundle(&alice, 3, 6), &alice, Some(&pin), true);
+        assert_eq!(same.pin.clone().unwrap().x3dh_floor, 3);
+        assert_eq!(ratchet(same).x3dh_version(), 3);
+    }
+
+    #[test]
+    fn with_the_handshake_floor_switch_an_unsigned_version_is_not_remembered() {
+        let alice = owner("alice");
+        let mut bundle = signed_v2_bundle(&alice);
+        bundle.x3dh_max_version = Some(2);
+
+        let off = with_floor(&bundle, &alice, None, false);
+        assert!(off.pin.clone().unwrap().transcript_bound);
+
+        let on = with_floor(&bundle, &alice, None, true);
+        let pin = on.pin.clone().unwrap();
+        assert!(!pin.transcript_bound);
+        assert_eq!(pin.x3dh_floor, 0);
+        assert_eq!(ratchet(on).x3dh_version(), 2);
+
+        bundle.x3dh_max_version = None;
+        assert!(with_floor(&bundle, &alice, Some(&pin), true)
+            .outcome
+            .is_err());
+    }
+
+    #[test]
+    fn with_the_handshake_floor_switch_an_address_key_below_the_remembered_version_is_refused() {
+        let mut bundle = scoped_entry(ALIAS);
+        bundle.x3dh_max_version = Some(1);
+        assert!(
+            entry_with_floor(&bundle, DirectoryTrust::Unverified, None, false)
+                .outcome
+                .is_ok()
+        );
+        let refused = entry_with_floor(&bundle, DirectoryTrust::Unverified, None, true);
+        assert!(refused.pin.is_none());
+        assert!(refused.outcome.is_err());
+
+        let pin = RecipientPin {
+            x3dh_floor: 3,
+            ..pinned_to(&bundle.kem_identity_key, false)
+        };
+        bundle.x3dh_max_version = Some(2);
+        assert!(
+            entry_with_floor(&bundle, DirectoryTrust::Entry, Some(&pin), false)
+                .outcome
+                .is_ok()
+        );
+        assert!(
+            entry_with_floor(&bundle, DirectoryTrust::Entry, Some(&pin), true)
+                .outcome
+                .is_err()
+        );
+
+        bundle.x3dh_max_version = Some(3);
+        let kept = entry_with_floor(&bundle, DirectoryTrust::Entry, Some(&pin), true);
+        assert_eq!(kept.pin.clone().unwrap().x3dh_floor, 3);
+        assert_eq!(ratchet(kept).x3dh_version(), 3);
+    }
+
+    #[test]
+    fn with_the_handshake_floor_switch_an_address_key_does_not_raise_the_remembered_version() {
+        let bundle = scoped_entry(ALIAS);
+        let pin = pinned_to(&bundle.kem_identity_key, false);
+        let off = entry_with_floor(&bundle, DirectoryTrust::Entry, Some(&pin), false);
+        assert!(off.pin.unwrap().transcript_bound);
+        let on = entry_with_floor(&bundle, DirectoryTrust::Entry, Some(&pin), true);
+        let on_pin = on.pin.clone().unwrap();
+        assert!(!on_pin.transcript_bound);
+        assert_eq!(on_pin.x3dh_floor, 0);
+        assert_eq!(ratchet(on).x3dh_version(), 2);
     }
 }

@@ -34,6 +34,7 @@ use crate::crypto::vault::VaultContents;
 
 const FLOOR_DIR: &str = "vault_floor";
 const FLOOR_DOMAIN: &[u8] = b"aster-bridge-vault-floor-v1";
+const MAX_ADMITTED_UNBOUND: usize = 4;
 
 #[derive(Debug, Default, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultFloor {
@@ -45,6 +46,12 @@ pub struct VaultFloor {
     retired: BTreeSet<String>,
     #[serde(default)]
     pq_seen: bool,
+    #[serde(default)]
+    bound_seen: bool,
+    #[serde(default)]
+    admitted_unbound: Vec<String>,
+    #[serde(default)]
+    recovery_seen: Option<i64>,
 }
 
 fn floors() -> &'static Mutex<HashMap<Uuid, VaultFloor>> {
@@ -81,6 +88,10 @@ fn identity_id(armored: &str) -> Option<String> {
     (!normalized.is_empty()).then(|| tagged(b"identity", normalized.as_bytes()))
 }
 
+fn unbound_vault_id(vault_digest: &str) -> Option<String> {
+    (!vault_digest.is_empty()).then(|| tagged(b"unbound", vault_digest.as_bytes()))
+}
+
 fn storage_key_id(b64: &str) -> Option<String> {
     let bytes = Zeroizing::new(STANDARD.decode(b64.trim()).ok()?);
     (bytes.len() == 32).then(|| tagged(b"storage", &bytes))
@@ -91,6 +102,38 @@ impl VaultFloor {
         self.admits_keys(&material.identity_key, material.data_kek.as_deref().map(String::as_str))
     }
 
+    fn reports_new_recovery(&self, recovered_write_count: Option<i64>) -> bool {
+        match recovered_write_count {
+            Some(reported) if reported > 0 => self.recovery_seen.map_or(true, |seen| reported > seen),
+            _ => false,
+        }
+    }
+
+    fn admits_binding(
+        &self,
+        vault_bound: bool,
+        enforce_binding: bool,
+        vault_digest: &str,
+        recovered_write_count: Option<i64>,
+    ) -> bool {
+        vault_bound
+            || !enforce_binding
+            || !self.bound_seen
+            || self.reports_new_recovery(recovered_write_count)
+            || unbound_vault_id(vault_digest)
+                .is_some_and(|id| self.admitted_unbound.iter().any(|known| *known == id))
+    }
+
+    fn admit_unbound(&mut self, vault_digest: &str) {
+        let Some(id) = unbound_vault_id(vault_digest) else {
+            return;
+        };
+        self.admitted_unbound.retain(|known| *known != id);
+        self.admitted_unbound.push(id);
+        let excess = self.admitted_unbound.len().saturating_sub(MAX_ADMITTED_UNBOUND);
+        self.admitted_unbound.drain(..excess);
+    }
+
     fn admits_keys(&self, identity_key: &str, data_kek: Option<&str>) -> bool {
         let identity_retired = identity_id(identity_key).is_some_and(|id| self.retired.contains(&id));
         let storage_retired = data_kek
@@ -99,7 +142,10 @@ impl VaultFloor {
         !identity_retired && !storage_retired
     }
 
-    pub fn advance(&mut self, material: &VaultKeyMaterial) {
+    pub fn advance(&mut self, material: &VaultKeyMaterial, enforce_binding: bool) {
+        if enforce_binding && material.vault_bound {
+            self.bound_seen = true;
+        }
         let identity = identity_id(&material.identity_key);
         for previous in material.previous_keys.iter() {
             if let Some(id) = identity_id(previous) {
@@ -164,11 +210,47 @@ fn with_floor<R>(user_id: &Uuid, f: impl FnOnce(&mut VaultFloor) -> R) -> Result
 }
 
 pub fn check_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<bool, String> {
-    with_floor(user_id, |floor| floor.admits(material))
+    check_vault_with(
+        user_id,
+        material,
+        crate::config::enforce_vault_binding_floor(),
+    )
 }
 
-pub fn check_vault_contents(user_id: &Uuid, vault: &VaultContents) -> Result<bool, String> {
-    with_floor(user_id, |floor| floor.admits_keys(&vault.identity_key, vault.data_kek.as_deref()))
+fn check_vault_with(
+    user_id: &Uuid,
+    material: &VaultKeyMaterial,
+    enforce_binding: bool,
+) -> Result<bool, String> {
+    with_floor(user_id, |floor| {
+        floor.admits(material)
+            && floor.admits_binding(
+                material.vault_bound,
+                enforce_binding,
+                &material.vault_digest,
+                material.recovered_write_count,
+            )
+    })
+}
+
+pub fn check_vault_contents(
+    user_id: &Uuid,
+    vault: &VaultContents,
+    recovered_write_count: Option<i64>,
+) -> Result<bool, String> {
+    check_vault_contents_with(user_id, vault, crate::config::enforce_vault_binding_floor(), recovered_write_count)
+}
+
+fn check_vault_contents_with(
+    user_id: &Uuid,
+    vault: &VaultContents,
+    enforce_binding: bool,
+    recovered_write_count: Option<i64>,
+) -> Result<bool, String> {
+    with_floor(user_id, |floor| {
+        floor.admits_keys(&vault.identity_key, vault.data_kek.as_deref())
+            && floor.admits_binding(vault.vault_bound, enforce_binding, &vault.vault_digest, recovered_write_count)
+    })
 }
 
 pub fn admit_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> bool {
@@ -182,9 +264,48 @@ pub fn admit_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> bool {
 }
 
 pub fn record_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<(), String> {
+    record_vault_with(user_id, material, crate::config::enforce_vault_binding_floor(), false)
+}
+
+pub fn check_paired_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<bool, String> {
+    check_paired_vault_with(user_id, material, crate::config::enforce_vault_binding_floor())
+}
+
+fn check_paired_vault_with(
+    user_id: &Uuid,
+    material: &VaultKeyMaterial,
+    enforce_binding: bool,
+) -> Result<bool, String> {
+    check_vault_with(user_id, material, enforce_binding)
+}
+
+pub fn record_paired_vault(user_id: &Uuid, material: &VaultKeyMaterial) -> Result<(), String> {
+    record_vault_with(user_id, material, crate::config::enforce_vault_binding_floor(), true)
+}
+
+fn record_vault_with(
+    user_id: &Uuid,
+    material: &VaultKeyMaterial,
+    enforce_binding: bool,
+    paired: bool,
+) -> Result<(), String> {
     with_floor(user_id, |floor| {
+        let first_unbound = enforce_binding && paired && !material.vault_bound && !floor.bound_seen;
+        let recovered = floor.reports_new_recovery(material.recovered_write_count);
         let mut next = floor.clone();
-        next.advance(material);
+        if recovered && !material.vault_bound {
+            next.bound_seen = false;
+            next.admitted_unbound.clear();
+        }
+        next.advance(material, enforce_binding);
+        if first_unbound || (recovered && enforce_binding && !material.vault_bound) {
+            next.admit_unbound(&material.vault_digest);
+        }
+        if let Some(reported) = material.recovered_write_count.filter(|count| *count >= 0) {
+            if next.recovery_seen.map_or(true, |seen| reported > seen) {
+                next.recovery_seen = Some(reported);
+            }
+        }
         if next == *floor {
             return Ok(());
         }
@@ -246,7 +367,190 @@ pub(crate) mod tests {
             previous_keys: Zeroizing::new(previous.iter().map(|k| k.to_string()).collect()),
             ratchet_recovery: Default::default(),
             mail_legacy_retired: false,
+            vault_bound: false,
+            vault_digest: String::new(),
+            recovered_write_count: None,
         }
+    }
+
+    fn bound_material(identity: &str, data_kek: Option<[u8; 32]>) -> VaultKeyMaterial {
+        let mut bound = material(identity, &[], data_kek);
+        bound.vault_bound = true;
+        bound
+    }
+
+    #[test]
+    fn with_the_binding_switch_an_unbound_vault_is_refused_once_a_bound_one_was_seen() {
+        let (_serial, dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let unbound = material("id", &[], Some([3u8; 32]));
+        assert!(check_vault_with(&user, &unbound, true).unwrap());
+        record_vault_with(&user, &unbound, true, false).unwrap();
+        assert!(check_vault_with(&user, &unbound, true).unwrap());
+
+        let bound = bound_material("id", Some([3u8; 32]));
+        assert!(check_vault_with(&user, &bound, true).unwrap());
+        record_vault_with(&user, &bound, true, false).unwrap();
+
+        assert!(!check_vault_with(&user, &unbound, true).unwrap());
+        assert!(check_vault_with(&user, &unbound, false).unwrap());
+        assert!(check_vault_with(&user, &bound, true).unwrap());
+
+        floors()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        use_data_dir(dir.path());
+        assert!(!check_vault_with(&user, &unbound, true).unwrap());
+        record_vault_with(&user, &unbound, true, false).unwrap();
+        assert!(!check_vault_with(&user, &unbound, true).unwrap());
+    }
+
+    #[test]
+    fn with_the_binding_switch_unbound_vault_contents_are_refused_once_a_bound_one_was_seen() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let mut contents: VaultContents = serde_json::from_str(r#"{"identity_key":"id"}"#).unwrap();
+        assert!(check_vault_contents_with(&user, &contents, true, None).unwrap());
+        record_vault_with(&user, &bound_material("id", None), true, false).unwrap();
+        assert!(!check_vault_contents_with(&user, &contents, true, None).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, false, None).unwrap());
+        contents.vault_bound = true;
+        assert!(check_vault_contents_with(&user, &contents, true, None).unwrap());
+    }
+
+    #[test]
+    fn unbound_vault_contents_open_after_a_new_reset_is_reported() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let contents: VaultContents = serde_json::from_str(r#"{"identity_key":"id"}"#).unwrap();
+        let mut bound = bound_material("id", None);
+        bound.recovered_write_count = Some(2);
+        record_vault_with(&user, &bound, true, false).unwrap();
+        assert!(!check_vault_contents_with(&user, &contents, true, Some(2)).unwrap());
+        assert!(!check_vault_contents_with(&user, &contents, true, None).unwrap());
+        assert!(check_vault_contents_with(&user, &contents, true, Some(3)).unwrap());
+    }
+
+    fn unbound_from(identity: &str, vault_digest: &str) -> VaultKeyMaterial {
+        let mut unbound = material(identity, &[], Some([3u8; 32]));
+        unbound.vault_digest = vault_digest.to_string();
+        unbound
+    }
+
+    #[test]
+    fn without_the_binding_switch_a_bound_vault_is_not_remembered() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        record_vault_with(&user, &bound_material("id", Some([3u8; 32])), false, false).unwrap();
+        let unbound = unbound_from("id", "written-elsewhere");
+        assert!(check_vault_with(&user, &unbound, true).unwrap());
+        record_vault_with(&user, &unbound, false, true).unwrap();
+        assert!(load_floor(&user).unwrap_or_default().admitted_unbound.is_empty());
+    }
+
+    fn reset_vault(identity: &str, vault_digest: &str, recovered: i64) -> VaultKeyMaterial {
+        let mut reset = unbound_from(identity, vault_digest);
+        reset.recovered_write_count = Some(recovered);
+        reset
+    }
+
+    #[test]
+    fn an_unbound_vault_from_a_reset_opens_on_every_later_sign_in() {
+        let (_serial, dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let mut bound = bound_material("id", Some([3u8; 32]));
+        bound.recovered_write_count = Some(0);
+        record_vault_with(&user, &bound, true, false).unwrap();
+
+        let reset = reset_vault("id", "reset-vault", 5);
+        assert!(check_vault_with(&user, &reset, true).unwrap());
+        record_vault_with(&user, &reset, true, true).unwrap();
+
+        floors()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        use_data_dir(dir.path());
+        assert!(check_vault_with(&user, &reset, true).unwrap());
+        record_vault_with(&user, &reset, true, false).unwrap();
+        assert!(check_vault_with(&user, &reset_vault("id", "rewritten", 5), true).unwrap());
+    }
+
+    #[test]
+    fn an_unbound_vault_is_refused_when_no_new_recovery_is_reported() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let mut bound = bound_material("id", Some([3u8; 32]));
+        bound.recovered_write_count = Some(5);
+        record_vault_with(&user, &bound, true, false).unwrap();
+        assert!(!check_vault_with(&user, &reset_vault("id", "rolled-back", 5), true).unwrap());
+        assert!(!check_vault_with(&user, &reset_vault("id", "rolled-back", 4), true).unwrap());
+        assert!(!check_vault_with(&user, &unbound_from("id", "rolled-back"), true).unwrap());
+    }
+
+    #[test]
+    fn a_paired_unbound_vault_is_refused_once_a_bound_one_was_seen() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        record_vault_with(&user, &bound_material("id", Some([3u8; 32])), true, false).unwrap();
+        let unbound = unbound_from("other", "unbound-vault");
+        assert!(!check_paired_vault_with(&user, &unbound, true).unwrap());
+        record_vault_with(&user, &unbound, true, true).unwrap();
+        assert!(load_floor(&user).unwrap().admitted_unbound.is_empty());
+        assert!(!check_vault_with(&user, &unbound, true).unwrap());
+        assert!(!check_paired_vault_with(&user, &unbound, true).unwrap());
+        assert!(check_paired_vault_with(&user, &unbound, false).unwrap());
+    }
+
+    #[test]
+    fn a_paired_unbound_vault_is_kept_when_no_bound_one_was_seen() {
+        let (_serial, dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let reset = unbound_from("after-reset", "reset-vault");
+        assert!(check_paired_vault_with(&user, &reset, true).unwrap());
+        record_vault_with(&user, &reset, true, true).unwrap();
+        record_vault_with(&user, &bound_material("after-reset", Some([3u8; 32])), true, false).unwrap();
+        assert!(check_vault_with(&user, &reset, true).unwrap());
+        assert!(!check_vault_with(&user, &unbound_from("after-reset", "other-vault"), true).unwrap());
+
+        floors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
+        use_data_dir(dir.path());
+        assert!(check_vault_with(&user, &reset, true).unwrap());
+        let mut contents: VaultContents =
+            serde_json::from_str(r#"{"identity_key":"after-reset"}"#).unwrap();
+        contents.vault_digest = "reset-vault".to_string();
+        assert!(check_vault_contents_with(&user, &contents, true, None).unwrap());
+    }
+
+    #[test]
+    fn only_the_latest_paired_unbound_vaults_are_kept() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        let first = unbound_from("id", "first-vault");
+        record_vault_with(&user, &first, true, true).unwrap();
+        for n in 0..MAX_ADMITTED_UNBOUND {
+            record_vault_with(&user, &unbound_from("id", &format!("later-{n}")), true, true).unwrap();
+        }
+        record_vault_with(&user, &bound_material("id", Some([3u8; 32])), true, false).unwrap();
+        assert!(!check_vault_with(&user, &first, true).unwrap());
+        assert!(check_vault_with(&user, &unbound_from("id", "later-0"), true).unwrap());
+    }
+
+    #[test]
+    fn a_paired_vault_still_refuses_a_retired_key() {
+        let (_serial, _dir) = isolated_root();
+        let user = Uuid::new_v4();
+        record_vault_with(&user, &material("first", &[], None), true, false).unwrap();
+        record_vault_with(&user, &material("second", &["first"], None), true, false).unwrap();
+        assert!(!check_paired_vault(&user, &unbound_from("first", "old")).unwrap());
+    }
+
+    #[test]
+    fn an_older_key_record_without_the_bound_marker_still_loads() {
+        let read: VaultFloor = serde_json::from_str(r#"{"retired":[],"pq_seen":true}"#).unwrap();
+        assert!(!read.bound_seen);
+        assert!(read.admits_binding(false, true, "digest", None));
     }
 
     #[test]
@@ -254,10 +558,10 @@ pub(crate) mod tests {
         let mut floor = VaultFloor::default();
         let old = material("old-key", &[], Some([1u8; 32]));
         assert!(floor.admits(&old));
-        floor.advance(&old);
+        floor.advance(&old, true);
         let rotated = material("new-key", &["old-key"], Some([2u8; 32]));
         assert!(floor.admits(&rotated));
-        floor.advance(&rotated);
+        floor.advance(&rotated, true);
         assert!(!floor.admits(&old));
         assert!(!floor.admits(&material("new-key", &["old-key"], Some([1u8; 32]))));
         assert!(floor.admits(&rotated));
@@ -281,10 +585,10 @@ pub(crate) mod tests {
     #[test]
     fn a_storage_key_is_retired_only_after_it_was_current() {
         let mut floor = VaultFloor::default();
-        floor.advance(&material("id", &[], None));
+        floor.advance(&material("id", &[], None), true);
         assert!(floor.admits(&material("id", &[], Some([9u8; 32]))));
-        floor.advance(&material("id", &[], Some([9u8; 32])));
-        floor.advance(&material("id", &[], Some([8u8; 32])));
+        floor.advance(&material("id", &[], Some([9u8; 32])), true);
+        floor.advance(&material("id", &[], Some([8u8; 32])), true);
         assert!(!floor.admits(&material("id", &[], Some([9u8; 32]))));
         assert!(floor.admits(&material("id", &[], Some([8u8; 32]))));
     }
@@ -356,8 +660,8 @@ pub(crate) mod tests {
         let user = Uuid::new_v4();
         let floor_path = dir.path().join(FLOOR_DIR);
         let mut floor = VaultFloor::default();
-        floor.advance(&material("a", &[], Some([3u8; 32])));
-        floor.advance(&material("b", &["a"], Some([4u8; 32])));
+        floor.advance(&material("a", &[], Some([3u8; 32])), true);
+        floor.advance(&material("b", &["a"], Some([4u8; 32])), true);
         std::fs::create_dir_all(&floor_path).unwrap();
         crate::auth::device_identity::write_private_file(
             &floor_file(&floor_path, &user),
