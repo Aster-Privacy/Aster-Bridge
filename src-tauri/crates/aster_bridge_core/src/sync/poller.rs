@@ -10245,6 +10245,130 @@ mod tests {
         );
     }
 
+    type FolderListings = Arc<std::sync::Mutex<HashMap<&'static str, Vec<serde_json::Value>>>>;
+
+    async fn spawn_folder_routed_server(listings: FolderListings) -> String {
+        use axum::extract::Query;
+        use axum::{routing::get, Json, Router};
+        let app = Router::new()
+            .route(
+                "/bridge/v1/messages",
+                get(move |Query(q): Query<HashMap<String, String>>| {
+                    let listings = listings.clone();
+                    async move {
+                        let is = |key: &str, value: &str| q.get(key).map(String::as_str) == Some(value);
+                        let folder = if q.contains_key("label_token") {
+                            "custom"
+                        } else if is("is_trashed", "true") {
+                            "trash"
+                        } else if is("is_spam", "true") {
+                            "spam"
+                        } else if is("is_archived", "true") {
+                            "archive"
+                        } else if is("item_type", "received") {
+                            "inbox"
+                        } else {
+                            "other"
+                        };
+                        let items = listings.lock().unwrap().get(folder).cloned().unwrap_or_default();
+                        let total = items.len();
+                        Json(serde_json::json!({
+                            "items": items,
+                            "total": total,
+                            "has_more": false,
+                            "next_cursor": serde_json::Value::Null
+                        }))
+                    }
+                }),
+            )
+            .route(
+                "/mail/v1/attachments/by-mail/:id",
+                get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, with_empty_drafts(app)).await;
+        });
+        format!("http://127.0.0.1:{}", port)
+    }
+
+    fn spam_item_json(id: &str, subject: &str) -> serde_json::Value {
+        let mut item = server_item_json(id, subject);
+        item["is_spam"] = serde_json::json!(true);
+        item
+    }
+
+    fn trashed_item_json(id: &str, subject: &str) -> serde_json::Value {
+        let mut item = server_item_json(id, subject);
+        item["is_trashed"] = serde_json::json!(true);
+        item
+    }
+
+    fn cached_ids(db: &Database, folder: &str) -> Vec<String> {
+        let mut ids: Vec<String> = db
+            .list_cached_message_meta(folder)
+            .unwrap()
+            .into_iter()
+            .map(|m| m.aster_id)
+            .collect();
+        ids.sort();
+        ids
+    }
+
+    #[tokio::test]
+    async fn spam_filed_mail_stays_in_junk_and_out_of_the_pop3_inbox() {
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        let listings: FolderListings = Arc::new(std::sync::Mutex::new(HashMap::new()));
+        listings.lock().unwrap().insert(
+            "inbox",
+            vec![
+                server_item_json("keep", "kept"),
+                server_item_json("later-spam", "later spam"),
+                server_item_json("later-trash", "later trash"),
+            ],
+        );
+        listings
+            .lock()
+            .unwrap()
+            .insert("spam", vec![spam_item_json("blocked-to-spam", "blocked sender")]);
+
+        let base = spawn_folder_routed_server(listings.clone()).await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        let session = mock_session();
+
+        run_sync_pass(&session, &client, &db, None, true).await.unwrap();
+
+        assert_eq!(cached_ids(&db, "spam"), vec!["blocked-to-spam"]);
+        assert_eq!(cached_ids(&db, "inbox"), vec!["keep", "later-spam", "later-trash"]);
+
+        {
+            let mut guard = listings.lock().unwrap();
+            guard.insert("inbox", vec![server_item_json("keep", "kept")]);
+            guard.insert(
+                "spam",
+                vec![
+                    spam_item_json("blocked-to-spam", "blocked sender"),
+                    spam_item_json("later-spam", "later spam"),
+                ],
+            );
+            guard.insert("trash", vec![trashed_item_json("later-trash", "later trash")]);
+        }
+
+        run_sync_pass(&session, &client, &db, None, true).await.unwrap();
+
+        assert_eq!(cached_ids(&db, "inbox"), vec!["keep"]);
+        assert_eq!(cached_ids(&db, "spam"), vec!["blocked-to-spam", "later-spam"]);
+        assert_eq!(cached_ids(&db, "trash"), vec!["later-trash"]);
+
+        run_sync_pass(&session, &client, &db, None, false).await.unwrap();
+
+        assert_eq!(cached_ids(&db, "inbox"), vec!["keep"]);
+        assert_eq!(cached_ids(&db, "spam"), vec!["blocked-to-spam", "later-spam"]);
+        assert_eq!(cached_ids(&db, "trash"), vec!["later-trash"]);
+    }
+
     async fn spawn_append_race_backend(
         db: Arc<Database>,
         stalled_folder: &'static str,
