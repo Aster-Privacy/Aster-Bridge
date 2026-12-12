@@ -569,23 +569,12 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     message_key.zeroize();
     let nonce = Nonce::from_slice(&msg.nonce);
 
-    let order: &[bool] = match (&ad, msg.header_version) {
-        (Some(_), Some(version)) if version >= RATCHET_HEADER_VERSION_BOUND => &[true],
-        (Some(_), _) => &[true, false],
-        (None, _) => &[false],
-    };
-
-    for &with_ad in order {
-        let result = match (&ad, with_ad) {
-            (Some(ad), true) => cipher.decrypt(nonce, Payload { msg: &msg.ciphertext, aad: ad }),
-            _ => cipher.decrypt(nonce, msg.ciphertext.as_ref()),
-        };
-        if let Ok(plaintext) = result {
-            return String::from_utf8(plaintext).map_err(|e| format!("plaintext utf8: {}", e));
-        }
+    let plaintext = match &ad {
+        Some(ad) => cipher.decrypt(nonce, Payload { msg: &msg.ciphertext, aad: ad }),
+        None => cipher.decrypt(nonce, msg.ciphertext.as_ref()),
     }
-
-    Err("ratchet message decryption failed".to_string())
+    .map_err(|_| "ratchet message decryption failed".to_string())?;
+    String::from_utf8(plaintext).map_err(|e| format!("plaintext utf8: {}", e))
 }
 
 fn bootstrap_header_ad(
@@ -2128,9 +2117,31 @@ mod tests {
     }
 
     #[test]
-    fn versioned_header_still_opens_mail_sealed_without_its_binding() {
-        let pt = "sent by an older desktop build";
-        let b = build_sealed_message(pt, true, Some(2), false);
+    fn versioned_header_refuses_mail_sealed_without_its_binding() {
+        let pt = "sealed without a header binding";
+        let mut b = build_sealed_message(pt, true, Some(2), false);
+        assert!(decrypt_bootstrap(&b.keys, &b.msg).is_err());
+
+        b.msg.header_version = None;
+        assert_eq!(decrypt_bootstrap(&b.keys, &b.msg).unwrap(), pt);
+    }
+
+    #[test]
+    fn relabeled_legacy_bootstrap_with_changed_counters_is_refused() {
+        let pt = "legacy bootstrap body";
+        let mut b = build_sealed_message(pt, true, None, false);
+        assert_eq!(decrypt_bootstrap(&b.keys, &b.msg).unwrap(), pt);
+
+        for (previous_chain_length, message_number) in [(0, 0), (5, 0), (0, 7)] {
+            b.msg.header_version = Some(2);
+            b.msg.previous_chain_length = previous_chain_length;
+            b.msg.message_number = message_number;
+            assert!(decrypt_bootstrap(&b.keys, &b.msg).is_err());
+        }
+
+        b.msg.header_version = None;
+        b.msg.previous_chain_length = 0;
+        b.msg.message_number = 0;
         assert_eq!(decrypt_bootstrap(&b.keys, &b.msg).unwrap(), pt);
     }
 
