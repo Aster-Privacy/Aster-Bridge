@@ -2601,6 +2601,24 @@ where
                                     write_ok(&mut writer, &tag, "APPEND completed").await?;
                                     continue;
                                 }
+                                if existing.is_none() && folder == "sent" {
+                                    match crate::imap::append::sent_append_policy(&client, &session).await {
+                                        crate::imap::append::SentAppend::Store => {}
+                                        crate::imap::append::SentAppend::Skip => {
+                                            write_ok(&mut writer, &tag, "APPEND completed").await?;
+                                            continue;
+                                        }
+                                        crate::imap::append::SentAppend::Retry => {
+                                            write_no(
+                                                &mut writer,
+                                                &tag,
+                                                "[UNAVAILABLE] could not check your sent mail setting, try again",
+                                            )
+                                            .await?;
+                                            continue;
+                                        }
+                                    }
+                                }
                                 if let Some(uid) = existing {
                                     let sent_copy = if cmd.keywords.is_empty() {
                                         None

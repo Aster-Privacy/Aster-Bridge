@@ -936,6 +936,16 @@ pub struct DefaultSenderResponse {
     pub sender_id: Option<String>,
 }
 
+fn saves_sent_copies_by_default() -> bool {
+    true
+}
+
+#[derive(Debug, Deserialize)]
+pub struct SentCopiesResponse {
+    #[serde(default = "saves_sent_copies_by_default")]
+    pub save_sent_copies: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MailListQuery {
     pub item_type: Option<String>,
@@ -1271,6 +1281,25 @@ impl ApiClient {
 
         let body: DefaultSenderResponse = resp.json().await.map_err(BridgeError::from)?;
         Ok(body.sender_id)
+    }
+
+    pub async fn get_sent_copies(&self, access_token: &str) -> Result<bool> {
+        let resp = self.client
+            .get(format!("{}/settings/v1/preferences/sent-copies", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(true);
+        }
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let body: SentCopiesResponse = resp.json().await.map_err(BridgeError::from)?;
+        Ok(body.save_sent_copies)
     }
 
     pub async fn get_sending_blocks(&self, access_token: &str) -> Result<SendingBlocks> {
