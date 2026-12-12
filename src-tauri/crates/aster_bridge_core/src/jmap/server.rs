@@ -648,6 +648,72 @@ mod e2e_tests {
     }
 
     #[tokio::test]
+    async fn email_query_then_get_returns_plain_text_previews_over_http() {
+        let (base, auth, db, _dir) = start_server_with_db().await;
+        let html = format!(
+            "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"><style>{}</style></head><body><h1>Example notification</h1><p>Your build &amp; deploy finished.</p><script>track()</script></body></html>",
+            ".row { margin: 0; }\n".repeat(200)
+        );
+        db.upsert_cached_message(
+            "h1",
+            "Inbox",
+            Some("Example notification"),
+            Some("alice@example.com"),
+            Some("tester@aster.test"),
+            Some("2026-05-21T10:00:00Z"),
+            html.len() as i64,
+            Some(&html),
+            Some("{\"is_html\":true,\"message_id\":\"h1@test\"}"),
+        )
+        .unwrap();
+        db.upsert_cached_message(
+            "t1",
+            "Inbox",
+            Some("Plain note"),
+            Some("alice@example.com"),
+            Some("tester@aster.test"),
+            Some("2026-05-20T10:00:00Z"),
+            12,
+            Some("Plain  body"),
+            Some("{\"is_html\":false,\"message_id\":\"t1@test\"}"),
+        )
+        .unwrap();
+
+        let body = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Email/query", {"sort": [{"property":"receivedAt","isAscending":false}]}, "c0"],
+                ["Email/get", {
+                    "#ids": {"resultOf":"c0","name":"Email/query","path":"/ids"},
+                    "properties": ["subject","preview"]
+                }, "c1"]
+            ]
+        });
+        let r = reqwest::Client::new()
+            .post(format!("{}/jmap/api", base))
+            .header("authorization", auth)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        let v: serde_json::Value = r.json().await.unwrap();
+        let list = v["methodResponses"][1][1]["list"].as_array().unwrap();
+        let preview_of = |subject: &str| {
+            list.iter()
+                .find(|m| m["subject"] == subject)
+                .and_then(|m| m["preview"].as_str())
+                .unwrap()
+                .to_string()
+        };
+        assert_eq!(
+            preview_of("Example notification"),
+            "Example notification Your build & deploy finished."
+        );
+        assert_eq!(preview_of("Plain note"), "Plain body");
+    }
+
+    #[tokio::test]
     async fn search_snippet_marks_term() {
         let (base, auth, db, _dir) = start_server_with_db().await;
         seed_message(&db, "s1", "Inbox", "Quarterly report", "The numbers look great this quarter");

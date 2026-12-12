@@ -240,7 +240,7 @@ fn serialize_email(
     full_map.insert("subject".to_string(), json!(subject));
     full_map.insert("sentAt".to_string(), json!(received_at));
     full_map.insert("hasAttachment".to_string(), json!(attachment_count > 0 || !attachments.is_empty()));
-    full_map.insert("preview".to_string(), json!(preview_of(m.body_text.as_deref())));
+    full_map.insert("preview".to_string(), json!(preview_of(m.body_text.as_deref(), is_html)));
     if include_body_values {
         full_map.insert("bodyValues".to_string(), Value::Object(body_values));
     }
@@ -289,8 +289,11 @@ fn meta_addresses(meta: &Value, key: &str) -> Value {
     crate::address::jmap_addresses(crate::address::meta_address_text(meta, key).as_deref())
 }
 
-fn preview_of(body: Option<&str>) -> String {
+fn preview_of(body: Option<&str>, is_html: bool) -> String {
     let Some(b) = body else { return String::new() };
+    if is_html {
+        return crate::jmap::preview::from_html(b);
+    }
     let stripped: String = b
         .chars()
         .filter(|c| !c.is_control() || *c == ' ')
@@ -1346,18 +1349,157 @@ mod tests {
 
     #[test]
     fn preview_collapses_whitespace_and_controls() {
-        let p = preview_of(Some("  hello   world  foo  "));
+        let p = preview_of(Some("  hello   world  foo  "), false);
         assert_eq!(p, "hello world foo");
-        let stripped = preview_of(Some("a\tb\nc"));
+        let stripped = preview_of(Some("a\tb\nc"), false);
         assert_eq!(stripped, "abc");
-        assert_eq!(preview_of(None), "");
+        assert_eq!(preview_of(None, false), "");
+        assert_eq!(preview_of(None, true), "");
     }
 
     #[test]
     fn preview_truncates_to_256() {
         let long = "a ".repeat(400);
-        let p = preview_of(Some(&long));
+        let p = preview_of(Some(&long), false);
         assert!(p.chars().count() <= 256);
+    }
+
+    async fn stored_preview(folder: &str, body: Option<&str>, is_html: bool) -> String {
+        let (ctx, _d) = test_ctx();
+        let mut m = cached("pv1", folder);
+        m.body_text = body.map(str::to_string);
+        m.raw_headers = Some(json!({"is_html": is_html, "message_id": "pv1@test"}).to_string());
+        insert_msg(&ctx, &m);
+        let res = ok(get(&ctx, json!({"ids": ["pv1"], "properties": ["subject", "preview"]})).await);
+        assert_eq!(res["list"][0]["subject"], json!("Hello World"));
+        res["list"][0]["preview"].as_str().unwrap().to_string()
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_of_a_plain_text_message_is_unchanged() {
+        assert_eq!(
+            stored_preview("inbox", Some("  Lunch   at noon?  See you there. "), false).await,
+            "Lunch at noon? See you there."
+        );
+        assert_eq!(
+            stored_preview("inbox", Some("<b>not markup</b> in a plain message"), false).await,
+            "<b>not markup</b> in a plain message"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_of_an_html_only_message_is_readable_text() {
+        let html = "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\"></head><body><p>Hi <b>Sam</b>,</p><p>Your invoice is ready.</p></body></html>";
+        assert_eq!(stored_preview("inbox", Some(html), true).await, "Hi Sam, Your invoice is ready.");
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_of_a_message_stored_from_both_alternatives_is_readable_text() {
+        let html = "<html><body><div>Weekly digest</div><div>3 new replies</div></body></html>";
+        assert_eq!(stored_preview("inbox", Some(html), true).await, "Weekly digest 3 new replies");
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_decodes_entities_and_keeps_unicode() {
+        let html = "<p>Caf&eacute; &amp; cr&egrave;me &mdash; \u{65e5}\u{672c}\u{8a9e} &#x1F389; &lt;3&nbsp;you</p>";
+        assert_eq!(
+            stored_preview("inbox", Some(html), true).await,
+            "Caf\u{e9} & cr\u{e8}me \u{2014} \u{65e5}\u{672c}\u{8a9e} \u{1F389} <3 you"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_leaves_out_metadata_scripts_and_styles() {
+        let html = "<html><head><title>Tab title</title><meta name=\"viewport\" content=\"width=device-width\"><style>.x { color: red }</style><script>track('open')</script></head><body><style>p { margin: 0 }</style><p>Only this shows</p><script>alert(1)</script><!-- a comment --></body></html>";
+        assert_eq!(stored_preview("inbox", Some(html), true).await, "Only this shows");
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_finds_the_body_behind_a_long_html_head() {
+        let css = ".card { padding: 0 0 0 0; margin: 0; }\n".repeat(300);
+        let html = format!(
+            "<!DOCTYPE html><html><head><meta charset=\"utf-8\"><style>{}</style></head><body><p>Short and readable.</p></body></html>",
+            css
+        );
+        assert_eq!(stored_preview("inbox", Some(&html), true).await, "Short and readable.");
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_copes_with_malformed_html() {
+        assert_eq!(
+            stored_preview("inbox", Some("<p><b>Unclosed <i>tags & a < b <div class=\"cut"), true).await,
+            "Unclosed tags & a < b"
+        );
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_of_empty_messages_is_empty() {
+        assert_eq!(stored_preview("inbox", None, false).await, "");
+        assert_eq!(stored_preview("inbox", Some(""), false).await, "");
+        assert_eq!(stored_preview("inbox", Some(""), true).await, "");
+        assert_eq!(stored_preview("inbox", Some("<html><head></head><body>&nbsp;</body></html>"), true).await, "");
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_is_cut_on_character_boundaries() {
+        for glyph in ["x", "\u{e9}", "\u{65e5}", "\u{1F389}"] {
+            let html = format!("<p>{}</p>", glyph.repeat(500));
+            let preview = stored_preview("inbox", Some(&html), true).await;
+            assert_eq!(preview.chars().count(), 256, "glyph {:?}", glyph);
+            assert!(preview.chars().all(|c| c.to_string() == glyph));
+        }
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_of_an_archived_message_is_corrected_on_read() {
+        let (ctx, _d) = test_ctx();
+        let html = "<html><head><style>a{}</style></head><body><p>Archived <b>mail</b></p></body></html>";
+        let mut m = cached("old1", "archive");
+        m.body_text = Some(html.to_string());
+        m.raw_headers = Some(json!({"is_html": true}).to_string());
+        insert_msg(&ctx, &m);
+        let res = ok(get(&ctx, json!({"ids": ["old1"], "properties": ["preview"]})).await);
+        assert_eq!(res["list"][0]["preview"], json!("Archived mail"));
+        let stored = ctx.db.get_cached_message("old1").unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some(html));
+    }
+
+    #[tokio::test]
+    async fn email_get_preview_does_not_change_bodies_attachments_or_structure() {
+        let (ctx, _d) = test_ctx();
+        let html = "<html><head><style>a{}</style></head><body><p>Hello <b>there</b></p><img src=\"cid:logo@x\"></body></html>";
+        let mut m = cached("st1", "inbox");
+        m.body_text = Some(html.to_string());
+        m.raw_headers = Some(json!({"is_html": true}).to_string());
+        insert_msg(&ctx, &m);
+        ctx.db
+            .replace_message_attachments(
+                "st1",
+                &[CachedAttachment {
+                    seq: 0,
+                    name: "report.pdf".to_string(),
+                    content_type: "application/pdf".to_string(),
+                    content_id: None,
+                    is_inline: false,
+                    size: 2048,
+                    data: vec![b'x'; 16],
+                }],
+            )
+            .unwrap();
+        ctx.db.set_attachments_state("st1", ATTACHMENTS_STORED).unwrap();
+
+        let structural = json!({"ids": ["st1"], "properties": ["bodyValues", "textBody", "htmlBody", "attachments", "bodyStructure", "hasAttachment", "size"]});
+        let before = ok(get(&ctx, structural.clone()).await);
+        let with_preview = ok(get(&ctx, json!({"ids": ["st1"], "properties": ["preview"]})).await);
+        let after = ok(get(&ctx, structural).await);
+        assert_eq!(with_preview["list"][0]["preview"], json!("Hello there"));
+        assert_eq!(before, after);
+        assert_eq!(after["list"][0]["bodyValues"]["1"]["value"], json!(html));
+        assert_eq!(after["list"][0]["htmlBody"][0]["type"], json!("text/html"));
+        assert_eq!(after["list"][0]["attachments"][0]["name"], json!("report.pdf"));
+        assert_eq!(after["list"][0]["bodyStructure"]["type"], json!("multipart/mixed"));
+        let stored = ctx.db.get_cached_message("st1").unwrap().unwrap();
+        assert_eq!(stored.body_text.as_deref(), Some(html));
     }
 
     #[test]
