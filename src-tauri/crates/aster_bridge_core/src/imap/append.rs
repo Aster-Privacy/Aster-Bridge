@@ -537,6 +537,26 @@ pub fn was_recently_sent(raw_message: &[u8]) -> bool {
     })
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SentAppend {
+    Store,
+    Skip,
+    Retry,
+}
+
+pub fn sent_append_for(saves_sent_copies: Option<bool>) -> SentAppend {
+    match saves_sent_copies {
+        Some(true) => SentAppend::Store,
+        Some(false) => SentAppend::Skip,
+        None => SentAppend::Retry,
+    }
+}
+
+pub async fn sent_append_policy(client: &ApiClient, session: &Arc<RwLock<Session>>) -> SentAppend {
+    let token = session.read().await.access_token.to_string();
+    sent_append_for(client.get_sent_copies(&token).await.ok())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AppendOutcome {
     Stored { uid: u32, aster_id: String },
@@ -2243,5 +2263,75 @@ Cc: dea@old.example
         .await
         .unwrap();
         assert_eq!(import_job_slot().lock().await.get(&base_url).map(String::as_str), Some("job-2"));
+    }
+
+    fn sent_copy_session() -> Arc<RwLock<Session>> {
+        Arc::new(RwLock::new(Session {
+            data_kek: None,
+            user_id: uuid::Uuid::new_v4(),
+            username: "tester".to_string(),
+            email: "tester@aster.test".to_string(),
+            access_token: zeroize::Zeroizing::new("stub".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery: Default::default(),
+            external_pgp_key: None,
+        }))
+    }
+
+    async fn sent_copies_policy_with(status: u16, body: &'static str) -> SentAppend {
+        use axum::http::StatusCode;
+        use axum::routing::get;
+
+        let app = axum::Router::new().route(
+            "/settings/v1/preferences/sent-copies",
+            get(move || async move {
+                (
+                    StatusCode::from_u16(status).unwrap(),
+                    [("content-type", "application/json")],
+                    body,
+                )
+            }),
+        );
+        let base = spawn_mock(app).await;
+        let client = ApiClient::new_with_base_url(&base);
+        sent_append_policy(&client, &sent_copy_session()).await
+    }
+
+    #[tokio::test]
+    async fn an_append_to_sent_is_skipped_when_sent_copies_are_off() {
+        assert_eq!(
+            sent_copies_policy_with(200, r#"{"save_sent_copies":false}"#).await,
+            SentAppend::Skip
+        );
+    }
+
+    #[tokio::test]
+    async fn an_append_to_sent_is_stored_when_sent_copies_are_on() {
+        assert_eq!(
+            sent_copies_policy_with(200, r#"{"save_sent_copies":true}"#).await,
+            SentAppend::Store
+        );
+    }
+
+    #[tokio::test]
+    async fn an_append_to_sent_waits_when_the_setting_cannot_be_read() {
+        assert_eq!(
+            sent_copies_policy_with(503, r#"{"error":"unavailable"}"#).await,
+            SentAppend::Retry
+        );
+    }
+
+    #[tokio::test]
+    async fn a_server_without_the_setting_keeps_sent_copies() {
+        assert_eq!(sent_copies_policy_with(404, "{}").await, SentAppend::Store);
     }
 }
