@@ -936,6 +936,14 @@ pub struct DefaultSenderResponse {
     pub sender_id: Option<String>,
 }
 
+#[derive(Debug, Default, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct DisplayAddressPreference {
+    #[serde(default)]
+    pub display_sender_id: Option<String>,
+    #[serde(default)]
+    pub entitled: bool,
+}
+
 fn saves_sent_copies_by_default() -> bool {
     true
 }
@@ -1281,6 +1289,24 @@ impl ApiClient {
 
         let body: DefaultSenderResponse = resp.json().await.map_err(BridgeError::from)?;
         Ok(body.sender_id)
+    }
+
+    pub async fn get_display_address(&self, access_token: &str) -> Result<DisplayAddressPreference> {
+        let resp = self.client
+            .get(format!("{}/settings/v1/preferences/display-address", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(DisplayAddressPreference::default());
+        }
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        resp.json().await.map_err(BridgeError::from)
     }
 
     pub async fn get_sent_copies(&self, access_token: &str) -> Result<bool> {
