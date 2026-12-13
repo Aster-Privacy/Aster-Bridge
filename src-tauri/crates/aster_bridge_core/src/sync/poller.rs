@@ -5175,6 +5175,68 @@ mod tests {
     }
 
     #[test]
+    fn cache_mail_item_gives_a_reply_and_its_original_one_thread_in_either_order() {
+        let envelope = |subject: &str, message_id: &str, chain: Option<&str>| {
+            let mut json = serde_json::json!({
+                "subject": subject,
+                "from": {"name": "GitHub", "email": "notifications@github.com"},
+                "to": ["bob@example.com"],
+                "date": "Wed, 21 May 2026 10:00:00 +0000",
+                "body_text": "hi",
+                "message_id": message_id,
+            });
+            if let Some(chain) = chain {
+                json["in_reply_to"] = serde_json::json!(chain);
+                json["references"] = serde_json::json!(chain);
+            }
+            json
+        };
+        for original_first in [true, false] {
+            let (_dir, db) = temp_db();
+            let original = item_with_envelope("orig", &envelope("[Org/repo] Add x", "<org/repo/pull/3@github.com>", None));
+            let reply = item_with_envelope(
+                "reply",
+                &envelope("Re: [Org/repo] Add x", "<org/repo/pull/3/c9@github.com>", Some("<org/repo/pull/3@github.com>")),
+            );
+            let lone = item_with_envelope(
+                "lone",
+                &serde_json::json!({
+                    "subject": "no ids",
+                    "from": {"name": "A", "email": "a@example.com"},
+                    "to": ["bob@example.com"],
+                    "date": "Wed, 21 May 2026 10:00:00 +0000",
+                    "body_text": "x",
+                }),
+            );
+            let order = if original_first { [&original, &reply, &lone] } else { [&reply, &original, &lone] };
+            for item in order {
+                assert!(cache_mail_item(&db, "inbox", item, b"pass", IK, &[], &[]).was_new);
+            }
+            let thread = |id: &str| db.get_cached_message(id).unwrap().unwrap().thread_id;
+            assert!(thread("orig").is_some());
+            assert_eq!(thread("orig"), thread("reply"), "original first: {}", original_first);
+            assert_eq!(thread("lone"), None);
+        }
+    }
+
+    #[test]
+    fn recaching_a_message_keeps_its_thread_id() {
+        let (_dir, db) = temp_db();
+        let json = serde_json::json!({
+            "subject": "Re: x", "from": {"name": "A", "email": "a@example.com"}, "to": ["b@example.com"],
+            "date": "Wed, 21 May 2026 10:00:00 +0000", "body_text": "hi",
+            "message_id": "<r@x.test>", "references": "<root@x.test>",
+        });
+        let item = item_with_envelope("r1", &json);
+        cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
+        let first = db.get_cached_message("r1").unwrap().unwrap().thread_id;
+        assert!(first.is_some());
+        db.with_conn(|c| c.execute("UPDATE message_cache SET body_cached = 0", [])).unwrap();
+        cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
+        assert_eq!(db.get_cached_message("r1").unwrap().unwrap().thread_id, first);
+    }
+
+    #[test]
     fn cache_mail_item_keeps_cc_bcc_and_reply_to() {
         let (_dir, db) = temp_db();
         // The web app's envelope: recipients as {name, email} objects.
