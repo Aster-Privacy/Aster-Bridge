@@ -851,15 +851,58 @@ async fn keep_waiting_on_held_code(app_handle: &tauri::AppHandle) -> bool {
     true
 }
 
+async fn restore_linked_device(app_handle: &tauri::AppHandle, generation: u64) {
+    let mut attempt: u32 = 0;
+    let mut definitive_failures: u32 = 0;
+    loop {
+        attempt = attempt.saturating_add(1);
+        let (config, identity, client) = {
+            let app_state: State<AppState> = app_handle.state();
+            let guard = app_state.0.lock().await;
+            if guard.identity.device_id.is_none() || guard.session.is_some() {
+                return;
+            }
+            (guard.config.clone(), guard.identity.clone(), guard.client.clone())
+        };
+
+        let restore_result = auth::session::restore_or_login(&config, &identity, &client).await;
+        drop(identity);
+
+        let e = match restore_result {
+            Ok(session) => {
+                adopt_session(app_handle, session, generation).await;
+                return;
+            }
+            Err(e) => e,
+        };
+        if runtime::is_definitive_device_failure(&e) {
+            definitive_failures = definitive_failures.saturating_add(1);
+        } else {
+            definitive_failures = 0;
+        }
+        let Some(wait) =
+            handle_restore_failure(app_handle, e, generation, definitive_failures, attempt).await
+        else {
+            return;
+        };
+        tokio::time::sleep(wait).await;
+        if !guard_status::SIGN_IN_GENERATION.is_current(generation) {
+            return;
+        }
+    }
+}
+
 async fn handle_restore_failure(
     app_handle: &tauri::AppHandle,
     e: aster_bridge_core::error::BridgeError,
     generation: u64,
-) {
+    definitive_failures: u32,
+    attempt: u32,
+) -> Option<std::time::Duration> {
     use aster_bridge_core::error::BridgeError;
     if !guard_status::SIGN_IN_GENERATION.is_current(generation) {
         discard_stale_sign_in(app_handle).await;
-        return;
+        return None;
     }
     match &e {
         BridgeError::GuardPending { .. } => {
@@ -867,17 +910,17 @@ async fn handle_restore_failure(
             aster_bridge_core::account_state::record_error(&e);
             watch_activation(app_handle.clone());
             let _ = app_handle.emit("state_updated", ());
-            return;
+            return None;
         }
         BridgeError::SignInDenied => {
             tracing::info!("the held sign-in was declined");
             end_held_sign_in(app_handle, generation, "denied").await;
-            return;
+            return None;
         }
         BridgeError::SignInExpired => {
             tracing::info!("the held sign-in code expired");
             end_held_sign_in(app_handle, generation, "expired").await;
-            return;
+            return None;
         }
         BridgeError::GuardRequired(_) => {
             tracing::warn!("this device needs to sign in again; its stored sign-in is kept");
@@ -885,28 +928,46 @@ async fn handle_restore_failure(
                 aster_bridge_core::account_state::AccountState::SignInAgain,
             );
             let _ = app_handle.emit("state_updated", ());
-            return;
+            return None;
         }
         BridgeError::Network(_) => {
             if keep_waiting_on_held_code(app_handle).await {
-                return;
+                return None;
             }
         }
         BridgeError::Api(msg) if msg.starts_with("429") || msg.starts_with('5') => {
             if keep_waiting_on_held_code(app_handle).await {
-                return;
+                return None;
             }
         }
         _ => {}
     }
-    let msg = e.to_string();
-    tracing::warn!("auto-login failed, setup required: {}", msg);
     if matches!(e, BridgeError::ClientUpgradeRequired(_)) {
+        tracing::warn!("auto-login failed, update required: {}", e);
         aster_bridge_core::account_state::record(
             aster_bridge_core::account_state::AccountState::UpdateRequired,
         );
-    } else if msg.contains("401") || msg.to_lowercase().contains("unauthorized") {
-        forget_device(app_handle, generation).await;
+        return None;
+    }
+    match runtime::restore_failure_step(&e, definitive_failures, attempt) {
+        runtime::RestoreStep::ForgetDevice => {
+            tracing::warn!("the server no longer accepts this device, setup required: {}", e);
+            forget_device(app_handle, generation).await;
+            None
+        }
+        runtime::RestoreStep::RetryIn(wait) => {
+            tracing::warn!(
+                "auto-login failed (attempt {}), keeping this device linked and retrying in {}s: {}",
+                attempt,
+                wait.as_secs(),
+                e
+            );
+            Some(wait)
+        }
+        runtime::RestoreStep::KeepLink => {
+            tracing::warn!("auto-login failed, setup required: {}", e);
+            None
+        }
     }
 }
 
@@ -951,7 +1012,15 @@ fn watch_activation(app_handle: tauri::AppHandle) {
                     let _ = app_handle.emit("state_updated", ());
                 }
                 Err(e) => {
-                    handle_restore_failure(&app_handle, e, generation).await;
+                    let definitive_failures = u32::from(runtime::is_definitive_device_failure(&e));
+                    if let Some(wait) =
+                        handle_restore_failure(&app_handle, e, generation, definitive_failures, 1).await
+                    {
+                        tokio::time::sleep(wait).await;
+                        if guard_status::SIGN_IN_GENERATION.is_current(generation) {
+                            restore_linked_device(&app_handle, generation).await;
+                        }
+                    }
                     break;
                 }
             }
@@ -2352,20 +2421,7 @@ fn main() {
                 let app_handle = app.handle().clone();
                 tauri::async_runtime::spawn(async move {
                     let generation = guard_status::SIGN_IN_GENERATION.current();
-                    let (config, identity, client) = {
-                        let app_state: State<AppState> = app_handle.state();
-                        let guard = app_state.0.lock().await;
-                        (guard.config.clone(), guard.identity.clone(), guard.client.clone())
-                    };
-
-                    let restore_result =
-                        auth::session::restore_or_login(&config, &identity, &client).await;
-                    drop(identity);
-
-                    match restore_result {
-                        Ok(session) => adopt_session(&app_handle, session, generation).await,
-                        Err(e) => handle_restore_failure(&app_handle, e, generation).await,
-                    }
+                    restore_linked_device(&app_handle, generation).await;
                 });
             }
 
