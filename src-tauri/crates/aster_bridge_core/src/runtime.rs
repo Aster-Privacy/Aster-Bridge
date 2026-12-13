@@ -37,6 +37,9 @@ pub use crate::network::LOOPBACK_HOST;
 const PLAN_CHECK_ATTEMPTS: u8 = 3;
 const SESSION_EXPIRED_AFTER_FAILURES: u32 = 5;
 const DEVICE_REVOKED_AFTER_FAILURES: u32 = 3;
+const RESTORE_CONFIRM_WAIT: Duration = Duration::from_secs(10);
+const RESTORE_RETRY_BASE: Duration = Duration::from_secs(5);
+const RESTORE_RETRY_CEILING: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -285,6 +288,32 @@ pub fn is_definitive_device_failure(error: &BridgeError) -> bool {
         BridgeError::Api(msg) => msg.starts_with("401") || msg.starts_with("404"),
         _ => false,
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreStep {
+    ForgetDevice,
+    RetryIn(Duration),
+    KeepLink,
+}
+
+pub fn restore_failure_step(error: &BridgeError, definitive_failures: u32, attempt: u32) -> RestoreStep {
+    if is_definitive_device_failure(error) {
+        if device_revocation_confirmed(definitive_failures) {
+            return RestoreStep::ForgetDevice;
+        }
+        return RestoreStep::RetryIn(RESTORE_CONFIRM_WAIT);
+    }
+    let retryable = match error {
+        BridgeError::Network(_) => true,
+        BridgeError::Api(msg) => msg.starts_with("429") || msg.starts_with("408") || msg.starts_with('5'),
+        _ => false,
+    };
+    if !retryable {
+        return RestoreStep::KeepLink;
+    }
+    let shift = attempt.saturating_sub(1).min(8);
+    RestoreStep::RetryIn(RESTORE_RETRY_BASE.saturating_mul(1 << shift).min(RESTORE_RETRY_CEILING))
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, serde::Serialize)]
@@ -1034,6 +1063,77 @@ mod token_refresh_wait_tests {
         assert!(!device_revocation_confirmed(1));
         assert!(!device_revocation_confirmed(DEVICE_REVOKED_AFTER_FAILURES - 1));
         assert!(device_revocation_confirmed(DEVICE_REVOKED_AFTER_FAILURES));
+    }
+}
+
+#[cfg(test)]
+mod restore_failure_tests {
+    use super::*;
+
+    fn rejected() -> BridgeError {
+        BridgeError::Api("401 Unauthorized: unauthorized".to_string())
+    }
+
+    fn network_error() -> BridgeError {
+        BridgeError::Network(reqwest::Client::new().get("not a url").build().unwrap_err())
+    }
+
+    fn retries(step: RestoreStep) -> bool {
+        matches!(step, RestoreStep::RetryIn(_))
+    }
+
+    #[test]
+    fn restart_sign_in_keeps_the_link_until_removal_is_confirmed() {
+        for failures in 1..DEVICE_REVOKED_AFTER_FAILURES {
+            assert!(retries(restore_failure_step(&rejected(), failures, failures)));
+        }
+        assert!(retries(restore_failure_step(
+            &BridgeError::Api("404 Not Found: ".to_string()),
+            1,
+            1,
+        )));
+        assert_eq!(
+            restore_failure_step(&rejected(), DEVICE_REVOKED_AFTER_FAILURES, DEVICE_REVOKED_AFTER_FAILURES),
+            RestoreStep::ForgetDevice
+        );
+    }
+
+    #[test]
+    fn restart_sign_in_retries_server_and_network_errors() {
+        let server_errors = [
+            BridgeError::Api("502 Bad Gateway: ray id 8e401f2c".to_string()),
+            BridgeError::Api("503 Service Unavailable: upstream unauthorized".to_string()),
+            BridgeError::Api("429 Too Many Requests: slow down".to_string()),
+            network_error(),
+        ];
+        for error in &server_errors {
+            for attempt in [1, 5, 50] {
+                assert!(retries(restore_failure_step(error, 0, attempt)), "{}", error);
+            }
+        }
+    }
+
+    #[test]
+    fn restart_sign_in_backs_off_to_a_ceiling() {
+        let wait = |attempt| match restore_failure_step(&network_error(), 0, attempt) {
+            RestoreStep::RetryIn(wait) => wait,
+            other => panic!("expected a retry, got {:?}", other),
+        };
+        assert!(wait(1) < wait(3));
+        assert_eq!(wait(40), wait(400));
+        assert!(wait(400) <= Duration::from_secs(300));
+    }
+
+    #[test]
+    fn restart_sign_in_never_forgets_on_local_errors() {
+        let local_errors = [
+            BridgeError::Auth("no stored passphrase - first-time setup required".to_string()),
+            BridgeError::Auth("unauthorized keychain read".to_string()),
+            BridgeError::ClientUpgradeRequired("update".to_string()),
+        ];
+        for error in &local_errors {
+            assert_eq!(restore_failure_step(error, 0, 1), RestoreStep::KeepLink, "{}", error);
+        }
     }
 }
 
