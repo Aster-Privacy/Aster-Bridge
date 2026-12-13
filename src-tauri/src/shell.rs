@@ -280,20 +280,25 @@ pub fn refresh_tray(app: &AppHandle) {
     let handle = app.clone();
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<AppState> = handle.state();
-        let (signed_in, running, port, db) = {
+        let (signed_in, linked, running, port, db) = {
             let guard = state.0.lock().await;
-            (guard.session.is_some(), guard.running(), guard.bound_ports().imap, guard.db.clone())
+            (
+                guard.session.is_some(),
+                guard.identity.device_id.is_some(),
+                guard.running(),
+                guard.bound_ports().imap,
+                guard.db.clone(),
+            )
         };
         let pending = db.outbox_pending_count().unwrap_or(0);
-        let status_text = if !signed_in {
-            "Bridge: Not signed in".to_string()
-        } else if running && pending > 0 {
-            format!("Bridge: Running, {} message(s) waiting to send", pending)
-        } else if running {
-            format!("Bridge: Running on port {}", port)
-        } else {
-            "Bridge: Stopped".to_string()
-        };
+        let status_text = crate::guard_status::tray_status_text(
+            signed_in,
+            linked,
+            crate::guard_status::restore_state(),
+            running,
+            pending,
+            port,
+        );
         let toggle_text = if running { "Stop Bridge" } else { "Start Bridge" };
         let menu_state: tauri::State<TrayMenuState> = handle.state();
         let guard = menu_state.0.lock();

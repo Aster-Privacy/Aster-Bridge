@@ -82,6 +82,9 @@ pub enum BridgeError {
 
     #[error("{0}")]
     SendingDisabled(String),
+
+    #[error("keystore_unavailable: {0}")]
+    KeystoreUnavailable(String),
 }
 
 pub const SENDING_DISABLED_TEXT: &str = "Sending from this alias is disabled. First enable it.";
@@ -115,6 +118,10 @@ mod tests {
         assert_eq!(
             BridgeError::ClientUpgradeRequired("update".to_string()).to_string(),
             "client_upgrade_required: update"
+        );
+        assert_eq!(
+            BridgeError::KeystoreUnavailable("locked".to_string()).to_string(),
+            "keystore_unavailable: locked"
         );
     }
 

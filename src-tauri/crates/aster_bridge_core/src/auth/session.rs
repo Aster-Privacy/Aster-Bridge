@@ -602,6 +602,14 @@ fn apply_vault_key_material(session: &mut Session, material: VaultKeyMaterial) -
     Ok(())
 }
 
+pub fn passphrase_load_error(error: String) -> BridgeError {
+    if device_identity::is_keystore_unavailable(&error) {
+        BridgeError::KeystoreUnavailable(error)
+    } else {
+        BridgeError::Auth(error)
+    }
+}
+
 pub async fn restore_or_login(
     config: &BridgeConfig,
     identity: &DeviceIdentity,
@@ -616,7 +624,7 @@ pub async fn restore_or_login(
     }
 
     let passphrase = device_identity::load_passphrase(&config.data_dir)
-        .map_err(BridgeError::Auth)?
+        .map_err(passphrase_load_error)?
         .ok_or_else(|| BridgeError::Auth("no stored passphrase - first-time setup required".to_string()))?;
     crate::crypto::mail_legacy_retirement::set_mail_legacy_pin_dir(&config.data_dir);
 

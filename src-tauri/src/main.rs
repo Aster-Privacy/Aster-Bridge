@@ -146,6 +146,9 @@ struct BridgeStatusResponse {
     activates_at: Option<String>,
     activation_pending: bool,
     sign_in_again: bool,
+    linked: bool,
+    reconnecting: bool,
+    link_attention: Option<&'static str>,
 }
 
 #[derive(serde::Serialize, Default)]
@@ -268,7 +271,72 @@ async fn get_bridge_status(state: State<'_, AppState>) -> Result<BridgeStatusRes
         activation_pending: guard_status::is_held(&guard.config.data_dir, connected),
         sign_in_again: aster_bridge_core::account_state::current()
             == aster_bridge_core::account_state::AccountState::SignInAgain,
+        linked: guard.identity.device_id.is_some(),
+        reconnecting: guard_status::reconnecting(
+            guard.identity.device_id.is_some(),
+            connected,
+            guard_status::restore_state(),
+        ),
+        link_attention: guard_status::link_attention(
+            guard.identity.device_id.is_some(),
+            connected,
+            guard_status::restore_state(),
+            guard_status::restore_keystore_problem(),
+        ),
     })
+}
+
+#[tauri::command]
+async fn retry_restore(app_handle: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    {
+        let guard = state.0.lock().await;
+        if guard.identity.device_id.is_none() || guard.session.is_some() {
+            return Ok(false);
+        }
+    }
+    let generation = guard_status::SIGN_IN_GENERATION.advance();
+    guard_status::set_restore_state(guard_status::RestoreState::Reconnecting, false);
+    let _ = app_handle.emit("state_updated", ());
+    shell::refresh_tray(&app_handle);
+    tauri::async_runtime::spawn(async move {
+        restore_linked_device(&app_handle, generation).await;
+    });
+    Ok(true)
+}
+
+fn notify_link_problem(app_handle: &tauri::AppHandle, keystore_problem: bool) {
+    use tauri_plugin_notification::NotificationExt;
+    let body = if keystore_problem {
+        "Aster Bridge can't open its saved sign-in because your system's secure storage is locked or unavailable. Your email app won't get new mail until you open Aster Bridge."
+    } else {
+        "Aster Bridge couldn't reconnect to your account. Your email app won't get new mail until you open Aster Bridge."
+    };
+    let _ = app_handle
+        .notification()
+        .builder()
+        .title("Aster Bridge isn't connected")
+        .body(body)
+        .show();
+}
+
+fn notify_update_required(app_handle: &tauri::AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app_handle
+        .notification()
+        .builder()
+        .title("Update Aster Bridge")
+        .body("This version of Aster Bridge can't connect anymore. Open Aster Bridge to update it.")
+        .show();
+}
+
+fn notify_link_removed(app_handle: &tauri::AppHandle) {
+    use tauri_plugin_notification::NotificationExt;
+    let _ = app_handle
+        .notification()
+        .builder()
+        .title("Link Aster Bridge again")
+        .body("This device was removed from your account. Open Aster Bridge to link it again.")
+        .show();
 }
 
 #[tauri::command]
@@ -608,6 +676,7 @@ async fn get_user_preferences(
 async fn get_setup_code(state: State<'_, AppState>) -> Result<SetupCodeResponse, String> {
     let mut guard = state.0.lock().await;
     guard_status::SIGN_IN_GENERATION.advance();
+    guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
     let code = ops::request_device_code(
         &guard.client,
         &guard.identity,
@@ -852,6 +921,7 @@ async fn keep_waiting_on_held_code(app_handle: &tauri::AppHandle) -> bool {
 }
 
 async fn restore_linked_device(app_handle: &tauri::AppHandle, generation: u64) {
+    guard_status::set_restore_state(guard_status::RestoreState::Reconnecting, false);
     let mut attempt: u32 = 0;
     let mut definitive_failures: u32 = 0;
     loop {
@@ -860,6 +930,7 @@ async fn restore_linked_device(app_handle: &tauri::AppHandle, generation: u64) {
             let app_state: State<AppState> = app_handle.state();
             let guard = app_state.0.lock().await;
             if guard.identity.device_id.is_none() || guard.session.is_some() {
+                guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
                 return;
             }
             (guard.config.clone(), guard.identity.clone(), guard.client.clone())
@@ -871,6 +942,11 @@ async fn restore_linked_device(app_handle: &tauri::AppHandle, generation: u64) {
         let e = match restore_result {
             Ok(session) => {
                 adopt_session(app_handle, session, generation).await;
+                if guard_status::SIGN_IN_GENERATION.is_current(generation) {
+                    guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
+                }
+                let _ = app_handle.emit("state_updated", ());
+                shell::refresh_tray(app_handle);
                 return;
             }
             Err(e) => e,
@@ -927,7 +1003,10 @@ async fn handle_restore_failure(
             aster_bridge_core::account_state::record(
                 aster_bridge_core::account_state::AccountState::SignInAgain,
             );
+            guard_status::set_restore_state(guard_status::RestoreState::NeedsAttention, false);
+            notify_link_problem(app_handle, false);
             let _ = app_handle.emit("state_updated", ());
+            shell::refresh_tray(app_handle);
             return None;
         }
         BridgeError::Network(_) => {
@@ -947,9 +1026,33 @@ async fn handle_restore_failure(
         aster_bridge_core::account_state::record(
             aster_bridge_core::account_state::AccountState::UpdateRequired,
         );
+        guard_status::set_restore_state(guard_status::RestoreState::NeedsAttention, false);
+        notify_update_required(app_handle);
+        let _ = app_handle.emit("state_updated", ());
+        shell::refresh_tray(app_handle);
         return None;
     }
-    match runtime::restore_failure_step(&e, definitive_failures, attempt) {
+    let step = runtime::restore_failure_step(&e, definitive_failures, attempt);
+    let keystore_problem = matches!(e, BridgeError::KeystoreUnavailable(_));
+    let attention = runtime::restore_needs_attention(step, attempt);
+    match step {
+        runtime::RestoreStep::ForgetDevice => guard_status::set_restore_state(guard_status::RestoreState::Idle, false),
+        runtime::RestoreStep::KeepLink => {
+            guard_status::set_restore_state(guard_status::RestoreState::NeedsAttention, keystore_problem)
+        }
+        runtime::RestoreStep::RetryIn(_) => {
+            guard_status::set_restore_state(guard_status::RestoreState::Reconnecting, keystore_problem)
+        }
+    }
+    let _ = app_handle.emit("state_updated", ());
+    shell::refresh_tray(app_handle);
+    if attention {
+        match step {
+            runtime::RestoreStep::ForgetDevice => notify_link_removed(app_handle),
+            _ => notify_link_problem(app_handle, keystore_problem),
+        }
+    }
+    match step {
         runtime::RestoreStep::ForgetDevice => {
             tracing::warn!("the server no longer accepts this device, setup required: {}", e);
             forget_device(app_handle, generation).await;
@@ -965,7 +1068,7 @@ async fn handle_restore_failure(
             Some(wait)
         }
         runtime::RestoreStep::KeepLink => {
-            tracing::warn!("auto-login failed, setup required: {}", e);
+            tracing::warn!("auto-login failed, this device stays linked and needs attention: {}", e);
             None
         }
     }
@@ -2241,6 +2344,7 @@ fn main() {
             outbox_list,
             outbox_count,
             outbox_retry_now,
+            retry_restore,
             get_tls_info,
             open_tls_cert,
             set_tls_enabled,
@@ -2254,7 +2358,9 @@ fn main() {
             }
         };
 
-        let service_mode = cfg.service_mode || std::env::args().any(|a| a == "--service");
+        let launch_args: Vec<String> = std::env::args().collect();
+        let launch_mode = config::launch_mode(cfg.service_mode, &launch_args);
+        let service_mode = launch_mode.hides_window();
         app.state::<ServiceLaunch>()
             .0
             .store(service_mode, std::sync::atomic::Ordering::SeqCst);
@@ -2278,11 +2384,30 @@ fn main() {
             Err(e) => tracing::error!("stored user data is still waiting to be cleared: {}", e),
         }
 
-        let identity = match auth::device_identity::get_or_create_identity(&cfg.data_dir) {
-            Ok(id) => id,
-            Err(e) => {
-                eprintln!("failed to load device identity: {}", e);
-                std::process::exit(1);
+        let mut identity_attempt: u32 = 0;
+        let identity = loop {
+            identity_attempt = identity_attempt.saturating_add(1);
+            match auth::device_identity::get_or_create_identity(&cfg.data_dir) {
+                Ok(id) => break id,
+                Err(e) => match runtime::identity_load_retry(&e, identity_attempt) {
+                    Some(wait) => {
+                        tracing::warn!("the system secure storage is not ready, trying again in {}s: {}", wait.as_secs(), e);
+                        std::thread::sleep(wait);
+                    }
+                    None => {
+                        tracing::error!("failed to load device identity: {}", e);
+                        eprintln!("failed to load device identity: {}", e);
+                        use tauri_plugin_notification::NotificationExt;
+                        let _ = app
+                            .notification()
+                            .builder()
+                            .title("Aster Bridge couldn't start")
+                            .body("Aster Bridge can't open its saved sign-in because your system's secure storage is locked or unavailable. Unlock it, then open Aster Bridge again. Your link is kept.")
+                            .show();
+                        std::thread::sleep(std::time::Duration::from_secs(2));
+                        std::process::exit(1);
+                    }
+                },
             }
         };
 
@@ -2344,7 +2469,7 @@ fn main() {
 
             if service_mode {
                 shell::hide_main_window(app.handle());
-                tracing::info!("running in service mode: tray disabled, window hidden");
+                tracing::info!("started in the background: {:?}", launch_mode);
             }
 
             #[cfg(windows)]
@@ -2405,16 +2530,23 @@ fn main() {
             }
 
 
-            if !service_mode {
+            if launch_mode.shows_tray() {
                 #[cfg(target_os = "macos")]
                 shell::install_app_menu(app)?;
                 app.on_menu_event(|app, event| shell::handle_menu_action(app, event.id.as_ref()));
-                let tray = shell::build_tray(app)?;
-                let tray_state: State<TrayState> = app.state();
-                if let Ok(mut tray_guard) = tray_state.0.lock() {
-                    *tray_guard = Some(tray);
+                match shell::build_tray(app) {
+                    Ok(tray) => {
+                        let tray_state: State<TrayState> = app.state();
+                        if let Ok(mut tray_guard) = tray_state.0.lock() {
+                            *tray_guard = Some(tray);
+                        }
+                        shell::start_tray_refresh_loop(app.handle());
+                    }
+                    Err(e) => {
+                        tracing::error!("could not show the tray icon: {}", e);
+                        shell::show_main_window(app.handle());
+                    }
                 }
-                shell::start_tray_refresh_loop(app.handle());
             }
 
             if has_device_id {

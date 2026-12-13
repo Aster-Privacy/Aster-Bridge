@@ -51,6 +51,8 @@ import { use_update_installer } from "./use_update_installer";
 import { writeText as clipboard_write_text, readText as clipboard_read_text } from "@tauri-apps/plugin-clipboard-manager";
 import { notify_native, should_notify_activation } from "@/notify";
 import { GuardPendingPanel } from "./guard_pending_panel";
+import { ReconnectingPanel } from "./reconnecting_panel";
+import { choose_link_view, type LinkAttention } from "@/lib/link_view";
 import { BridgeWordmark } from "./bridge_wordmark";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
@@ -197,7 +199,7 @@ type SetupState =
 const UPGRADE_URL = "https://app.astermail.org/settings/billing";
 
 
-type View = "loading" | "setup" | "guard_pending" | "dashboard";
+type View = "loading" | "setup" | "guard_pending" | "reconnecting" | "dashboard";
 type SignInEnding = "denied" | "expired";
 type Tab = "status" | "passwords" | "settings";
 type ToastType = "success" | "error" | "info" | "warning";
@@ -3107,6 +3109,9 @@ export function BridgeApp() {
   const sign_in_again_shown = useRef(false);
   const was_guard_pending = useRef(false);
   const [guard_pending, set_guard_pending] = useState<GuardPending | null>(null);
+  const [link_attention, set_link_attention] = useState<LinkAttention>(null);
+  const last_linked = useRef(false);
+  const link_requested = useRef(false);
   const [sign_in_ending, set_sign_in_ending] = useState<SignInEnding | null>(null);
   const [provision_label, set_provision_label] = useState<string | null>(null);
   const provision_display = use_frozen(provision_label);
@@ -3173,8 +3178,16 @@ export function BridgeApp() {
       set_guard_pending(state.guard_pending);
       if (state.enrolled || state.guard_pending) {
         set_sign_in_ending(null);
+        link_requested.current = false;
       }
-      if (state.enrolled) {
+      last_linked.current = state.linked;
+      set_link_attention(state.link_attention);
+      const next_view = choose_link_view(
+        { enrolled: state.enrolled, guard_pending: state.guard_pending !== null, linked: state.linked },
+        last_linked.current,
+        link_requested.current,
+      );
+      if (next_view === "dashboard") {
         set_view("dashboard");
         set_email(state.email);
         set_display_name(state.display_name);
@@ -3197,13 +3210,11 @@ export function BridgeApp() {
         apply_import_progress(state.import_progress);
         set_was_enrolled(true);
         sync_theme();
-      } else if (state.guard_pending) {
-        set_view("guard_pending");
       } else {
-        set_view("setup");
+        set_view(next_view);
       }
     } catch {
-      set_view("setup");
+      set_view(choose_link_view(null, last_linked.current, link_requested.current));
     }
   }, [sync_theme, apply_import_progress]);
 
@@ -3383,6 +3394,7 @@ export function BridgeApp() {
   };
 
   const force_link_device = useCallback(() => {
+    link_requested.current = true;
     set_view("setup");
     set_email(null);
     set_display_name(null);
@@ -3496,7 +3508,16 @@ export function BridgeApp() {
     }
   };
 
-  const handle_back_to_dashboard = () => { set_view("dashboard"); };
+  const handle_back_to_dashboard = async () => {
+    if (was_enrolled) {
+      set_view("dashboard");
+      return;
+    }
+    link_requested.current = false;
+    set_view("reconnecting");
+    try { await api.retry_restore(); } catch { show_toast(i18next.t("link_attention_title"), "error"); }
+    await load_state();
+  };
 
   const handle_cancel_activation = async () => {
     try { await api.sign_out(); } catch { show_toast(i18next.t("toast_signed_out_data_kept"), "error"); }
@@ -3525,10 +3546,27 @@ export function BridgeApp() {
     );
   }
 
+  if (view === "reconnecting") {
+    return (
+      <>
+        <ReconnectingPanel
+          attention={link_attention}
+          busy_indicator={<Spinner class_name="w-6 h-6 text-txt-muted" />}
+          on_retry={async () => {
+            try { await api.retry_restore(); } catch { show_toast(i18next.t("link_attention_title"), "error"); }
+            await load_state();
+          }}
+          on_link_again={force_link_device}
+        />
+        <ToastContainer />
+      </>
+    );
+  }
+
   if (view === "setup") {
     return (
       <>
-        <SetupView key={sign_in_ending ?? "setup"} initial_state={sign_in_ending ?? undefined} on_enrolled={handle_enrolled} on_activation_pending={load_state} can_go_back={was_enrolled} on_back={handle_back_to_dashboard} />
+        <SetupView key={sign_in_ending ?? "setup"} initial_state={sign_in_ending ?? undefined} on_enrolled={handle_enrolled} on_activation_pending={load_state} can_go_back={was_enrolled || last_linked.current} on_back={handle_back_to_dashboard} />
         <ToastContainer />
       </>
     );

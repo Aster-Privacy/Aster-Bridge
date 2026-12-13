@@ -19,6 +19,8 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
+import { link_attention_from_status, type LinkAttention } from "@/lib/link_view";
+
 interface AppPassword {
   id: string;
   label: string;
@@ -77,6 +79,9 @@ export interface BridgeState {
   update_required: boolean;
   guard_pending: GuardPending | null;
   sign_in_again: boolean;
+  linked: boolean;
+  reconnecting: boolean;
+  link_attention: LinkAttention;
 }
 
 export interface GuardPending {
@@ -135,6 +140,9 @@ export async function get_bridge_state(): Promise<BridgeState> {
     activates_at?: string | null;
     activation_pending?: boolean;
     sign_in_again?: boolean;
+    linked?: boolean;
+    reconnecting?: boolean;
+    link_attention?: string | null;
   }>("get_bridge_status");
 
   let passwords: AppPassword[] = [];
@@ -171,6 +179,9 @@ export async function get_bridge_state(): Promise<BridgeState> {
     update_required: status.update_required ?? false,
     guard_pending: guard_pending_from_status(status),
     sign_in_again: status.sign_in_again ?? false,
+    linked: status.linked ?? status.connected,
+    reconnecting: status.reconnecting ?? false,
+    link_attention: link_attention_from_status(status.link_attention),
   };
 }
 
@@ -229,6 +240,10 @@ export async function use_alternate_ports(): Promise<void> {
 
 export async function stop_bridge(): Promise<void> {
   return tauri_invoke("stop_bridge");
+}
+
+export async function retry_restore(): Promise<boolean> {
+  return tauri_invoke<boolean>("retry_restore");
 }
 
 export async function sign_out(): Promise<void> {

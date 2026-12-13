@@ -133,9 +133,37 @@ fn wrap_key_load() -> Result<Option<[u8; 32]>, String> {
     }
 }
 
-fn wrap_key_load_or_create() -> Result<[u8; 32], String> {
-    if let Some(key) = wrap_key_load()? {
+pub const KEYSTORE_UNAVAILABLE: &str = "keystore unavailable";
+
+const WRAP_KEY_MISSING: &str = "wrap key missing from keystore";
+
+pub fn is_keystore_unavailable(error: &str) -> bool {
+    error.starts_with(KEYSTORE_UNAVAILABLE) || error.contains(WRAP_KEY_MISSING)
+}
+
+fn keystore_unavailable(detail: &str) -> String {
+    format!("{}: {}", KEYSTORE_UNAVAILABLE, detail)
+}
+
+fn holds_other_sealed_file(data_dir: &Path, rewriting: &Path) -> bool {
+    [identity_file_path(data_dir), passphrase_file_path(data_dir)]
+        .iter()
+        .filter(|path| path.as_path() != rewriting)
+        .any(|path| {
+            std::fs::read(path)
+                .map(|data| is_sealed_blob(&data))
+                .unwrap_or(false)
+        })
+}
+
+fn wrap_key_load_or_create(data_dir: &Path, rewriting: &Path) -> Result<[u8; 32], String> {
+    if let Some(key) = wrap_key_load().map_err(|e| keystore_unavailable(&e))? {
         return Ok(key);
+    }
+    if holds_other_sealed_file(data_dir, rewriting) {
+        return Err(keystore_unavailable(
+            "wrap key missing from keystore while sealed data still needs it",
+        ));
     }
     let mut key = [0u8; 32];
     OsRng.fill_bytes(&mut key);
@@ -321,7 +349,7 @@ fn open_sealed_or_side(
             aead_open(&key, magic, data).map(Zeroizing::new)
         }
         Ok(None) => Err(missing.to_string()),
-        Err(e) => Err(e),
+        Err(e) => Err(keystore_unavailable(&e)),
     };
     match opened {
         Ok(plaintext) => Ok(plaintext),
@@ -377,7 +405,8 @@ fn reseal_with_keys(
 }
 
 fn reseal_legacy_file(path: &Path, magic: &[u8; 8], plaintext: &[u8]) -> Result<(), String> {
-    let wrap_key = wrap_key_load_or_create()?;
+    let data_dir = path.parent().unwrap_or_else(|| Path::new("."));
+    let wrap_key = wrap_key_load_or_create(data_dir, path)?;
     let reloaded_key = wrap_key_load()?;
     reseal_with_keys(path, magic, plaintext, &wrap_key, reloaded_key)
 }
@@ -395,7 +424,7 @@ fn load_stored(data_dir: &Path) -> Result<Option<StoredIdentity>, String> {
             &path,
             MAGIC_ID,
             &data,
-            "identity locked: wrap key missing from keystore",
+            &format!("identity locked: {}", WRAP_KEY_MISSING),
         )?;
         let stored: StoredIdentity =
             serde_json::from_slice(&plaintext).map_err(|e| e.to_string())?;
@@ -422,7 +451,7 @@ fn load_stored(data_dir: &Path) -> Result<Option<StoredIdentity>, String> {
 fn save_stored(data_dir: &Path, stored: &StoredIdentity) -> Result<(), String> {
     let path = identity_file_path(data_dir);
     let json = serde_json::to_vec(stored).map_err(|e| e.to_string())?;
-    let wrap_key = wrap_key_load_or_create()?;
+    let wrap_key = wrap_key_load_or_create(data_dir, &path)?;
     let blob = aead_seal(&wrap_key, MAGIC_ID, &json)?;
     atomic_write(&path, &blob)
 }
@@ -891,21 +920,28 @@ pub fn store_passphrase(data_dir: &Path, passphrase: &[u8]) -> Result<(), String
     }
 
     let path = passphrase_file_path(data_dir);
-    let wrap_key = wrap_key_load_or_create()?;
+    let wrap_key = wrap_key_load_or_create(data_dir, &path)?;
     let blob = aead_seal(&wrap_key, MAGIC_PP, passphrase)?;
     atomic_write(&path, &blob)
 }
 
 pub fn load_passphrase(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
     let path = passphrase_file_path(data_dir);
-    if let Ok(Some(bytes)) = keyring_load() {
-        retire_unsealed_passphrase(&path, &bytes);
-        return Ok(Some(bytes));
-    }
+    let keyring_error = match keyring_load() {
+        Ok(Some(bytes)) => {
+            retire_unsealed_passphrase(&path, &bytes);
+            return Ok(Some(bytes));
+        }
+        Ok(None) => None,
+        Err(e) => Some(e),
+    };
 
     settle_legacy_side(&path, MAGIC_PP, None);
     if !path.exists() {
-        return Ok(None);
+        return match keyring_error {
+            Some(e) => Err(keystore_unavailable(&e)),
+            None => Ok(None),
+        };
     }
     let data = Zeroizing::new(std::fs::read(&path).map_err(|e| e.to_string())?);
 
@@ -915,7 +951,7 @@ pub fn load_passphrase(data_dir: &Path) -> Result<Option<Vec<u8>>, String> {
             &path,
             MAGIC_PP,
             &data,
-            "passphrase locked: wrap key missing from keystore",
+            &format!("passphrase locked: {}", WRAP_KEY_MISSING),
         )?
     } else {
         let s = std::str::from_utf8(&data).map_err(|e| e.to_string())?;
@@ -1309,6 +1345,73 @@ pub(crate) mod tests {
         let err = load_passphrase(dir.path()).unwrap_err();
         assert!(err.contains("wrap key missing"), "{}", err);
         assert!(path.exists());
+    }
+
+    fn test_secret_dir() -> std::path::PathBuf {
+        match crate::secrets::current_backend() {
+            crate::secrets::SecretBackend::File { dir, .. } => dir,
+            other => panic!("expected the file backend, got {}", other.name()),
+        }
+    }
+
+    struct BrokenKeystoreEntry(std::path::PathBuf);
+
+    impl Drop for BrokenKeystoreEntry {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn break_keystore_entry(user: &str) -> BrokenKeystoreEntry {
+        let entry = test_secret_dir().join(format!("{}.sealed", user));
+        let _ = std::fs::remove_file(&entry);
+        std::fs::create_dir_all(&entry).unwrap();
+        BrokenKeystoreEntry(entry)
+    }
+
+    #[tokio::test]
+    async fn a_keystore_read_error_is_not_mistaken_for_an_unlinked_device() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let _broken = break_keystore_entry(KEYRING_USER);
+
+        let err = load_passphrase(dir.path()).unwrap_err();
+        assert!(is_keystore_unavailable(&err), "{}", err);
+    }
+
+    #[tokio::test]
+    async fn a_missing_wrap_key_is_never_replaced_while_the_identity_is_sealed() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        get_or_create_identity(dir.path()).unwrap();
+        let sealed_identity = std::fs::read(identity_file_path(dir.path())).unwrap();
+        wrap_key_delete().unwrap();
+        let _broken = break_keystore_entry(KEYRING_USER);
+        std::fs::write(passphrase_file_path(dir.path()), b64url(b"legacy passphrase")).unwrap();
+
+        let _ = load_passphrase(dir.path());
+        let err = store_passphrase(dir.path(), b"new passphrase").unwrap_err();
+
+        assert!(is_keystore_unavailable(&err), "{}", err);
+        assert_eq!(wrap_key_load().unwrap(), None);
+        assert_eq!(std::fs::read(identity_file_path(dir.path())).unwrap(), sealed_identity);
+    }
+
+    #[tokio::test]
+    async fn a_locked_identity_reports_the_keystore_and_keeps_the_identity() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        let created = get_or_create_identity(dir.path()).unwrap();
+        let sealed_identity = std::fs::read(identity_file_path(dir.path())).unwrap();
+        let _broken = break_keystore_entry(KEYRING_WRAP_USER);
+
+        let err = match get_or_create_identity(dir.path()) {
+            Ok(_) => panic!("a locked keystore must not yield an identity"),
+            Err(err) => err,
+        };
+        assert!(is_keystore_unavailable(&err), "{}", err);
+        assert_eq!(std::fs::read(identity_file_path(dir.path())).unwrap(), sealed_identity);
+        assert!(created.device_id.is_none());
     }
 
     pub(crate) fn test_identity() -> DeviceIdentity {

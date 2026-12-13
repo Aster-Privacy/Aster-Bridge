@@ -35,7 +35,6 @@ use crate::sync::poller::{self, PollExit, PollTuning, SyncTrigger, SyncTriggerTx
 
 pub use crate::network::LOOPBACK_HOST;
 const PLAN_CHECK_ATTEMPTS: u8 = 3;
-const SESSION_EXPIRED_AFTER_FAILURES: u32 = 5;
 const DEVICE_REVOKED_AFTER_FAILURES: u32 = 3;
 const RESTORE_CONFIRM_WAIT: Duration = Duration::from_secs(10);
 const RESTORE_RETRY_BASE: Duration = Duration::from_secs(5);
@@ -283,6 +282,28 @@ fn device_revocation_confirmed(definitive_failures: u32) -> bool {
     definitive_failures >= DEVICE_REVOKED_AFTER_FAILURES
 }
 
+pub const RESTORE_ATTENTION_AFTER_ATTEMPTS: u32 = 4;
+const IDENTITY_LOAD_ATTEMPTS: u32 = 6;
+
+pub fn restore_needs_attention(step: RestoreStep, attempt: u32) -> bool {
+    match step {
+        RestoreStep::KeepLink | RestoreStep::ForgetDevice => true,
+        RestoreStep::RetryIn(_) => attempt == RESTORE_ATTENTION_AFTER_ATTEMPTS,
+    }
+}
+
+pub fn identity_load_retry(error: &str, attempt: u32) -> Option<Duration> {
+    if !crate::auth::device_identity::is_keystore_unavailable(error) || attempt >= IDENTITY_LOAD_ATTEMPTS {
+        return None;
+    }
+    let shift = attempt.saturating_sub(1).min(4);
+    Some(Duration::from_secs(1u64 << shift))
+}
+
+pub fn session_expired_due(definitive_failures: u32, already_reported: bool) -> bool {
+    !already_reported && device_revocation_confirmed(definitive_failures)
+}
+
 pub fn is_definitive_device_failure(error: &BridgeError) -> bool {
     match error {
         BridgeError::Api(msg) => msg.starts_with("401") || msg.starts_with("404"),
@@ -305,7 +326,7 @@ pub fn restore_failure_step(error: &BridgeError, definitive_failures: u32, attem
         return RestoreStep::RetryIn(RESTORE_CONFIRM_WAIT);
     }
     let retryable = match error {
-        BridgeError::Network(_) => true,
+        BridgeError::Network(_) | BridgeError::KeystoreUnavailable(_) => true,
         BridgeError::Api(msg) => msg.starts_with("429") || msg.starts_with("408") || msg.starts_with('5'),
         _ => false,
     };
@@ -862,6 +883,7 @@ impl BridgeRuntime {
                     crate::auth::session::set_session_rejected(false);
                     let mut consecutive_failures: u32 = 0;
                     let mut definitive_failures: u32 = 0;
+                    let mut expiry_reported = false;
                     let mut last_attempt = tokio::time::Instant::now();
                     let mut due =
                         last_attempt + token_refresh_wait(&tuning, consecutive_failures, false);
@@ -892,6 +914,7 @@ impl BridgeRuntime {
                                 }
                                 consecutive_failures = 0;
                                 definitive_failures = 0;
+                                expiry_reported = false;
                                 crate::auth::session::set_session_rejected(false);
                                 if crate::account_state::current()
                                     == crate::account_state::AccountState::GuardPending
@@ -968,7 +991,8 @@ impl BridgeRuntime {
                                     let _ = stop.send(StopReason::DeviceRevoked);
                                     return;
                                 }
-                                if consecutive_failures == SESSION_EXPIRED_AFTER_FAILURES {
+                                if session_expired_due(definitive_failures, expiry_reported) {
+                                    expiry_reported = true;
                                     poller::emit_session_expired();
                                 }
                                 false
@@ -1122,6 +1146,47 @@ mod restore_failure_tests {
         assert!(wait(1) < wait(3));
         assert_eq!(wait(40), wait(400));
         assert!(wait(400) <= Duration::from_secs(300));
+    }
+
+    #[test]
+    fn restart_sign_in_retries_while_the_keystore_is_unavailable() {
+        let locked = BridgeError::KeystoreUnavailable("keyring get: locked".to_string());
+        for attempt in [1, 5, 50] {
+            assert!(retries(restore_failure_step(&locked, 0, attempt)));
+        }
+        let passphrase_error =
+            crate::auth::session::passphrase_load_error("keystore unavailable: keyring get: locked".to_string());
+        assert!(retries(restore_failure_step(&passphrase_error, 0, 1)), "{}", passphrase_error);
+    }
+
+    #[test]
+    fn a_long_reconnect_or_a_stop_tells_the_user_once() {
+        let retry = RestoreStep::RetryIn(Duration::from_secs(5));
+        for attempt in 1..RESTORE_ATTENTION_AFTER_ATTEMPTS {
+            assert!(!restore_needs_attention(retry, attempt));
+        }
+        assert!(restore_needs_attention(retry, RESTORE_ATTENTION_AFTER_ATTEMPTS));
+        assert!(!restore_needs_attention(retry, RESTORE_ATTENTION_AFTER_ATTEMPTS + 1));
+        assert!(restore_needs_attention(RestoreStep::KeepLink, 1));
+        assert!(restore_needs_attention(RestoreStep::ForgetDevice, 9));
+    }
+
+    #[test]
+    fn startup_waits_for_a_locked_keystore_instead_of_quitting() {
+        let locked = "keystore unavailable: keyring get: locked";
+        let waits: Vec<_> = (1..10).map_while(|attempt| identity_load_retry(locked, attempt)).collect();
+        assert!(waits.len() >= 3, "{:?}", waits);
+        assert!(waits.iter().sum::<Duration>() <= Duration::from_secs(60));
+        assert_eq!(identity_load_retry("identity file is not valid json", 1), None);
+    }
+
+    #[test]
+    fn refresh_failures_ask_to_link_again_only_after_confirmed_removal() {
+        for failures in 0..DEVICE_REVOKED_AFTER_FAILURES {
+            assert!(!session_expired_due(failures, false));
+        }
+        assert!(session_expired_due(DEVICE_REVOKED_AFTER_FAILURES, false));
+        assert!(!session_expired_due(DEVICE_REVOKED_AFTER_FAILURES + 4, true));
     }
 
     #[test]

@@ -21,7 +21,7 @@
 //
 
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use aster_bridge_core::guard::pending;
 
@@ -62,9 +62,110 @@ pub fn may_adopt(generation_current: bool, has_device_id: bool, signed_in: bool)
     generation_current && has_device_id && !signed_in
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestoreState {
+    Idle,
+    Reconnecting,
+    NeedsAttention,
+}
+
+static RESTORE_STATE: AtomicU8 = AtomicU8::new(0);
+static RESTORE_KEYSTORE_PROBLEM: AtomicBool = AtomicBool::new(false);
+
+pub fn set_restore_state(state: RestoreState, keystore_problem: bool) {
+    let value = match state {
+        RestoreState::Idle => 0,
+        RestoreState::Reconnecting => 1,
+        RestoreState::NeedsAttention => 2,
+    };
+    RESTORE_KEYSTORE_PROBLEM.store(keystore_problem, Ordering::SeqCst);
+    RESTORE_STATE.store(value, Ordering::SeqCst);
+}
+
+pub fn restore_state() -> RestoreState {
+    match RESTORE_STATE.load(Ordering::SeqCst) {
+        1 => RestoreState::Reconnecting,
+        2 => RestoreState::NeedsAttention,
+        _ => RestoreState::Idle,
+    }
+}
+
+pub fn restore_keystore_problem() -> bool {
+    RESTORE_KEYSTORE_PROBLEM.load(Ordering::SeqCst)
+}
+
+pub fn reconnecting(linked: bool, signed_in: bool, state: RestoreState) -> bool {
+    linked && !signed_in && state == RestoreState::Reconnecting
+}
+
+pub fn link_attention(
+    linked: bool,
+    signed_in: bool,
+    state: RestoreState,
+    keystore_problem: bool,
+) -> Option<&'static str> {
+    if !linked || signed_in || state == RestoreState::Idle {
+        return None;
+    }
+    if keystore_problem {
+        return Some("keystore");
+    }
+    match state {
+        RestoreState::NeedsAttention => Some("sign_in"),
+        _ => None,
+    }
+}
+
+pub fn tray_status_text(
+    signed_in: bool,
+    linked: bool,
+    state: RestoreState,
+    running: bool,
+    pending: usize,
+    port: u16,
+) -> String {
+    if !signed_in {
+        return match (linked, state) {
+            (true, RestoreState::Reconnecting) => "Bridge: Reconnecting…".to_string(),
+            (true, RestoreState::NeedsAttention) => "Bridge: Needs your attention".to_string(),
+            _ => "Bridge: Not signed in".to_string(),
+        };
+    }
+    if running && pending > 0 {
+        format!("Bridge: Running, {} message(s) waiting to send", pending)
+    } else if running {
+        format!("Bridge: Running on port {}", port)
+    } else {
+        "Bridge: Stopped".to_string()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_linked_device_that_is_signing_in_reads_as_reconnecting() {
+        assert!(reconnecting(true, false, RestoreState::Reconnecting));
+        assert!(!reconnecting(true, true, RestoreState::Reconnecting));
+        assert!(!reconnecting(false, false, RestoreState::Reconnecting));
+        let text = tray_status_text(false, true, RestoreState::Reconnecting, false, 0, 1143);
+        assert_eq!(text, "Bridge: Reconnecting…");
+        let text = tray_status_text(false, true, RestoreState::NeedsAttention, false, 0, 1143);
+        assert_eq!(text, "Bridge: Needs your attention");
+        let text = tray_status_text(false, false, RestoreState::Idle, false, 0, 1143);
+        assert_eq!(text, "Bridge: Not signed in");
+    }
+
+    #[test]
+    fn a_stopped_restore_names_its_reason_only_while_linked_and_signed_out() {
+        assert_eq!(link_attention(true, false, RestoreState::NeedsAttention, false), Some("sign_in"));
+        assert_eq!(link_attention(true, false, RestoreState::NeedsAttention, true), Some("keystore"));
+        assert_eq!(link_attention(true, false, RestoreState::Reconnecting, true), Some("keystore"));
+        assert_eq!(link_attention(true, false, RestoreState::Reconnecting, false), None);
+        assert_eq!(link_attention(true, true, RestoreState::NeedsAttention, false), None);
+        assert_eq!(link_attention(false, false, RestoreState::NeedsAttention, false), None);
+    }
 
     fn held_dir() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();

@@ -329,9 +329,59 @@ pub fn save_config(config: &BridgeConfig) -> Result<(), String> {
     crate::atomic_file::write(&config_path, contents.as_bytes())
 }
 
+pub const BACKGROUND_LAUNCH_ARGS: [&str; 2] = ["--service", "--background"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LaunchMode {
+    Window,
+    Background,
+    Headless,
+}
+
+impl LaunchMode {
+    pub fn hides_window(self) -> bool {
+        self != LaunchMode::Window
+    }
+
+    pub fn shows_tray(self) -> bool {
+        self != LaunchMode::Headless
+    }
+}
+
+pub fn launch_mode<S: AsRef<str>>(service_mode_setting: bool, args: &[S]) -> LaunchMode {
+    if service_mode_setting {
+        return LaunchMode::Headless;
+    }
+    if args
+        .iter()
+        .any(|arg| BACKGROUND_LAUNCH_ARGS.contains(&arg.as_ref()))
+    {
+        return LaunchMode::Background;
+    }
+    LaunchMode::Window
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_login_launch_keeps_the_tray_so_problems_stay_visible() {
+        assert_eq!(launch_mode(false, &["aster-bridge", "--service"]), LaunchMode::Background);
+        assert_eq!(launch_mode(false, &["aster-bridge", "--background"]), LaunchMode::Background);
+        assert!(launch_mode(false, &["aster-bridge", "--service"]).shows_tray());
+        assert!(launch_mode(false, &["aster-bridge", "--service"]).hides_window());
+        assert_eq!(launch_mode(false, &["aster-bridge"]), LaunchMode::Window);
+        assert!(!LaunchMode::Window.hides_window());
+    }
+
+    #[test]
+    fn the_run_silently_setting_still_runs_without_a_tray() {
+        assert_eq!(launch_mode(true, &["aster-bridge"]), LaunchMode::Headless);
+        assert_eq!(launch_mode(true, &["aster-bridge", "--service"]), LaunchMode::Headless);
+        assert!(!LaunchMode::Headless.shows_tray());
+        assert!(LaunchMode::Headless.hides_window());
+    }
 
     #[test]
     fn defaults_are_sensible_and_distinct() {
