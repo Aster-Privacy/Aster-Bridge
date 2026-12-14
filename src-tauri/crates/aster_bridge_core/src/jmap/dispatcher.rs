@@ -127,7 +127,14 @@ pub async fn dispatch_request(
             }
         }
 
+        let submission_args = (method == "EmailSubmission/set").then(|| args.clone());
         let result = dispatch_one(ctx, &method, args, &mut created_ids_out).await;
+        let follow_up = match (&result, &submission_args) {
+            (Ok(done), Some(sent_args)) => {
+                methods::submission::on_success_email_set(ctx, sent_args, done, &created_ids_out).await
+            }
+            _ => None,
+        };
         let (name, value) = match result {
             Ok(v) => (method.clone(), v),
             Err(MethodError { kind, message }) => (
@@ -141,6 +148,9 @@ pub async fn dispatch_request(
             by_call_name.insert(call_id.clone(), name);
         }
         method_responses.push(entry);
+        if let Some(email_set) = follow_up {
+            method_responses.push(json!(["Email/set", email_set, call_id]));
+        }
     }
 
     let states = snapshot_all_states(&ctx.db);
@@ -201,6 +211,7 @@ async fn dispatch_one(
         "Email/queryChanges" => methods::email::query_changes(ctx, args).await,
         "Email/changes" => methods::email::changes(ctx, args).await,
         "Email/set" => methods::email::set(ctx, args, created_ids_out).await,
+        "Email/import" => methods::email_import::import(ctx, args, created_ids_out).await,
         "Thread/get" => methods::thread::get(ctx, args).await,
         "Thread/changes" => methods::thread::changes(ctx, args).await,
         "EmailSubmission/get" => methods::submission::get(ctx, args).await,

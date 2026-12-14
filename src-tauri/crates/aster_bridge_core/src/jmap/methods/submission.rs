@@ -200,6 +200,199 @@ fn meta_address_list(meta: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+/// The email a submission is for: its `emailId`, or the email a creation id of this
+/// request stands for.
+fn email_id_of(sub: &Value, created_ids: &HashMap<String, String>) -> Option<String> {
+    let raw = sub
+        .get("emailId")
+        .and_then(|v| v.as_str())
+        .or_else(|| {
+            sub.get("#emailId")
+                .and_then(|v| v.get("resultOf"))
+                .and_then(|v| v.as_str())
+        })?;
+    Some(
+        created_ids
+            .get(raw.trim_start_matches('#'))
+            .cloned()
+            .unwrap_or_else(|| raw.to_string()),
+    )
+}
+
+struct Envelope {
+    mail_from: Option<String>,
+    rcpt_to: Vec<String>,
+}
+
+/// A submission's `envelope` (RFC 8621 7): who the message goes to, whatever its headers
+/// say. Absent, the message's own recipients are used.
+fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
+    let invalid = |description: &str| {
+        json!({
+            "type": "invalidProperties",
+            "properties": ["envelope"],
+            "description": description,
+        })
+    };
+    let envelope = match sub.get("envelope") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(invalid("envelope must be an object")),
+    };
+    let mail_from = envelope
+        .get("mailFrom")
+        .and_then(|v| v.get("email"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let mut rcpt_to: Vec<String> = Vec::new();
+    for entry in envelope
+        .get("rcptTo")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| invalid("rcptTo must list the recipients"))?
+    {
+        let address = entry
+            .get("email")
+            .and_then(|v| v.as_str())
+            .map(|s| strip_header_chars(s.trim()))
+            .filter(|s| !s.is_empty() && s.contains('@'))
+            .ok_or_else(|| invalid("every rcptTo needs an email address"))?;
+        if !rcpt_to.iter().any(|seen| seen.eq_ignore_ascii_case(&address)) {
+            rcpt_to.push(address);
+        }
+    }
+    if rcpt_to.is_empty() {
+        return Err(invalid("rcptTo must list at least one recipient"));
+    }
+    Ok(Some(Envelope { mail_from, rcpt_to }))
+}
+
+/// The address in a recipient that may be written `Name <address>`.
+fn bare_address(recipient: &str) -> &str {
+    match (recipient.rfind('<'), recipient.rfind('>')) {
+        (Some(open), Some(close)) if open < close => recipient[open + 1..close].trim(),
+        _ => recipient.trim(),
+    }
+}
+
+fn string_list(body: &Value, key: &str) -> Vec<String> {
+    body.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+fn set_list(body: &mut Value, key: &str, list: Vec<String>) {
+    if list.is_empty() {
+        if let Some(map) = body.as_object_mut() {
+            map.remove(key);
+        }
+    } else {
+        body[key] = json!(list);
+    }
+}
+
+/// Makes a message go to exactly the envelope's recipients. Those in its To and Cc headers
+/// stay there, those in its Bcc stay Bcc, and a recipient the headers do not name (as a
+/// Bcc is not, in a message built to be sent) goes as Bcc. A header recipient the envelope
+/// leaves out is dropped.
+fn apply_envelope(body: &mut Value, rcpt_to: &[String]) {
+    let wanted = |address: &str| {
+        rcpt_to
+            .iter()
+            .any(|r| r.eq_ignore_ascii_case(bare_address(address)))
+    };
+    let to: Vec<String> = string_list(body, "to").into_iter().filter(|a| wanted(a)).collect();
+    let cc: Vec<String> = string_list(body, "cc").into_iter().filter(|a| wanted(a)).collect();
+    let mut bcc: Vec<String> = string_list(body, "bcc").into_iter().filter(|a| wanted(a)).collect();
+    for address in rcpt_to {
+        let named = |list: &[String]| {
+            list.iter()
+                .any(|a| bare_address(a).eq_ignore_ascii_case(address))
+        };
+        if !named(&to) && !named(&cc) && !named(&bcc) {
+            bcc.push(address.clone());
+        }
+    }
+    body["to"] = json!(to);
+    set_list(body, "cc", cc);
+    set_list(body, "bcc", bcc);
+}
+
+/// Whether an `Email/set` patch takes the email out of `drafts_id`.
+fn leaves_drafts(patch: &Value, drafts_id: Option<&str>) -> bool {
+    let (Some(patch), Some(drafts_id)) = (patch.as_object(), drafts_id) else {
+        return false;
+    };
+    let pointer = format!("mailboxIds/{}", drafts_id);
+    if let Some(value) = patch.get(&pointer).or_else(|| patch.get(&format!("/{}", pointer))) {
+        return matches!(value, Value::Null | Value::Bool(false));
+    }
+    patch
+        .get("mailboxIds")
+        .and_then(|v| v.as_object())
+        .map(|m| m.get(drafts_id).and_then(|v| v.as_bool()) != Some(true))
+        .unwrap_or(false)
+}
+
+/// What `onSuccessUpdateEmail` and `onSuccessDestroyEmail` ask for once a submission was
+/// made: the `Email/set` the server answers with (RFC 8621 7.5), after the submission's
+/// own response. A draft taken out of Drafts is deleted: the send already filed a copy in
+/// Sent, which is the copy a client moves it to.
+pub async fn on_success_email_set(
+    ctx: &Arc<JmapContext>,
+    args: &Value,
+    result: &Value,
+    created_ids: &HashMap<String, String>,
+) -> Option<Value> {
+    let update_on_success = args.get("onSuccessUpdateEmail").and_then(|v| v.as_object());
+    let destroy_on_success = args.get("onSuccessDestroyEmail").and_then(|v| v.as_array());
+    if update_on_success.is_none() && destroy_on_success.is_none() {
+        return None;
+    }
+    let created = result.get("created").and_then(|v| v.as_object())?;
+    let creates = args.get("create").and_then(|v| v.as_object())?;
+    let account_id = result.get("accountId").cloned().unwrap_or(Value::Null);
+    let drafts_id = crate::jmap::store::label_to_mailbox_id_map(&ctx.db).get("drafts").cloned();
+
+    let mut update = serde_json::Map::new();
+    let mut destroy: Vec<Value> = Vec::new();
+    for creation_id in created.keys() {
+        let Some(email_id) = creates
+            .get(creation_id)
+            .and_then(|sub| email_id_of(sub, created_ids))
+        else {
+            continue;
+        };
+        let reference = format!("#{}", creation_id);
+        let destroyed = destroy_on_success
+            .map(|list| list.iter().any(|v| v.as_str() == Some(reference.as_str())))
+            .unwrap_or(false);
+        let patch = update_on_success.and_then(|m| m.get(&reference));
+        let was_draft = ctx
+            .db
+            .get_cached_message(&email_id)
+            .ok()
+            .flatten()
+            .map(|m| m.folder == "drafts")
+            .unwrap_or(false);
+        if destroyed || (was_draft && patch.is_some_and(|p| leaves_drafts(p, drafts_id.as_deref()))) {
+            destroy.push(json!(email_id));
+        } else if let Some(patch) = patch {
+            update.insert(email_id, patch.clone());
+        }
+    }
+    if update.is_empty() && destroy.is_empty() {
+        return None;
+    }
+
+    let request = json!({"accountId": account_id, "update": update, "destroy": destroy});
+    match crate::jmap::methods::email::set(ctx, request, &mut HashMap::new()).await {
+        Ok(done) => Some(done),
+        Err(e) => Some(json!({"type": e.kind, "description": e.message})),
+    }
+}
+
 pub async fn set(
     ctx: &Arc<JmapContext>,
     args: Value,
@@ -219,28 +412,13 @@ pub async fn set(
     let access_token = ctx.session.read().await.access_token.clone();
 
     for (creation_id, sub) in creates {
-        let email_id = match sub
-            .get("emailId")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                sub.get("#emailId")
-                    .and_then(|v| v.get("resultOf"))
-                    .and_then(|v| v.as_str())
-            }) {
-            Some(s) => s.to_string(),
-            None => {
-                not_created.insert(
-                    creation_id.clone(),
-                    json!({"type": "invalidProperties", "properties": ["emailId"]}),
-                );
-                continue;
-            }
+        let Some(resolved_id) = email_id_of(&sub, created_ids_out) else {
+            not_created.insert(
+                creation_id.clone(),
+                json!({"type": "invalidProperties", "properties": ["emailId"]}),
+            );
+            continue;
         };
-
-        let resolved_id = created_ids_out
-            .get(email_id.trim_start_matches('#'))
-            .cloned()
-            .unwrap_or(email_id);
 
         let msg = match ctx.db.get_cached_message(&resolved_id) {
             Ok(Some(m)) => m,
@@ -297,6 +475,26 @@ pub async fn set(
             }
         };
 
+        let envelope = match parse_envelope(&sub) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                not_created.insert(creation_id.clone(), error);
+                continue;
+            }
+        };
+        if let Some(from) = envelope.as_ref().and_then(|e| e.mail_from.as_deref()) {
+            if !from.eq_ignore_ascii_case(&sender_email) {
+                not_created.insert(
+                    creation_id.clone(),
+                    json!({
+                        "type": "forbiddenMailFrom",
+                        "description": "the envelope's mailFrom is not the address of the identity",
+                    }),
+                );
+                continue;
+            }
+        }
+
         let body = match submission_body(
             ctx,
             &msg,
@@ -308,6 +506,9 @@ pub async fn set(
         .await
         {
             Ok(mut b) => {
+                if let Some(envelope) = &envelope {
+                    apply_envelope(&mut b, &envelope.rcpt_to);
+                }
                 let reply = draft_reply(ctx, &msg);
                 crate::smtp::reply_thread::apply_reply_thread(&mut b, &ctx.client, &access_token, &reply).await;
                 crate::smtp::branding::apply_branding_preference(
@@ -667,5 +868,122 @@ mod tests {
         let args = json!({"create": {"c1": {"emailId": "e2", "identityId": identity}}});
         let res = ok(set(&ctx, args, &mut HashMap::new()).await);
         assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenToSend"));
+    }
+    #[test]
+    fn envelope_recipients_replace_the_headers_recipients() {
+        let mut body = json!({"to": ["a@x.com", "gone@x.com"], "cc": ["c@x.com"]});
+        apply_envelope(
+            &mut body,
+            &["A@X.com".to_string(), "c@x.com".to_string(), "secret@y.com".to_string()],
+        );
+        assert_eq!(body["to"], json!(["a@x.com"]));
+        assert_eq!(body["cc"], json!(["c@x.com"]));
+        assert_eq!(body["bcc"], json!(["secret@y.com"]));
+    }
+
+    #[test]
+    fn envelope_keeps_a_bcc_from_the_message_and_does_not_repeat_it() {
+        let mut body = json!({"to": ["a@x.com"], "bcc": ["Hidden <h@x.com>"]});
+        apply_envelope(&mut body, &["a@x.com".to_string(), "h@x.com".to_string()]);
+        assert_eq!(body["to"], json!(["a@x.com"]));
+        assert_eq!(body["bcc"], json!(["Hidden <h@x.com>"]));
+        assert!(body.get("cc").is_none());
+    }
+
+    #[test]
+    fn parse_envelope_reads_sender_and_recipients() {
+        let sub = json!({"envelope": {
+            "mailFrom": {"email": " me@x.com "},
+            "rcptTo": [{"email": "a@x.com"}, {"email": "A@x.com"}, {"email": "b@y.com"}]
+        }});
+        let envelope = parse_envelope(&sub).unwrap().unwrap();
+        assert_eq!(envelope.mail_from.as_deref(), Some("me@x.com"));
+        assert_eq!(envelope.rcpt_to, vec!["a@x.com", "b@y.com"]);
+        assert!(parse_envelope(&json!({})).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_envelope_refuses_no_recipients_and_bad_addresses() {
+        for envelope in [
+            json!({"mailFrom": {"email": "me@x.com"}}),
+            json!({"rcptTo": []}),
+            json!({"rcptTo": [{"email": "nobody"}]}),
+            json!({"rcptTo": [{}]}),
+        ] {
+            let err = parse_envelope(&json!({"envelope": envelope})).err().unwrap();
+            assert_eq!(err["properties"], json!(["envelope"]));
+        }
+        assert!(parse_envelope(&json!({"envelope": "x"})).is_err());
+    }
+
+    #[tokio::test]
+    async fn set_refuses_a_mail_from_that_is_not_the_identity() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e3");
+        let args = json!({"create": {"c1": {
+            "emailId": "e3",
+            "identityId": format!("identity-{}", account),
+            "envelope": {"mailFrom": {"email": "someone@else.com"}, "rcptTo": [{"email": "to@x.com"}]},
+        }}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenMailFrom"));
+    }
+
+    #[tokio::test]
+    async fn set_resolves_an_email_made_earlier_in_the_request() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e4");
+        let mut made = HashMap::new();
+        made.insert("m".to_string(), "e4".to_string());
+        let args = json!({"create": {"c1": {"emailId": "#m", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut made).await);
+        // Found: it got as far as sending, which the stub account cannot do.
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenToSend"));
+    }
+
+    #[test]
+    fn leaves_drafts_reads_both_patch_forms() {
+        let drafts = Some("mbx_drafts");
+        assert!(leaves_drafts(&json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_sent": true}), drafts));
+        assert!(leaves_drafts(&json!({"mailboxIds": {"mbx_sent": true}}), drafts));
+        assert!(!leaves_drafts(&json!({"mailboxIds": {"mbx_drafts": true}}), drafts));
+        assert!(!leaves_drafts(&json!({"keywords/$draft": null}), drafts));
+        assert!(!leaves_drafts(&json!({"mailboxIds/mbx_drafts": null}), None));
+    }
+
+    #[tokio::test]
+    async fn no_follow_up_without_on_success_arguments() {
+        let (ctx, _a, _d) = test_ctx();
+        let args = json!({"create": {"c1": {"emailId": "e1"}}});
+        let result = json!({"accountId": "a", "created": {"c1": {"id": "submission-e1"}}});
+        assert!(on_success_email_set(&ctx, &args, &result, &HashMap::new()).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn follow_up_skips_submissions_that_were_not_created() {
+        let (ctx, _a, _d) = test_ctx();
+        add_msg(&ctx, "e5");
+        let args = json!({
+            "create": {"c1": {"emailId": "e5"}},
+            "onSuccessDestroyEmail": ["#c1"],
+        });
+        let result = json!({"accountId": "a", "created": {}, "notCreated": {"c1": {"type": "forbiddenToSend"}}});
+        assert!(on_success_email_set(&ctx, &args, &result, &HashMap::new()).await.is_none());
+        assert!(ctx.db.get_cached_message("e5").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn follow_up_applies_a_patch_to_the_submitted_email() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e6");
+        let args = json!({
+            "create": {"c1": {"emailId": "e6"}},
+            "onSuccessUpdateEmail": {"#c1": {"keywords/$seen": true}},
+        });
+        let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e6"}}});
+        let done = on_success_email_set(&ctx, &args, &result, &HashMap::new()).await.unwrap();
+        // The patch reached Email/set; the stub account cannot reach the server to apply it.
+        assert_eq!(done["notUpdated"]["e6"]["type"], json!("serverFail"));
+        assert_eq!(done["destroyed"], json!([]));
     }
 }
