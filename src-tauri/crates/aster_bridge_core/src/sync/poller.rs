@@ -5212,10 +5212,14 @@ mod tests {
             for item in order {
                 assert!(cache_mail_item(&db, "inbox", item, b"pass", IK, &[], &[]).was_new);
             }
-            let thread = |id: &str| db.get_cached_message(id).unwrap().unwrap().thread_id;
-            assert!(thread("orig").is_some());
-            assert_eq!(thread("orig"), thread("reply"), "original first: {}", original_first);
-            assert_eq!(thread("lone"), None);
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            let first = if original_first { "orig" } else { "reply" };
+            assert_eq!(thread("orig"), first, "original first: {}", original_first);
+            assert_eq!(thread("reply"), first, "original first: {}", original_first);
+            assert_eq!(thread("lone"), "lone");
         }
     }
 
@@ -5229,11 +5233,19 @@ mod tests {
         });
         let item = item_with_envelope("r1", &json);
         cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
-        let first = db.get_cached_message("r1").unwrap().unwrap().thread_id;
-        assert!(first.is_some());
+        let other = item_with_envelope(
+            "r0",
+            &serde_json::json!({
+                "subject": "x", "from": {"name": "A", "email": "a@example.com"}, "to": ["b@example.com"],
+                "date": "Wed, 21 May 2026 10:00:00 +0000", "body_text": "hi", "message_id": "<root@x.test>",
+            }),
+        );
+        cache_mail_item(&db, "inbox", &other, b"pass", IK, &[], &[]);
+        assert_eq!(db.get_cached_message("r1").unwrap().unwrap().thread_id, None);
         db.with_conn(|c| c.execute("UPDATE message_cache SET body_cached = 0", [])).unwrap();
         cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
-        assert_eq!(db.get_cached_message("r1").unwrap().unwrap().thread_id, first);
+        assert_eq!(db.get_cached_message("r1").unwrap().unwrap().thread_id, None);
+        assert_eq!(db.get_cached_message("r0").unwrap().unwrap().thread_id.as_deref(), Some("r1"));
     }
 
     #[test]

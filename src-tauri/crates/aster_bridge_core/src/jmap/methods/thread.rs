@@ -275,6 +275,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changes_report_a_new_conversation_then_its_reply_then_its_removal() {
+        let (ctx, _d) = test_ctx();
+        let start = ctx.db.jmap_state_get("Thread").unwrap();
+        add_headed(&ctx, "orig", "2026-01-01T00:00:00Z", json!({"message_id": "<o@x.test>"}));
+        let res = ok(changes(&ctx, json!({"sinceState": start.to_string()})).await);
+        assert_eq!(res["created"], json!(["orig"]));
+        let after_orig = res["newState"].clone();
+
+        add_headed(&ctx, "reply", "2026-01-02T00:00:00Z", json!({"message_id": "<r@x.test>", "in_reply_to": "<o@x.test>"}));
+        let res = ok(changes(&ctx, json!({"sinceState": after_orig})).await);
+        assert_eq!(res["created"], json!([]));
+        assert_eq!(res["updated"], json!(["orig"]));
+        let after_reply = res["newState"].clone();
+
+        ctx.db.delete_message_by_aster_id("reply").unwrap();
+        ctx.db.delete_message_by_aster_id("orig").unwrap();
+        let res = ok(changes(&ctx, json!({"sinceState": after_reply})).await);
+        assert_eq!(res["destroyed"], json!(["orig"]));
+        let res = ok(get(&ctx, json!({"ids": ["orig"]})).await);
+        assert_eq!(res["notFound"], json!(["orig"]));
+    }
+
+    #[tokio::test]
     async fn get_unknown_thread_is_not_found() {
         let (ctx, _d) = test_ctx();
         let res = ok(get(&ctx, json!({"ids": ["nope"]})).await);

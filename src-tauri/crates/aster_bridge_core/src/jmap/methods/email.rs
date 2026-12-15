@@ -1515,7 +1515,7 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(thread("e-reply"), thread("e-orig"));
-        assert_ne!(thread("e-reply"), json!("e-reply"));
+        assert_eq!(thread("e-orig"), json!("e-reply"));
         assert_eq!(thread("e-alone"), json!("e-alone"));
     }
 
