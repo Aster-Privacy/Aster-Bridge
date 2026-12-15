@@ -423,6 +423,18 @@ fn store_checked_download(
     })
 }
 
+fn fail_pending_download(db: &Database, aster_id: &str) {
+    if let Err(e) = db.write_attachments_checked(
+        aster_id,
+        Some(ATTACHMENTS_PENDING),
+        AttachmentWrite::Clear(ATTACHMENTS_FAILED),
+        None,
+        |_| true,
+    ) {
+        tracing::warn!("marking attachments for {} unavailable failed: {}", aster_id, e);
+    }
+}
+
 fn store_backlog_download(
     db: &Database,
     msg: &CachedMessage,
@@ -852,6 +864,15 @@ fn decrypt_listed_rows(
             "no attachment row is listed in the message envelope".to_string(),
         ));
     }
+    if entries.iter().any(|e| e.from_manifest)
+        && entries
+            .iter()
+            .any(|e| e.seq.is_none_or(|seq| !out.iter().any(|a| a.seq == seq)))
+    {
+        return Err(AttachmentFetchError::Content(
+            "a listed attachment has no server row".to_string(),
+        ));
+    }
     out.sort_by_key(|a| a.seq);
     Ok(out)
 }
@@ -1156,7 +1177,7 @@ async fn backfill_pending_attachments(
                     stop = true;
                 }
                 Err(AttachmentFetchError::Permanent(e)) => {
-                    let _ = db.set_attachments_state(&aster_id, ATTACHMENTS_FAILED);
+                    fail_pending_download(db, &aster_id);
                     tracing::debug!("attachment download for {} unavailable: {}", aster_id, e);
                     unavailable += 1;
                     updated.push(aster_id);
@@ -1170,7 +1191,7 @@ async fn backfill_pending_attachments(
                         e
                     );
                     if attempts >= ATTACHMENT_MAX_ATTEMPTS {
-                        let _ = db.set_attachments_state(&aster_id, ATTACHMENTS_FAILED);
+                        fail_pending_download(db, &aster_id);
                         unavailable += 1;
                         updated.push(aster_id);
                     }
@@ -2032,8 +2053,8 @@ fn commit_prepared(
             match store_downloaded_attachments(db, &item.id, snapshot.as_deref(), &list) {
                 Ok(true) => true,
                 Ok(false) => {
-                    tracing::debug!("attachment list for {} changed before its files were stored, leaving it", item.id);
-                    true
+                    tracing::debug!("attachment files for {} do not match its list, downloading them later", item.id);
+                    false
                 }
                 Err(e) => {
                     tracing::warn!("attachment store for {} failed: {}", item.id, e);
@@ -3290,10 +3311,9 @@ fn reconcile_listed_attachments(db: &Database, aster_id: &str, listed: &[Envelop
                     aster_id
                 );
             }
-            if let Err(e) = db.replace_message_attachments(aster_id, &[]) {
+            if let Err(e) = db.drop_attachment_parts(aster_id, ATTACHMENTS_PENDING) {
                 tracing::warn!("attachment reset for {} failed: {}", aster_id, e);
             }
-            let _ = db.set_attachments_state(aster_id, ATTACHMENTS_PENDING);
         }
     }
 }
@@ -11160,6 +11180,95 @@ mod tests {
             seq_num: seq,
             created_at: None,
         }
+    }
+
+    fn sealed_entries_for(parts: &[(i64, &[u8; 32], &[u8])]) -> Vec<EnvelopeAttachment> {
+        let values: Vec<serde_json::Value> = parts
+            .iter()
+            .map(|(seq, key, plain)| {
+                serde_json::json!({
+                    "seq": seq,
+                    "key": STANDARD.encode(key),
+                    "filename": format!("part-{}.bin", seq),
+                    "content_type": "application/octet-stream",
+                    "size": plain.len(),
+                    "sha256": crate::crypto::attachment::sha256_hex(plain),
+                })
+            })
+            .collect();
+        parse_attachment_manifest(&values).expect("sealed list")
+    }
+
+    #[test]
+    fn a_listed_part_missing_from_the_server_is_a_failed_download() {
+        let first_key = [7u8; 32];
+        let second_key = [8u8; 32];
+        let entries = sealed_entries_for(&[(0, &first_key, b"first"), (1, &second_key, b"second")]);
+        assert!(entries.iter().all(|e| e.from_manifest));
+
+        let both = vec![sealed_row(0, &first_key, b"first"), sealed_row(1, &second_key, b"second")];
+        let out = decrypt_listed_rows(&both, &entries, b"pass", None, &[], None)
+            .unwrap_or_else(|_| panic!("both listed rows must decrypt"));
+        assert_eq!(out.len(), 2);
+
+        let short = vec![sealed_row(0, &first_key, b"first")];
+        assert!(matches!(
+            decrypt_listed_rows(&short, &entries, b"pass", None, &[], None),
+            Err(AttachmentFetchError::Content(_))
+        ));
+    }
+
+    fn prepared_with_list(attachments: Vec<EnvelopeAttachment>) -> PreparedMessage {
+        let expected_attachments = attachments.len();
+        PreparedMessage {
+            subject: Some("Hello".to_string()),
+            sender: Some("alice@astermail.org".to_string()),
+            recipients: Some("hello@astermail.org".to_string()),
+            date: Some("2026-06-14T00:00:00Z".to_string()),
+            body_text: Some("see attached".to_string()),
+            is_html: false,
+            message_id: None,
+            in_reply_to: None,
+            references: None,
+            addresses: EnvelopeAddresses::default(),
+            attachments,
+            expected_attachments,
+            unencrypted: false,
+            sender_unverified: false,
+            sealed_ratchet: false,
+            attachments_unlisted: false,
+            external_key_allowed: false,
+            none_listed: false,
+            decrypted_parts: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn files_that_do_not_match_the_sender_list_are_downloaded_again() {
+        let (_dir, db) = temp_db();
+        let first_key = [7u8; 32];
+        let second_key = [8u8; 32];
+        let parts: [(i64, &[u8; 32], &[u8]); 2] = [(0, &first_key, b"first"), (1, &second_key, b"second")];
+        let short = vec![CachedAttachment {
+            seq: 0,
+            name: "part-0.bin".to_string(),
+            content_type: "application/octet-stream".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: 5,
+            data: b"first".to_vec(),
+        }];
+
+        let item = item_with_envelope("pending", &serde_json::json!({}));
+        commit_prepared(&db, "INBOX", &item, prepared_with_list(sealed_entries_for(&parts)), Some(short.clone()), false);
+        assert!(db.get_message_attachments("pending").unwrap().is_empty());
+        assert_eq!(db.attachments_state("pending").unwrap(), ATTACHMENTS_PENDING);
+        assert!(db.list_attachment_backlog(10).unwrap().iter().any(|(id, _)| id == "pending"));
+
+        let item = item_with_envelope("deferred", &serde_json::json!({}));
+        commit_prepared(&db, "INBOX", &item, prepared_with_list(sealed_entries_for(&parts)), Some(short), true);
+        assert_eq!(db.attachments_state("deferred").unwrap(), crate::db::ATTACHMENTS_ON_DEMAND);
+        assert!(db.get_message_attachments("deferred").unwrap().iter().all(|a| a.data.is_empty()));
     }
 
     #[test]
