@@ -1165,6 +1165,10 @@ fn has_enabled_identity(s: &Session, address: &str) -> bool {
     s.find_send_identity(address).is_some_and(|i| i.enabled)
 }
 
+fn can_send_as(s: &Session, address: &str) -> bool {
+    address.eq_ignore_ascii_case(&s.email) || has_enabled_identity(s, address)
+}
+
 pub(crate) async fn prefer_header_identity(
     raw_message: &[u8],
     from: Option<String>,
@@ -1176,23 +1180,25 @@ pub(crate) async fn prefer_header_identity(
     };
     let known = {
         let s = session.read().await;
-        let envelope = from.as_deref().filter(|v| !v.is_empty());
-        let envelope_is_primary = envelope.is_none_or(|v| v.eq_ignore_ascii_case(&s.email));
-        if !envelope_is_primary || header.eq_ignore_ascii_case(&s.email) {
+        let envelope = match from.as_deref().filter(|v| !v.is_empty()) {
+            Some(v) => v.to_string(),
+            None => s.default_sender_address(),
+        };
+        if !can_send_as(&s, &envelope) || header.eq_ignore_ascii_case(&envelope) {
             return from;
         }
-        has_enabled_identity(&s, &header)
+        can_send_as(&s, &header)
     };
     if !known {
         crate::auth::session::refresh_send_identities(session, client).await;
-        if !has_enabled_identity(&*session.read().await, &header) {
+        if !can_send_as(&*session.read().await, &header) {
             tracing::info!(
                 "the From header names an address this account can't send as, sending from the envelope sender"
             );
             return from;
         }
     }
-    tracing::info!("sending as the From header identity instead of the primary envelope sender");
+    tracing::info!("sending as the From header identity instead of the envelope sender");
     Some(header)
 }
 
@@ -2516,10 +2522,67 @@ iQEz
         assert_eq!(pick(&f, "alias@aster.test", Some("")).await.as_deref(), Some("alias@aster.test"));
     }
 
+    async fn pick_raw(fixture: &crate::sign_in_notice::test_support::Fixture, from_line: &str, envelope: Option<&str>) -> Option<String> {
+        let raw = format!("{}\r\nTo: rcpt@example.com\r\nSubject: hi\r\n\r\nbody\r\n", from_line);
+        prefer_header_identity(raw.as_bytes(), envelope.map(str::to_string), &fixture.session, &fixture.client).await
+    }
+
+    #[tokio::test]
+    async fn header_identity_wins_when_the_envelope_is_the_default_alias() {
+        let f = header_fixture();
+        f.session.try_write().unwrap().default_sender_id = Some("alias@aster.test".to_string());
+        assert_eq!(pick(&f, "other@aster.test", Some("alias@aster.test")).await.as_deref(), Some("other@aster.test"));
+        assert_eq!(pick(&f, "me@mydomain.example", Some("alias@aster.test")).await.as_deref(), Some("me@mydomain.example"));
+        assert_eq!(pick(&f, "OTHER@Aster.Test", Some("Alias@aster.test")).await.as_deref(), Some("OTHER@Aster.Test"));
+        assert_eq!(pick(&f, "alias@aster.test", Some("alias@aster.test")).await.as_deref(), Some("alias@aster.test"));
+    }
+
+    #[tokio::test]
+    async fn header_base_address_wins_over_an_alias_envelope() {
+        let f = header_fixture();
+        f.session.try_write().unwrap().default_sender_id = Some("alias@aster.test".to_string());
+        assert_eq!(pick(&f, "tester@aster.test", Some("alias@aster.test")).await.as_deref(), Some("tester@aster.test"));
+        f.session.try_write().unwrap().default_sender_id = None;
+        assert_eq!(pick(&f, "tester@aster.test", Some("other@aster.test")).await.as_deref(), Some("tester@aster.test"));
+    }
+
+    #[tokio::test]
+    async fn header_identity_wins_over_any_enabled_identity_envelope() {
+        let f = header_fixture();
+        assert_eq!(pick(&f, "alias@aster.test", Some("other@aster.test")).await.as_deref(), Some("alias@aster.test"));
+        assert_eq!(pick(&f, "other@aster.test", Some("me@mydomain.example")).await.as_deref(), Some("other@aster.test"));
+    }
+
+    #[tokio::test]
+    async fn header_addresses_the_account_cannot_send_as_keep_an_alias_envelope() {
+        let f = header_fixture();
+        f.session.try_write().unwrap().default_sender_id = Some("alias@aster.test".to_string());
+        assert_eq!(pick(&f, "stranger@example.com", Some("alias@aster.test")).await.as_deref(), Some("alias@aster.test"));
+        assert_eq!(pick(&f, "off@aster.test", Some("alias@aster.test")).await.as_deref(), Some("alias@aster.test"));
+        assert_eq!(pick(&f, "other+tag@aster.test", Some("alias@aster.test")).await.as_deref(), Some("alias@aster.test"));
+        assert_eq!(
+            pick_raw(&f, "From: other@aster.test, tester@aster.test", Some("alias@aster.test")).await.as_deref(),
+            Some("alias@aster.test")
+        );
+        assert_eq!(
+            pick_raw(&f, "From: \"other@aster.test\" <stranger@example.com>", Some("alias@aster.test")).await.as_deref(),
+            Some("alias@aster.test")
+        );
+        assert_eq!(pick_raw(&f, "From:", Some("alias@aster.test")).await.as_deref(), Some("alias@aster.test"));
+        assert_eq!(pick_raw(&f, "Subject: no from", Some("alias@aster.test")).await.as_deref(), Some("alias@aster.test"));
+    }
+
+    #[tokio::test]
+    async fn envelopes_the_account_does_not_own_are_never_replaced() {
+        let f = header_fixture();
+        assert_eq!(pick(&f, "alias@aster.test", Some("stranger@example.com")).await.as_deref(), Some("stranger@example.com"));
+        assert_eq!(pick(&f, "alias@aster.test", Some("off@aster.test")).await.as_deref(), Some("off@aster.test"));
+        assert_eq!(pick(&f, "alias@aster.test", Some("tester+tag@aster.test")).await.as_deref(), Some("tester+tag@aster.test"));
+    }
+
     #[tokio::test]
     async fn envelope_is_kept_when_the_header_cannot_send() {
         let f = header_fixture();
-        assert_eq!(pick(&f, "alias@aster.test", Some("other@aster.test")).await.as_deref(), Some("other@aster.test"));
         assert_eq!(pick(&f, "tester@aster.test", Some("tester@aster.test")).await.as_deref(), Some("tester@aster.test"));
         assert_eq!(pick(&f, "off@aster.test", Some("tester@aster.test")).await.as_deref(), Some("tester@aster.test"));
         assert_eq!(pick(&f, "stranger@example.com", Some("tester@aster.test")).await.as_deref(), Some("tester@aster.test"));
