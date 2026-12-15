@@ -767,7 +767,7 @@ async fn apple_calendar_discovers_and_creates_an_event() {
     assert!(hit.contains("UID:web-1"));
     assert!(hit.contains("SUMMARY:Planning"));
     let miss = fetched.response_for(&h.object("missing.ics")).expect("miss");
-    assert!(miss.contains("404"));
+    assert!(miss.contains("HTTP/1.1 404 Not Found"));
 
     let created = h
         .put_ics("apple-1.ics", &simple("apple-1", "Dentist"), &[("if-none-match", "*")])
@@ -928,7 +928,7 @@ async fn davx5_incremental_sync_reports_changes_and_removals() {
     let added = delta.response_for(&h.object("dx-1.ics")).expect("added");
     assert!(added.contains("getetag"));
     let removed = delta.response_for(&h.object("web-2.ics")).expect("removed");
-    assert!(removed.contains("404"));
+    assert!(removed.contains("HTTP/1.1 404 Not Found"));
     assert!(delta.response_for(&h.object("web-1.ics")).is_none());
     let next = delta.between("<D:sync-token>", "</D:sync-token>").expect("next token");
     assert_ne!(next, token);
@@ -1334,7 +1334,7 @@ async fn an_unrenderable_member_is_reported_as_an_error_not_a_removal() {
     let block = sync.response_for(&split).unwrap();
     assert!(block.contains("HTTP/1.1 500 Internal Server Error"));
     assert!(block.contains("<D:getetag/>"));
-    assert!(!block.contains("404"));
+    assert!(!block.contains("HTTP/1.1 404 Not Found"));
     assert!(!block.contains("Split"));
     assert!(!block.contains("BEGIN:VCALENDAR"));
     let good = sync.response_for(&readable).unwrap();
