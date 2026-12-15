@@ -5175,6 +5175,80 @@ mod tests {
     }
 
     #[test]
+    fn cache_mail_item_gives_a_reply_and_its_original_one_thread_in_either_order() {
+        let envelope = |subject: &str, message_id: &str, chain: Option<&str>| {
+            let mut json = serde_json::json!({
+                "subject": subject,
+                "from": {"name": "GitHub", "email": "notifications@github.com"},
+                "to": ["bob@example.com"],
+                "date": "Wed, 21 May 2026 10:00:00 +0000",
+                "body_text": "hi",
+                "message_id": message_id,
+            });
+            if let Some(chain) = chain {
+                json["in_reply_to"] = serde_json::json!(chain);
+                json["references"] = serde_json::json!(chain);
+            }
+            json
+        };
+        for original_first in [true, false] {
+            let (_dir, db) = temp_db();
+            let original = item_with_envelope("orig", &envelope("[Org/repo] Add x", "<org/repo/pull/3@github.com>", None));
+            let reply = item_with_envelope(
+                "reply",
+                &envelope("Re: [Org/repo] Add x", "<org/repo/pull/3/c9@github.com>", Some("<org/repo/pull/3@github.com>")),
+            );
+            let lone = item_with_envelope(
+                "lone",
+                &serde_json::json!({
+                    "subject": "no ids",
+                    "from": {"name": "A", "email": "a@example.com"},
+                    "to": ["bob@example.com"],
+                    "date": "Wed, 21 May 2026 10:00:00 +0000",
+                    "body_text": "x",
+                }),
+            );
+            let order = if original_first { [&original, &reply, &lone] } else { [&reply, &original, &lone] };
+            for item in order {
+                assert!(cache_mail_item(&db, "inbox", item, b"pass", IK, &[], &[]).was_new);
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            let first = if original_first { "orig" } else { "reply" };
+            assert_eq!(thread("orig"), first, "original first: {}", original_first);
+            assert_eq!(thread("reply"), first, "original first: {}", original_first);
+            assert_eq!(thread("lone"), "lone");
+        }
+    }
+
+    #[test]
+    fn recaching_a_message_keeps_its_thread_id() {
+        let (_dir, db) = temp_db();
+        let json = serde_json::json!({
+            "subject": "Re: x", "from": {"name": "A", "email": "a@example.com"}, "to": ["b@example.com"],
+            "date": "Wed, 21 May 2026 10:00:00 +0000", "body_text": "hi",
+            "message_id": "<r@x.test>", "references": "<root@x.test>",
+        });
+        let item = item_with_envelope("r1", &json);
+        cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
+        let other = item_with_envelope(
+            "r0",
+            &serde_json::json!({
+                "subject": "x", "from": {"name": "A", "email": "a@example.com"}, "to": ["b@example.com"],
+                "date": "Wed, 21 May 2026 10:00:00 +0000", "body_text": "hi", "message_id": "<root@x.test>",
+            }),
+        );
+        cache_mail_item(&db, "inbox", &other, b"pass", IK, &[], &[]);
+        assert_eq!(db.get_cached_message("r1").unwrap().unwrap().thread_id, None);
+        db.with_conn(|c| c.execute("UPDATE message_cache SET body_cached = 0", [])).unwrap();
+        cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
+        assert_eq!(db.get_cached_message("r1").unwrap().unwrap().thread_id, None);
+        assert_eq!(db.get_cached_message("r0").unwrap().unwrap().thread_id.as_deref(), Some("r1"));
+    }
+
+    #[test]
     fn cache_mail_item_keeps_cc_bcc_and_reply_to() {
         let (_dir, db) = temp_db();
         // The web app's envelope: recipients as {name, email} objects.
@@ -10206,16 +10280,18 @@ mod tests {
         );
         assert!(db.get_cached_message("keep-1").unwrap().is_some());
 
-        let destroyed: i64 = db
-            .with_conn(|conn| {
+        let destroyed = |ty: &str| -> i64 {
+            db.with_conn(|conn| {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM jmap_change_log WHERE op = 'destroyed' AND object_id = 'stale-1'",
-                    [],
+                    "SELECT COUNT(*) FROM jmap_change_log WHERE type = ?1 AND op = 'destroyed' AND object_id = 'stale-1'",
+                    [ty],
                     |r| r.get(0),
                 )
             })
-            .unwrap();
-        assert_eq!(destroyed, 1);
+            .unwrap()
+        };
+        assert_eq!(destroyed("Email"), 1);
+        assert_eq!(destroyed("Thread"), 1);
 
         let change = rx.try_recv().expect("state change must be broadcast");
         assert!(change.changed.contains_key("Email"));

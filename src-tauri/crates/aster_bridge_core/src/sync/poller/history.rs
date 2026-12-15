@@ -1246,7 +1246,7 @@ mod tests {
         let destroyed: i64 = db
             .with_conn(|conn| {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM jmap_change_log WHERE op = 'destroyed' AND object_id = ?1",
+                    "SELECT COUNT(*) FROM jmap_change_log WHERE type = 'Email' AND op = 'destroyed' AND object_id = ?1",
                     [item_id(2250)],
                     |r| r.get(0),
                 )

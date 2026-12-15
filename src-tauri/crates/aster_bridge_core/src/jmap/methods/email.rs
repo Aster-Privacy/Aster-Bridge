@@ -1481,6 +1481,44 @@ mod tests {
         assert_eq!(res["list"][0]["id"], json!("g1"));
     }
 
+    #[tokio::test]
+    async fn get_gives_replies_the_same_thread_id_as_their_original() {
+        let (ctx, _d) = test_ctx();
+        let mut reply = cached("e-reply", "inbox");
+        reply.thread_id = None;
+        reply.raw_headers = Some(
+            json!({
+                "message_id": "<pr-9/c1@github.com>",
+                "in_reply_to": "<pr-9@github.com>",
+                "references": "<pr-9@github.com>",
+            })
+            .to_string(),
+        );
+        let mut original = cached("e-orig", "inbox");
+        original.thread_id = None;
+        original.raw_headers = Some(json!({"message_id": "<pr-9@github.com>"}).to_string());
+        let mut alone = cached("e-alone", "inbox");
+        alone.thread_id = None;
+        alone.raw_headers = Some(json!({"is_html": false}).to_string());
+        insert_msg(&ctx, &reply);
+        insert_msg(&ctx, &original);
+        insert_msg(&ctx, &alone);
+
+        let res = ok(get(&ctx, json!({"ids": ["e-reply", "e-orig", "e-alone"], "properties": ["threadId"]})).await);
+        let thread = |id: &str| {
+            res["list"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|e| e["id"] == json!(id))
+                .map(|e| e["threadId"].clone())
+                .unwrap()
+        };
+        assert_eq!(thread("e-reply"), thread("e-orig"));
+        assert_eq!(thread("e-orig"), json!("e-reply"));
+        assert_eq!(thread("e-alone"), json!("e-alone"));
+    }
+
     async fn get_one_by_one(ctx: &Arc<JmapContext>, args: Value) -> Value {
         let mut res = ok(get(ctx, args.clone()).await);
         let properties = args.get("properties").and_then(|v| v.as_array()).map(|a| {

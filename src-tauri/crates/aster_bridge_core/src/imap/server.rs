@@ -5070,7 +5070,7 @@ async fn handle_fetch(
         }
 
         if wants_gm_thrid {
-            items.push(format!("X-GM-THRID {}", gmail_thrid_from_aster(&msg.aster_id)).into_bytes());
+            items.push(format!("X-GM-THRID {}", gmail_thrid_from_aster(msg.thread_id.as_deref().unwrap_or(&msg.aster_id))).into_bytes());
         }
 
         if wants_gm_msgid {
@@ -7102,6 +7102,40 @@ mod tests {
             combined
         );
         assert!(combined.contains("a3 OK"));
+    }
+
+    #[tokio::test]
+    async fn fetch_gives_a_reply_the_thread_id_of_its_original() {
+        let (addr, db, _tx, _dir) = start_test_server().await;
+        seed(&db, "thr-orig", "inbox", "Lunch");
+        db.upsert_cached_message(
+            "thr-reply",
+            "inbox",
+            Some("Re: Lunch"),
+            Some("alice@example.com"),
+            Some("tester@aster.test"),
+            Some("Wed, 21 May 2026 11:00:00 +0000"),
+            64,
+            Some("hello body"),
+            Some(&serde_json::json!({"message_id": "<r@test>", "references": "<thr-orig@test>"}).to_string()),
+        )
+        .unwrap();
+        let _ = db.assign_uid_if_missing("inbox", "thr-reply");
+        seed(&db, "thr-other", "inbox", "Other");
+        let (mut reader, mut writer) = login_and_select(addr).await;
+
+        writer.write_all(b"a3 UID FETCH 1:* (X-GM-THRID)\r\n").await.unwrap();
+        writer.flush().await.unwrap();
+        let lines = read_until_tag(&mut reader, "a3").await;
+        let thrid = |line: &String| {
+            line.split("X-GM-THRID ").nth(1).and_then(|rest| rest.split([' ', ')']).next()).map(str::to_string)
+        };
+        let thrids: Vec<String> = lines.iter().filter_map(thrid).collect();
+        assert_eq!(thrids.len(), 3, "{:?}", lines);
+        let expected_shared = gmail_thrid_from_aster("thr-orig").to_string();
+        assert_eq!(thrids[0], expected_shared);
+        assert_eq!(thrids[1], expected_shared);
+        assert_eq!(thrids[2], gmail_thrid_from_aster("thr-other").to_string());
     }
 
     #[test]

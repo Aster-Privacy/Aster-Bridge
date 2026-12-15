@@ -174,6 +174,129 @@ mod tests {
         assert_eq!(res["list"][0]["emailIds"], json!(["solo"]));
     }
 
+    fn add_headed(ctx: &Arc<JmapContext>, id: &str, date: &str, headers: Value) {
+        ctx.db
+            .upsert_cached_message(id, "inbox", Some("s"), Some("a@b.com"), Some("c@d.com"), Some(date), 10, Some("body"), Some(&headers.to_string()))
+            .unwrap();
+    }
+
+    fn thread_of(ctx: &Arc<JmapContext>, id: &str) -> String {
+        ctx.db.get_cached_message(id).unwrap().unwrap().thread_id.unwrap_or_else(|| id.to_string())
+    }
+
+    async fn github_pair(first_is_original: bool) -> (Arc<JmapContext>, tempfile::TempDir) {
+        let (ctx, d) = test_ctx();
+        let original = json!({"message_id": "<org/repo/pull/7@github.com>"});
+        let reply = json!({
+            "message_id": "<org/repo/pull/7/c1@github.com>",
+            "in_reply_to": "<org/repo/pull/7@github.com>",
+            "references": "<org/repo/pull/7@github.com>",
+        });
+        if first_is_original {
+            add_headed(&ctx, "orig", "2026-01-01T00:00:00Z", original);
+            add_headed(&ctx, "reply", "2026-01-02T00:00:00Z", reply);
+        } else {
+            add_headed(&ctx, "reply", "2026-01-02T00:00:00Z", reply);
+            add_headed(&ctx, "orig", "2026-01-01T00:00:00Z", original);
+        }
+        (ctx, d)
+    }
+
+    #[tokio::test]
+    async fn get_returns_both_messages_of_a_references_chain_in_either_arrival_order() {
+        for first_is_original in [true, false] {
+            let (ctx, _d) = github_pair(first_is_original).await;
+            let tid = thread_of(&ctx, "orig");
+            assert_eq!(tid, thread_of(&ctx, "reply"), "original first: {}", first_is_original);
+            let res = ok(get(&ctx, json!({"ids": [tid.clone()]})).await);
+            assert_eq!(res["list"][0]["id"], json!(tid));
+            assert_eq!(res["list"][0]["emailIds"], json!(["orig", "reply"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_client_listing_mail_then_loading_threads_sees_one_conversation() {
+        let (ctx, _d) = github_pair(false).await;
+        add_headed(&ctx, "other", "2026-01-03T00:00:00Z", json!({"message_id": "<unrelated@x.test>"}));
+        let call = |calls: Value| {
+            let ctx = ctx.clone();
+            async move {
+                let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], "methodCalls": calls});
+                crate::jmap::dispatcher::dispatch_request(&ctx, body).await.ok().expect("dispatch")
+            }
+        };
+        let resp = call(json!([
+            ["Email/query", {"collapseThreads": true, "sort": [{"property": "receivedAt", "isAscending": false}]}, "q"],
+            ["Email/get", {"#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "properties": ["threadId"]}, "e"],
+        ]))
+        .await;
+        let emails = resp["methodResponses"][1][1]["list"].as_array().unwrap().clone();
+        let thread_of_email = |id: &str| emails.iter().find(|e| e["id"] == json!(id)).unwrap()["threadId"].clone();
+        assert_eq!(thread_of_email("orig"), thread_of_email("reply"));
+        assert_ne!(thread_of_email("orig"), thread_of_email("other"));
+
+        let mut ids: Vec<Value> = emails.iter().map(|e| e["threadId"].clone()).collect();
+        ids.sort_by_key(|v| v.to_string());
+        ids.dedup();
+        let resp = call(json!([["Thread/get", {"ids": ids}, "t"]])).await;
+        let threads = resp["methodResponses"][0][1]["list"].as_array().unwrap();
+        assert_eq!(threads.len(), 2, "two conversations, not three: {:?}", threads);
+        let shared = threads.iter().find(|t| t["id"] == thread_of_email("orig")).unwrap();
+        assert_eq!(shared["emailIds"], json!(["orig", "reply"]));
+    }
+
+    #[tokio::test]
+    async fn a_message_without_thread_headers_keeps_its_own_thread() {
+        let (ctx, _d) = test_ctx();
+        add_headed(&ctx, "bare", "2026-01-01T00:00:00Z", json!({"is_html": false}));
+        add_headed(&ctx, "other", "2026-01-02T00:00:00Z", json!({"message_id": "<o@x.test>"}));
+        assert_eq!(thread_of(&ctx, "bare"), "bare");
+        let res = ok(get(&ctx, json!({"ids": ["bare"]})).await);
+        assert_eq!(res["list"][0]["emailIds"], json!(["bare"]));
+        assert_ne!(thread_of(&ctx, "other"), thread_of(&ctx, "bare"));
+    }
+
+    #[tokio::test]
+    async fn a_known_thread_id_is_never_rewritten_by_a_later_message() {
+        let (ctx, _d) = test_ctx();
+        add_headed(&ctx, "a", "2026-01-01T00:00:00Z", json!({"message_id": "<a@x.test>"}));
+        add_headed(&ctx, "b", "2026-01-02T00:00:00Z", json!({"message_id": "<b@x.test>"}));
+        let (ta, tb) = (thread_of(&ctx, "a"), thread_of(&ctx, "b"));
+        assert_ne!(ta, tb);
+        add_headed(
+            &ctx,
+            "link",
+            "2026-01-03T00:00:00Z",
+            json!({"message_id": "<l@x.test>", "references": "<a@x.test> <b@x.test>"}),
+        );
+        assert_eq!(thread_of(&ctx, "a"), ta);
+        assert_eq!(thread_of(&ctx, "b"), tb);
+        assert_eq!(thread_of(&ctx, "link"), ta, "the linking message joins the first referenced chain");
+    }
+
+    #[tokio::test]
+    async fn changes_report_a_new_conversation_then_its_reply_then_its_removal() {
+        let (ctx, _d) = test_ctx();
+        let start = ctx.db.jmap_state_get("Thread").unwrap();
+        add_headed(&ctx, "orig", "2026-01-01T00:00:00Z", json!({"message_id": "<o@x.test>"}));
+        let res = ok(changes(&ctx, json!({"sinceState": start.to_string()})).await);
+        assert_eq!(res["created"], json!(["orig"]));
+        let after_orig = res["newState"].clone();
+
+        add_headed(&ctx, "reply", "2026-01-02T00:00:00Z", json!({"message_id": "<r@x.test>", "in_reply_to": "<o@x.test>"}));
+        let res = ok(changes(&ctx, json!({"sinceState": after_orig})).await);
+        assert_eq!(res["created"], json!([]));
+        assert_eq!(res["updated"], json!(["orig"]));
+        let after_reply = res["newState"].clone();
+
+        ctx.db.delete_message_by_aster_id("reply").unwrap();
+        ctx.db.delete_message_by_aster_id("orig").unwrap();
+        let res = ok(changes(&ctx, json!({"sinceState": after_reply})).await);
+        assert_eq!(res["destroyed"], json!(["orig"]));
+        let res = ok(get(&ctx, json!({"ids": ["orig"]})).await);
+        assert_eq!(res["notFound"], json!(["orig"]));
+    }
+
     #[tokio::test]
     async fn get_unknown_thread_is_not_found() {
         let (ctx, _d) = test_ctx();

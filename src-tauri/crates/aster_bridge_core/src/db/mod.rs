@@ -622,6 +622,7 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
         "custom_folder",
         &["label_token", "server_id", "name", "parent_token", "sort_order", "created_at"],
     ),
+    ("message_thread_key", &["msg_key", "aster_id"]),
     ("jmap_state", &["type", "counter"]),
     ("jmap_change_log", &["seq", "type", "state", "object_id", "op", "ts"]),
     ("jmap_blob", &["blob_id", "data", "content_type", "size", "created_ts"]),
@@ -821,11 +822,13 @@ where
 
 const WIRE_SIZE_REVISION: i64 = 1;
 const PIN_EVIDENCE_REVISION: i64 = 3;
+const THREAD_KEY_REVISION: i64 = 4;
 const PENDING_CLEAR_MARKER: &str = "user_data_clear_pending";
 const CLEAR_ATTEMPTS: u32 = 5;
 const CLEAR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
 const USER_DATA_TABLES: &[&str] = &[
+    "message_thread_key",
     "message_cache",
     "system_message",
     "message_keywords",
@@ -1077,6 +1080,15 @@ impl Database {
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS idx_message_cache_thread_id ON message_cache(thread_id);
              CREATE INDEX IF NOT EXISTS idx_message_cache_message_id ON message_cache(message_id);
+             CREATE TABLE IF NOT EXISTS message_thread_key (
+                 msg_key TEXT NOT NULL,
+                 aster_id TEXT NOT NULL,
+                 PRIMARY KEY (msg_key, aster_id)
+             ) WITHOUT ROWID;
+             CREATE INDEX IF NOT EXISTS idx_message_thread_key_aster_id ON message_thread_key(aster_id);
+             CREATE TRIGGER IF NOT EXISTS message_cache_thread_key_ad AFTER DELETE ON message_cache BEGIN
+                 DELETE FROM message_thread_key WHERE aster_id = OLD.aster_id;
+             END;
              CREATE INDEX IF NOT EXISTS idx_message_cache_folder_date ON message_cache(folder, date DESC);
              CREATE INDEX IF NOT EXISTS idx_jmap_change_log_type_seq ON jmap_change_log(type, seq DESC);
              CREATE INDEX IF NOT EXISTS idx_jmap_blob_created_ts ON jmap_blob(created_ts);
@@ -1372,6 +1384,17 @@ impl Database {
             ))
             .map_err(|e| format!("recipient pin update failed: {}", e))?;
         }
+        if schema_revision < THREAD_KEY_REVISION {
+            conn.execute_batch("BEGIN IMMEDIATE")
+                .map_err(|e| format!("thread index failed: {}", e))?;
+            let outcome = index_thread_keys_on(conn).and_then(|_| {
+                conn.execute_batch(&format!("PRAGMA user_version = {}; COMMIT;", THREAD_KEY_REVISION))
+            });
+            if let Err(e) = outcome {
+                let _ = conn.execute_batch("ROLLBACK");
+                return Err(format!("thread index failed: {}", e));
+            }
+        }
 
         verify_required_columns(conn)
     }
@@ -1593,7 +1616,165 @@ fn upsert_cached_message_on(
             )?;
         }
     }
+    let keys = refresh_thread_keys_on(conn, aster_id)?;
+    if was_inserted {
+        place_in_thread_on(conn, aster_id, subject.as_deref(), &keys)?;
+    }
     Ok(was_inserted)
+}
+
+const THREAD_CANDIDATE_LIMIT: i64 = 64;
+const CHANGE_LOG_CAP: i64 = 10_000;
+const CHANGE_LOG_PRUNE_EVERY: i64 = 256;
+
+fn refresh_thread_keys_on(conn: &Connection, aster_id: &str) -> rusqlite::Result<Vec<String>> {
+    let row: Option<(Option<String>, Option<String>)> = conn
+        .query_row(
+            "SELECT raw_headers, message_id FROM message_cache WHERE aster_id = ?1",
+            [aster_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((raw_headers, message_id)) = row else {
+        return Ok(Vec::new());
+    };
+    let keys = crate::threading::thread_keys_from_raw_headers(raw_headers.as_deref(), message_id.as_deref());
+    store_thread_keys_on(conn, aster_id, &keys)?;
+    Ok(keys)
+}
+
+fn store_thread_keys_on(conn: &Connection, aster_id: &str, keys: &[String]) -> rusqlite::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let mut stmt = conn.prepare("INSERT OR IGNORE INTO message_thread_key (msg_key, aster_id) VALUES (?1, ?2)")?;
+    for key in keys {
+        stmt.execute(rusqlite::params![key, aster_id])?;
+    }
+    Ok(())
+}
+
+fn matching_thread_on(
+    conn: &Connection,
+    aster_id: &str,
+    subject: Option<&str>,
+    keys: &[String],
+) -> rusqlite::Result<Option<String>> {
+    let own_subject = crate::threading::base_subject(subject.unwrap_or(""));
+    let mut stmt = conn.prepare(
+        "SELECT COALESCE(m.thread_id, m.aster_id), m.subject
+         FROM message_thread_key k JOIN message_cache m ON m.aster_id = k.aster_id
+         WHERE k.msg_key = ?1 AND k.aster_id != ?2
+         LIMIT ?3",
+    )?;
+    for key in keys {
+        let mut rows = stmt.query(rusqlite::params![key, aster_id, THREAD_CANDIDATE_LIMIT])?;
+        while let Some(row) = rows.next()? {
+            let candidate_subject: Option<String> = row.get(1)?;
+            if crate::threading::base_subject(candidate_subject.as_deref().unwrap_or("")) == own_subject {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+    }
+    Ok(None)
+}
+
+fn place_in_thread_on(
+    conn: &Connection,
+    aster_id: &str,
+    subject: Option<&str>,
+    keys: &[String],
+) -> rusqlite::Result<()> {
+    match matching_thread_on(conn, aster_id, subject, keys)? {
+        Some(thread_id) => {
+            conn.execute(
+                "UPDATE message_cache SET thread_id = ?2 WHERE aster_id = ?1 AND thread_id IS NULL",
+                rusqlite::params![aster_id, thread_id],
+            )?;
+            record_jmap_changes_on(conn, "Thread", &[thread_id.as_str()], "updated")?;
+        }
+        None => {
+            record_jmap_changes_on(conn, "Thread", &[aster_id], "created")?;
+        }
+    }
+    Ok(())
+}
+
+fn effective_thread_on(conn: &Connection, aster_id: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT COALESCE(thread_id, aster_id) FROM message_cache WHERE aster_id = ?1",
+        [aster_id],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+fn note_thread_shrunk_on(conn: &Connection, thread_id: &str) -> rusqlite::Result<()> {
+    let remaining: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_cache WHERE thread_id = ?1)
+             OR EXISTS(SELECT 1 FROM message_cache WHERE aster_id = ?1 AND thread_id IS NULL)",
+        [thread_id],
+        |r| r.get(0),
+    )?;
+    let op = if remaining { "updated" } else { "destroyed" };
+    record_jmap_changes_on(conn, "Thread", &[thread_id], op)?;
+    Ok(())
+}
+
+fn index_thread_keys_on(conn: &Connection) -> rusqlite::Result<usize> {
+    let indexed: Vec<(String, Vec<String>)> = {
+        let mut stmt = conn.prepare("SELECT aster_id, message_id, raw_headers FROM message_cache")?;
+        let rows = stmt.query_map([], |r| {
+            let aster_id: String = r.get(0)?;
+            let message_id: Option<String> = r.get(1)?;
+            let raw_headers: Option<String> = r.get(2)?;
+            let keys =
+                crate::threading::thread_keys_from_raw_headers(raw_headers.as_deref(), message_id.as_deref());
+            Ok((aster_id, keys))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut count = 0;
+    for (aster_id, keys) in &indexed {
+        if !keys.is_empty() {
+            store_thread_keys_on(conn, aster_id, keys)?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn record_jmap_changes_on(conn: &Connection, ty: &str, ids: &[&str], op: &str) -> rusqlite::Result<i64> {
+    conn.execute(
+        "INSERT INTO jmap_state (type, counter) VALUES (?1, 1)
+         ON CONFLICT(type) DO UPDATE SET counter = counter + 1",
+        [ty],
+    )?;
+    let new_state: i64 = conn.query_row(
+        "SELECT counter FROM jmap_state WHERE type = ?1",
+        [ty],
+        |r| r.get(0),
+    )?;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    for id in ids {
+        let _ = conn.execute(
+            "INSERT INTO jmap_change_log (type, state, object_id, op, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+            rusqlite::params![ty, new_state, id, op, now],
+        );
+    }
+    if new_state % CHANGE_LOG_PRUNE_EVERY == 0 {
+        let _ = conn.execute(
+            "DELETE FROM jmap_change_log WHERE type = ?1 AND seq <= (
+                SELECT seq FROM jmap_change_log WHERE type = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2
+             )",
+            rusqlite::params![ty, CHANGE_LOG_CAP],
+        );
+    }
+    Ok(new_state)
 }
 
 fn update_message_flags_on(conn: &Connection, imap_uid: i64, folder: &str, new_flags: i64) -> rusqlite::Result<()> {
@@ -1622,7 +1803,11 @@ fn delete_message_by_uid_on(conn: &Connection, uid: i64, folder: &str) -> rusqli
         )
         .ok();
     if let Some(id) = &aster_id {
+        let thread = effective_thread_on(conn, id)?;
         conn.execute("DELETE FROM message_cache WHERE aster_id = ?1", [id])?;
+        if let Some(thread) = thread {
+            note_thread_shrunk_on(conn, &thread)?;
+        }
         conn.execute("DELETE FROM message_attachment WHERE aster_id = ?1", [id])?;
         conn.execute(
             "DELETE FROM uid_map WHERE aster_id = ?1 AND folder = ?2",
@@ -1641,7 +1826,11 @@ fn remove_uid_mapping_on(conn: &Connection, uid: i64, folder: &str) -> rusqlite:
 }
 
 fn delete_message_by_aster_id_on(conn: &Connection, aster_id: &str) -> rusqlite::Result<()> {
+    let thread = effective_thread_on(conn, aster_id)?;
     conn.execute("DELETE FROM message_cache WHERE aster_id = ?1", [aster_id])?;
+    if let Some(thread) = thread {
+        note_thread_shrunk_on(conn, &thread)?;
+    }
     conn.execute("DELETE FROM message_attachment WHERE aster_id = ?1", [aster_id])?;
     conn.execute("DELETE FROM uid_map WHERE aster_id = ?1", [aster_id])?;
     conn.execute("DELETE FROM listing_member WHERE aster_id = ?1", [aster_id])?;
@@ -1869,6 +2058,7 @@ impl Database {
                 "UPDATE message_cache SET raw_headers = ?2 WHERE aster_id = ?1",
                 rusqlite::params![aster_id, raw_headers],
             )?;
+            refresh_thread_keys_on(conn, aster_id)?;
             Ok(())
         })
     }
@@ -1925,6 +2115,9 @@ impl Database {
                     rusqlite::params![aster_id, body, size],
                 )?,
             };
+            if raw_headers.is_some() {
+                refresh_thread_keys_on(conn, aster_id)?;
+            }
             Ok(())
         })
     }
@@ -3581,6 +3774,7 @@ impl Database {
                 "UPDATE message_cache SET thread_id = COALESCE(?2, thread_id), message_id = COALESCE(?3, message_id) WHERE aster_id = ?1",
                 rusqlite::params![aster_id, thread_id, message_id],
             )?;
+            refresh_thread_keys_on(conn, aster_id)?;
             Ok(())
         })
     }
@@ -3652,7 +3846,8 @@ impl Database {
     pub fn repair_cache(&self) -> Result<(), String> {
         self.with_conn(|conn| {
             conn.execute_batch(
-                "DELETE FROM message_cache;
+                "DELETE FROM message_thread_key;
+                 DELETE FROM message_cache;
                  DELETE FROM message_attachment;
                  DELETE FROM message_fts;
                  DELETE FROM jmap_state;
@@ -3673,7 +3868,8 @@ impl Database {
     pub fn clear_user_data(&self) -> Result<(), String> {
         let result = self.with_conn(|conn| {
             conn.execute_batch(
-                "DELETE FROM message_cache;
+                "DELETE FROM message_thread_key;
+                 DELETE FROM message_cache;
                  DELETE FROM system_message;
                  DELETE FROM message_keywords;
                  DELETE FROM message_tag;
@@ -4067,34 +4263,7 @@ impl Database {
     }
 
     fn jmap_record_batch(&self, ty: &str, ids: &[&str], op: &str) -> Result<i64, String> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO jmap_state (type, counter) VALUES (?1, 1)
-                 ON CONFLICT(type) DO UPDATE SET counter = counter + 1",
-                [ty],
-            )?;
-            let new_state: i64 = conn.query_row(
-                "SELECT counter FROM jmap_state WHERE type = ?1",
-                [ty],
-                |r| r.get(0),
-            )?;
-            use std::time::{SystemTime, UNIX_EPOCH};
-            let now = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0) as i64;
-            for id in ids {
-                let _ = conn.execute(
-                    "INSERT INTO jmap_change_log (type, state, object_id, op, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
-                    rusqlite::params![ty, new_state, id, op, now],
-                );
-            }
-            let _ = conn.execute(
-                "DELETE FROM jmap_change_log WHERE seq NOT IN (SELECT seq FROM jmap_change_log ORDER BY seq DESC LIMIT 10000)",
-                [],
-            );
-            Ok(new_state)
-        })
+        self.with_conn(|conn| record_jmap_changes_on(conn, ty, ids, op))
     }
 
     pub fn replace_message_attachments(
@@ -5835,6 +6004,148 @@ mod db_tests {
         assert_eq!(msg.thread_id.as_deref(), Some("t1"), "null thread keeps prior value");
     }
 
+    fn put_mail(db: &Database, id: &str, subject: &str, headers: Option<&str>) {
+        db.upsert_cached_message(id, "inbox", Some(subject), None, None, None, 1, None, headers).unwrap();
+    }
+
+    fn put_headed(db: &Database, id: &str, headers: Option<&str>) {
+        put_mail(db, id, "s", headers);
+    }
+
+    fn thread_of(db: &Database, id: &str) -> String {
+        let msg = db.get_cached_message(id).unwrap().unwrap();
+        msg.thread_id.unwrap_or(msg.aster_id)
+    }
+
+    fn thread_changes(db: &Database, since: i64) -> Vec<(String, String)> {
+        db.jmap_changes_since("Thread", since).unwrap().0
+    }
+
+    fn thread_key_count(db: &Database, id: &str) -> i64 {
+        db.with_conn(|c| {
+            c.query_row("SELECT COUNT(*) FROM message_thread_key WHERE aster_id = ?1", [id], |r| r.get(0))
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn upsert_puts_a_reply_and_its_original_in_one_thread_in_either_order() {
+        let (_d, db) = open_db();
+        put_mail(&db, "reply1", "Re: Lunch", Some(r#"{"message_id":"<r1@x.test>","references":"<o1@x.test>"}"#));
+        put_mail(&db, "orig1", "Lunch", Some(r#"{"message_id":"<o1@x.test>"}"#));
+        put_mail(&db, "orig2", "Budget", Some(r#"{"message_id":"<o2@x.test>"}"#));
+        put_mail(&db, "reply2", "RE: [team] Budget", Some(r#"{"message_id":"<r2@x.test>","in_reply_to":"<o2@x.test>"}"#));
+        put_headed(&db, "bare", Some("{}"));
+        put_headed(&db, "none", None);
+        assert_eq!(thread_of(&db, "orig1"), "reply1");
+        assert_eq!(thread_of(&db, "reply1"), "reply1");
+        assert_eq!(thread_of(&db, "orig2"), "orig2");
+        assert_eq!(thread_of(&db, "reply2"), "orig2");
+        assert_eq!(thread_of(&db, "bare"), "bare");
+        assert_eq!(thread_of(&db, "none"), "none");
+    }
+
+    #[test]
+    fn a_shared_reference_with_a_different_subject_starts_its_own_thread() {
+        let (_d, db) = open_db();
+        put_mail(&db, "orig", "Lunch", Some(r#"{"message_id":"<o@x.test>"}"#));
+        put_mail(&db, "other", "Re: Budget", Some(r#"{"message_id":"<b@x.test>","references":"<o@x.test>"}"#));
+        put_mail(&db, "reply", "Re: Lunch", Some(r#"{"message_id":"<r@x.test>","references":"<o@x.test> <b@x.test>"}"#));
+        assert_eq!(thread_of(&db, "other"), "other");
+        assert_eq!(thread_of(&db, "reply"), "orig");
+    }
+
+    #[test]
+    fn a_thread_that_is_set_survives_later_upserts_with_different_headers() {
+        let (_d, db) = open_db();
+        put_headed(&db, "other", Some(r#"{"message_id":"<other@x.test>"}"#));
+        put_headed(&db, "m", Some(r#"{"message_id":"<m@x.test>"}"#));
+        assert_eq!(thread_of(&db, "m"), "m");
+        let thread_state = db.jmap_state_get("Thread").unwrap();
+        put_headed(&db, "m", Some(r#"{"message_id":"<m@x.test>","references":"<other@x.test>"}"#));
+        assert_eq!(thread_of(&db, "m"), "m");
+        assert_eq!(thread_of(&db, "other"), "other");
+        assert_eq!(db.jmap_state_get("Thread").unwrap(), thread_state);
+    }
+
+    #[test]
+    fn new_threads_and_new_members_are_reported_to_clients() {
+        let (_d, db) = open_db();
+        let start = db.jmap_state_get("Thread").unwrap();
+        put_mail(&db, "orig", "Lunch", Some(r#"{"message_id":"<o@x.test>"}"#));
+        assert_eq!(thread_changes(&db, start), [("orig".to_string(), "created".to_string())]);
+        let after_orig = db.jmap_state_get("Thread").unwrap();
+        put_mail(&db, "reply", "Re: Lunch", Some(r#"{"message_id":"<r@x.test>","in_reply_to":"<o@x.test>"}"#));
+        assert_eq!(thread_changes(&db, after_orig), [("orig".to_string(), "updated".to_string())]);
+    }
+
+    #[test]
+    fn deleting_messages_updates_then_destroys_their_thread() {
+        let (_d, db) = open_db();
+        put_mail(&db, "orig", "Lunch", Some(r#"{"message_id":"<o@x.test>"}"#));
+        put_mail(&db, "reply", "Re: Lunch", Some(r#"{"message_id":"<r@x.test>","references":"<o@x.test>"}"#));
+        assert!(thread_key_count(&db, "reply") > 0);
+        let before = db.jmap_state_get("Thread").unwrap();
+        db.delete_message_by_aster_id("orig").unwrap();
+        assert_eq!(thread_changes(&db, before), [("orig".to_string(), "updated".to_string())]);
+        assert_eq!(thread_key_count(&db, "orig"), 0);
+        let before = db.jmap_state_get("Thread").unwrap();
+        db.delete_message_by_aster_id("reply").unwrap();
+        assert_eq!(thread_changes(&db, before), [("orig".to_string(), "destroyed".to_string())]);
+        assert_eq!(thread_key_count(&db, "reply"), 0);
+    }
+
+    #[test]
+    fn a_message_id_from_the_column_matches_references_in_any_case_or_brackets() {
+        let (_d, db) = open_db();
+        put_mail(&db, "orig", "Lunch", Some("{}"));
+        db.update_message_thread_and_msgid("orig", None, Some("Root@Example.test")).unwrap();
+        put_mail(&db, "reply", "Re: Lunch", Some(r#"{"references":" <root@EXAMPLE.test> "}"#));
+        assert_eq!(thread_of(&db, "reply"), "orig");
+    }
+
+    #[test]
+    fn a_huge_references_header_stores_a_bounded_number_of_keys() {
+        let (_d, db) = open_db();
+        let refs: Vec<String> = (0..20_000).map(|n| format!("<m{}@x.test>", n)).collect();
+        let headers = serde_json::json!({"message_id": "<big@x.test>", "references": refs.join(" ")}).to_string();
+        put_mail(&db, "big", "Lunch", Some(&headers));
+        let count = thread_key_count(&db, "big");
+        assert!(count > 0 && count <= crate::threading::MAX_THREAD_KEYS as i64, "{}", count);
+    }
+
+    #[test]
+    fn opening_an_older_database_indexes_keys_without_moving_threads() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            put_headed(&db, "orig", Some(r#"{"message_id":"<o@x.test>"}"#));
+            put_headed(&db, "reply", Some(r#"{"message_id":"<r@x.test>","references":"<o@x.test>"}"#));
+            db.with_conn(|c| {
+                c.execute_batch(
+                    "UPDATE message_cache SET thread_id = NULL;
+                     DELETE FROM message_thread_key;
+                     PRAGMA user_version = 3;",
+                )
+            })
+            .unwrap();
+        }
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let revision: i64 = db.with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
+        assert_eq!(revision, THREAD_KEY_REVISION);
+        assert_eq!(thread_of(&db, "orig"), "orig");
+        assert_eq!(thread_of(&db, "reply"), "reply");
+        assert!(thread_key_count(&db, "orig") > 0 && thread_key_count(&db, "reply") > 0);
+        let states = (db.jmap_state_get("Email").unwrap(), db.jmap_state_get("Thread").unwrap());
+        drop(db);
+
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        assert_eq!(states, (db.jmap_state_get("Email").unwrap(), db.jmap_state_get("Thread").unwrap()));
+        put_headed(&db, "late", Some(r#"{"message_id":"<l@x.test>","references":"<o@x.test> <r@x.test>"}"#));
+        assert_eq!(thread_of(&db, "late"), "orig");
+        assert_eq!(thread_of(&db, "reply"), "reply");
+    }
+
     #[test]
     fn find_aster_id_by_message_id_uses_column_then_headers() {
         let (_d, db) = open_db();
@@ -6717,7 +7028,7 @@ mod db_tests {
         let revision: i64 = db
             .with_conn(|conn| conn.query_row("PRAGMA user_version", [], |r| r.get(0)))
             .unwrap();
-        assert_eq!(revision, PIN_EVIDENCE_REVISION);
+        assert_eq!(revision, THREAD_KEY_REVISION);
     }
 
     #[test]
