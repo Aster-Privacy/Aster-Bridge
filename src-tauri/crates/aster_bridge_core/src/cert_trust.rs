@@ -543,7 +543,7 @@ mod tests {
                 "-p",
                 "ssl",
                 "-k",
-                "/Users/ada/Library/Keychains/login.keychain-db",
+                keychain.to_string_lossy().as_ref(),
                 "/data/tls_trust_x.crt",
             ]
         );
