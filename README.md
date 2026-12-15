@@ -105,7 +105,7 @@ To run the servers in the foreground, run `aster-bridge serve`. Press Control-C 
 
 If your plan no longer includes Aster Bridge, `serve` stops with exit code 4 and tells you how to upgrade. The tool also stops when you sign this device out from another app or when the session expires.
 
-To create a password for your email app, run `aster-bridge app-password create --label "Laptop"`. The password appears once, so copy it before you close the terminal. Use `aster-bridge app-password list` and `aster-bridge app-password revoke ID` to manage passwords, and `aster-bridge tls fingerprint` to verify the certificate that your email app shows.
+To create a password for your email app, run `aster-bridge app-password create --label "Laptop"`. The password appears once, so copy it before you close the terminal. Use `aster-bridge app-password list` and `aster-bridge app-password revoke ID` to manage passwords, and `aster-bridge tls fingerprint` to verify the certificate that your email app shows. On macOS, run `aster-bridge tls trust` to trust the certificate for mail apps on your Mac. macOS asks for your password first.
 
 The command-line tool keeps its own account, cache, and settings, so it can run alongside the desktop app. If both run on the same computer, give the command-line tool different ports:
 

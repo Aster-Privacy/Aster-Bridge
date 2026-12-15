@@ -139,7 +139,7 @@ fn load_existing(
     Ok((certs, key))
 }
 
-fn read_pem_certs(bytes: &[u8]) -> TlsResult<Vec<CertificateDer<'static>>> {
+pub(crate) fn read_pem_certs(bytes: &[u8]) -> TlsResult<Vec<CertificateDer<'static>>> {
     CertificateDer::pem_slice_iter(bytes)
         .collect::<Result<Vec<_>, _>>()
         .map_err(|e| e.to_string())
@@ -259,7 +259,7 @@ pub fn install_default_crypto_provider() {
     let _ = rustls::crypto::ring::default_provider().install_default();
 }
 
-fn expires_within_days(cert_der: &[u8], days: u64) -> bool {
+pub(crate) fn expires_within_days(cert_der: &[u8], days: u64) -> bool {
     let Some(not_after) = cert_not_after(cert_der) else { return true };
     let horizon = std::time::SystemTime::now() + std::time::Duration::from_secs(days * 86400);
     not_after <= horizon
@@ -289,7 +289,7 @@ fn cert_not_after(cert_der: &[u8]) -> Option<std::time::SystemTime> {
     Some(std::time::UNIX_EPOCH + since_epoch)
 }
 
-fn allows_server_auth(cert_der: &[u8]) -> bool {
+pub(crate) fn allows_server_auth(cert_der: &[u8]) -> bool {
     cert_extended_key_usages(cert_der)
         .map(|usages| usages.iter().any(|oid| oid == SERVER_AUTH_OID))
         .unwrap_or(false)

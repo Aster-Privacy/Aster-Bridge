@@ -60,6 +60,7 @@ import { HEX_COLOR, get_avatar_color, get_contrast_text, get_initials } from "@/
 import { HeaderSearch } from "./header_search";
 import { SETTINGS_SEARCH_CLIENTS, app_password_entries, type SettingsSearchGroup } from "@/lib/settings_search";
 import { connection_card_state, latest_client_activity, service_lines, uptime_parts } from "@/lib/connection_status";
+import { tls_trust_message, tls_trust_visible } from "@/lib/tls_trust";
 import {
   Button,
   UpgradeBtn,
@@ -1706,6 +1707,42 @@ function ConfigPanel({
   );
 }
 
+function use_tls_trust(active = true) {
+  const { t } = useTranslation();
+  const [status, set_status] = useState<api.TlsTrustStatus | null>(null);
+  const [busy, set_busy] = useState(false);
+  useEffect(() => {
+    if (!active) return;
+    let cancelled = false;
+    api.get_tls_trust_status().then((next) => { if (!cancelled) set_status(next); }).catch(() => {});
+    return () => { cancelled = true; };
+  }, [active]);
+  const trust = useCallback(async () => {
+    if (busy) return;
+    set_busy(true);
+    try {
+      const result = await api.trust_tls_cert();
+      const message = tls_trust_message(result);
+      show_toast(t(message.key), message.tone, 4000);
+      if (result.trusted) set_status({ supported: true, trusted: true });
+    } catch {
+      show_toast(t("tls_trust_toast_failed"), "error", 4000);
+    } finally {
+      set_busy(false);
+    }
+  }, [busy, t]);
+  return { status, busy, trust, visible: tls_trust_visible(status) };
+}
+
+function TlsTrustButton({ busy, on_trust }: { busy: boolean; on_trust: () => void }) {
+  const { t } = useTranslation();
+  return (
+    <Button size="sm" variant="secondary" disabled={busy} onClick={on_trust}>
+      {busy ? t("tls_trust_button_busy") : t("tls_trust_button")}
+    </Button>
+  );
+}
+
 function TlsInfoBlock({
   jmap_https_enabled,
 }: {
@@ -1718,6 +1755,7 @@ function TlsInfoBlock({
     api.get_tls_info().then((info) => { if (!cancelled) set_tls_info(info); }).catch(() => {});
     return () => { cancelled = true; };
   }, []);
+  const tls_trust = use_tls_trust();
   const fingerprint = tls_info?.fingerprint_sha256 || t("tls_unavailable");
   const cert_path = tls_info?.cert_path || t("tls_unavailable");
   return (
@@ -1734,6 +1772,13 @@ function TlsInfoBlock({
           </Button>
         ) : undefined}
       />
+      {tls_trust.visible && (
+        <IslandRow
+          description={tls_trust.status?.trusted ? t("tls_trust_desc_trusted") : t("tls_trust_desc")}
+          label={t("tls_trust_label")}
+          trailing={tls_trust.status?.trusted ? undefined : <TlsTrustButton busy={tls_trust.busy} on_trust={tls_trust.trust} />}
+        />
+      )}
       <InfoRow label={t("tls_jmap_scheme")} value={jmap_https_enabled ? "https://" : "http://"} copy={false} />
     </ServerCard>
   );
@@ -2154,6 +2199,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
   const [data_dir, set_data_dir] = useState("");
   const [setup_client, set_setup_client] = useState<string | null>(null);
   const setup_display = use_frozen(setup_client);
+  const apple_mail_trust = use_tls_trust(setup_client === "Apple Mail");
   const [show_repair_modal, set_show_repair_modal] = useState(false);
   const [repairing, set_repairing] = useState(false);
   const [show_recipient_key_modal, set_show_recipient_key_modal] = useState(false);
@@ -2901,6 +2947,20 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
                 </SetupBox>
                 <SetupNote>{t("am_step3_note")}</SetupNote>
               </SetupStep>
+              {apple_mail_trust.visible && (
+                <SetupStep n={4} title={t("am_step4_title")}>
+                  {apple_mail_trust.status?.trusted ? (
+                    <SetupNote>{t("am_step4_done")}</SetupNote>
+                  ) : (
+                    <>
+                      <SetupNote>{t("am_step4_desc")}</SetupNote>
+                      <div>
+                        <TlsTrustButton busy={apple_mail_trust.busy} on_trust={apple_mail_trust.trust} />
+                      </div>
+                    </>
+                  )}
+                </SetupStep>
+              )}
             </>
           )}
           <div className="aster_island flex gap-3 items-start px-3.5 py-3">
