@@ -156,6 +156,28 @@ If your mail app connects by a name, such as `bridge.home.arpa`, add the name to
 
 To use your own certificate instead, mount the files into the container and set `ASTER_BRIDGE_TLS_CERT_FILE` and `ASTER_BRIDGE_TLS_KEY_FILE` to their paths. Both files must be PEM, and the user that runs the bridge must be able to read the key.
 
+## Connect a phone
+
+Your phone can use the bridge like any other device on your network, with a mail app that supports IMAP and SMTP, such as FairEmail on Android.
+
+To use the bridge while your phone is away from home, connect the phone to your home network through a VPN, such as WireGuard or Tailscale. The bridge already accepts the private and `100.64.0.0/10` addresses that these VPNs give your devices. Don't forward the bridge ports on your router instead. The bridge closes connections from public addresses without a reply, so your phone reports only that it can't connect.
+
+To add the bridge to a mail app on your phone:
+
+1. Create an app password for the phone:
+
+   ```
+   docker compose exec aster-bridge aster-bridge app-password create --label "Phone"
+   ```
+
+   The command also shows the username to enter in your mail app.
+
+2. In your mail app, add an account with manual settings. For IMAP, enter your server's address or a name from `ASTER_BRIDGE_HOSTNAMES`, port 1993, and SSL/TLS. For SMTP, enter the same address, port 1465, and SSL/TLS. Use the username and app password from the previous step for both.
+
+3. When your mail app warns about the certificate, compare the fingerprint it shows with the output of `aster-bridge tls fingerprint`. Accept the certificate only if they match.
+
+The desktop app accepts connections only from the same computer, so a phone can't connect to it. To reach your mail from a phone, run the bridge in this container or with `aster-bridge serve --listen`.
+
 ## Settings
 
 Set these environment variables in `compose.yaml`, or in an `.env` file next to it.
