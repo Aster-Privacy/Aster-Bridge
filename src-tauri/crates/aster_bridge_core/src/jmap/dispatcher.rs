@@ -172,6 +172,7 @@ pub async fn dispatch_request(
     Ok(out)
 }
 
+#[derive(Debug)]
 pub struct MethodError {
     pub kind: String,
     pub message: String,
