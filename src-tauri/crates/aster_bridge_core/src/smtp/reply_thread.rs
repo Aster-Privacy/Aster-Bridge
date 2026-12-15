@@ -379,7 +379,7 @@ pub fn sent_envelope(payload: &Value, from_email: &str, plain_text: Option<&str>
         "bcc": address_objects(payload, "bcc"),
         "sent_at": chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Millis, true),
     });
-    let manifest = crate::crypto::attachment::send_attachment_manifest(payload);
+    let manifest = crate::crypto::attachment::send_attachment_manifest(payload).unwrap_or_default();
     if !manifest.is_empty() {
         envelope[crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD] = Value::Array(manifest);
     }

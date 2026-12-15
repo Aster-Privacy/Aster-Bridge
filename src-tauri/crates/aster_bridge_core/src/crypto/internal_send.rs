@@ -704,7 +704,12 @@ fn sealed_plaintext(payload: &Value, account_name: Option<&str>, sent_at: &str) 
         .and_then(|v| v.as_str())
         .unwrap_or_default();
     let details = payload_details(payload, account_name, sent_at);
-    crate::crypto::ratchet_recovery::wrap_subject_bundle_with_details(subject, body, &manifest, Some(&details))
+    crate::crypto::ratchet_recovery::wrap_subject_bundle_with_details(
+        subject,
+        body,
+        manifest.as_deref(),
+        Some(&details),
+    )
 }
 
 fn sealed_send_plaintext(
@@ -1431,7 +1436,7 @@ mod tests {
         payload["sender_display_name"] = json!("Ana Real");
         assert_eq!(
             sealed_plaintext(&payload, Some("Account Name"), TEST_SENT_AT),
-            "\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"Hi\",\"b\":\"<p>hello</p>\",\"details\":{\"v\":1,\"from_name\":\"Ana Real\",\"to\":[{\"name\":\"\",\"email\":\"bo@astermail.org\"},{\"name\":\"\",\"email\":\"cy@astermail.org\"}],\"cc\":[{\"name\":\"\",\"email\":\"di@astermail.org\"}],\"sent_at\":\"2026-11-12T10:15:00.000Z\"}}"
+            "\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"Hi\",\"b\":\"<p>hello</p>\",\"attachment_manifest\":[],\"details\":{\"v\":1,\"from_name\":\"Ana Real\",\"to\":[{\"name\":\"\",\"email\":\"bo@astermail.org\"},{\"name\":\"\",\"email\":\"cy@astermail.org\"}],\"cc\":[{\"name\":\"\",\"email\":\"di@astermail.org\"}],\"sent_at\":\"2026-11-12T10:15:00.000Z\"}}"
         );
         assert!(!sealed_plaintext(&payload, None, TEST_SENT_AT).contains("hidden@astermail.org"));
 
@@ -1474,10 +1479,10 @@ mod tests {
     }
 
     #[test]
-    fn the_sealed_plaintext_lists_attachments_only_when_there_are_some() {
+    fn the_sealed_plaintext_always_lists_its_attachments() {
         let mut payload = payload_with(vec!["user@astermail.org"]);
         let without = sealed_plaintext(&payload, None, TEST_SENT_AT);
-        assert!(!without.contains("attachment_manifest"));
+        assert!(without.contains("\"attachment_manifest\":[]"));
         let plain = crate::crypto::ratchet_recovery::extract_subject_bundle(&without);
         assert_eq!(plain.subject.as_deref(), Some("Hi"));
         assert_eq!(plain.body, "<p>hello</p>");
@@ -1502,6 +1507,32 @@ mod tests {
         assert_eq!(manifest.len(), 1);
         assert_eq!(manifest[0]["filename"], "notes.txt");
         assert_eq!(manifest[0]["sha256"], crate::crypto::attachment::sha256_hex(b"notes"));
+    }
+
+    #[test]
+    fn a_send_with_an_attachment_that_cannot_be_listed_carries_no_list() {
+        let mut payload = payload_with(vec!["user@astermail.org"]);
+        let sealed = crate::crypto::attachment::seal_send_attachments(
+            &[crate::crypto::attachment::OutgoingAttachment {
+                name: "notes.txt".to_string(),
+                mime_type: "text/plain".to_string(),
+                content_id: None,
+                is_inline: false,
+                data: b"notes".to_vec(),
+            }],
+            b"pass",
+        )
+        .unwrap();
+        payload["attachments"] = json!([sealed[0].clone(), {"encrypted_data": "AAAA"}]);
+        for sealed in [
+            sealed_plaintext(&payload, None, TEST_SENT_AT),
+            sealed_send_plaintext(&mut payload, None, None, TEST_SENT_AT),
+        ] {
+            let opened = crate::crypto::ratchet_recovery::extract_subject_bundle(&sealed);
+            assert!(opened.details.is_some());
+            assert_eq!(opened.attachment_manifest, None);
+            assert!(!sealed.contains("attachment_manifest"));
+        }
     }
 
     #[test]

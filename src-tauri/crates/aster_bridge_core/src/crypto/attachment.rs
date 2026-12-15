@@ -125,9 +125,9 @@ fn manifest_entry(seq: usize, sealed: &serde_json::Value) -> Option<serde_json::
     Some(serde_json::Value::Object(entry))
 }
 
-pub fn send_attachment_manifest(payload: &serde_json::Value) -> Vec<serde_json::Value> {
+pub fn send_attachment_manifest(payload: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let Some(list) = payload.get("attachments").and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut manifest = Vec::with_capacity(list.len());
     for (seq, sealed) in list.iter().enumerate() {
@@ -135,11 +135,11 @@ pub fn send_attachment_manifest(payload: &serde_json::Value) -> Vec<serde_json::
             Some(entry) => manifest.push(entry),
             None => {
                 tracing::warn!("attachment {} could not be listed in the message envelope", seq);
-                return Vec::new();
+                return None;
             }
         }
     }
-    manifest
+    Some(manifest)
 }
 
 pub fn placeholder_filename(seq: i64, content_type: &str) -> String {
@@ -717,7 +717,7 @@ mod tests {
             send_attachment_value(&seal_attachment_in_form(&first, b"p", None, None, 0).unwrap()),
             send_attachment_value(&seal_attachment_in_form(&second, b"p", None, None, 1).unwrap()),
         ];
-        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list }));
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
         assert_eq!(manifest.len(), 2);
         assert_eq!(manifest[1]["size"], 11);
         assert_eq!(manifest[1]["sha256"], sha256_hex(b"second body"));
@@ -1681,7 +1681,7 @@ mod tests {
             b"pass",
         )
         .unwrap();
-        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list }));
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
         assert_eq!(manifest.len(), 2);
         assert_eq!(manifest[0]["seq"], 0);
         assert_eq!(manifest[0]["filename"], "report.pdf");
@@ -1696,9 +1696,10 @@ mod tests {
         let (_, meta) = server_decrypt(&list[0]);
         assert_eq!(manifest[0]["key"], meta["session_key"]);
 
-        assert!(send_attachment_manifest(&serde_json::json!({})).is_empty());
+        assert_eq!(send_attachment_manifest(&serde_json::json!({})), Some(Vec::new()));
+        assert_eq!(send_attachment_manifest(&serde_json::json!({ "attachments": [] })), Some(Vec::new()));
         let broken = serde_json::json!({ "attachments": [list[0].clone(), {"encrypted_data": "AAAA"}] });
-        assert!(send_attachment_manifest(&broken).is_empty());
+        assert_eq!(send_attachment_manifest(&broken), None);
     }
 
     #[test]
@@ -1708,7 +1709,7 @@ mod tests {
             b"pass",
         )
         .unwrap();
-        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list }));
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
         let entry = manifest_key_entry(&manifest[0]);
         let (_, sender_meta) = server_decrypt(&list[0]);
         let hostile_meta = serde_json::json!({
