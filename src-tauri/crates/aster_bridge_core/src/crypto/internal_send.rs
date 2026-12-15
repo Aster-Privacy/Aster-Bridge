@@ -1486,7 +1486,7 @@ mod tests {
         let plain = crate::crypto::ratchet_recovery::extract_subject_bundle(&without);
         assert_eq!(plain.subject.as_deref(), Some("Hi"));
         assert_eq!(plain.body, "<p>hello</p>");
-        assert_eq!(plain.attachment_manifest, None);
+        assert_eq!(plain.attachment_manifest, Some(Vec::new()));
 
         let sealed = crate::crypto::attachment::seal_send_attachments(
             &[crate::crypto::attachment::OutgoingAttachment {

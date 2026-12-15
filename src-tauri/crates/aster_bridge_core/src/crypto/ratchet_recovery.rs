@@ -751,7 +751,7 @@ fn bundle_attachment_manifest(payload: &str) -> Option<Vec<Value>> {
         return None;
     };
     match map.get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD) {
-        Some(Value::Array(entries)) if !entries.is_empty() => Some(entries.clone()),
+        Some(Value::Array(entries)) => Some(entries.clone()),
         _ => None,
     }
 }
@@ -1729,6 +1729,16 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         assert_eq!(extract_subject_bundle(&nested).attachment_manifest, None);
     }
 
+    #[test]
+    fn an_empty_sealed_attachment_list_means_no_attachments() {
+        let empty = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_manifest\":[]}");
+        assert_eq!(empty.attachment_manifest, Some(Vec::new()));
+        let wrapped = wrap_subject_bundle("x", "y", &[]);
+        assert_eq!(extract_subject_bundle(&wrapped).attachment_manifest, Some(Vec::new()));
+        let not_a_list = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_manifest\":{}}");
+        assert_eq!(not_a_list.attachment_manifest, None);
+    }
+
     const DETAILS_FIXTURE: &str = "{\"v\":1,\"from_name\":\"Ana Real\",\"to\":[{\"name\":\"\",\"email\":\"bo@astermail.org\"},{\"name\":\"Cy Real\",\"email\":\"cy@astermail.org\"}],\"cc\":[{\"name\":\"Di Real\",\"email\":\"di@astermail.org\"}],\"sent_at\":\"2026-11-12T10:15:00.000Z\"}";
 
     #[test]
@@ -1740,6 +1750,7 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         let opened = extract_subject_bundle(&text);
         assert_eq!(opened.subject.as_deref(), Some("Plan"));
         assert_eq!(opened.body, "<p>Hi</p>");
+        assert_eq!(opened.attachment_manifest, Some(Vec::new()));
         let details = opened.details.expect("details");
         assert_eq!(details.from_name, "Ana Real");
         assert_eq!(details.to.len(), 2);

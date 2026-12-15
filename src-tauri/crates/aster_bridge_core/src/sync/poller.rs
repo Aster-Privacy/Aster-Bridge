@@ -285,18 +285,34 @@ fn normalize_content_type(raw: Option<String>) -> String {
     }
 }
 
-fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Vec<EnvelopeAttachment> {
+const NO_ATTACHMENTS_LISTED_META_KEY: &str = "no_attachments_listed";
+
+fn manifest_entry_seq(entry: &serde_json::Value) -> Option<i64> {
+    let seq = entry.get("seq")?;
+    if let Some(n) = seq.as_i64() {
+        return (n >= 0).then_some(n);
+    }
+    let n = seq.as_f64()?;
+    (n.is_finite() && n >= 0.0 && n.fract() == 0.0 && n <= i64::MAX as f64).then_some(n as i64)
+}
+
+fn manifest_entry_key(entry: &serde_json::Value) -> Option<String> {
+    entry
+        .get("key")
+        .and_then(|x| x.as_str())
+        .filter(|k| !k.is_empty())
+        .map(|k| k.trim().to_string())
+}
+
+fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Option<Vec<EnvelopeAttachment>> {
     let mut listed: Vec<EnvelopeAttachment> = Vec::new();
     for entry in entries {
-        let Some(seq) = entry.get("seq").and_then(|x| x.as_i64()).filter(|n| *n >= 0) else {
-            continue;
-        };
-        let Some(key) = json_trimmed_string(entry, "key") else {
-            continue;
-        };
-        if listed.iter().any(|a| a.seq == Some(seq)) {
-            continue;
+        if !entry.is_object() {
+            return None;
         }
+        let seq = manifest_entry_seq(entry)?;
+        let key = manifest_entry_key(entry)?;
+        listed.retain(|a| a.seq != Some(seq));
         listed.push(EnvelopeAttachment {
             seq: Some(seq),
             filename: json_trimmed_string(entry, "filename"),
@@ -310,18 +326,60 @@ fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Vec<EnvelopeAttac
         });
     }
     listed.sort_by_key(|a| a.seq.unwrap_or(0));
-    listed
+    Some(listed)
+}
+
+fn envelope_attachment_manifest(v: &serde_json::Value) -> Option<Vec<EnvelopeAttachment>> {
+    v.get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD)
+        .and_then(|x| x.as_array())
+        .and_then(|entries| parse_attachment_manifest(entries.as_slice()))
+}
+
+fn envelope_lists_no_attachments(v: &serde_json::Value) -> bool {
+    envelope_attachment_manifest(v).is_some_and(|listed| listed.is_empty())
+}
+
+fn listed_no_attachments(raw_headers: Option<&str>) -> bool {
+    raw_headers
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|meta| meta.get(NO_ATTACHMENTS_LISTED_META_KEY).and_then(|x| x.as_bool()))
+        .unwrap_or(false)
+}
+
+fn mark_no_attachments_listed(meta_map: &mut serde_json::Map<String, serde_json::Value>) {
+    meta_map.insert("attachment_count".to_string(), serde_json::json!(0));
+    meta_map.remove("attachments");
+    meta_map.remove(crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG);
+    meta_map.insert(NO_ATTACHMENTS_LISTED_META_KEY.to_string(), serde_json::json!(true));
+}
+
+fn listed_attachment_count(raw_headers: Option<&str>) -> Option<i64> {
+    raw_headers
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+        .and_then(|meta| meta.get("attachment_count").and_then(|x| x.as_i64()))
+}
+
+fn download_still_wanted(current: Option<&str>, snapshot: Option<&str>) -> bool {
+    !listed_no_attachments(current)
+        && listed_attachment_count(current) != Some(0)
+        && cached_attachment_entries(current) == cached_attachment_entries(snapshot)
+}
+
+fn store_downloaded_attachments(
+    db: &Database,
+    aster_id: &str,
+    snapshot: Option<&str>,
+    list: &[CachedAttachment],
+) -> std::result::Result<bool, String> {
+    if list.is_empty() {
+        return db.drop_attachment_parts(aster_id, ATTACHMENTS_NONE).map(|_| true);
+    }
+    db.replace_message_attachments_if(aster_id, list, |current| download_still_wanted(current, snapshot))
 }
 
 fn parse_envelope_attachments(v: &serde_json::Value) -> Vec<EnvelopeAttachment> {
-    if let Some(manifest) = v
-        .get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD)
-        .and_then(|x| x.as_array())
-    {
-        let listed = parse_attachment_manifest(manifest);
-        if !listed.is_empty() {
-            return listed;
-        }
+    if let Some(listed) = envelope_attachment_manifest(v) {
+        return listed;
     }
     let Some(entries) = v.get("attachment_keys").and_then(|x| x.as_array()) else {
         return Vec::new();
@@ -482,14 +540,18 @@ fn expected_attachment_count(item: &MailItem, entries: &[EnvelopeAttachment]) ->
     entries.len().max(declared.unwrap_or(0)).max(flagged)
 }
 
-fn merge_attachment_meta(raw_headers: Option<&str>, entries: &[EnvelopeAttachment], unsigned: bool) -> String {
-    let mut map = raw_headers
+fn cached_meta_object(raw_headers: Option<&str>) -> serde_json::Map<String, serde_json::Value> {
+    raw_headers
         .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
         .and_then(|v| match v {
             serde_json::Value::Object(m) => Some(m),
             _ => None,
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn merge_attachment_meta(raw_headers: Option<&str>, entries: &[EnvelopeAttachment], unsigned: bool) -> String {
+    let mut map = cached_meta_object(raw_headers);
     map.insert(
         "attachment_count".to_string(),
         serde_json::json!(entries.len()),
@@ -525,13 +587,7 @@ pub(crate) fn trust_local_attachments(db: &Database, aster_id: &str) -> Result<(
 }
 
 fn mark_attachments_unverified(raw_headers: Option<&str>) -> String {
-    let mut map = raw_headers
-        .and_then(|r| serde_json::from_str::<serde_json::Value>(r).ok())
-        .and_then(|v| match v {
-            serde_json::Value::Object(m) => Some(m),
-            _ => None,
-        })
-        .unwrap_or_default();
+    let mut map = cached_meta_object(raw_headers);
     map.insert(
         crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG.to_string(),
         serde_json::json!(true),
@@ -745,7 +801,7 @@ async fn refresh_attachment_keys(
     inbound_keys: &[crate::crypto::inbound::InboundKeyCandidate],
     folder: &str,
     external_key: Option<&ExternalPgpKey>,
-) -> std::result::Result<(Vec<EnvelopeAttachment>, bool, bool), AttachmentFetchError> {
+) -> std::result::Result<RefreshedKeys, AttachmentFetchError> {
     let item = client
         .fetch_mail_item(access_token, aster_id)
         .await
@@ -766,7 +822,19 @@ async fn refresh_attachment_keys(
     let parsed: serde_json::Value = serde_json::from_str(&plaintext)
         .map_err(|e| AttachmentFetchError::Content(format!("envelope parse: {}", e)))?;
     let sealed_ratchet = crate::crypto::ratchet::find_ratchet_object(&parsed).is_some();
-    Ok((parse_envelope_attachments(&parsed), sealed_ratchet, external_key_allowed))
+    Ok(RefreshedKeys {
+        entries: parse_envelope_attachments(&parsed),
+        sealed_ratchet,
+        external_key_allowed,
+        none_listed: !sealed_ratchet && envelope_lists_no_attachments(&parsed),
+    })
+}
+
+struct RefreshedKeys {
+    entries: Vec<EnvelopeAttachment>,
+    sealed_ratchet: bool,
+    external_key_allowed: bool,
+    none_listed: bool,
 }
 
 const ITEM_TYPE_META_KEY: &str = "item_type";
@@ -823,6 +891,15 @@ async fn download_backlog_item(
             )),
         };
     }
+    if listed_no_attachments(msg.raw_headers.as_deref()) {
+        return BacklogDownload {
+            aster_id,
+            folder,
+            msg,
+            meta_json,
+            result: Ok(Vec::new()),
+        };
+    }
     if entries.iter().all(|e| e.key.is_none()) {
         match refresh_attachment_keys(
             client,
@@ -837,16 +914,31 @@ async fn download_backlog_item(
         )
         .await
         {
-            Ok((fresh, sealed_ratchet, allowed)) if !fresh.is_empty() => {
-                meta_json = Some(merge_attachment_meta(msg.raw_headers.as_deref(), &fresh, sealed_ratchet));
-                entries = fresh;
-                external_key = external_key.filter(|_| allowed);
+            Ok(refreshed) if refreshed.none_listed => {
+                let mut map = cached_meta_object(msg.raw_headers.as_deref());
+                mark_no_attachments_listed(&mut map);
+                return BacklogDownload {
+                    aster_id,
+                    folder,
+                    msg,
+                    meta_json: Some(serde_json::Value::Object(map).to_string()),
+                    result: Ok(Vec::new()),
+                };
             }
-            Ok((_, sealed_ratchet, allowed)) => {
-                if sealed_ratchet && entries.is_empty() {
+            Ok(refreshed) if !refreshed.entries.is_empty() => {
+                meta_json = Some(merge_attachment_meta(
+                    msg.raw_headers.as_deref(),
+                    &refreshed.entries,
+                    refreshed.sealed_ratchet,
+                ));
+                entries = refreshed.entries;
+                external_key = external_key.filter(|_| refreshed.external_key_allowed);
+            }
+            Ok(refreshed) => {
+                if refreshed.sealed_ratchet && entries.is_empty() {
                     meta_json = Some(mark_attachments_unverified(msg.raw_headers.as_deref()));
                 }
-                external_key = external_key.filter(|_| allowed);
+                external_key = external_key.filter(|_| refreshed.external_key_allowed);
             }
             Err(AttachmentFetchError::Transport(e)) => {
                 tracing::debug!("attachment key refresh for {} deferred: {}", aster_id, e);
@@ -968,9 +1060,16 @@ async fn backfill_pending_attachments(
             } = download;
             match result {
                 Ok(list) => {
-                    if let Err(e) = db.replace_message_attachments(&aster_id, &list) {
-                        tracing::warn!("attachment store for {} failed: {}", aster_id, e);
-                        continue;
+                    match store_downloaded_attachments(db, &aster_id, msg.raw_headers.as_deref(), &list) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            tracing::debug!("attachment list for {} changed during download, discarding it", aster_id);
+                            continue;
+                        }
+                        Err(e) => {
+                            tracing::warn!("attachment store for {} failed: {}", aster_id, e);
+                            continue;
+                        }
                     }
                     let body = msg.body_text.clone().unwrap_or_default();
                     let cleaned = crate::message_render::strip_legacy_note(&body);
@@ -1331,6 +1430,7 @@ struct PreparedMessage {
     sealed_ratchet: bool,
     attachments_unlisted: bool,
     external_key_allowed: bool,
+    none_listed: bool,
     decrypted_parts: Vec<CachedAttachment>,
 }
 
@@ -1544,6 +1644,10 @@ fn prepare_mail_item(
                 .max(attachments.len())
         };
     }
+    let none_listed = !unencrypted && !is_ratchet_envelope && envelope_lists_no_attachments(&parsed);
+    if none_listed {
+        expected_attachments = decrypted_parts.len();
+    }
     let attachments_unlisted = attachments_need_a_listing(origin_kind, &attachments, expected_attachments);
     const MAX_CACHED_BODY_BYTES: usize = 5 * 1024 * 1024;
     if let Some(b) = body_text.as_mut() {
@@ -1582,6 +1686,7 @@ fn prepare_mail_item(
         sealed_ratchet: is_ratchet_envelope,
         attachments_unlisted,
         external_key_allowed,
+        none_listed,
         decrypted_parts,
     })
 }
@@ -1817,6 +1922,9 @@ fn commit_prepared(
     }
     if prepared.sender_unverified {
         raw_headers_map.insert("sender_unverified".to_string(), serde_json::json!(true));
+    }
+    if prepared.none_listed {
+        raw_headers_map.insert(NO_ATTACHMENTS_LISTED_META_KEY.to_string(), serde_json::json!(true));
     }
     if !prepared.attachments.is_empty() {
         raw_headers_map.insert(
@@ -3133,17 +3241,22 @@ fn store_unsealed_message(
     let held = bundle.sender_held
         || meta_map.get(crate::db::SENDER_HELD_META_KEY).and_then(serde_json::Value::as_bool).unwrap_or(false);
     let sender_unverified = bundle.sender_unverified || held;
-    let listed = bundle
+    let sealed_list = bundle
         .attachment_manifest
         .as_deref()
-        .map(parse_attachment_manifest)
-        .unwrap_or_default();
+        .and_then(parse_attachment_manifest);
+    let none_listed = sealed_list.as_ref().is_some_and(|l| l.is_empty());
+    let listed = sealed_list.unwrap_or_default();
     if !listed.is_empty() {
         meta_map.insert(
             "attachment_count".to_string(),
             serde_json::json!(listed.len()),
         );
         meta_map.insert("attachments".to_string(), attachment_meta_json(&listed));
+        meta_map.remove(NO_ATTACHMENTS_LISTED_META_KEY);
+    }
+    if none_listed {
+        mark_no_attachments_listed(&mut meta_map);
     }
     meta_map.insert(
         "is_html".to_string(),
@@ -3171,6 +3284,7 @@ fn store_unsealed_message(
     let flag = crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG;
     let mut meta = serde_json::Value::Object(meta_map);
     let unlisted_parts = listed.is_empty()
+        && !none_listed
         && (crate::message_render::has_listed_attachments(&meta)
             || db.get_message_attachments(aster_id).is_ok_and(|stored| !stored.is_empty()));
     if unlisted_parts {
@@ -3198,7 +3312,11 @@ fn store_unsealed_message(
             tracing::warn!("storing message details for {} failed: {}", aster_id, e);
         }
     }
-    if !listed.is_empty() {
+    if none_listed {
+        if let Err(e) = db.drop_attachment_parts(aster_id, ATTACHMENTS_NONE) {
+            tracing::warn!("attachment reset for {} failed: {}", aster_id, e);
+        }
+    } else if !listed.is_empty() {
         reconcile_listed_attachments(db, aster_id, &listed);
     }
     if let Some(subject) = bundle
@@ -4797,6 +4915,40 @@ mod tests {
         assert!(db.is_system_message("sys-p"));
         assert!(!db.is_system_message("ext-p"));
         assert!(!db.is_system_message("plain-p"));
+    }
+
+    #[test]
+    fn an_envelope_that_lists_no_attachments_never_queues_server_rows() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[3u8; 32]).unwrap();
+        let envelope = serde_json::json!({
+            "subject": "s",
+            "body_text": "b",
+            "attachment_keys": [{"seq": 0, "key": "c2VydmVy", "filename": "added.pdf"}],
+            "attachment_manifest": [],
+        });
+        let mut item = item_with_envelope("listed-none", &envelope);
+        item.has_attachments = Some(true);
+        item.attachment_count = Some(1);
+        assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).was_new);
+        let cached = db.get_cached_message("listed-none").unwrap().unwrap();
+        let raw = cached.raw_headers.as_deref().unwrap();
+        let meta: serde_json::Value = serde_json::from_str(raw).unwrap();
+        assert_eq!(meta["attachment_count"], 0);
+        assert!(meta.get("attachments").is_none());
+        assert_eq!(meta["no_attachments_listed"], true);
+        assert_eq!(db.attachments_state("listed-none").unwrap(), ATTACHMENTS_NONE);
+        assert!(db.list_attachment_backlog(10).unwrap().is_empty());
+
+        let mut legacy = item_with_envelope("keys-only", &serde_json::json!({
+            "subject": "s",
+            "body_text": "b",
+            "attachment_keys": [{"seq": 0, "key": "c2VydmVy", "filename": "kept.pdf"}],
+        }));
+        legacy.has_attachments = Some(true);
+        legacy.attachment_count = Some(1);
+        assert!(cache_mail_item(&db, "inbox", &legacy, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(db.attachments_state("keys-only").unwrap(), ATTACHMENTS_PENDING);
     }
 
     fn item_with_envelope(id: &str, json: &serde_json::Value) -> MailItem {
@@ -12048,10 +12200,8 @@ mod sealed_retry_tests {
             "attachment_keys": [{"seq": 0, "key": "b2xk", "filename": "old.bin"}],
             "attachment_manifest": [
                 {"seq": 1, "key": "c2Vjb25k", "filename": "b.txt", "content_type": "text/plain", "sha256": "AB12", "size": 2},
-                {"seq": 0, "key": "Zmlyc3Q=", "filename": "a.txt", "content_type": "text/plain", "is_inline": true},
                 {"seq": 0, "key": "ZHVw"},
-                {"seq": 2},
-                {"key": "bm8gc2Vx"},
+                {"seq": 0, "key": "Zmlyc3Q=", "filename": "a.txt", "content_type": "text/plain", "is_inline": true},
             ],
         });
         let listed = parse_envelope_attachments(&envelope);
@@ -12067,13 +12217,181 @@ mod sealed_retry_tests {
         let raw = serde_json::json!({ "attachments": cached }).to_string();
         assert_eq!(cached_attachment_entries(Some(&raw)), listed);
 
-        let keys_only = serde_json::json!({
+        let none_listed = serde_json::json!({
             "attachment_keys": [{"seq": 0, "key": "b2xk", "filename": "old.bin"}],
             "attachment_manifest": [],
+        });
+        assert!(parse_envelope_attachments(&none_listed).is_empty());
+        assert!(envelope_lists_no_attachments(&none_listed));
+
+        let keys_only = serde_json::json!({
+            "attachment_keys": [{"seq": 0, "key": "b2xk", "filename": "old.bin"}],
         });
         let fallback = parse_envelope_attachments(&keys_only);
         assert_eq!(fallback.len(), 1);
         assert!(!fallback[0].from_manifest);
+        assert!(!envelope_lists_no_attachments(&keys_only));
+    }
+
+    #[test]
+    fn a_list_with_any_malformed_entry_is_not_a_sender_list() {
+        let good = serde_json::json!({"seq": 0, "key": "Zmlyc3Q=", "filename": "a.txt"});
+        for bad in [
+            serde_json::json!({"seq": 2}),
+            serde_json::json!({"key": "bm8gc2Vx"}),
+            serde_json::json!({"seq": -1, "key": "bm8gc2Vx"}),
+            serde_json::json!({"seq": 1.5, "key": "bm8gc2Vx"}),
+            serde_json::json!({"seq": "1", "key": "bm8gc2Vx"}),
+            serde_json::json!({"seq": 1, "key": ""}),
+            serde_json::json!({"seq": 1, "key": 7}),
+            serde_json::json!("seq"),
+            serde_json::Value::Null,
+        ] {
+            assert_eq!(parse_attachment_manifest(&[good.clone(), bad.clone()]), None, "{}", bad);
+            let envelope = serde_json::json!({
+                "attachment_keys": [{"seq": 0, "key": "b2xk", "filename": "old.bin"}],
+                "attachment_manifest": [good.clone(), bad],
+            });
+            let fallback = parse_envelope_attachments(&envelope);
+            assert_eq!(fallback.len(), 1);
+            assert!(!fallback[0].from_manifest);
+            assert!(!envelope_lists_no_attachments(&envelope));
+        }
+        let whole = parse_attachment_manifest(&[serde_json::json!({"seq": 1.0, "key": "a2V5"})]).expect("list");
+        assert_eq!(whole[0].seq, Some(1));
+        assert_eq!(parse_attachment_manifest(&[]), Some(Vec::new()));
+    }
+
+    #[test]
+    fn the_last_entry_for_a_slot_wins() {
+        let listed = parse_attachment_manifest(&[
+            serde_json::json!({"seq": 0, "key": "Zmlyc3Q=", "filename": "first.txt"}),
+            serde_json::json!({"seq": 1, "key": "b3RoZXI=", "filename": "other.txt"}),
+            serde_json::json!({"seq": 0, "key": "bGFzdA==", "filename": "last.txt"}),
+        ])
+        .expect("list");
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].seq, Some(0));
+        assert_eq!(listed[0].filename.as_deref(), Some("last.txt"));
+        assert_eq!(listed[0].key.as_deref(), Some("bGFzdA=="));
+        assert_eq!(listed[1].filename.as_deref(), Some("other.txt"));
+    }
+
+    #[test]
+    fn an_empty_sender_list_drops_every_server_attachment() {
+        let (_dir, db) = temp_db();
+        let outer_meta = serde_json::json!({
+            "is_html": false,
+            "attachment_count": 1,
+            "attachments": [{"seq": 0, "name": "added.pdf", "type": "application/pdf", "key": "c2VydmVy"}],
+            "attachments_unverified": true,
+        })
+        .to_string();
+        let bundle = SubjectBundle {
+            subject: Some("Hello".to_string()),
+            body: "no files".to_string(),
+            sender_unverified: false,
+            sender_held: false,
+            attachment_manifest: Some(Vec::new()),
+            details: None,
+        };
+        for id in ["empty-pending", "empty-stored", "empty-lazy"] {
+            db.upsert_cached_message(
+                id,
+                "INBOX",
+                Some(""),
+                Some("alice@astermail.org"),
+                Some("hello@astermail.org"),
+                None,
+                1,
+                Some(RATCHET_PLACEHOLDER),
+                Some(&outer_meta),
+            )
+            .unwrap();
+        }
+        db.set_attachments_state("empty-pending", ATTACHMENTS_PENDING).unwrap();
+        db.replace_message_attachments("empty-stored", &[row_trusted_attachment(0, "added.pdf", b"added")])
+            .unwrap();
+        db.store_on_demand_attachments(
+            "empty-lazy",
+            &[CachedAttachment {
+                data: Vec::new(),
+                size: 0,
+                ..row_trusted_attachment(0, "Attachment", b"")
+            }],
+        )
+        .unwrap();
+        assert_eq!(db.list_attachment_backlog(10).unwrap().len(), 1);
+
+        for id in ["empty-pending", "empty-stored", "empty-lazy"] {
+            assert!(store_unsealed_message(&db, id, &bundle));
+            assert!(db.get_message_attachments(id).unwrap().is_empty(), "{}", id);
+            assert!(db.get_message_attachment_meta(id).unwrap().is_empty(), "{}", id);
+            assert_eq!(db.attachments_state(id).unwrap(), ATTACHMENTS_NONE, "{}", id);
+            let cached = db.get_cached_message(id).unwrap().unwrap();
+            let raw = cached.raw_headers.as_deref().unwrap();
+            let meta: serde_json::Value = serde_json::from_str(raw).unwrap();
+            assert_eq!(meta["attachment_count"], 0);
+            assert!(meta.get("attachments_unverified").is_none());
+            assert!(cached_attachment_entries(Some(raw)).is_empty());
+            assert!(!crate::message_render::has_listed_attachments(&meta));
+            assert_eq!(meta["no_attachments_listed"], true);
+        }
+        assert!(db.list_attachment_backlog(10).unwrap().is_empty());
+
+        assert!(store_unsealed_message(&db, "empty-stored", &manifest_bundle(b"real invoice")));
+        let raw = db.get_cached_message("empty-stored").unwrap().unwrap().raw_headers.unwrap();
+        assert!(!raw.contains("no_attachments_listed"));
+        assert_eq!(cached_attachment_entries(Some(&raw)).len(), 1);
+    }
+
+    #[test]
+    fn a_download_that_finishes_after_the_list_changes_is_discarded() {
+        let (_dir, db) = temp_db();
+        let outer_meta = serde_json::json!({
+            "is_html": false,
+            "attachment_count": 1,
+            "attachments": [{"seq": 0, "name": "added.pdf", "type": "application/pdf", "key": "c2VydmVy"}],
+        })
+        .to_string();
+        let downloaded = [row_trusted_attachment(0, "added.pdf", b"added")];
+        let empty = SubjectBundle {
+            subject: Some("Hello".to_string()),
+            body: "no files".to_string(),
+            sender_unverified: false,
+            sender_held: false,
+            attachment_manifest: Some(Vec::new()),
+            details: None,
+        };
+        for id in ["late-empty", "late-relisted", "on-time"] {
+            db.upsert_cached_message(
+                id,
+                "INBOX",
+                Some(""),
+                Some("alice@astermail.org"),
+                Some("hello@astermail.org"),
+                None,
+                1,
+                Some(RATCHET_PLACEHOLDER),
+                Some(&outer_meta),
+            )
+            .unwrap();
+            db.set_attachments_state(id, ATTACHMENTS_PENDING).unwrap();
+        }
+        assert!(store_unsealed_message(&db, "late-empty", &empty));
+        assert!(store_unsealed_message(&db, "late-relisted", &manifest_bundle(b"real invoice")));
+
+        assert!(!store_downloaded_attachments(&db, "late-empty", Some(&outer_meta), &downloaded).unwrap());
+        assert!(db.get_message_attachments("late-empty").unwrap().is_empty());
+        assert_eq!(db.attachments_state("late-empty").unwrap(), ATTACHMENTS_NONE);
+
+        assert!(!store_downloaded_attachments(&db, "late-relisted", Some(&outer_meta), &downloaded).unwrap());
+        assert!(db.get_message_attachments("late-relisted").unwrap().is_empty());
+        assert_eq!(db.attachments_state("late-relisted").unwrap(), ATTACHMENTS_PENDING);
+
+        assert!(store_downloaded_attachments(&db, "on-time", Some(&outer_meta), &downloaded).unwrap());
+        assert_eq!(db.get_message_attachments("on-time").unwrap().len(), 1);
+        assert_eq!(db.attachments_state("on-time").unwrap(), ATTACHMENTS_STORED);
     }
 
     #[test]

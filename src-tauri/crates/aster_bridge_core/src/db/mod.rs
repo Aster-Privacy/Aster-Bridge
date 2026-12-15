@@ -4289,9 +4289,29 @@ impl Database {
         aster_id: &str,
         attachments: &[CachedAttachment],
     ) -> Result<(), String> {
+        self.replace_message_attachments_if(aster_id, attachments, |_| true).map(|_| ())
+    }
+
+    pub fn replace_message_attachments_if(
+        &self,
+        aster_id: &str,
+        attachments: &[CachedAttachment],
+        still_wanted: impl FnOnce(Option<&str>) -> bool,
+    ) -> Result<bool, String> {
         self.with_conn(|conn| {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| {
+                let current: Option<String> = conn
+                    .query_row(
+                        "SELECT raw_headers FROM message_cache WHERE aster_id = ?1",
+                        [aster_id],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+                    .flatten();
+                if !still_wanted(current.as_deref()) {
+                    return Ok::<bool, rusqlite::Error>(false);
+                }
                 conn.execute(
                     "DELETE FROM message_attachment WHERE aster_id = ?1",
                     [aster_id],
@@ -4316,12 +4336,12 @@ impl Database {
                     "UPDATE message_cache SET attachments_state = ?2, attachment_attempts = 0 WHERE aster_id = ?1",
                     rusqlite::params![aster_id, ATTACHMENTS_STORED],
                 )?;
-                Ok::<(), rusqlite::Error>(())
+                Ok(true)
             })();
             match result {
-                Ok(()) => {
-                    conn.execute_batch("COMMIT")?;
-                    Ok(())
+                Ok(written) => {
+                    conn.execute_batch(if written { "COMMIT" } else { "ROLLBACK" })?;
+                    Ok(written)
                 }
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK");
