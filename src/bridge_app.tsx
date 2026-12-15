@@ -2949,26 +2949,31 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
               </SetupStep>
               {apple_mail_trust.visible && (
                 <SetupStep n={4} title={t("am_step4_title")}>
-                  {apple_mail_trust.status?.trusted ? (
-                    <SetupNote>{t("am_step4_done")}</SetupNote>
-                  ) : (
-                    <>
-                      <SetupNote>{t("am_step4_desc")}</SetupNote>
-                      <div>
-                        <TlsTrustButton busy={apple_mail_trust.busy} on_trust={apple_mail_trust.trust} />
-                      </div>
-                    </>
+                  <SetupNote>{t(apple_mail_trust.status?.trusted ? "am_step4_done" : "am_step4_desc")}</SetupNote>
+                  <SetupBox>
+                    <SetupGroupLabel>{t("am_incoming_server")}</SetupGroupLabel>
+                    <SetupRow label={t("field_port")} value={String(conn_info?.imap_implicit_tls_port || 1993)} />
+                    <div className="h-px my-1" style={{ backgroundColor: "var(--aster-floating-divider)" }} />
+                    <SetupGroupLabel>{t("am_outgoing_server")}</SetupGroupLabel>
+                    <SetupRow label={t("field_port")} value={String(conn_info?.smtp_implicit_tls_port || 1465)} />
+                  </SetupBox>
+                  {!apple_mail_trust.status?.trusted && (
+                    <div>
+                      <TlsTrustButton busy={apple_mail_trust.busy} on_trust={apple_mail_trust.trust} />
+                    </div>
                   )}
                 </SetupStep>
               )}
             </>
           )}
+          {!(setup_display === "Apple Mail" && apple_mail_trust.visible) && (
           <div className="aster_island flex gap-3 items-start px-3.5 py-3">
             <svg className="w-[18px] h-[18px] text-txt-muted flex-shrink-0 mt-px" fill="none" stroke="currentColor" strokeWidth={1.6} viewBox="0 0 24 24">
               <path d="M9 12.75 11.25 15 15 9.75m-3-7.036A11.959 11.959 0 0 1 3.598 6 11.99 11.99 0 0 0 3 9.749c0 5.592 3.824 10.29 9 11.623 5.176-1.332 9-6.03 9-11.622 0-1.31-.21-2.571-.598-3.751h-.152c-3.196 0-6.1-1.249-8.25-3.285Z" strokeLinecap="round" strokeLinejoin="round" />
             </svg>
             <p className="text-[13px] leading-relaxed text-txt-tertiary">{t("setup_guide_no_encryption_note")}</p>
           </div>
+          )}
         </div>
         <ModalActions>
           <Button variant="depth" size="md" onClick={() => set_setup_client(null)}>{t("done")}</Button>

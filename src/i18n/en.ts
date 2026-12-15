@@ -316,9 +316,9 @@ const en = {
   am_incoming_server: "Incoming mail server",
   am_outgoing_server: "Outgoing mail server",
   am_field_mail_server: "Mail server",
-  am_step4_title: "Trust the certificate",
-  am_step4_desc: "To connect without a certificate warning, click Trust certificate and enter your Mac password when macOS asks. This trusts only the certificate that Aster Bridge created on this Mac, and only for SSL connections.",
-  am_step4_done: "Mail apps on this Mac already trust the Aster Bridge certificate.",
+  am_step4_title: "Use SSL (optional)",
+  am_step4_desc: "To use SSL, turn on Use TLS/SSL for both servers in Mail and enter the ports below instead. Then click Trust certificate and enter your Mac password when macOS asks, so Mail connects without a certificate warning. This trusts only the certificate that Aster Bridge created on this Mac, and only for SSL connections.",
+  am_step4_done: "To use SSL, turn on Use TLS/SSL for both servers in Mail and enter the ports below instead. Mail apps on this Mac already trust the Aster Bridge certificate.",
   am_step3_note: "In Mail > Preferences > Accounts > Server Settings, uncheck \"Automatically manage connection settings\" and set both ports. Set authentication to Password.",
 
   plan_gate_title: "Upgrade to use Aster Bridge",
