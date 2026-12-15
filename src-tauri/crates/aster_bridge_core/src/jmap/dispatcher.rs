@@ -131,7 +131,7 @@ pub async fn dispatch_request(
         let result = dispatch_one(ctx, &method, args, &mut created_ids_out).await;
         let follow_up = match (&result, &submission_args) {
             (Ok(done), Some(sent_args)) => {
-                methods::submission::on_success_email_set(ctx, sent_args, done, &created_ids_out).await
+                methods::submission::on_success_email_set(ctx, sent_args, done).await
             }
             _ => None,
         };
@@ -148,8 +148,14 @@ pub async fn dispatch_request(
             by_call_name.insert(call_id.clone(), name);
         }
         method_responses.push(entry);
-        if let Some(email_set) = follow_up {
-            method_responses.push(json!(["Email/set", email_set, call_id]));
+        match follow_up {
+            Some(Ok(email_set)) => method_responses.push(json!(["Email/set", email_set, call_id])),
+            Some(Err(MethodError { kind, message })) => method_responses.push(json!([
+                "error",
+                {"type": kind, "description": message},
+                call_id
+            ])),
+            None => {}
         }
     }
 
