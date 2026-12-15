@@ -84,7 +84,14 @@ import {
   plan_badge_tier,
 } from "@aster/ui";
 import { ACCOUNT_SETTINGS_URL, HELP_CENTER_URL, REPORT_BUG_URL, account_menu_greeting_key, account_menu_name, account_menu_plan_label_key } from "@/lib/account_menu";
-import { resolve_display_address, type ResolvedDisplayAddress } from "@/lib/display_address";
+import {
+  focus_refresh_due,
+  identity_cache_fresh,
+  needs_identity_refresh,
+  resolve_display_address,
+  type DisplayAddressIdentity,
+  type ResolvedDisplayAddress,
+} from "@/lib/display_address";
 
 type SyncProgress = {
   folder: string;
@@ -1087,9 +1094,9 @@ function AccountMenu({
     set_greeting(t("greeting_with_comma", { greeting: t(key) }));
   }, [show_menu, t]);
 
-  const copy_email = () => {
-    if (!shown_address) return;
-    navigator.clipboard.writeText(shown_address).then(
+  const copy_email = (value: string | null) => {
+    if (!value) return;
+    copy_text(value).then(
       () => show_toast(t("address_copied"), "success"),
       () => show_toast(t("copy_failed"), "error"),
     );
@@ -1165,18 +1172,20 @@ function AccountMenu({
                   style={{ color: "var(--text-muted)" }}
                   title={t("copy_address")}
                   type="button"
-                  onClick={copy_email}
+                  onClick={() => copy_email(shown_address)}
                 >
                   {shown_address}
                 </button>
                 {signs_in_as && (
-                  <span
-                    className="text-[11px] leading-tight truncate"
+                  <button
+                    className="text-[11px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
                     style={{ color: "var(--text-muted)" }}
-                    title={t("signs_in_as", { email: signs_in_as })}
+                    title={t("copy_address")}
+                    type="button"
+                    onClick={() => copy_email(signs_in_as)}
                   >
                     {t("signs_in_as", { email: signs_in_as })}
-                  </span>
+                  </button>
                 )}
               </div>
             </div>
@@ -3480,24 +3489,48 @@ export function BridgeApp() {
 
   const is_dashboard = view === "dashboard";
 
+  const identity_cache = useRef<{ email: string; identities: DisplayAddressIdentity[]; fetched_at: number } | null>(null);
+  const refetched_sender_ids = useRef<Set<string>>(new Set());
+  const last_display_refresh = useRef<number | null>(null);
+
   useEffect(() => {
     if (!email || !is_dashboard) {
       set_display_address(null);
       return;
     }
+    if (
+      identity_cache.current?.email !== email ||
+      !identity_cache_fresh(identity_cache.current.fetched_at, Date.now())
+    ) {
+      identity_cache.current = null;
+      refetched_sender_ids.current = new Set();
+    }
     let cancelled = false;
-    Promise.all([api.get_display_address(), api.list_send_identities()])
-      .then(([preference, identities]) => {
-        if (!cancelled) set_display_address(resolve_display_address(email, preference, identities));
-      })
-      .catch(() => {
-        if (!cancelled) set_display_address((prev) => (prev?.signs_in_as === email ? prev : null));
-      });
+    last_display_refresh.current = Date.now();
+    (async () => {
+      const preference = await api.get_display_address();
+      const cached = identity_cache.current?.identities ?? null;
+      let identities = cached;
+      if (needs_identity_refresh(preference, cached, refetched_sender_ids.current)) {
+        if (cached && preference.display_sender_id) {
+          refetched_sender_ids.current.add(preference.display_sender_id.toLowerCase());
+        }
+        identities = await api.list_send_identities();
+        if (!cancelled) identity_cache.current = { email, identities, fetched_at: Date.now() };
+      }
+      if (!cancelled) set_display_address(resolve_display_address(email, preference, identities ?? []));
+    })().catch(() => {
+      if (!cancelled) set_display_address((prev) => (prev?.signs_in_as === email ? prev : null));
+    });
     return () => { cancelled = true; };
   }, [email, is_dashboard, plan_code, display_address_refresh]);
 
   useEffect(() => {
-    const on_focus = () => set_display_address_refresh((n) => n + 1);
+    const on_focus = () => {
+      if (focus_refresh_due(last_display_refresh.current, Date.now())) {
+        set_display_address_refresh((n) => n + 1);
+      }
+    };
     window.addEventListener("focus", on_focus);
     return () => window.removeEventListener("focus", on_focus);
   }, []);

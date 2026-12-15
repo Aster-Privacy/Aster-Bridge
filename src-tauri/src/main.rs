@@ -1199,10 +1199,23 @@ async fn get_display_address(
     drop(guard);
 
     let token = { (*session_arc.read().await.access_token).clone() };
-    client
+    let preference = client
         .get_display_address(&token)
         .await
-        .map_err(|e| e.to_string())
+        .map_err(|e| e.to_string())?;
+
+    let needs_refresh = {
+        let s = session_arc.read().await;
+        auth::session::display_sender_is_unknown(
+            preference.display_sender_id.as_deref(),
+            &s.send_identities,
+        )
+    };
+    if needs_refresh {
+        auth::session::refresh_send_identities(&session_arc, &client).await;
+    }
+
+    Ok(preference)
 }
 
 #[tauri::command(rename_all = "snake_case")]
