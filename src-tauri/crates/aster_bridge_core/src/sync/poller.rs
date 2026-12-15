@@ -10280,16 +10280,18 @@ mod tests {
         );
         assert!(db.get_cached_message("keep-1").unwrap().is_some());
 
-        let destroyed: i64 = db
-            .with_conn(|conn| {
+        let destroyed = |ty: &str| -> i64 {
+            db.with_conn(|conn| {
                 conn.query_row(
-                    "SELECT COUNT(*) FROM jmap_change_log WHERE op = 'destroyed' AND object_id = 'stale-1'",
-                    [],
+                    "SELECT COUNT(*) FROM jmap_change_log WHERE type = ?1 AND op = 'destroyed' AND object_id = 'stale-1'",
+                    [ty],
                     |r| r.get(0),
                 )
             })
-            .unwrap();
-        assert_eq!(destroyed, 1);
+            .unwrap()
+        };
+        assert_eq!(destroyed("Email"), 1);
+        assert_eq!(destroyed("Thread"), 1);
 
         let change = rx.try_recv().expect("state change must be broadcast");
         assert!(change.changed.contains_key("Email"));
