@@ -271,6 +271,22 @@ mod e2e_tests {
         broadcast::Sender<StateChange>,
         tokio::task::JoinHandle<()>,
     ) {
+        start_server_with(shutdown, ApiClient::new(), None).await
+    }
+
+    async fn start_server_with(
+        shutdown: crate::shutdown::ConnectionShutdown,
+        api: ApiClient,
+        identity_key: Option<&str>,
+    ) -> (
+        String,
+        String,
+        tempfile::TempDir,
+        Arc<AppPasswords>,
+        String,
+        broadcast::Sender<StateChange>,
+        tokio::task::JoinHandle<()>,
+    ) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
         let _ = db.seed_jmap_mailboxes();
@@ -286,7 +302,7 @@ mod e2e_tests {
             access_token: zeroize::Zeroizing::new("stub".to_string()),
             refresh_token: None,
             vault_passphrase: Vec::new(),
-            identity_key: None,
+            identity_key: identity_key.map(String::from),
             ratchet_identity_public: None,
             ratchet_keys: Vec::new(),
             inbound_keys: Vec::new(),
@@ -298,7 +314,7 @@ mod e2e_tests {
             external_pgp_key: None,
         }));
 
-        let client = Arc::new(ApiClient::new());
+        let client = Arc::new(api);
         let basic = base64::engine::general_purpose::STANDARD
             .encode(b"tester@aster.test:abcd-efgh-ijkl-mnop");
         let auth = format!("Basic {}", basic);
@@ -1580,5 +1596,188 @@ mod e2e_tests {
             .await
             .is_ok());
         assert!(clock.is_signed_in(), "a good password must lift the pre-auth limits");
+    }
+    async fn spawn_send_backend() -> (String, Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
+        use axum::{routing::post, Json, Router};
+        let calls: Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>> =
+            Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let drafts = calls.clone();
+        let sends = calls.clone();
+        let app = Router::new()
+            .route(
+                "/mail/v1/drafts",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let calls = drafts.clone();
+                    async move {
+                        calls.lock().await.push(("draft".to_string(), body));
+                        Json(json!({"id": "draft-e2e-1", "version": 1, "success": true}))
+                    }
+                }),
+            )
+            .route(
+                "/bridge/v1/send",
+                post(move |Json(body): Json<serde_json::Value>| {
+                    let calls = sends.clone();
+                    async move {
+                        calls.lock().await.push(("send".to_string(), body));
+                        Json(json!({"success": true}))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, calls)
+    }
+
+    #[tokio::test]
+    async fn an_imported_draft_survives_a_submission_that_moves_it_on_success() {
+        let (backend, calls) = spawn_send_backend().await;
+        let (base, auth, _dir, _passwords, _pw, _tx, _task) = start_server_with(
+            crate::shutdown::ConnectionShutdown::never(),
+            ApiClient::new_with_base_url(&backend),
+            Some("identity-key-for-jmap-e2e"),
+        )
+        .await;
+        let http = reqwest::Client::new();
+        let call = |body: serde_json::Value| {
+            let http = http.clone();
+            let base = base.clone();
+            let auth = auth.clone();
+            async move {
+                let r = http
+                    .post(format!("{}/jmap/api", base))
+                    .header("authorization", auth)
+                    .json(&body)
+                    .send()
+                    .await
+                    .unwrap();
+                assert_eq!(r.status(), 200);
+                r.json::<serde_json::Value>().await.unwrap()
+            }
+        };
+        let using = json!([
+            "urn:ietf:params:jmap:core",
+            "urn:ietf:params:jmap:mail",
+            "urn:ietf:params:jmap:submission"
+        ]);
+
+        let sess: serde_json::Value = http
+            .get(format!("{}/jmap/session", base))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let account = sess["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+            .as_str()
+            .unwrap()
+            .to_string();
+
+        let mailboxes = call(json!({"using": using, "methodCalls": [["Mailbox/get", {"accountId": account}, "m"]]})).await;
+        let list = mailboxes["methodResponses"][0][1]["list"].as_array().unwrap().clone();
+        let role_id = |role: &str| {
+            list.iter()
+                .find(|m| m["role"] == json!(role))
+                .and_then(|m| m["id"].as_str())
+                .unwrap()
+                .to_string()
+        };
+        let drafts = role_id("drafts");
+        let sent = role_id("sent");
+
+        let message = b"From: tester@aster.test\r\nTo: friend@example.org\r\nSubject: e2e\r\n\r\nhello\r\n";
+        let upload: serde_json::Value = http
+            .post(format!("{}/jmap/upload/{}", base, account))
+            .header("authorization", auth.clone())
+            .header("content-type", "message/rfc822")
+            .body(message.to_vec())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let blob_id = upload["blobId"].as_str().unwrap().to_string();
+
+        let resp = call(json!({
+            "using": using,
+            "methodCalls": [
+                ["Email/import", {
+                    "accountId": account,
+                    "emails": {"d": {
+                        "blobId": blob_id,
+                        "mailboxIds": {drafts.clone(): true},
+                        "keywords": {"$draft": true, "$seen": true},
+                        "receivedAt": "2026-01-02T03:04:05Z",
+                    }},
+                }, "i"],
+                ["EmailSubmission/set", {
+                    "accountId": account,
+                    "create": {"s": {
+                        "emailId": "#d",
+                        "envelope": {
+                            "mailFrom": {"email": "tester@aster.test"},
+                            "rcptTo": [{"email": "friend@example.org"}, {"email": "hidden@example.net"}],
+                        },
+                    }},
+                    "onSuccessUpdateEmail": {"#s": {
+                        format!("mailboxIds/{}", sent): true,
+                        format!("mailboxIds/{}", drafts): null,
+                        "keywords/$draft": null,
+                    }},
+                }, "s"],
+            ],
+        }))
+        .await;
+        let responses = resp["methodResponses"].as_array().unwrap();
+        assert_eq!(responses[0][0], json!("Email/import"), "{}", resp);
+        let email_id = responses[0][1]["created"]["d"]["id"].as_str().unwrap().to_string();
+        assert_eq!(email_id, "draft-e2e-1");
+        assert_eq!(responses[1][0], json!("EmailSubmission/set"), "{}", resp);
+        assert_eq!(
+            responses[1][1]["created"]["s"]["id"],
+            json!(format!("submission-{}", email_id)),
+            "{}",
+            resp
+        );
+        assert_eq!(responses.len(), 3, "{}", resp);
+        assert_eq!(responses[2][0], json!("Email/set"));
+        assert_eq!(responses[2][2], json!("s"));
+        assert_eq!(responses[2][1]["destroyed"], json!([]));
+        assert!(responses[2][1]["notUpdated"][&email_id].is_object(), "{}", resp);
+
+        let sent_bodies: Vec<serde_json::Value> = calls
+            .lock()
+            .await
+            .iter()
+            .filter(|(kind, _)| kind == "send")
+            .map(|(_, body)| body.clone())
+            .collect();
+        assert_eq!(sent_bodies.len(), 1);
+        let to = sent_bodies[0]["to"].to_string();
+        assert!(to.contains("friend@example.org"), "{}", to);
+        assert!(!to.contains("hidden@example.net"), "{}", to);
+        assert!(sent_bodies[0].get("cc").map(|c| !c.to_string().contains("hidden@example.net")).unwrap_or(true));
+
+        let got = call(json!({
+            "using": using,
+            "methodCalls": [["Email/get", {
+                "accountId": account,
+                "ids": [email_id],
+                "properties": ["mailboxIds", "keywords", "receivedAt"],
+            }, "g"]],
+        }))
+        .await;
+        let email = &got["methodResponses"][0][1]["list"][0];
+        assert_eq!(email["mailboxIds"], json!({drafts.clone(): true}), "{}", got);
+        assert_eq!(email["keywords"]["$draft"], json!(true), "{}", got);
+        assert_eq!(email["keywords"]["$seen"], json!(true), "{}", got);
+        let received = chrono::DateTime::parse_from_rfc3339(email["receivedAt"].as_str().unwrap()).unwrap();
+        assert_eq!(received.timestamp(), 1767323045, "{}", got);
     }
 }

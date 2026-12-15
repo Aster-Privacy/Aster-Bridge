@@ -3601,6 +3601,24 @@ impl Database {
         })
     }
 
+    pub fn jmap_blob_size(&self, blob_id: &str) -> Result<Option<i64>, String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT size FROM jmap_blob WHERE blob_id = ?1",
+                [blob_id],
+                |r| r.get::<_, i64>(0),
+            )
+            .map(Some)
+            .or_else(|e| {
+                if matches!(e, rusqlite::Error::QueryReturnedNoRows) {
+                    Ok(None)
+                } else {
+                    Err(e)
+                }
+            })
+        })
+    }
+
     pub fn jmap_blob_get(&self, blob_id: &str) -> Result<Option<(Vec<u8>, Option<String>)>, String> {
         self.with_conn(|conn| {
             conn.query_row(

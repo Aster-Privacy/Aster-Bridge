@@ -200,12 +200,293 @@ fn meta_address_list(meta: &Value, key: &str) -> Vec<String> {
         .collect()
 }
 
+const SUBMISSION_ID_PREFIX: &str = "submission-";
+const MAX_RCPT_TO: usize = 100;
+const MAX_RCPT_TO_ENTRIES: usize = MAX_RCPT_TO * 4;
+const MAX_ADDRESS_CHARS: usize = 254;
+const MAX_LOCAL_PART_CHARS: usize = 64;
+const MAX_DOMAIN_LABEL_CHARS: usize = 63;
+
+fn email_id_of(sub: &Value, created_ids: &HashMap<String, String>) -> Result<String, Value> {
+    let invalid = |description: &str| {
+        json!({
+            "type": "invalidProperties",
+            "properties": ["emailId"],
+            "description": description,
+        })
+    };
+    let raw = sub
+        .get("emailId")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| invalid("emailId is required"))?;
+    match raw.strip_prefix('#') {
+        Some(creation_id) => created_ids
+            .get(creation_id)
+            .cloned()
+            .ok_or_else(|| invalid("emailId refers to a creation id that was not created in this request")),
+        None => Ok(raw.to_string()),
+    }
+}
+
+fn valid_envelope_address(address: &str) -> bool {
+    if address.is_empty() || address.len() > MAX_ADDRESS_CHARS {
+        return false;
+    }
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    if local.is_empty() || local.len() > MAX_LOCAL_PART_CHARS || domain.contains('@') {
+        return false;
+    }
+    let local_ok = local.chars().all(|c| {
+        !c.is_control()
+            && !c.is_whitespace()
+            && !matches!(c, '<' | '>' | '(' | ')' | '[' | ']' | '\\' | ',' | ';' | ':' | '"' | '@')
+    });
+    let labels: Vec<&str> = domain.split('.').collect();
+    let domain_ok = labels.len() >= 2
+        && labels.iter().all(|label| {
+            !label.is_empty()
+                && label.len() <= MAX_DOMAIN_LABEL_CHARS
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || (!c.is_ascii() && c.is_alphanumeric()))
+        });
+    local_ok && domain_ok
+}
+
+fn has_parameters(address: &Value) -> bool {
+    match address.get("parameters") {
+        None | Some(Value::Null) => false,
+        Some(Value::Object(map)) => !map.is_empty(),
+        Some(_) => true,
+    }
+}
+
+struct Envelope {
+    mail_from: String,
+    rcpt_to: Vec<String>,
+}
+
+fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
+    let invalid = |property: &str, description: &str| {
+        json!({
+            "type": "invalidProperties",
+            "properties": [property],
+            "description": description,
+        })
+    };
+    let envelope = match sub.get("envelope") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(invalid("envelope", "envelope must be an object")),
+    };
+
+    let mail_from_value = envelope
+        .get("mailFrom")
+        .filter(|v| v.is_object())
+        .ok_or_else(|| invalid("envelope/mailFrom", "mailFrom is required"))?;
+    if has_parameters(mail_from_value) {
+        return Err(invalid("envelope/mailFrom", "mailFrom parameters are not supported"));
+    }
+    let mail_from = mail_from_value
+        .get("email")
+        .and_then(|v| v.as_str())
+        .filter(|s| valid_envelope_address(s))
+        .ok_or_else(|| invalid("envelope/mailFrom", "mailFrom needs a valid email address"))?
+        .to_string();
+
+    let entries = envelope
+        .get("rcptTo")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| invalid("envelope/rcptTo", "rcptTo must list the recipients"))?;
+    if entries.is_empty() {
+        return Err(json!({
+            "type": "noRecipients",
+            "description": "rcptTo must list at least one recipient",
+        }));
+    }
+    if entries.len() > MAX_RCPT_TO_ENTRIES {
+        return Err(too_many_recipients());
+    }
+    let mut rcpt_to: Vec<String> = Vec::new();
+    let mut invalid_recipients: Vec<Value> = Vec::new();
+    for entry in entries {
+        if !entry.is_object() {
+            return Err(invalid("envelope/rcptTo", "every rcptTo entry must be an object"));
+        }
+        if has_parameters(entry) {
+            return Err(invalid("envelope/rcptTo", "rcptTo parameters are not supported"));
+        }
+        let Some(address) = entry.get("email").and_then(|v| v.as_str()) else {
+            return Err(invalid("envelope/rcptTo", "every rcptTo entry needs an email address"));
+        };
+        if !valid_envelope_address(address) {
+            invalid_recipients.push(json!(address));
+            continue;
+        }
+        if !rcpt_to.iter().any(|seen| seen.eq_ignore_ascii_case(address)) {
+            if rcpt_to.len() == MAX_RCPT_TO {
+                return Err(too_many_recipients());
+            }
+            rcpt_to.push(address.to_string());
+        }
+    }
+    if !invalid_recipients.is_empty() {
+        return Err(json!({
+            "type": "invalidRecipients",
+            "invalidRecipients": invalid_recipients,
+            "description": "some rcptTo addresses are not valid",
+        }));
+    }
+    Ok(Some(Envelope { mail_from, rcpt_to }))
+}
+
+fn too_many_recipients() -> Value {
+    json!({
+        "type": "tooManyRecipients",
+        "maxRecipients": MAX_RCPT_TO,
+        "description": "rcptTo lists too many recipients",
+    })
+}
+
+fn bare_address(recipient: &str) -> &str {
+    match (recipient.rfind('<'), recipient.rfind('>')) {
+        (Some(open), Some(close)) if open < close => recipient[open + 1..close].trim(),
+        _ => recipient.trim(),
+    }
+}
+
+fn string_list(body: &Value, key: &str) -> Vec<String> {
+    body.get(key)
+        .and_then(|v| v.as_array())
+        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+        .unwrap_or_default()
+}
+
+fn set_list(body: &mut Value, key: &str, list: Vec<String>) {
+    if list.is_empty() {
+        if let Some(map) = body.as_object_mut() {
+            map.remove(key);
+        }
+    } else {
+        body[key] = json!(list);
+    }
+}
+
+fn names(list: &[String], address: &str) -> bool {
+    list.iter()
+        .any(|entry| bare_address(entry).eq_ignore_ascii_case(address))
+}
+
+fn has_recipients(body: &Value) -> bool {
+    ["to", "cc", "bcc"]
+        .iter()
+        .any(|key| !string_list(body, key).is_empty())
+}
+
+fn apply_envelope(body: &mut Value, rcpt_to: &[String]) -> Result<(), Value> {
+    let to = string_list(body, "to");
+    let cc = string_list(body, "cc");
+    let in_envelope = |entry: &str| names(rcpt_to, bare_address(entry));
+    if to.iter().chain(cc.iter()).any(|entry| !in_envelope(entry)) {
+        return Err(json!({
+            "type": "invalidProperties",
+            "properties": ["envelope/rcptTo"],
+            "description": "every To and Cc recipient of the message must be in rcptTo",
+        }));
+    }
+    let mut bcc: Vec<String> = Vec::new();
+    for entry in string_list(body, "bcc") {
+        let address = bare_address(&entry);
+        if in_envelope(&entry) && !names(&to, address) && !names(&cc, address) && !names(&bcc, address) {
+            bcc.push(entry.clone());
+        }
+    }
+    for address in rcpt_to {
+        if !names(&to, address) && !names(&cc, address) && !names(&bcc, address) {
+            bcc.push(address.clone());
+        }
+    }
+    set_list(body, "bcc", bcc);
+    Ok(())
+}
+
+fn on_success_arguments_error(args: &Value) -> Option<MethodError> {
+    match args.get("onSuccessUpdateEmail") {
+        None | Some(Value::Null) | Some(Value::Object(_)) => {}
+        Some(_) => return Some(MethodError::invalid_args("onSuccessUpdateEmail must be an object")),
+    }
+    match args.get("onSuccessDestroyEmail") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(list)) if list.iter().all(|v| v.is_string()) => None,
+        Some(_) => Some(MethodError::invalid_args("onSuccessDestroyEmail must be a list of ids")),
+    }
+}
+
+pub async fn on_success_email_set(
+    ctx: &Arc<JmapContext>,
+    args: &Value,
+    result: &Value,
+) -> Option<Result<Value, MethodError>> {
+    let update_on_success = args.get("onSuccessUpdateEmail").and_then(|v| v.as_object());
+    let destroy_on_success = args.get("onSuccessDestroyEmail").and_then(|v| v.as_array());
+    if update_on_success.is_none() && destroy_on_success.is_none() {
+        return None;
+    }
+    let created = result.get("created").and_then(|v| v.as_object())?;
+    let account_id = result.get("accountId").cloned().unwrap_or(Value::Null);
+
+    let mut email_by_reference: HashMap<String, String> = HashMap::new();
+    for (creation_id, entry) in created {
+        let Some(submission_id) = entry.get("id").and_then(|v| v.as_str()) else {
+            continue;
+        };
+        let Some(email_id) = submission_id.strip_prefix(SUBMISSION_ID_PREFIX) else {
+            continue;
+        };
+        email_by_reference.insert(format!("#{}", creation_id), email_id.to_string());
+        email_by_reference.insert(submission_id.to_string(), email_id.to_string());
+    }
+
+    let mut destroy: Vec<String> = Vec::new();
+    for reference in destroy_on_success.into_iter().flatten() {
+        let Some(email_id) = reference.as_str().and_then(|r| email_by_reference.get(r)) else {
+            continue;
+        };
+        if !destroy.contains(email_id) {
+            destroy.push(email_id.clone());
+        }
+    }
+    let mut update = serde_json::Map::new();
+    for (reference, patch) in update_on_success.into_iter().flatten() {
+        let Some(email_id) = email_by_reference.get(reference) else {
+            continue;
+        };
+        if !destroy.contains(email_id) {
+            update.insert(email_id.clone(), patch.clone());
+        }
+    }
+    if update.is_empty() && destroy.is_empty() {
+        return None;
+    }
+
+    let request = json!({"accountId": account_id, "update": update, "destroy": destroy});
+    Some(crate::jmap::methods::email::set(ctx, request, &mut HashMap::new()).await)
+}
+
 pub async fn set(
     ctx: &Arc<JmapContext>,
     args: Value,
     created_ids_out: &mut HashMap<String, String>,
 ) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
+    if let Some(error) = on_success_arguments_error(&args) {
+        return Err(error);
+    }
     let creates = args
         .get("create")
         .and_then(|v| v.as_object())
@@ -219,28 +500,13 @@ pub async fn set(
     let access_token = ctx.session.read().await.access_token.clone();
 
     for (creation_id, sub) in creates {
-        let email_id = match sub
-            .get("emailId")
-            .and_then(|v| v.as_str())
-            .or_else(|| {
-                sub.get("#emailId")
-                    .and_then(|v| v.get("resultOf"))
-                    .and_then(|v| v.as_str())
-            }) {
-            Some(s) => s.to_string(),
-            None => {
-                not_created.insert(
-                    creation_id.clone(),
-                    json!({"type": "invalidProperties", "properties": ["emailId"]}),
-                );
+        let resolved_id = match email_id_of(&sub, created_ids_out) {
+            Ok(id) => id,
+            Err(error) => {
+                not_created.insert(creation_id.clone(), error);
                 continue;
             }
         };
-
-        let resolved_id = created_ids_out
-            .get(email_id.trim_start_matches('#'))
-            .cloned()
-            .unwrap_or(email_id);
 
         let msg = match ctx.db.get_cached_message(&resolved_id) {
             Ok(Some(m)) => m,
@@ -253,9 +519,6 @@ pub async fn set(
             }
         };
 
-        // Resolve identityId to a cached send identity. The default
-        // "identity-{account}" form (and an absent identityId) maps to primary.
-        // Non-primary ids resolve to an enabled alias / custom-domain identity.
         let expected_primary = format!("identity-{}", account_id);
         let requested_identity_id = sub
             .get("identityId")
@@ -297,6 +560,26 @@ pub async fn set(
             }
         };
 
+        let envelope = match parse_envelope(&sub) {
+            Ok(envelope) => envelope,
+            Err(error) => {
+                not_created.insert(creation_id.clone(), error);
+                continue;
+            }
+        };
+        if let Some(envelope) = &envelope {
+            if !envelope.mail_from.eq_ignore_ascii_case(&sender_email) {
+                not_created.insert(
+                    creation_id.clone(),
+                    json!({
+                        "type": "forbiddenMailFrom",
+                        "description": "the envelope's mailFrom is not the address of the identity",
+                    }),
+                );
+                continue;
+            }
+        }
+
         let body = match submission_body(
             ctx,
             &msg,
@@ -308,6 +591,19 @@ pub async fn set(
         .await
         {
             Ok(mut b) => {
+                if let Some(envelope) = &envelope {
+                    if let Err(error) = apply_envelope(&mut b, &envelope.rcpt_to) {
+                        not_created.insert(creation_id, error);
+                        continue;
+                    }
+                }
+                if !has_recipients(&b) {
+                    not_created.insert(
+                        creation_id,
+                        json!({"type": "noRecipients", "description": "the message has no recipients"}),
+                    );
+                    continue;
+                }
                 let reply = draft_reply(ctx, &msg);
                 crate::smtp::reply_thread::apply_reply_thread(&mut b, &ctx.client, &access_token, &reply).await;
                 crate::smtp::branding::apply_branding_preference(
@@ -366,7 +662,7 @@ pub async fn set(
         }
         match outcome {
             Ok(_) => {
-                let sub_id = format!("submission-{}", resolved_id);
+                let sub_id = format!("{}{}", SUBMISSION_ID_PREFIX, resolved_id);
                 created.insert(
                     creation_id.clone(),
                     json!({
@@ -667,5 +963,424 @@ mod tests {
         let args = json!({"create": {"c1": {"emailId": "e2", "identityId": identity}}});
         let res = ok(set(&ctx, args, &mut HashMap::new()).await);
         assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenToSend"));
+    }
+    fn envelope_of(rcpt: &[&str]) -> Vec<String> {
+        rcpt.iter().map(|a| a.to_string()).collect()
+    }
+
+    fn sub_with_envelope(mail_from: Value, rcpt_to: Value) -> Value {
+        json!({"envelope": {"mailFrom": mail_from, "rcptTo": rcpt_to}})
+    }
+
+    #[test]
+    fn envelope_keeps_the_header_recipients_and_adds_the_rest_as_bcc() {
+        let mut body = json!({"to": ["a@x.com"], "cc": ["Carol <c@x.com>"]});
+        apply_envelope(&mut body, &envelope_of(&["A@X.com", "c@x.com", "secret@y.com"])).unwrap();
+        assert_eq!(body["to"], json!(["a@x.com"]));
+        assert_eq!(body["cc"], json!(["Carol <c@x.com>"]));
+        assert_eq!(body["bcc"], json!(["secret@y.com"]));
+    }
+
+    #[test]
+    fn envelope_that_leaves_out_a_header_recipient_is_refused() {
+        for (to, cc) in [
+            (json!(["a@x.com", "gone@x.com"]), json!([])),
+            (json!(["gone@x.com"]), json!([])),
+            (json!(["a@x.com"]), json!(["gone@x.com"])),
+            (json!(["Gone <gone@x.com>"]), json!([])),
+        ] {
+            let mut body = json!({"to": to, "cc": cc});
+            let before = body.clone();
+            let err = apply_envelope(&mut body, &envelope_of(&["a@x.com", "other@y.com"])).unwrap_err();
+            assert_eq!(err["type"], json!("invalidProperties"));
+            assert_eq!(err["properties"], json!(["envelope/rcptTo"]));
+            assert_eq!(body, before);
+        }
+    }
+
+    #[test]
+    fn envelope_never_sends_to_an_empty_header_list_by_pruning() {
+        let mut body = json!({"to": ["a@x.com"]});
+        assert!(apply_envelope(&mut body, &envelope_of(&["b@x.com"])).is_err());
+        assert_eq!(body["to"], json!(["a@x.com"]));
+    }
+
+    #[test]
+    fn envelope_keeps_a_bcc_from_the_message_and_does_not_repeat_it() {
+        let mut body = json!({"to": ["a@x.com"], "bcc": ["Hidden <h@x.com>"]});
+        apply_envelope(&mut body, &envelope_of(&["a@x.com", "H@X.COM"])).unwrap();
+        assert_eq!(body["to"], json!(["a@x.com"]));
+        assert_eq!(body["bcc"], json!(["Hidden <h@x.com>"]));
+        assert!(body.get("cc").is_none());
+    }
+
+    #[test]
+    fn envelope_drops_a_stored_bcc_it_does_not_list() {
+        let mut body = json!({"to": ["a@x.com"], "bcc": ["dropped@x.com", "kept@x.com"]});
+        apply_envelope(&mut body, &envelope_of(&["a@x.com", "kept@x.com"])).unwrap();
+        assert_eq!(body["bcc"], json!(["kept@x.com"]));
+        let mut only_to = json!({"to": ["a@x.com"], "bcc": ["dropped@x.com"]});
+        apply_envelope(&mut only_to, &envelope_of(&["a@x.com"])).unwrap();
+        assert!(only_to.get("bcc").is_none());
+    }
+
+    #[test]
+    fn envelope_does_not_copy_a_header_recipient_into_bcc() {
+        let mut body = json!({"to": ["a@x.com", "A@x.com"], "cc": ["c@x.com"], "bcc": ["c@x.com", "a@x.com"]});
+        apply_envelope(&mut body, &envelope_of(&["a@x.com", "c@x.com"])).unwrap();
+        assert_eq!(body["to"], json!(["a@x.com", "A@x.com"]));
+        assert_eq!(body["cc"], json!(["c@x.com"]));
+        assert!(body.get("bcc").is_none());
+    }
+
+    #[test]
+    fn envelope_alone_can_address_a_message_without_header_recipients() {
+        let mut body = json!({"to": []});
+        apply_envelope(&mut body, &envelope_of(&["x@y.com", "z@y.com"])).unwrap();
+        assert_eq!(body["to"], json!([]));
+        assert_eq!(body["bcc"], json!(["x@y.com", "z@y.com"]));
+        assert!(has_recipients(&body));
+        assert!(!has_recipients(&json!({"to": []})));
+    }
+
+    #[test]
+    fn parse_envelope_reads_sender_and_recipients() {
+        let sub = sub_with_envelope(
+            json!({"email": "me@x.com", "parameters": null}),
+            json!([{"email": "a@x.com"}, {"email": "A@x.com", "parameters": {}}, {"email": "b@y.com"}, {"email": "a@x.com"}]),
+        );
+        let envelope = parse_envelope(&sub).unwrap().unwrap();
+        assert_eq!(envelope.mail_from, "me@x.com");
+        assert_eq!(envelope.rcpt_to, vec!["a@x.com", "b@y.com"]);
+        assert!(parse_envelope(&json!({})).unwrap().is_none());
+        assert!(parse_envelope(&json!({"envelope": null})).unwrap().is_none());
+    }
+
+    #[test]
+    fn parse_envelope_needs_a_mail_from() {
+        for envelope in [
+            json!({"rcptTo": [{"email": "a@x.com"}]}),
+            json!({"mailFrom": null, "rcptTo": [{"email": "a@x.com"}]}),
+            json!({"mailFrom": "me@x.com", "rcptTo": [{"email": "a@x.com"}]}),
+            json!({"mailFrom": {}, "rcptTo": [{"email": "a@x.com"}]}),
+        ] {
+            let err = parse_envelope(&json!({"envelope": envelope})).err().unwrap();
+            assert_eq!(err["type"], json!("invalidProperties"));
+            assert_eq!(err["properties"], json!(["envelope/mailFrom"]));
+        }
+        let err = parse_envelope(&json!({"envelope": "x"})).err().unwrap();
+        assert_eq!(err["properties"], json!(["envelope"]));
+    }
+
+    #[test]
+    fn parse_envelope_refuses_an_empty_rcpt_to_as_no_recipients() {
+        let err = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!([]))).err().unwrap();
+        assert_eq!(err["type"], json!("noRecipients"));
+        for rcpt in [json!(null), json!("a@x.com"), json!([{}]), json!(["a@x.com"]), json!([{"email": 5}])] {
+            let err = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), rcpt)).err().unwrap();
+            assert_eq!(err["properties"], json!(["envelope/rcptTo"]));
+        }
+    }
+
+    const BAD_ADDRESSES: &[&str] = &[
+        "",
+        "nobody",
+        "a@b",
+        "a b@x.com",
+        " a@x.com",
+        "a@x.com ",
+        "a@x.com\r\nRCPT TO:<evil@x.com>",
+        "a@x.com\n",
+        "a@x.com\r",
+        "a@x\0.com",
+        "a\0@x.com",
+        "<a@x.com>",
+        "a@x.com>",
+        "a<b@x.com",
+        "a@@x.com",
+        "a@x@y.com",
+        "@x.com",
+        "a@",
+        "a@.x.com",
+        "a@x..com",
+        "a@x.com.",
+        "a@-x.com",
+        "a@x-.com",
+        "a@[127.0.0.1]",
+        "a,b@x.com",
+        "a;b@x.com",
+        "a:b@x.com",
+        "a\"b@x.com",
+        "a(b)@x.com",
+        "a\\b@x.com",
+        "a@x_y.com",
+        "a\t@x.com",
+        "a@x.com\u{2028}",
+    ];
+
+    #[test]
+    fn envelope_addresses_with_control_or_special_characters_are_refused() {
+        for bad in BAD_ADDRESSES {
+            assert!(!valid_envelope_address(bad), "{:?}", bad);
+        }
+        let long_local = format!("{}@x.com", "a".repeat(MAX_LOCAL_PART_CHARS + 1));
+        assert!(!valid_envelope_address(&long_local));
+        let long_label = format!("a@{}.com", "b".repeat(MAX_DOMAIN_LABEL_CHARS + 1));
+        assert!(!valid_envelope_address(&long_label));
+        let long_total = format!("a@{}.com", vec!["b".repeat(60); 5].join("."));
+        assert!(long_total.len() > MAX_ADDRESS_CHARS);
+        assert!(!valid_envelope_address(&long_total));
+        for good in ["a@x.com", "first.last+tag@sub.example.co", "A-B_c@x-y.org", "j\u{f6}rg@m\u{fc}nchen.de"] {
+            assert!(valid_envelope_address(good), "{:?}", good);
+        }
+        let max_local = format!("{}@x.com", "a".repeat(MAX_LOCAL_PART_CHARS));
+        assert!(valid_envelope_address(&max_local));
+    }
+
+    #[test]
+    fn parse_envelope_refuses_a_mail_from_with_injected_characters() {
+        for bad in BAD_ADDRESSES {
+            let sub = sub_with_envelope(json!({"email": bad}), json!([{"email": "a@x.com"}]));
+            let err = parse_envelope(&sub).err().unwrap();
+            assert_eq!(err["properties"], json!(["envelope/mailFrom"]), "{:?}", bad);
+        }
+    }
+
+    #[test]
+    fn parse_envelope_lists_every_invalid_recipient() {
+        let sub = sub_with_envelope(
+            json!({"email": "me@x.com"}),
+            json!([{"email": "ok@x.com"}, {"email": "a@x.com\r\nDATA"}, {"email": "<b@x.com>"}]),
+        );
+        let err = parse_envelope(&sub).err().unwrap();
+        assert_eq!(err["type"], json!("invalidRecipients"));
+        assert_eq!(err["invalidRecipients"], json!(["a@x.com\r\nDATA", "<b@x.com>"]));
+    }
+
+    #[test]
+    fn parse_envelope_refuses_smtp_parameters() {
+        let sub = sub_with_envelope(json!({"email": "me@x.com", "parameters": {"BODY": "8BITMIME"}}), json!([{"email": "a@x.com"}]));
+        assert_eq!(parse_envelope(&sub).err().unwrap()["properties"], json!(["envelope/mailFrom"]));
+        let sub = sub_with_envelope(json!({"email": "me@x.com"}), json!([{"email": "a@x.com", "parameters": {"NOTIFY": "NEVER"}}]));
+        assert_eq!(parse_envelope(&sub).err().unwrap()["properties"], json!(["envelope/rcptTo"]));
+    }
+
+    #[test]
+    fn parse_envelope_caps_the_recipient_count() {
+        let many: Vec<Value> = (0..=MAX_RCPT_TO).map(|i| json!({"email": format!("r{}@x.com", i)})).collect();
+        let err = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(many))).err().unwrap();
+        assert_eq!(err["type"], json!("tooManyRecipients"));
+        assert_eq!(err["maxRecipients"], json!(MAX_RCPT_TO));
+        let mut repeated: Vec<Value> = (0..MAX_RCPT_TO).map(|i| json!({"email": format!("r{}@x.com", i)})).collect();
+        repeated.push(json!({"email": "R0@X.COM"}));
+        let envelope = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(repeated))).unwrap().unwrap();
+        assert_eq!(envelope.rcpt_to.len(), MAX_RCPT_TO);
+    }
+
+    #[test]
+    fn parse_envelope_refuses_an_oversized_rcpt_to_list_before_scanning_it() {
+        let flood: Vec<Value> = (0..=MAX_RCPT_TO_ENTRIES).map(|_| json!({"email": "same@x.com"})).collect();
+        let err = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(flood))).err().unwrap();
+        assert_eq!(err["type"], json!("tooManyRecipients"));
+        let duplicates: Vec<Value> = (0..MAX_RCPT_TO_ENTRIES).map(|_| json!({"email": "same@x.com"})).collect();
+        let envelope = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(duplicates))).unwrap().unwrap();
+        assert_eq!(envelope.rcpt_to, vec!["same@x.com".to_string()]);
+    }
+
+    #[tokio::test]
+    async fn set_refuses_a_mail_from_that_is_not_the_identity() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e3");
+        let args = json!({"create": {"c1": {
+            "emailId": "e3",
+            "identityId": format!("identity-{}", account),
+            "envelope": {"mailFrom": {"email": "someone@else.com"}, "rcptTo": [{"email": "to@x.com"}, {"email": "two@y.com"}]},
+        }}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenMailFrom"));
+    }
+
+    #[tokio::test]
+    async fn set_refuses_bad_envelopes_before_sending() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e3");
+        let identity = format!("identity-{}", account);
+        let cases = [
+            (json!({"mailFrom": {"email": "tester@aster.test"}, "rcptTo": []}), "noRecipients"),
+            (json!({"mailFrom": {"email": "tester@aster.test"}, "rcptTo": [{"email": "to@x.com"}]}), "invalidProperties"),
+            (json!({"mailFrom": {"email": "tester@aster.test\r\n"}, "rcptTo": [{"email": "to@x.com"}]}), "invalidProperties"),
+            (json!({"mailFrom": {"email": "tester@aster.test"}, "rcptTo": [{"email": "x@y.com>"}]}), "invalidRecipients"),
+            (json!({"rcptTo": [{"email": "to@x.com"}, {"email": "two@y.com"}]}), "invalidProperties"),
+        ];
+        for (envelope, kind) in cases {
+            let args = json!({"create": {"c1": {"emailId": "e3", "identityId": identity, "envelope": envelope}}});
+            let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+            assert_eq!(res["notCreated"]["c1"]["type"], json!(kind), "{}", envelope);
+        }
+        assert_eq!(ctx.db.jmap_state_get("EmailSubmission").unwrap_or(0), 0);
+    }
+
+    #[tokio::test]
+    async fn set_refuses_a_message_without_recipients() {
+        let (ctx, account, _d) = test_ctx();
+        ctx.db
+            .upsert_cached_message("e0", "drafts", Some("S"), Some("a@b.com"), None, Some("2026-01-01T00:00:00Z"), 1, Some("b"), Some("{}"))
+            .unwrap();
+        let args = json!({"create": {"c1": {"emailId": "e0", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("noRecipients"));
+    }
+
+    #[tokio::test]
+    async fn set_resolves_an_email_made_earlier_in_the_request() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e4");
+        let mut made = HashMap::new();
+        made.insert("m".to_string(), "e4".to_string());
+        let args = json!({"create": {"c1": {"emailId": "#m", "identityId": format!("identity-{}", account), "envelope": {"mailFrom": {"email": "x"}, "rcptTo": []}}}});
+        let res = ok(set(&ctx, args, &mut made).await);
+        assert_eq!(res["notCreated"]["c1"]["properties"], json!(["envelope/mailFrom"]));
+    }
+
+    #[test]
+    fn email_id_of_resolves_creation_references_only() {
+        let mut made = HashMap::new();
+        made.insert("m".to_string(), "e4".to_string());
+        assert_eq!(email_id_of(&json!({"emailId": "#m"}), &made).unwrap(), "e4");
+        assert_eq!(email_id_of(&json!({"emailId": "m"}), &made).unwrap(), "m");
+        assert_eq!(email_id_of(&json!({"emailId": "e9"}), &made).unwrap(), "e9");
+        for sub in [json!({"emailId": "#nope"}), json!({"emailId": "#"}), json!({"emailId": ""}), json!({}), json!({"emailId": 4})] {
+            let err = email_id_of(&sub, &made).unwrap_err();
+            assert_eq!(err["type"], json!("invalidProperties"));
+            assert_eq!(err["properties"], json!(["emailId"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn set_never_treats_an_unresolved_reference_as_a_literal_id() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "#ghost");
+        let args = json!({"create": {"c1": {"emailId": "#ghost", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("invalidProperties"));
+        assert_eq!(res["notCreated"]["c1"]["properties"], json!(["emailId"]));
+        assert!(res["notCreated"]["c1"]["description"].as_str().unwrap().contains("creation id"));
+    }
+
+    #[tokio::test]
+    async fn set_uses_a_literal_email_id_as_given() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e10");
+        let mut made = HashMap::new();
+        made.insert("e10".to_string(), "elsewhere".to_string());
+        let args = json!({"create": {"c1": {"emailId": "e10", "identityId": format!("identity-{}", account), "envelope": {"mailFrom": {"email": "other@aster.test"}, "rcptTo": [{"email": "to@x.com"}, {"email": "two@y.com"}]}}}});
+        let res = ok(set(&ctx, args, &mut made).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenMailFrom"));
+    }
+
+    #[tokio::test]
+    async fn set_refuses_malformed_on_success_arguments_before_sending() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e1");
+        for extra in [
+            json!({"onSuccessUpdateEmail": ["#c1"]}),
+            json!({"onSuccessDestroyEmail": {"#c1": true}}),
+            json!({"onSuccessDestroyEmail": [1]}),
+        ] {
+            let mut args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{}", account)}}});
+            for (k, v) in extra.as_object().unwrap() {
+                args[k] = v.clone();
+            }
+            assert_eq!(err_kind(set(&ctx, args, &mut HashMap::new()).await), "invalidArguments");
+        }
+    }
+
+    #[tokio::test]
+    async fn no_follow_up_without_on_success_arguments() {
+        let (ctx, _a, _d) = test_ctx();
+        let args = json!({"create": {"c1": {"emailId": "e1"}}});
+        let result = json!({"accountId": "a", "created": {"c1": {"id": "submission-e1"}}});
+        assert!(on_success_email_set(&ctx, &args, &result).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn follow_up_skips_submissions_that_were_not_created() {
+        let (ctx, _a, _d) = test_ctx();
+        add_msg(&ctx, "e5");
+        let args = json!({
+            "create": {"c1": {"emailId": "e5"}},
+            "onSuccessDestroyEmail": ["#c1"],
+        });
+        let result = json!({"accountId": "a", "created": {}, "notCreated": {"c1": {"type": "forbiddenToSend"}}});
+        assert!(on_success_email_set(&ctx, &args, &result).await.is_none());
+        assert!(ctx.db.get_cached_message("e5").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn follow_up_applies_a_patch_to_the_submitted_email() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e6");
+        let args = json!({
+            "create": {"c1": {"emailId": "e6"}},
+            "onSuccessUpdateEmail": {"#c1": {"keywords/$seen": true}},
+        });
+        let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e6"}}});
+        let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();
+        assert_eq!(done["notUpdated"]["e6"]["type"], json!("serverFail"));
+        assert_eq!(done["destroyed"], json!([]));
+        assert!(done["notDestroyed"].as_object().map(|m| m.is_empty()).unwrap_or(true));
+    }
+
+    #[tokio::test]
+    async fn follow_up_moving_a_draft_out_of_drafts_never_destroys_it() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e7");
+        for patch in [
+            json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_sent": true, "keywords/$draft": null}),
+            json!({"mailboxIds": {"mbx_sent": true}}),
+        ] {
+            let args = json!({
+                "create": {"c1": {"emailId": "e7"}},
+                "onSuccessUpdateEmail": {"#c1": patch},
+            });
+            let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e7"}}});
+            let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();
+            assert_eq!(done["destroyed"], json!([]));
+            assert!(done["notDestroyed"].as_object().map(|m| m.is_empty()).unwrap_or(true));
+            assert_eq!(done["notUpdated"]["e7"]["type"], json!("invalidProperties"));
+            let still = ctx.db.get_cached_message("e7").unwrap().unwrap();
+            assert_eq!(still.folder, "drafts");
+        }
+    }
+
+    #[tokio::test]
+    async fn follow_up_destroys_only_when_asked() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e8");
+        let args = json!({
+            "create": {"c1": {"emailId": "e8"}},
+            "onSuccessUpdateEmail": {"#c1": {"keywords/$seen": true}},
+            "onSuccessDestroyEmail": ["#c1", "#c1", "#unknown"],
+        });
+        let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e8"}}});
+        let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();
+        let touched = done["destroyed"].as_array().unwrap().len()
+            + done["notDestroyed"].as_object().map(|m| m.len()).unwrap_or(0);
+        assert_eq!(touched, 1);
+        assert!(done["updated"].as_object().map(|m| m.is_empty()).unwrap_or(true));
+        assert!(done["notUpdated"].as_object().map(|m| m.is_empty()).unwrap_or(true));
+    }
+
+    #[tokio::test]
+    async fn follow_up_accepts_the_submission_id_as_the_key() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e9");
+        let args = json!({
+            "create": {"c1": {"emailId": "e9"}},
+            "onSuccessUpdateEmail": {"submission-e9": {"mailboxIds": {"mbx_sent": true}}},
+        });
+        let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e9"}}});
+        let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();
+        assert!(done["notUpdated"]["e9"].is_object());
     }
 }
