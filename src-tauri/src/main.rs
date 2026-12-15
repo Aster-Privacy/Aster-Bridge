@@ -30,7 +30,7 @@ mod package_managed;
 mod shell;
 mod webkit_sandbox;
 
-use aster_bridge_core::{api_client, auth, config, crypto, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
+use aster_bridge_core::{api_client, auth, cert_trust, config, crypto, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State, WindowEvent};
@@ -1495,6 +1495,62 @@ async fn open_tls_cert(state: State<'_, AppState>) -> Result<(), String> {
     open::that(dir).map_err(|e| e.to_string())
 }
 
+#[derive(serde::Serialize)]
+struct TlsTrustStatusResponse {
+    supported: bool,
+    trusted: bool,
+}
+
+#[derive(serde::Serialize)]
+struct TlsTrustResponse {
+    trusted: bool,
+    already_trusted: bool,
+    error: Option<String>,
+}
+
+async fn tls_trust_data_dir(state: &State<'_, AppState>) -> Option<std::path::PathBuf> {
+    let guard = state.0.lock().await;
+    let ready = cert_trust::is_supported() && guard.config.tls_enabled && guard.tls_server_config.is_some();
+    ready.then(|| guard.config.data_dir.clone())
+}
+
+#[tauri::command]
+async fn get_tls_trust_status(state: State<'_, AppState>) -> Result<TlsTrustStatusResponse, String> {
+    let Some(data_dir) = tls_trust_data_dir(&state).await else {
+        return Ok(TlsTrustStatusResponse { supported: false, trusted: false });
+    };
+    let trusted = tauri::async_runtime::spawn_blocking(move || cert_trust::is_trusted(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?
+        .unwrap_or(false);
+    Ok(TlsTrustStatusResponse { supported: true, trusted })
+}
+
+#[tauri::command]
+async fn trust_tls_cert(state: State<'_, AppState>) -> Result<TlsTrustResponse, String> {
+    let Some(data_dir) = tls_trust_data_dir(&state).await else {
+        return Ok(TlsTrustResponse {
+            trusted: false,
+            already_trusted: false,
+            error: Some(cert_trust::CertTrustError::Unsupported.code().to_string()),
+        });
+    };
+    let outcome = tauri::async_runtime::spawn_blocking(move || cert_trust::trust(&data_dir))
+        .await
+        .map_err(|e| e.to_string())?;
+    Ok(match outcome {
+        Ok(result) => TlsTrustResponse {
+            trusted: true,
+            already_trusted: result == cert_trust::TrustOutcome::AlreadyTrusted,
+            error: None,
+        },
+        Err(e) => {
+            tracing::warn!("trusting the local certificate failed: {}", e);
+            TlsTrustResponse { trusted: false, already_trusted: false, error: Some(e.code().to_string()) }
+        }
+    })
+}
+
 #[tauri::command]
 async fn set_tls_enabled(state: State<'_, AppState>, enabled: bool) -> Result<(), String> {
     let mut guard = state.0.lock().await;
@@ -2348,6 +2404,8 @@ fn main() {
             get_tls_info,
             open_tls_cert,
             set_tls_enabled,
+            get_tls_trust_status,
+            trust_tls_cert,
         ])
         .setup(move |app| {
         let cfg = match preliminary_cfg {

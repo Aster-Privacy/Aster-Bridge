@@ -20,6 +20,7 @@
 //
 use aster_bridge_core::config::{self, BridgeConfig};
 use aster_bridge_core::ops;
+use aster_bridge_core::cert_trust::{self, CertTrustError, TrustOutcome};
 use aster_bridge_core::tls;
 use serde_json::{json, Map, Value};
 
@@ -161,6 +162,57 @@ pub fn tls_fingerprint(ctx: &Context) -> CliResult<i32> {
     out.blank();
     out.line("When your email app asks you to trust the certificate, check that the fingerprint it shows matches this one.");
     Ok(EXIT_OK)
+}
+
+pub fn tls_trust(ctx: &Context) -> CliResult<i32> {
+    if std::env::var_os("ASTER_BRIDGE_TLS_CERT_FILE").is_some_and(|v| !v.is_empty()) {
+        return Err(CliError::coded(
+            exit::CODE_TLS_TRUST,
+            "Aster Bridge trusts only the certificate it generates, and ASTER_BRIDGE_TLS_CERT_FILE names a different one.",
+        ));
+    }
+    let dir = &ctx.data_dir;
+    if !cert_trust::is_supported() {
+        return Err(tls_trust_error(&CertTrustError::Unsupported));
+    }
+    if tls::cert_fingerprint_sha256(dir).is_none() {
+        tls::install_default_crypto_provider();
+        tls::ensure_cert(dir).map_err(|e| {
+            CliError::coded(exit::CODE_TLS_CERTIFICATE, format!("Couldn't create the TLS certificate: {}", e))
+        })?;
+    }
+    let out = &ctx.out;
+    if !out.json {
+        out.line("macOS asks for your password to trust the Aster Bridge certificate for SSL in your login keychain.");
+    }
+    let outcome = cert_trust::trust(dir).map_err(|e| tls_trust_error(&e))?;
+    let fingerprint = tls::cert_fingerprint_sha256(dir).unwrap_or_default();
+    let already = outcome == TrustOutcome::AlreadyTrusted;
+    if out.json {
+        out.json(json!({
+            "trusted": true,
+            "already_trusted": already,
+            "sha256": fingerprint,
+            "certificate": tls::cert_pem_path(dir).display().to_string(),
+        }));
+        return Ok(EXIT_OK);
+    }
+    out.fields(&[
+        ("Trusted", if already { "Already trusted".to_string() } else { "Yes".to_string() }),
+        ("SHA-256", fingerprint),
+    ]);
+    out.blank();
+    out.line("Mail apps on this Mac can now connect to Aster Bridge without a certificate warning.");
+    Ok(EXIT_OK)
+}
+
+fn tls_trust_error(err: &CertTrustError) -> CliError {
+    let message = match err {
+        CertTrustError::Unsupported => "Trusting the certificate from the command line works on macOS only.".to_string(),
+        CertTrustError::Canceled => "You canceled the request, so the certificate isn't trusted.".to_string(),
+        other => format!("Couldn't trust the certificate: {}", other),
+    };
+    CliError::coded(exit::CODE_TLS_TRUST, message)
 }
 
 pub fn secret_key_create(out: &Output) -> CliResult<i32> {

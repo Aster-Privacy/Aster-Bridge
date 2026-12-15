@@ -81,6 +81,7 @@ pub async fn dispatch(cli: Cli, out: Output) -> CliResult<i32> {
         Command::Outbox(command) => outbox::run(&ctx, command).await,
         Command::Sync(SyncCommand::Now) => misc::sync_now(&ctx).await,
         Command::Tls(TlsCommand::Fingerprint) => misc::tls_fingerprint(&ctx),
+        Command::Tls(TlsCommand::Trust) => misc::tls_trust(&ctx),
         Command::SecretKey(SecretKeyCommand::Create) => misc::secret_key_create(&ctx.out),
         Command::Config(command) => misc::config(&ctx, command).await,
         Command::RepairCache => misc::repair_cache(&ctx).await,

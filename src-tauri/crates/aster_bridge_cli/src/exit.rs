@@ -60,6 +60,7 @@ pub const CODE_DATA_DIR: &str = "data_dir_failed";
 pub const CODE_CONTROL_UNREACHABLE: &str = "control_unreachable";
 pub const CODE_CONTROL_TIMEOUT: &str = "control_timeout";
 pub const CODE_CONTROL_OUTDATED: &str = "control_outdated";
+pub const CODE_TLS_TRUST: &str = "tls_trust_failed";
 pub const CODE_PLAN_CHECK: &str = "plan_check_failed";
 pub const CODE_USAGE: &str = "usage";
 pub const CODE_NOT_SIGNED_IN: &str = "not_signed_in";
@@ -304,6 +305,13 @@ pub const CATALOG: &[ErrorDoc] = &[
         exit_code: EXIT_ERROR,
         summary: "The Aster Bridge background service that's running is an older version than this command.",
         resolution: "Restart or update Aster Bridge, then run the command again.",
+    },
+    ErrorDoc {
+        reference: "ASTER-1031",
+        code: CODE_TLS_TRUST,
+        exit_code: EXIT_ERROR,
+        summary: "macOS didn't trust the Aster Bridge certificate.",
+        resolution: "Run aster-bridge tls trust again and enter your Mac password when macOS asks. This works on macOS only.",
     },
     ErrorDoc {
         reference: "ASTER-2000",

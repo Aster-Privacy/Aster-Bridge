@@ -201,6 +201,8 @@ pub enum SyncCommand {
 pub enum TlsCommand {
     #[command(about = "Print the certificate SHA-256 fingerprint")]
     Fingerprint,
+    #[command(about = "Trust the Aster Bridge certificate for mail apps on this Mac (macOS only, asks for your password)")]
+    Trust,
 }
 
 #[derive(Subcommand, Debug)]

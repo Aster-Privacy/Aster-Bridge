@@ -25,6 +25,7 @@ pub mod api_client;
 pub mod atomic_file;
 pub mod auth;
 pub mod calendar;
+pub mod cert_trust;
 pub mod config;
 pub mod conn_limit;
 pub mod crypto;

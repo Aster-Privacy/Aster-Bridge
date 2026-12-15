@@ -20,6 +20,9 @@
 //
 
 import { link_attention_from_status, type LinkAttention } from "@/lib/link_view";
+import type { TlsTrustResult, TlsTrustStatus } from "@/lib/tls_trust";
+
+export type { TlsTrustResult, TlsTrustStatus };
 
 interface AppPassword {
   id: string;
@@ -483,6 +486,14 @@ export async function outbox_retry_now(id: number): Promise<void> {
 
 export async function open_tls_cert(): Promise<void> {
   return tauri_invoke("open_tls_cert");
+}
+
+export async function get_tls_trust_status(): Promise<TlsTrustStatus> {
+  return tauri_invoke<TlsTrustStatus>("get_tls_trust_status");
+}
+
+export async function trust_tls_cert(): Promise<TlsTrustResult> {
+  return tauri_invoke<TlsTrustResult>("trust_tls_cert");
 }
 
 export interface SendIdentity {
