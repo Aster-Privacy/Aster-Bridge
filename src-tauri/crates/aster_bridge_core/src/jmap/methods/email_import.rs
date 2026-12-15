@@ -5,16 +5,10 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-//! `Email/import` (RFC 8621 4.8): a message a client built itself, uploaded as a blob,
-//! becomes an email in the account. Clients that compose their own MIME use it to save a
-//! draft and to put it in Drafts before submitting it.
-//!
-//! A message imported into Drafts is stored as a draft, as IMAP APPEND to Drafts does it.
-//! Any other mailbox takes it as an imported message, as IMAP APPEND does there.
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde_json::{json, Map, Value};
 
 use crate::imap::append::{append_imported_message, AppendFlags, AppendOutcome};
@@ -22,8 +16,13 @@ use crate::jmap::dispatcher::MethodError;
 use crate::jmap::state::{JmapContext, StateChange};
 use crate::jmap::store;
 
-/// The most messages one call may import (`maxObjectsInSet` of the session).
 const MAX_IMPORTS: usize = 100;
+const MAX_IMPORT_BYTES: i64 = 50_000_000;
+const MAX_KEYWORD_CHARS: usize = 255;
+const FLAG_SEEN: i64 = 1;
+const FLAG_ANSWERED: i64 = 2;
+const FLAG_FLAGGED: i64 = 4;
+const FLAG_DRAFT: i64 = 16;
 
 struct Imported {
     id: String,
@@ -35,6 +34,7 @@ struct Request {
     blob_id: String,
     folder: String,
     flags: AppendFlags,
+    keywords_given: bool,
     received_at: Option<DateTime<Utc>>,
 }
 
@@ -46,21 +46,27 @@ fn invalid(property: &str, description: &str) -> Value {
     })
 }
 
-/// The keywords an import can carry. Others would need labels created on the account,
-/// which an import does not do.
+fn valid_keyword(keyword: &str) -> bool {
+    !keyword.is_empty()
+        && keyword.len() <= MAX_KEYWORD_CHARS
+        && keyword
+            .bytes()
+            .all(|b| (0x21..=0x7e).contains(&b) && !matches!(b, b'(' | b')' | b'{' | b']' | b'%' | b'*' | b'"' | b'\\'))
+}
+
 fn flags_from_keywords(keywords: Option<&Value>) -> Result<AppendFlags, Value> {
     let mut flags = AppendFlags::default();
-    let Some(keywords) = keywords else {
-        return Ok(flags);
-    };
-    let Some(keywords) = keywords.as_object() else {
-        return Err(invalid("keywords", "keywords must be an object"));
+    let keywords = match keywords {
+        None | Some(Value::Null) => return Ok(flags),
+        Some(Value::Object(map)) => map,
+        Some(_) => return Err(invalid("keywords", "keywords must be an object")),
     };
     for (keyword, value) in keywords {
-        match value {
-            Value::Bool(true) => {}
-            Value::Bool(false) | Value::Null => continue,
-            _ => return Err(invalid("keywords", "a keyword's value must be true")),
+        if !valid_keyword(keyword) {
+            return Err(invalid("keywords", "a keyword is not valid"));
+        }
+        if value != &Value::Bool(true) {
+            return Err(invalid("keywords", "a keyword's value must be true"));
         }
         match keyword.to_ascii_lowercase().as_str() {
             "$seen" => flags.seen = true,
@@ -76,6 +82,34 @@ fn flags_from_keywords(keywords: Option<&Value>) -> Result<AppendFlags, Value> {
         }
     }
     Ok(flags)
+}
+
+fn flag_bits(flags: &AppendFlags) -> i64 {
+    let mut bits = 0;
+    if flags.seen {
+        bits |= FLAG_SEEN;
+    }
+    if flags.answered {
+        bits |= FLAG_ANSWERED;
+    }
+    if flags.flagged {
+        bits |= FLAG_FLAGGED;
+    }
+    if flags.draft {
+        bits |= FLAG_DRAFT;
+    }
+    bits
+}
+
+fn parse_received_at(value: Option<&Value>) -> Result<Option<DateTime<Utc>>, Value> {
+    let not_a_date = || invalid("receivedAt", "receivedAt must be a UTC date such as 2026-01-02T03:04:05Z");
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.ends_with('Z') => DateTime::parse_from_rfc3339(s)
+            .map(|d| Some(d.with_timezone(&Utc)))
+            .map_err(|_| not_a_date()),
+        Some(_) => Err(not_a_date()),
+    }
 }
 
 fn parse_request(spec: &Value, label_by_id: &HashMap<String, String>) -> Result<Request, Value> {
@@ -113,26 +147,18 @@ fn parse_request(spec: &Value, label_by_id: &HashMap<String, String>) -> Result<
     };
 
     let flags = flags_from_keywords(spec.get("keywords"))?;
-
-    let received_at = match spec.get("receivedAt") {
-        None | Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(
-            DateTime::parse_from_rfc3339(s)
-                .map(|d| d.with_timezone(&Utc))
-                .map_err(|_| invalid("receivedAt", "receivedAt is not a date"))?,
-        ),
-        Some(_) => return Err(invalid("receivedAt", "receivedAt is not a date")),
-    };
+    let keywords_given = !matches!(spec.get("keywords"), None | Some(Value::Null));
+    let received_at = parse_received_at(spec.get("receivedAt"))?;
 
     Ok(Request {
         blob_id,
         folder,
         flags,
+        keywords_given,
         received_at,
     })
 }
 
-/// What a failed store means to the client, from the text the store gave.
 fn set_error(message: &str) -> Value {
     let lower = message.to_lowercase();
     let kind = if lower.contains("storage is full") {
@@ -147,6 +173,28 @@ fn set_error(message: &str) -> Value {
     json!({"type": kind, "description": message})
 }
 
+fn apply_draft_metadata(ctx: &Arc<JmapContext>, id: &str, request: &Request) {
+    if request.keywords_given {
+        let current = ctx
+            .db
+            .get_cached_message(id)
+            .ok()
+            .flatten()
+            .map(|m| m.flags)
+            .unwrap_or(0);
+        let keyword_mask = FLAG_SEEN | FLAG_ANSWERED | FLAG_FLAGGED;
+        let flags = (current & !keyword_mask) | flag_bits(&request.flags) | FLAG_DRAFT;
+        if let Err(e) = ctx.db.set_message_flags_by_id(id, flags) {
+            tracing::warn!("imported draft keywords were not stored: {}", e);
+        }
+    }
+    if let Some(received_at) = request.received_at {
+        if let Err(e) = ctx.db.set_message_date(id, &received_at.to_rfc3339_opts(SecondsFormat::AutoSi, true)) {
+            tracing::warn!("imported draft date was not stored: {}", e);
+        }
+    }
+}
+
 async fn import_one(
     ctx: &Arc<JmapContext>,
     label_by_id: &HashMap<String, String>,
@@ -154,6 +202,23 @@ async fn import_one(
 ) -> Result<Imported, Value> {
     let request = parse_request(spec, label_by_id)?;
 
+    match ctx.db.jmap_blob_size(&request.blob_id) {
+        Ok(Some(size)) if size > MAX_IMPORT_BYTES => {
+            return Err(json!({
+                "type": "tooLarge",
+                "maxSize": MAX_IMPORT_BYTES,
+                "description": "the message is too large to import",
+            }))
+        }
+        Ok(Some(_)) => {}
+        Ok(None) => {
+            return Err(json!({
+                "type": "blobNotFound",
+                "notFound": [request.blob_id],
+            }))
+        }
+        Err(e) => return Err(json!({"type": "serverFail", "description": e})),
+    }
     let data = match ctx.db.jmap_blob_get(&request.blob_id) {
         Ok(Some((data, _))) => data,
         Ok(None) => {
@@ -172,10 +237,11 @@ async fn import_one(
     }
 
     let id = if request.folder == "drafts" {
-        crate::imap::server::append_draft(&ctx.db, &ctx.client, &ctx.session, &data)
+        let (_, id) = crate::imap::server::append_draft(&ctx.db, &ctx.client, &ctx.session, &data)
             .await
-            .map(|(_, id)| id)
-            .map_err(|e| set_error(&e))?
+            .map_err(|e| set_error(&e))?;
+        apply_draft_metadata(ctx, &id, &request);
+        id
     } else {
         match append_imported_message(
             &ctx.db,
@@ -298,6 +364,13 @@ mod tests {
     use uuid::Uuid;
 
     fn test_ctx() -> (Arc<JmapContext>, tempfile::TempDir) {
+        test_ctx_with(crate::api_client::ApiClient::new(), None)
+    }
+
+    fn test_ctx_with(
+        client: crate::api_client::ApiClient,
+        identity_key: Option<&str>,
+    ) -> (Arc<JmapContext>, tempfile::TempDir) {
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(Database::open_with_key(dir.path(), &[5u8; 32]).unwrap());
         db.seed_jmap_mailboxes().unwrap();
@@ -309,7 +382,7 @@ mod tests {
             access_token: zeroize::Zeroizing::new("stub".to_string()),
             refresh_token: None,
             vault_passphrase: Vec::new(),
-            identity_key: None,
+            identity_key: identity_key.map(String::from),
             ratchet_identity_public: None,
             ratchet_keys: Vec::new(),
             inbound_keys: Vec::new(),
@@ -320,7 +393,7 @@ mod tests {
             ratchet_recovery: Default::default(),
             external_pgp_key: None,
         }));
-        let client = Arc::new(crate::api_client::ApiClient::new());
+        let client = Arc::new(client);
         let (tx, _rx) = broadcast::channel(8);
         (JmapContext::new(session, db, client, tx), dir)
     }
@@ -433,10 +506,197 @@ mod tests {
 
     #[test]
     fn standard_keywords_become_flags() {
-        let flags = flags_from_keywords(Some(&json!({"$Seen": true, "$flagged": true, "$draft": false}))).unwrap();
+        let flags = flags_from_keywords(Some(&json!({"$Seen": true, "$flagged": true}))).unwrap();
         assert!(flags.seen && flags.flagged);
         assert!(!flags.draft && !flags.answered);
+        let all = flags_from_keywords(Some(&json!({"$SEEN": true, "$answered": true, "$Draft": true, "$flagged": true}))).unwrap();
+        assert!(all.seen && all.answered && all.draft && all.flagged);
+        assert_eq!(flag_bits(&all), FLAG_SEEN | FLAG_ANSWERED | FLAG_FLAGGED | FLAG_DRAFT);
         assert_eq!(flags_from_keywords(None).unwrap(), AppendFlags::default());
+        assert_eq!(flags_from_keywords(Some(&Value::Null)).unwrap(), AppendFlags::default());
+        assert_eq!(flags_from_keywords(Some(&json!({}))).unwrap(), AppendFlags::default());
+    }
+
+    #[test]
+    fn keywords_must_be_true() {
+        for value in [json!(false), json!(null), json!("true"), json!(1), json!({})] {
+            let err = flags_from_keywords(Some(&json!({"$draft": value}))).unwrap_err();
+            assert_eq!(err["properties"], json!(["keywords"]), "{}", value);
+        }
+        assert!(flags_from_keywords(Some(&json!(["$seen"]))).is_err());
+    }
+
+    #[test]
+    fn keyword_syntax_is_checked() {
+        let too_long = format!("${}", "a".repeat(MAX_KEYWORD_CHARS));
+        for keyword in ["", "a b", "$se(en", "$se)en", "{x", "x]", "50%", "a*", "a\"b", "a\\b", "caf\u{e9}", "a\u{7f}", "\t", "a\r\nb", too_long.as_str()] {
+            assert!(!valid_keyword(keyword), "{:?}", keyword);
+            let err = flags_from_keywords(Some(&json!({ keyword: true }))).unwrap_err();
+            assert_eq!(err["description"], json!("a keyword is not valid"), "{:?}", keyword);
+        }
+        for keyword in ["$seen", "work", "x[1", "a}b", "~!#&'+,-./:;<=>?@^_`|"] {
+            assert!(valid_keyword(keyword), "{:?}", keyword);
+        }
+        assert!(valid_keyword(&"a".repeat(MAX_KEYWORD_CHARS)));
+    }
+
+    #[test]
+    fn other_keywords_are_refused_rather_than_dropped() {
+        for keyword in ["$forwarded", "$junk", "$notjunk", "$phishing", "work", "$deleted"] {
+            let err = flags_from_keywords(Some(&json!({ keyword: true }))).unwrap_err();
+            assert_eq!(err["properties"], json!(["keywords"]), "{}", keyword);
+        }
+    }
+
+    #[test]
+    fn received_at_must_be_a_utc_date() {
+        let parsed = parse_received_at(Some(&json!("2024-07-12T13:04:05Z"))).unwrap().unwrap();
+        assert_eq!(parsed.to_rfc3339(), "2024-07-12T13:04:05+00:00");
+        assert!(parse_received_at(Some(&json!("2024-07-12T13:04:05.250Z"))).unwrap().is_some());
+        assert!(parse_received_at(None).unwrap().is_none());
+        assert!(parse_received_at(Some(&Value::Null)).unwrap().is_none());
+        for bad in [
+            json!("2024-07-12T13:04:05+02:00"),
+            json!("2024-07-12T13:04:05-00:00"),
+            json!("2024-07-12T13:04:05"),
+            json!("2024-07-12T13:04:05z"),
+            json!("2024-07-12"),
+            json!("Z"),
+            json!("yesterday"),
+            json!(1720789445),
+            json!({}),
+        ] {
+            let err = parse_received_at(Some(&bad)).unwrap_err();
+            assert_eq!(err["properties"], json!(["receivedAt"]), "{}", bad);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_oversized_blob_is_too_large() {
+        let (ctx, _d) = test_ctx();
+        put_blob(&ctx, "blob-big", MESSAGE);
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE jmap_blob SET size = ?1 WHERE blob_id = 'blob-big'",
+                    [MAX_IMPORT_BYTES + 1],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        let res = run(
+            &ctx,
+            json!({"emails": {"b": {"blobId": "blob-big", "mailboxIds": {"mbx_inbox": true}}}}),
+        )
+        .await;
+        assert_eq!(res["notCreated"]["b"]["type"], json!("tooLarge"));
+        assert_eq!(res["notCreated"]["b"]["maxSize"], json!(MAX_IMPORT_BYTES));
+        assert_eq!(ctx.db.jmap_blob_size("blob-big").unwrap(), Some(MAX_IMPORT_BYTES + 1));
+        assert_eq!(ctx.db.jmap_blob_size("blob-none").unwrap(), None);
+    }
+
+    async fn spawn_drafts_backend() -> (String, Arc<tokio::sync::Mutex<usize>>) {
+        use axum::{routing::post, Json, Router};
+        let count = Arc::new(tokio::sync::Mutex::new(0usize));
+        let seen = count.clone();
+        let app = Router::new().route(
+            "/mail/v1/drafts",
+            post(move || {
+                let seen = seen.clone();
+                async move {
+                    let mut n = seen.lock().await;
+                    *n += 1;
+                    Json(json!({"id": format!("draft-{}", *n), "version": 1, "success": true}))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (base, count)
+    }
+
+    #[tokio::test]
+    async fn a_draft_import_keeps_its_keywords_and_received_at() {
+        let (base, calls) = spawn_drafts_backend().await;
+        let (ctx, _d) = test_ctx_with(
+            crate::api_client::ApiClient::new_with_base_url(&base),
+            Some("identity-key-for-import"),
+        );
+        put_blob(&ctx, "blob-d", MESSAGE);
+        let old_state = ctx.db.jmap_state_get("Email").unwrap();
+        let res = run(
+            &ctx,
+            json!({"emails": {
+                "flagged": {
+                    "blobId": "blob-d",
+                    "mailboxIds": {"mbx_drafts": true},
+                    "keywords": {"$draft": true, "$flagged": true},
+                    "receivedAt": "2024-07-12T13:04:05Z",
+                },
+                "plain": {"blobId": "blob-d", "mailboxIds": {"mbx_drafts": true}},
+            }}),
+        )
+        .await;
+        assert_eq!(res["notCreated"], Value::Null, "{}", res);
+        assert_eq!(*calls.lock().await, 2);
+
+        let flagged_id = res["created"]["flagged"]["id"].as_str().unwrap().to_string();
+        let flagged = ctx.db.get_cached_message(&flagged_id).unwrap().unwrap();
+        assert_eq!(flagged.folder, "drafts");
+        assert_eq!(flagged.flags & (FLAG_SEEN | FLAG_ANSWERED | FLAG_FLAGGED | FLAG_DRAFT), FLAG_FLAGGED | FLAG_DRAFT);
+        let date = DateTime::parse_from_rfc3339(flagged.date.as_deref().unwrap()).unwrap();
+        assert_eq!(date.with_timezone(&Utc).to_rfc3339(), "2024-07-12T13:04:05+00:00");
+
+        let plain_id = res["created"]["plain"]["id"].as_str().unwrap().to_string();
+        assert_ne!(plain_id, flagged_id);
+        let plain = ctx.db.get_cached_message(&plain_id).unwrap().unwrap();
+        assert_eq!(plain.flags & FLAG_DRAFT, FLAG_DRAFT);
+        assert_ne!(plain.date.as_deref(), flagged.date.as_deref());
+
+        assert!(ctx.db.jmap_state_get("Email").unwrap() > old_state);
+        assert_ne!(res["newState"], res["oldState"]);
+    }
+
+    #[tokio::test]
+    async fn a_draft_import_without_the_draft_keyword_is_still_a_draft() {
+        let (base, _calls) = spawn_drafts_backend().await;
+        let (ctx, _d) = test_ctx_with(
+            crate::api_client::ApiClient::new_with_base_url(&base),
+            Some("identity-key-for-import"),
+        );
+        put_blob(&ctx, "blob-d", MESSAGE);
+        let res = run(
+            &ctx,
+            json!({"emails": {"d": {"blobId": "blob-d", "mailboxIds": {"mbx_drafts": true}, "keywords": {"$answered": true}}}}),
+        )
+        .await;
+        let id = res["created"]["d"]["id"].as_str().unwrap().to_string();
+        let stored = ctx.db.get_cached_message(&id).unwrap().unwrap();
+        assert_eq!(stored.flags & (FLAG_SEEN | FLAG_ANSWERED | FLAG_FLAGGED | FLAG_DRAFT), FLAG_ANSWERED | FLAG_DRAFT);
+    }
+
+    #[tokio::test]
+    async fn a_draft_import_with_bad_keywords_sends_nothing() {
+        let (base, calls) = spawn_drafts_backend().await;
+        let (ctx, _d) = test_ctx_with(
+            crate::api_client::ApiClient::new_with_base_url(&base),
+            Some("identity-key-for-import"),
+        );
+        put_blob(&ctx, "blob-d", MESSAGE);
+        let res = run(
+            &ctx,
+            json!({"emails": {
+                "a": {"blobId": "blob-d", "mailboxIds": {"mbx_drafts": true}, "keywords": {"$draft": false}},
+                "b": {"blobId": "blob-d", "mailboxIds": {"mbx_drafts": true}, "receivedAt": "2024-07-12T13:04:05+01:00"},
+            }}),
+        )
+        .await;
+        assert_eq!(res["notCreated"]["a"]["properties"], json!(["keywords"]));
+        assert_eq!(res["notCreated"]["b"]["properties"], json!(["receivedAt"]));
+        assert_eq!(*calls.lock().await, 0);
     }
 
     #[test]
@@ -481,7 +741,6 @@ mod tests {
         ctx.db
             .upsert_cached_message("e9", "inbox", Some("S"), Some("a@b.com"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 4, Some("body"), Some("{}"))
             .unwrap();
-        // The stub account cannot send, so nothing is created and no Email/set follows.
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": [["EmailSubmission/set", {
