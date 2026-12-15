@@ -22,16 +22,6 @@ fn request_authority(headers: &HeaderMap, port: u16) -> String {
     crate::network::current().advertised_authority(host, port)
 }
 
-pub async fn well_known(State(state): State<AppState>, headers: HeaderMap) -> Response {
-    let scheme = if state.use_https { "https" } else { "http" };
-    let authority = request_authority(&headers, state.bind_port);
-    let body = json!({
-        "@type": "Session",
-        "redirectUrl": format!("{}://{}/jmap/session", scheme, authority)
-    });
-    (axum::http::StatusCode::OK, Json(body)).into_response()
-}
-
 pub async fn session_resource(
     _auth: AuthedAccount,
     State(state): State<AppState>,

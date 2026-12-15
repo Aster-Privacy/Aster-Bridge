@@ -134,7 +134,7 @@ fn build_app(
     };
 
     Router::new()
-        .route("/.well-known/jmap", get(super::session::well_known))
+        .route("/.well-known/jmap", get(super::session::session_resource))
         .route("/jmap/session", get(super::session::session_resource))
         .route(
             "/jmap/api",
@@ -176,10 +176,9 @@ async fn host_guard(req: Request, next: Next, port: u16, use_https: bool) -> Res
 
     let path = req.uri().path();
     let method = req.method().clone();
-    let is_public = path == "/.well-known/jmap";
     let is_sensitive = matches!(
         path,
-        "/jmap/session" | "/jmap/api" | "/jmap/eventsource" | "/jmap/ws"
+        "/.well-known/jmap" | "/jmap/session" | "/jmap/api" | "/jmap/eventsource" | "/jmap/ws"
     ) || path.starts_with("/jmap/upload")
         || path.starts_with("/jmap/download");
 
@@ -189,7 +188,7 @@ async fn host_guard(req: Request, next: Next, port: u16, use_https: bool) -> Res
             return (StatusCode::FORBIDDEN, "bad origin").into_response();
         }
     }
-    if is_sensitive && !is_public {
+    if is_sensitive {
         if let Some(sfs) = req
             .headers()
             .get("sec-fetch-site")
@@ -320,15 +319,79 @@ mod e2e_tests {
     }
 
     #[tokio::test]
-    async fn well_known_open() {
-        let (base, _auth, _dir) = start_server().await;
-        let r = reqwest::get(format!("{}/.well-known/jmap", base))
+    async fn well_known_serves_the_complete_session() {
+        let (base, auth, _dir) = start_server().await;
+        let r = reqwest::Client::new()
+            .get(format!("{}/.well-known/jmap", base))
+            .header("authorization", auth)
+            .send()
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
         let v: serde_json::Value = r.json().await.unwrap();
         assert_eq!(v["@type"], "Session");
-        assert!(v["redirectUrl"].as_str().unwrap().contains("/jmap/session"));
+        assert!(v.get("redirectUrl").is_none());
+        assert_eq!(v["username"], "tester@aster.test");
+        assert!(v["capabilities"]["urn:ietf:params:jmap:core"].is_object());
+        assert!(v["apiUrl"].as_str().unwrap().ends_with("/jmap/api"));
+        assert!(v["uploadUrl"].as_str().unwrap().contains("/jmap/upload/{accountId}"));
+        assert!(v["downloadUrl"].as_str().unwrap().contains("/jmap/download/"));
+        assert!(v["eventSourceUrl"].as_str().unwrap().contains("/jmap/eventsource?"));
+    }
+
+    #[tokio::test]
+    async fn well_known_and_session_resource_return_the_same_session() {
+        let (base, auth, _dir) = start_server().await;
+        let http = reqwest::Client::new();
+        let mut bodies = Vec::new();
+        for path in ["/.well-known/jmap", "/jmap/session"] {
+            let r = http
+                .get(format!("{}{}", base, path))
+                .header("authorization", auth.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            bodies.push(r.json::<serde_json::Value>().await.unwrap());
+        }
+        assert_eq!(bodies[0], bodies[1]);
+    }
+
+    #[tokio::test]
+    async fn well_known_requires_auth() {
+        let (base, _auth, _dir) = start_server().await;
+        let http = reqwest::Client::new();
+        let r = http
+            .get(format!("{}/.well-known/jmap", base))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+        assert!(r.headers().contains_key("www-authenticate"));
+        let wrong = format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(b"tester@aster.test:wrong-wrong-wrong-wrong")
+        );
+        let r = http
+            .get(format!("{}/.well-known/jmap", base))
+            .header("authorization", wrong)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 401);
+    }
+
+    #[tokio::test]
+    async fn well_known_blocks_cross_site_browser_requests() {
+        let (base, auth, _dir) = start_server().await;
+        let r = reqwest::Client::new()
+            .get(format!("{}/.well-known/jmap", base))
+            .header("authorization", auth)
+            .header("sec-fetch-site", "cross-site")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 403);
     }
 
     #[tokio::test]
@@ -1116,15 +1179,6 @@ mod e2e_tests {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert!(released, "a closed socket kept {} subscriptions", tx.receiver_count() - idle);
-    }
-
-    #[tokio::test]
-    async fn well_known_no_auth_required() {
-        let (base, _auth, _dir) = start_server().await;
-        let r = reqwest::get(format!("{}/.well-known/jmap", base))
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 200);
     }
 
     #[tokio::test]
