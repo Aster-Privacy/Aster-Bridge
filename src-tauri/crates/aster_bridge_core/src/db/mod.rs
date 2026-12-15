@@ -1236,6 +1236,10 @@ impl Database {
             "ALTER TABLE recipient_key_pin ADD COLUMN opk_grace_at INTEGER NOT NULL DEFAULT 0",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN retired_fingerprints TEXT NOT NULL DEFAULT ''",
+            [],
+        );
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS system_message (
@@ -3485,7 +3489,8 @@ impl Database {
                 "SELECT identity_fingerprint, owner_fingerprint, pq_seen, flagged,
                         pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
                         hosted, address_rooted, signature_level, x3dh_floor,
-                        root_evidence, unverified_notice, opk_seen, opk_grace_at
+                        root_evidence, unverified_notice, opk_seen, opk_grace_at,
+                        retired_fingerprints
                  FROM recipient_key_pin WHERE pin_id = ?1",
                 [pin_id],
                 |r| {
@@ -3506,6 +3511,12 @@ impl Database {
                         unverified_notice: r.get(13)?,
                         opk_seen: r.get::<_, i64>(14)? != 0,
                         opk_grace_at: r.get(15)?,
+                        retired_fingerprints: r
+                            .get::<_, String>(16)?
+                            .split(',')
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_string)
+                            .collect(),
                     })
                 },
             )
@@ -3541,8 +3552,8 @@ impl Database {
                     (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
                      pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
                      address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
-                     opk_seen, opk_grace_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                     opk_seen, opk_grace_at, retired_fingerprints)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
                  ON CONFLICT(pin_id) DO UPDATE SET
                     identity_fingerprint = excluded.identity_fingerprint,
                     owner_fingerprint = excluded.owner_fingerprint,
@@ -3560,7 +3571,8 @@ impl Database {
                     root_evidence = excluded.root_evidence,
                     unverified_notice = excluded.unverified_notice,
                     opk_seen = excluded.opk_seen,
-                    opk_grace_at = excluded.opk_grace_at",
+                    opk_grace_at = excluded.opk_grace_at,
+                    retired_fingerprints = excluded.retired_fingerprints",
                 rusqlite::params![
                     pin_id,
                     pin.identity_fingerprint,
@@ -3579,7 +3591,8 @@ impl Database {
                     pin.root_evidence,
                     pin.unverified_notice,
                     pin.opk_seen as i64,
-                    pin.opk_grace_at
+                    pin.opk_grace_at,
+                    pin.retired_fingerprints.join(",")
                 ],
             )?;
             Ok(())
@@ -7002,6 +7015,7 @@ mod db_tests {
             unverified_notice: 0,
             opk_seen: false,
             opk_grace_at: 0,
+            retired_fingerprints: Vec::new(),
         };
         db.recipient_pin_put("pin", &first).unwrap();
         assert_eq!(db.recipient_pin_get("pin").unwrap(), Some(first.clone()));
@@ -7022,12 +7036,27 @@ mod db_tests {
             unverified_notice: 1,
             opk_seen: true,
             opk_grace_at: 1_790_000_000,
+            retired_fingerprints: vec!["ff".to_string(), "aa".to_string()],
             ..first
         };
         db.recipient_pin_put("pin", &rotated).unwrap();
         db.repair_cache().unwrap();
         db.clear_user_data().unwrap();
         assert_eq!(db.recipient_pin_get("pin").unwrap(), Some(rotated));
+    }
+
+    #[test]
+    fn a_pin_saved_before_key_history_reads_with_no_replaced_keys() {
+        let (_d, db) = open_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO recipient_key_pin (pin_id, identity_fingerprint, owner_fingerprint, updated_at) VALUES ('old', 'if', 'of', 1);",
+            )
+        })
+        .unwrap();
+        let pin = db.recipient_pin_get("old").unwrap().unwrap();
+        assert_eq!(pin.owner_fingerprint, "of");
+        assert!(pin.retired_fingerprints.is_empty());
     }
 
     #[test]

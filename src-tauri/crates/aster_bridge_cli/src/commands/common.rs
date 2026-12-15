@@ -39,7 +39,7 @@ use crate::context::{self, Context};
 use crate::exit::{
     CliError, CliResult, CODE_APP_PASSWORD_REVOKE, CODE_APP_PASSWORD_SAVE, CODE_INTERNAL,
     CODE_NETWORK, CODE_OUTBOX_READ, CODE_PLAN_CHECK, CODE_RECIPIENT_KEY, CODE_RECIPIENT_KEY_LOOKUP,
-    CODE_RECIPIENT_KEY_MISMATCH, CODE_SETTINGS_READ,
+    CODE_RECIPIENT_KEY_MISMATCH, CODE_RECIPIENT_KEY_RETIRED, CODE_SETTINGS_READ,
     CODE_CODE_EXPIRED, CODE_SIGN_IN, CODE_SIGN_IN_DECLINED,
     EXIT_ACCESS, EXIT_DEVICE, EXIT_ERROR, EXIT_PENDING, UPGRADE_URL,
 };
@@ -398,6 +398,16 @@ pub fn recipient_address(address: &str) -> CliResult<String> {
     Ok(address)
 }
 
+fn retired_recipient_key(address: &str) -> CliError {
+    CliError::coded(
+        CODE_RECIPIENT_KEY_RETIRED,
+        format!(
+            "The key that {} publishes now is an older key that was replaced, so Aster Bridge can't trust it and won't accept it. To send to this address, confirm the recipient's current key with them another way.",
+            address
+        ),
+    )
+}
+
 fn no_published_recipient_key(address: &str) -> CliError {
     CliError::coded(
         CODE_RECIPIENT_KEY_LOOKUP,
@@ -422,12 +432,26 @@ async fn fetch_recipient_key(
 }
 
 pub async fn recipient_key_show(
+    db: &Database,
+    state: &CliState,
     client: &ApiClient,
     access_token: &str,
     address: &str,
 ) -> CliResult<Value> {
     let address = recipient_address(address)?;
     let key = fetch_recipient_key(client, access_token, &address).await?;
+    if let Some(account) = state.account.as_ref() {
+        let retired = recipient_trust::retired_recipient_key(db, &account.user_id, &address, key.as_deref())
+            .map_err(|e| {
+                CliError::coded(
+                    CODE_RECIPIENT_KEY_LOOKUP,
+                    format!("Couldn't read the saved key for {}: {}", address, e),
+                )
+            })?;
+        if retired.is_some() {
+            return Err(retired_recipient_key(&address));
+        }
+    }
     let fingerprint = recipient_trust::key_fingerprint(key.as_deref())
         .ok_or_else(|| no_published_recipient_key(&address))?;
     Ok(json!({
@@ -484,6 +508,7 @@ pub async fn recipient_key_accept(
         recipient_trust::KeyAcceptance::Mismatch { fingerprint: None } => {
             Err(no_published_recipient_key(&address))
         }
+        recipient_trust::KeyAcceptance::Retired { .. } => Err(retired_recipient_key(&address)),
     }
 }
 

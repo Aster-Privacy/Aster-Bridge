@@ -922,6 +922,8 @@ impl Shared {
             "recipient_key_show" => {
                 let token = self.access_token().await;
                 common::recipient_key_show(
+                    &self.db,
+                    &state::load(&self.data_dir),
                     &self.client,
                     &token,
                     args.get("address").and_then(Value::as_str).unwrap_or_default(),
