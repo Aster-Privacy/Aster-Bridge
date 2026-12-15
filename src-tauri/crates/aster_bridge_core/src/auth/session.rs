@@ -140,6 +140,18 @@ impl Drop for Session {
     }
 }
 
+pub fn display_sender_is_unknown(display_sender_id: Option<&str>, identities: &[SendIdentity]) -> bool {
+    let Some(wanted) = display_sender_id.map(str::trim).filter(|id| !id.is_empty()) else {
+        return false;
+    };
+    if wanted.eq_ignore_ascii_case("primary") {
+        return false;
+    }
+    !identities
+        .iter()
+        .any(|identity| identity.sender_id.eq_ignore_ascii_case(wanted))
+}
+
 // Rebuilds the send-as list from the server. Bridge builds it once at sign-in,
 // so an address added afterwards stays invisible until the next restart. The SMTP
 // server calls this when a client offers a sender it does not recognize.
@@ -1230,6 +1242,17 @@ mod tests {
             identity("you@custom.test", SendIdentityKind::CustomDomain, true, "domain-22222222-bbbb-4bbb-8bbb-000000000002"),
         ];
         s
+    }
+
+    #[test]
+    fn display_sender_is_unknown_only_for_an_id_missing_from_the_list() {
+        let s = blocked_session();
+        assert!(!display_sender_is_unknown(None, &s.send_identities));
+        assert!(!display_sender_is_unknown(Some(""), &s.send_identities));
+        assert!(!display_sender_is_unknown(Some("primary"), &s.send_identities));
+        assert!(!display_sender_is_unknown(Some("11111111-AAAA-4aaa-8aaa-000000000001"), &s.send_identities));
+        assert!(!display_sender_is_unknown(Some("domain-22222222-bbbb-4bbb-8bbb-000000000002"), &s.send_identities));
+        assert!(display_sender_is_unknown(Some("11111111-aaaa-4aaa-8aaa-000000000009"), &s.send_identities));
     }
 
     #[test]

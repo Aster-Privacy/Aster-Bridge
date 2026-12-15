@@ -84,6 +84,14 @@ import {
   plan_badge_tier,
 } from "@aster/ui";
 import { ACCOUNT_SETTINGS_URL, HELP_CENTER_URL, REPORT_BUG_URL, account_menu_greeting_key, account_menu_name, account_menu_plan_label_key } from "@/lib/account_menu";
+import {
+  focus_refresh_due,
+  identity_cache_fresh,
+  needs_identity_refresh,
+  resolve_display_address,
+  type DisplayAddressIdentity,
+  type ResolvedDisplayAddress,
+} from "@/lib/display_address";
 
 type SyncProgress = {
   folder: string;
@@ -1042,6 +1050,7 @@ function SidebarNavButton({
 
 function AccountMenu({
   email,
+  display_address,
   display_name,
   profile_picture,
   profile_color,
@@ -1049,6 +1058,7 @@ function AccountMenu({
   on_sign_out,
 }: {
   email: string | null;
+  display_address: ResolvedDisplayAddress | null;
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
@@ -1061,7 +1071,9 @@ function AccountMenu({
   const [greeting, set_greeting] = useState("");
   const menu_ref = useRef<HTMLDivElement>(null);
   const pointer_close_ref = useRef(false);
-  const account_name = account_menu_name(display_name, email);
+  const shown_address = display_address?.address ?? email;
+  const signs_in_as = display_address?.signs_in_as ?? null;
+  const account_name = account_menu_name(display_name, shown_address);
   const plan_tier = plan_badge_tier(plan_code);
   const plan_label_key = account_menu_plan_label_key(plan_tier);
   const plan_label = plan_label_key ? t(plan_label_key) : "";
@@ -1082,9 +1094,9 @@ function AccountMenu({
     set_greeting(t("greeting_with_comma", { greeting: t(key) }));
   }, [show_menu, t]);
 
-  const copy_email = () => {
-    if (!email) return;
-    navigator.clipboard.writeText(email).then(
+  const copy_email = (value: string | null) => {
+    if (!value) return;
+    copy_text(value).then(
       () => show_toast(t("address_copied"), "success"),
       () => show_toast(t("copy_failed"), "error"),
     );
@@ -1160,10 +1172,21 @@ function AccountMenu({
                   style={{ color: "var(--text-muted)" }}
                   title={t("copy_address")}
                   type="button"
-                  onClick={copy_email}
+                  onClick={() => copy_email(shown_address)}
                 >
-                  {email}
+                  {shown_address}
                 </button>
+                {signs_in_as && (
+                  <button
+                    className="text-[11px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
+                    style={{ color: "var(--text-muted)" }}
+                    title={t("copy_address")}
+                    type="button"
+                    onClick={() => copy_email(signs_in_as)}
+                  >
+                    {t("signs_in_as", { email: signs_in_as })}
+                  </button>
+                )}
               </div>
             </div>
 
@@ -1224,6 +1247,7 @@ function AccountMenu({
 
 function TopBar({
   email,
+  display_address,
   display_name,
   profile_picture,
   profile_color,
@@ -1232,6 +1256,7 @@ function TopBar({
   search,
 }: {
   email: string | null;
+  display_address: ResolvedDisplayAddress | null;
   display_name: string | null;
   profile_picture: string | null;
   profile_color: string | null;
@@ -1253,6 +1278,7 @@ function TopBar({
       <div className="flex items-center flex-shrink-0 ms-auto ps-2">
         <AccountMenu
           email={email}
+          display_address={display_address}
           display_name={display_name}
           profile_picture={profile_picture}
           profile_color={profile_color}
@@ -3027,14 +3053,14 @@ function PlanGateFull({ on_retry }: { on_retry: () => void }) {
 }
 
 function DashboardView({
-  email, display_name, profile_picture, profile_color, plan_code, services, bridge_running, conn_info, passwords,
+  email, display_address, display_name, profile_picture, profile_color, plan_code, services, bridge_running, conn_info, passwords,
   on_toggle_bridge, on_generate_password, on_delete_password, on_sign_out, on_reset, on_retry_plan,
   has_bridge_access, plan_info_loaded, outbox_count, connected_since, sync_progress, is_online,
   import_progress, on_dismiss_import, port_conflict, on_use_alternate_ports,
   insecure_sign_in, on_dismiss_insecure_sign_in,
   unverified_recipient_keys, on_dismiss_unverified_recipient_keys,
 }: {
-  email: string | null; display_name: string | null; profile_picture: string | null;
+  email: string | null; display_address: ResolvedDisplayAddress | null; display_name: string | null; profile_picture: string | null;
   profile_color: string | null; plan_code: string | null; services: BridgeServices; bridge_running: boolean; conn_info: ConnectionInfo | null;
   passwords: { id: string; label: string; created_at: string; last_used_at: number | null; last_client: string | null; use_count: number }[];
   on_toggle_bridge: () => void;
@@ -3093,6 +3119,7 @@ function DashboardView({
     <div className="h-dvh w-screen flex flex-col overflow-hidden" style={{ backgroundColor: "var(--bg-secondary)" }}>
       <TopBar
         email={email}
+        display_address={display_address}
         display_name={display_name}
         profile_picture={profile_picture}
         profile_color={profile_color}
@@ -3154,6 +3181,8 @@ export function BridgeApp() {
 
   const [view, set_view] = useState<View>("loading");
   const [email, set_email] = useState<string | null>(null);
+  const [display_address, set_display_address] = useState<ResolvedDisplayAddress | null>(null);
+  const [display_address_refresh, set_display_address_refresh] = useState(0);
   const [display_name, set_display_name] = useState<string | null>(null);
   const [profile_picture, set_profile_picture] = useState<string | null>(null);
   const [profile_color, set_profile_color] = useState<string | null>(null);
@@ -3458,10 +3487,59 @@ export function BridgeApp() {
     }
   };
 
+  const is_dashboard = view === "dashboard";
+
+  const identity_cache = useRef<{ email: string; identities: DisplayAddressIdentity[]; fetched_at: number } | null>(null);
+  const refetched_sender_ids = useRef<Set<string>>(new Set());
+  const last_display_refresh = useRef<number | null>(null);
+
+  useEffect(() => {
+    if (!email || !is_dashboard) {
+      set_display_address(null);
+      return;
+    }
+    if (
+      identity_cache.current?.email !== email ||
+      !identity_cache_fresh(identity_cache.current.fetched_at, Date.now())
+    ) {
+      identity_cache.current = null;
+      refetched_sender_ids.current = new Set();
+    }
+    let cancelled = false;
+    last_display_refresh.current = Date.now();
+    (async () => {
+      const preference = await api.get_display_address();
+      const cached = identity_cache.current?.identities ?? null;
+      let identities = cached;
+      if (needs_identity_refresh(preference, cached, refetched_sender_ids.current)) {
+        if (cached && preference.display_sender_id) {
+          refetched_sender_ids.current.add(preference.display_sender_id.toLowerCase());
+        }
+        identities = await api.list_send_identities();
+        if (!cancelled) identity_cache.current = { email, identities, fetched_at: Date.now() };
+      }
+      if (!cancelled) set_display_address(resolve_display_address(email, preference, identities ?? []));
+    })().catch(() => {
+      if (!cancelled) set_display_address((prev) => (prev?.signs_in_as === email ? prev : null));
+    });
+    return () => { cancelled = true; };
+  }, [email, is_dashboard, plan_code, display_address_refresh]);
+
+  useEffect(() => {
+    const on_focus = () => {
+      if (focus_refresh_due(last_display_refresh.current, Date.now())) {
+        set_display_address_refresh((n) => n + 1);
+      }
+    };
+    window.addEventListener("focus", on_focus);
+    return () => window.removeEventListener("focus", on_focus);
+  }, []);
+
   const force_link_device = useCallback(() => {
     link_requested.current = true;
     set_view("setup");
     set_email(null);
+    set_display_address(null);
     set_display_name(null);
     set_profile_picture(null);
     set_profile_color(null);
@@ -3640,7 +3718,7 @@ export function BridgeApp() {
   return (
     <>
       <DashboardView
-        email={email} display_name={display_name} profile_picture={profile_picture}
+        email={email} display_address={display_address} display_name={display_name} profile_picture={profile_picture}
         profile_color={profile_color} plan_code={plan_code} services={services} bridge_running={bridge_running} conn_info={conn_info}
         passwords={passwords} on_toggle_bridge={handle_toggle_bridge}
         on_generate_password={handle_generate_password} on_delete_password={handle_delete_password}

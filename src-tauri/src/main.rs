@@ -1186,6 +1186,38 @@ async fn get_default_sender(state: State<'_, AppState>) -> Result<Option<String>
         .map_err(|e| e.to_string())
 }
 
+#[tauri::command]
+async fn get_display_address(
+    state: State<'_, AppState>,
+) -> Result<api_client::DisplayAddressPreference, String> {
+    let guard = state.0.lock().await;
+    let session_arc = match &guard.session {
+        Some(s) => s.clone(),
+        None => return Err("not authenticated".to_string()),
+    };
+    let client = guard.client.clone();
+    drop(guard);
+
+    let token = { (*session_arc.read().await.access_token).clone() };
+    let preference = client
+        .get_display_address(&token)
+        .await
+        .map_err(|e| e.to_string())?;
+
+    let needs_refresh = {
+        let s = session_arc.read().await;
+        auth::session::display_sender_is_unknown(
+            preference.display_sender_id.as_deref(),
+            &s.send_identities,
+        )
+    };
+    if needs_refresh {
+        auth::session::refresh_send_identities(&session_arc, &client).await;
+    }
+
+    Ok(preference)
+}
+
 #[tauri::command(rename_all = "snake_case")]
 async fn set_default_sender(
     state: State<'_, AppState>,
@@ -2367,6 +2399,7 @@ fn main() {
             get_setup_code,
             check_setup_status,
             list_send_identities,
+            get_display_address,
             get_default_sender,
             set_default_sender,
             get_builtin_tag_slots,

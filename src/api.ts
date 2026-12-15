@@ -20,6 +20,7 @@
 //
 
 import { link_attention_from_status, type LinkAttention } from "@/lib/link_view";
+import type { DisplayAddressPreference } from "@/lib/display_address";
 import type { TlsTrustResult, TlsTrustStatus } from "@/lib/tls_trust";
 
 export type { TlsTrustResult, TlsTrustStatus };
@@ -507,6 +508,10 @@ export interface SendIdentity {
 
 export async function list_send_identities(): Promise<SendIdentity[]> {
   return tauri_invoke<SendIdentity[]>("list_send_identities");
+}
+
+export async function get_display_address(): Promise<DisplayAddressPreference> {
+  return tauri_invoke<DisplayAddressPreference>("get_display_address");
 }
 
 export async function get_default_sender(): Promise<string | null> {

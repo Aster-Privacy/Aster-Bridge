@@ -22,6 +22,7 @@ const en = {
   address_copied: "Address copied to clipboard",
   copy_failed: "Couldn't copy to the clipboard",
   copy_address: "Copy address",
+  signs_in_as: "Aster address: {{email}}",
   account_menu: "Your account",
   greeting_morning: "Good morning",
   greeting_afternoon: "Good afternoon",
