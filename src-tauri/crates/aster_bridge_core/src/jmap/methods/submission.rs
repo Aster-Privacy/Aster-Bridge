@@ -202,6 +202,7 @@ fn meta_address_list(meta: &Value, key: &str) -> Vec<String> {
 
 const SUBMISSION_ID_PREFIX: &str = "submission-";
 const MAX_RCPT_TO: usize = 100;
+const MAX_RCPT_TO_ENTRIES: usize = MAX_RCPT_TO * 4;
 const MAX_ADDRESS_CHARS: usize = 254;
 const MAX_LOCAL_PART_CHARS: usize = 64;
 const MAX_DOMAIN_LABEL_CHARS: usize = 63;
@@ -308,6 +309,9 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
             "description": "rcptTo must list at least one recipient",
         }));
     }
+    if entries.len() > MAX_RCPT_TO_ENTRIES {
+        return Err(too_many_recipients());
+    }
     let mut rcpt_to: Vec<String> = Vec::new();
     let mut invalid_recipients: Vec<Value> = Vec::new();
     for entry in entries {
@@ -325,6 +329,9 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
             continue;
         }
         if !rcpt_to.iter().any(|seen| seen.eq_ignore_ascii_case(address)) {
+            if rcpt_to.len() == MAX_RCPT_TO {
+                return Err(too_many_recipients());
+            }
             rcpt_to.push(address.to_string());
         }
     }
@@ -335,14 +342,15 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
             "description": "some rcptTo addresses are not valid",
         }));
     }
-    if rcpt_to.len() > MAX_RCPT_TO {
-        return Err(json!({
-            "type": "tooManyRecipients",
-            "maxRecipients": MAX_RCPT_TO,
-            "description": "rcptTo lists too many recipients",
-        }));
-    }
     Ok(Some(Envelope { mail_from, rcpt_to }))
+}
+
+fn too_many_recipients() -> Value {
+    json!({
+        "type": "tooManyRecipients",
+        "maxRecipients": MAX_RCPT_TO,
+        "description": "rcptTo lists too many recipients",
+    })
 }
 
 fn bare_address(recipient: &str) -> &str {
@@ -1167,6 +1175,16 @@ mod tests {
         repeated.push(json!({"email": "R0@X.COM"}));
         let envelope = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(repeated))).unwrap().unwrap();
         assert_eq!(envelope.rcpt_to.len(), MAX_RCPT_TO);
+    }
+
+    #[test]
+    fn parse_envelope_refuses_an_oversized_rcpt_to_list_before_scanning_it() {
+        let flood: Vec<Value> = (0..=MAX_RCPT_TO_ENTRIES).map(|_| json!({"email": "same@x.com"})).collect();
+        let err = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(flood))).err().unwrap();
+        assert_eq!(err["type"], json!("tooManyRecipients"));
+        let duplicates: Vec<Value> = (0..MAX_RCPT_TO_ENTRIES).map(|_| json!({"email": "same@x.com"})).collect();
+        let envelope = parse_envelope(&sub_with_envelope(json!({"email": "me@x.com"}), json!(duplicates))).unwrap().unwrap();
+        assert_eq!(envelope.rcpt_to, vec!["same@x.com".to_string()]);
     }
 
     #[tokio::test]
