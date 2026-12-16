@@ -1224,8 +1224,7 @@ async fn seal_internal_body_with(
     })?;
     if !committed {
         return Err(BridgeError::RecipientKey(
-            "A recipient's saved encryption key changed while the message was being prepared, so the message was not sent. Send the message again."
-                .to_string(),
+            crate::error::RECIPIENT_KEY_CHANGED_TEXT.to_string(),
         ));
     }
     apply_envelope(payload, envelope, split.has_external);

@@ -89,6 +89,8 @@ pub enum BridgeError {
 
 pub const SENDING_DISABLED_TEXT: &str = "Sending from this alias is disabled. First enable it.";
 
+pub const RECIPIENT_KEY_CHANGED_TEXT: &str = "A recipient's saved encryption key changed while the message was being prepared, so the message was not sent. Send the message again.";
+
 pub const SENDING_DISABLED_CODE: &str = "ALIAS_SENDING_DISABLED";
 
 pub type Result<T> = std::result::Result<T, BridgeError>;
