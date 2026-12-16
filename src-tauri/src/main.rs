@@ -2035,15 +2035,30 @@ async fn current_recipient_key(
     Ok((db, account_id, address, key))
 }
 
+#[derive(serde::Serialize)]
+struct RecipientKeyShown {
+    fingerprint: Option<String>,
+    previously_retired: bool,
+}
+
 #[tauri::command]
-async fn recipient_key_fingerprint(state: State<'_, AppState>, address: String) -> Result<Option<String>, String> {
+async fn recipient_key_fingerprint(state: State<'_, AppState>, address: String) -> Result<RecipientKeyShown, String> {
     let (db, account_id, address, key) = current_recipient_key(&state, &address).await?;
     use crypto::recipient_trust::{self, KeyToConfirm};
-    match recipient_trust::recipient_key_to_confirm(&db, &account_id, &address, key.as_deref())? {
-        KeyToConfirm::Fingerprint(fingerprint) => Ok(Some(recipient_trust::format_fingerprint(&fingerprint))),
-        KeyToConfirm::Retired(_) => Err("recipient_key_retired".to_string()),
-        KeyToConfirm::Missing => Ok(None),
-    }
+    Ok(match recipient_trust::recipient_key_to_confirm(&db, &account_id, &address, key.as_deref())? {
+        KeyToConfirm::Fingerprint(fingerprint) => RecipientKeyShown {
+            fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
+            previously_retired: false,
+        },
+        KeyToConfirm::Retired(fingerprint) => RecipientKeyShown {
+            fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
+            previously_retired: true,
+        },
+        KeyToConfirm::Missing => RecipientKeyShown {
+            fingerprint: None,
+            previously_retired: false,
+        },
+    })
 }
 
 #[tauri::command]
@@ -2066,9 +2081,9 @@ async fn accept_recipient_key(
                 fingerprint: fingerprint.map(|current| recipient_trust::format_fingerprint(&current)),
                 retired: false,
             },
-            KeyAcceptance::Retired { .. } => RecipientKeyResponse {
+            KeyAcceptance::Retired { fingerprint } => RecipientKeyResponse {
                 accepted: false,
-                fingerprint: None,
+                fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
                 retired: true,
             },
         },

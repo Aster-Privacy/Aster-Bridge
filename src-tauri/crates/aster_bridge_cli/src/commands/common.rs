@@ -398,14 +398,19 @@ pub fn recipient_address(address: &str) -> CliResult<String> {
     Ok(address)
 }
 
-fn retired_recipient_key(address: &str) -> CliError {
+fn retired_recipient_key(address: &str, fingerprint: &str) -> CliError {
     CliError::coded(
         CODE_RECIPIENT_KEY_RETIRED,
         format!(
-            "The key that {} publishes now is an older key that was replaced, so Aster Bridge won't send to it or accept it. Aster Bridge never trusts a replaced key again. To send to this address, ask the recipient to publish a new key, confirm it with them another way, then accept it.",
-            address
+            "The key that {} publishes now, with the fingerprint {}, is an older key that was replaced, and the fingerprint you entered doesn't match it, so Aster Bridge didn't accept it.",
+            address,
+            recipient_trust::format_fingerprint(fingerprint)
         ),
     )
+    .with_hint(format!(
+        "Accept a replaced key only if the recipient told you another way that they went back to it. To see it, run: aster-bridge recipient-key show {}",
+        address
+    ))
 }
 
 fn no_published_recipient_key(address: &str) -> CliError {
@@ -448,15 +453,23 @@ pub async fn recipient_key_show(
                 format!("Couldn't read the saved key for {}: {}", address, e),
             )
         })?;
-    let fingerprint = match to_confirm {
-        recipient_trust::KeyToConfirm::Fingerprint(fingerprint) => fingerprint,
-        recipient_trust::KeyToConfirm::Retired(_) => return Err(retired_recipient_key(&address)),
+    let (fingerprint, previously_retired) = match to_confirm {
+        recipient_trust::KeyToConfirm::Fingerprint(fingerprint) => (fingerprint, false),
+        recipient_trust::KeyToConfirm::Retired(fingerprint) => (fingerprint, true),
         recipient_trust::KeyToConfirm::Missing => return Err(no_published_recipient_key(&address)),
     };
-    Ok(json!({
+    let mut shown = json!({
         "address": address,
         "fingerprint": recipient_trust::format_fingerprint(&fingerprint),
-    }))
+        "previously_retired": previously_retired,
+    });
+    if previously_retired {
+        shown["note"] = json!(format!(
+            "Previously replaced: this key for {} was replaced by a newer key before. Accept it only if the recipient told you another way that they went back to this key and the fingerprint matches.",
+            address
+        ));
+    }
+    Ok(shown)
 }
 
 pub async fn recipient_key_accept(
@@ -507,7 +520,9 @@ pub async fn recipient_key_accept(
         recipient_trust::KeyAcceptance::Mismatch { fingerprint: None } => {
             Err(no_published_recipient_key(&address))
         }
-        recipient_trust::KeyAcceptance::Retired { .. } => Err(retired_recipient_key(&address)),
+        recipient_trust::KeyAcceptance::Retired { fingerprint } => {
+            Err(retired_recipient_key(&address, &fingerprint))
+        }
     }
 }
 

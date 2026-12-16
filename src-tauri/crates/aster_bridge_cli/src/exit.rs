@@ -318,8 +318,8 @@ pub const CATALOG: &[ErrorDoc] = &[
         reference: "ASTER-1032",
         code: CODE_RECIPIENT_KEY_RETIRED,
         exit_code: EXIT_ERROR,
-        summary: "The key that this recipient publishes now is an older key that was replaced, so Aster Bridge can't trust it.",
-        resolution: "Ask the recipient to publish a new key, confirm it with them another way, accept the new key when Aster Bridge offers it, then send the message again. Aster Bridge never accepts a key that was replaced.",
+        summary: "The key that this recipient publishes now is an older key that was replaced, so Aster Bridge doesn't trust it on its own.",
+        resolution: "If the recipient told you another way that they went back to this key, run aster-bridge recipient-key show, check that the fingerprint matches, and accept it with the fingerprint shown. Otherwise, ask the recipient to publish a new key.",
     },
     ErrorDoc {
         reference: "ASTER-2000",

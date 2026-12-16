@@ -441,9 +441,12 @@ export interface RecipientKeyResult {
   retired: boolean;
 }
 
-export const RECIPIENT_KEY_RETIRED = "recipient_key_retired";
+export interface RecipientKeyShown {
+  fingerprint: string | null;
+  previously_retired: boolean;
+}
 
-export async function recipient_key_fingerprint(address: string): Promise<string | null> {
+export async function recipient_key_fingerprint(address: string): Promise<RecipientKeyShown> {
   return tauri_invoke("recipient_key_fingerprint", { address });
 }
 

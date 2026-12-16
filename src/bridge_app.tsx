@@ -2292,10 +2292,10 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     set_repairing(false);
   };
 
-  const show_recipient_key_fingerprint = (fingerprint: string | null, changed: boolean) => {
+  const show_recipient_key_fingerprint = (fingerprint: string | null, changed: boolean, retired: boolean = false) => {
     set_recipient_key_fingerprint(fingerprint);
     set_recipient_key_changed(changed);
-    set_recipient_key_retired(false);
+    set_recipient_key_retired(retired);
   };
 
   const close_recipient_key_modal = () => {
@@ -2311,16 +2311,11 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     }
     set_accepting_recipient_key(true);
     try {
-      const fingerprint = await api.recipient_key_fingerprint(address);
-      show_recipient_key_fingerprint(fingerprint, false);
-      if (!fingerprint) show_toast(t("toast_recipient_key_none"), "error");
-    } catch (error) {
-      if (error === api.RECIPIENT_KEY_RETIRED) {
-        show_recipient_key_fingerprint(null, false);
-        set_recipient_key_retired(true);
-      } else {
-        show_toast(t("toast_recipient_key_lookup_failed"), "error");
-      }
+      const shown = await api.recipient_key_fingerprint(address);
+      show_recipient_key_fingerprint(shown.fingerprint, false, shown.previously_retired);
+      if (!shown.fingerprint) show_toast(t("toast_recipient_key_none"), "error");
+    } catch {
+      show_toast(t("toast_recipient_key_lookup_failed"), "error");
     }
     set_accepting_recipient_key(false);
   };
@@ -2336,8 +2331,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
         close_recipient_key_modal();
         set_recipient_key_address("");
       } else if (result.retired) {
-        show_recipient_key_fingerprint(null, false);
-        set_recipient_key_retired(true);
+        show_recipient_key_fingerprint(result.fingerprint, true, true);
       } else {
         show_recipient_key_fingerprint(result.fingerprint, true);
         if (!result.fingerprint) show_toast(t("toast_recipient_key_none"), "error");
@@ -2862,7 +2856,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
           }}
           className="bridge_field w-full h-9 px-2.5 text-sm text-txt-primary"
         />
-        {recipient_key_retired && (
+        {recipient_key_fingerprint && recipient_key_retired && (
           <p className="mt-3 text-sm text-aster-danger">
             {t("recipient_key_retired", { email: recipient_key_address.trim() })}
           </p>

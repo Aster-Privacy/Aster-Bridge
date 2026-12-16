@@ -264,7 +264,7 @@ const en = {
   recipient_key_fingerprint: "Key fingerprint",
   recipient_key_fingerprint_hint: "Aster Bridge trusts only the key with this fingerprint. If the recipient publishes a different key later, Aster Bridge refuses to send again.",
   recipient_key_changed_again: "The recipient's key changed again after you checked it. Confirm this new fingerprint with the recipient before you accept it.",
-  recipient_key_retired: "The encryption key offered for {{email}} is an older key that was replaced, so Aster Bridge won't send to it or accept it. To send to this address, ask the recipient to publish a new key, confirm it with them another way, then accept it.",
+  recipient_key_retired: "Previously replaced: this key for {{email}} was replaced by a newer key before. Accept it only if the recipient told you another way that they went back to this key and the fingerprint below matches.",
   toast_recipient_key_accepted: "New key accepted",
   toast_recipient_key_none: "This address has no published encryption key",
   toast_recipient_key_lookup_failed: "Couldn't look up the key",
