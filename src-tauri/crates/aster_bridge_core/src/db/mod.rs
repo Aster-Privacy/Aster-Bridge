@@ -1240,6 +1240,10 @@ impl Database {
             "ALTER TABLE recipient_key_pin ADD COLUMN retired_fingerprints TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN pending_identity TEXT NOT NULL DEFAULT ''",
+            [],
+        );
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS system_message (
@@ -3490,7 +3494,7 @@ impl Database {
                         pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
                         hosted, address_rooted, signature_level, x3dh_floor,
                         root_evidence, unverified_notice, opk_seen, opk_grace_at,
-                        retired_fingerprints
+                        retired_fingerprints, pending_identity
                  FROM recipient_key_pin WHERE pin_id = ?1",
                 [pin_id],
                 |r| {
@@ -3517,6 +3521,7 @@ impl Database {
                             .filter(|value| !value.is_empty())
                             .map(str::to_string)
                             .collect(),
+                        pending_identity: r.get(17)?,
                     })
                 },
             )
@@ -3552,8 +3557,8 @@ impl Database {
                     (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
                      pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
                      address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
-                     opk_seen, opk_grace_at, retired_fingerprints)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19)
+                     opk_seen, opk_grace_at, retired_fingerprints, pending_identity)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
                  ON CONFLICT(pin_id) DO UPDATE SET
                     identity_fingerprint = excluded.identity_fingerprint,
                     owner_fingerprint = excluded.owner_fingerprint,
@@ -3572,7 +3577,8 @@ impl Database {
                     unverified_notice = excluded.unverified_notice,
                     opk_seen = excluded.opk_seen,
                     opk_grace_at = excluded.opk_grace_at,
-                    retired_fingerprints = excluded.retired_fingerprints",
+                    retired_fingerprints = excluded.retired_fingerprints,
+                    pending_identity = excluded.pending_identity",
                 rusqlite::params![
                     pin_id,
                     pin.identity_fingerprint,
@@ -3592,7 +3598,8 @@ impl Database {
                     pin.unverified_notice,
                     pin.opk_seen as i64,
                     pin.opk_grace_at,
-                    pin.retired_fingerprints.join(",")
+                    pin.retired_fingerprints.join(","),
+                    pin.pending_identity
                 ],
             )?;
             Ok(())
@@ -7016,6 +7023,7 @@ mod db_tests {
             opk_seen: false,
             opk_grace_at: 0,
             retired_fingerprints: Vec::new(),
+            pending_identity: String::new(),
         };
         db.recipient_pin_put("pin", &first).unwrap();
         assert_eq!(db.recipient_pin_get("pin").unwrap(), Some(first.clone()));
@@ -7037,6 +7045,7 @@ mod db_tests {
             opk_seen: true,
             opk_grace_at: 1_790_000_000,
             retired_fingerprints: vec!["ff".to_string(), "aa".to_string()],
+            pending_identity: "11".to_string(),
             ..first
         };
         db.recipient_pin_put("pin", &rotated).unwrap();
@@ -7056,7 +7065,9 @@ mod db_tests {
         .unwrap();
         let pin = db.recipient_pin_get("old").unwrap().unwrap();
         assert_eq!(pin.owner_fingerprint, "of");
+        assert_eq!(pin.identity_fingerprint, "if");
         assert!(pin.retired_fingerprints.is_empty());
+        assert!(pin.pending_identity.is_empty());
     }
 
     #[test]
