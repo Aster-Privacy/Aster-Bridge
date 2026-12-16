@@ -402,7 +402,7 @@ fn retired_recipient_key(address: &str) -> CliError {
     CliError::coded(
         CODE_RECIPIENT_KEY_RETIRED,
         format!(
-            "The key that {} publishes now is an older key that was replaced, so Aster Bridge won't send to it or accept it. Aster Bridge never trusts a replaced key again. To send to this address, ask the recipient to publish a new key.",
+            "The key that {} publishes now is an older key that was replaced, so Aster Bridge won't send to it or accept it. Aster Bridge never trusts a replaced key again. To send to this address, ask the recipient to publish a new key, confirm it with them another way, then accept it.",
             address
         ),
     )
