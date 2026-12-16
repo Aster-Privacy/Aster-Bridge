@@ -50,6 +50,36 @@ fn held_raw_headers(conn: &Connection, aster_id: &str, incoming: Option<&str>) -
     merged_raw_headers(conn, aster_id, incoming, true)
 }
 
+fn write_body_in(
+    conn: &Connection,
+    aster_id: &str,
+    body_text: &str,
+    raw_headers: Option<&str>,
+    keep_unverified: bool,
+) -> rusqlite::Result<()> {
+    let body = strip_c0_controls(body_text);
+    let size = crate::message_render::crlf_normalized_len(&body) as i64;
+    match raw_headers {
+        Some(rh) => conn.execute(
+            "UPDATE message_cache SET body_cached=1, body_text=?2, size=?3, raw_headers=?4 WHERE aster_id=?1",
+            rusqlite::params![
+                aster_id,
+                body,
+                size,
+                merged_raw_headers(conn, aster_id, Some(rh), keep_unverified)?
+            ],
+        )?,
+        None => conn.execute(
+            "UPDATE message_cache SET body_cached=1, body_text=?2, size=?3 WHERE aster_id=?1",
+            rusqlite::params![aster_id, body, size],
+        )?,
+    };
+    if raw_headers.is_some() {
+        refresh_thread_keys_on(conn, aster_id)?;
+    }
+    Ok(())
+}
+
 fn merged_raw_headers(
     conn: &Connection,
     aster_id: &str,
@@ -2097,29 +2127,7 @@ impl Database {
         raw_headers: Option<&str>,
         keep_unverified: bool,
     ) -> Result<(), String> {
-        let body = strip_c0_controls(body_text);
-        let size = crate::message_render::crlf_normalized_len(&body) as i64;
-        self.with_conn(|conn| {
-            match raw_headers {
-                Some(rh) => conn.execute(
-                    "UPDATE message_cache SET body_cached=1, body_text=?2, size=?3, raw_headers=?4 WHERE aster_id=?1",
-                    rusqlite::params![
-                        aster_id,
-                        body,
-                        size,
-                        merged_raw_headers(conn, aster_id, Some(rh), keep_unverified)?
-                    ],
-                )?,
-                None => conn.execute(
-                    "UPDATE message_cache SET body_cached=1, body_text=?2, size=?3 WHERE aster_id=?1",
-                    rusqlite::params![aster_id, body, size],
-                )?,
-            };
-            if raw_headers.is_some() {
-                refresh_thread_keys_on(conn, aster_id)?;
-            }
-            Ok(())
-        })
+        self.with_conn(|conn| write_body_in(conn, aster_id, body_text, raw_headers, keep_unverified))
     }
 
     pub fn update_cached_subject(&self, aster_id: &str, subject: &str) -> Result<(), String> {
@@ -4289,39 +4297,146 @@ impl Database {
         aster_id: &str,
         attachments: &[CachedAttachment],
     ) -> Result<(), String> {
+        self.replace_message_attachments_if(aster_id, attachments, |_| true).map(|_| ())
+    }
+
+    pub fn replace_message_attachments_if(
+        &self,
+        aster_id: &str,
+        attachments: &[CachedAttachment],
+        still_wanted: impl FnOnce(Option<&str>) -> bool,
+    ) -> Result<bool, String> {
+        self.write_attachments_checked(
+            aster_id,
+            None,
+            AttachmentWrite::Replace(attachments),
+            None,
+            still_wanted,
+        )
+    }
+
+    pub fn write_attachments_checked(
+        &self,
+        aster_id: &str,
+        expected_state: Option<i64>,
+        write: AttachmentWrite<'_>,
+        body: Option<BodyRewrite<'_>>,
+        still_wanted: impl FnOnce(Option<&str>) -> bool,
+    ) -> Result<bool, String> {
         self.with_conn(|conn| {
             conn.execute_batch("BEGIN IMMEDIATE")?;
             let result = (|| {
-                conn.execute(
-                    "DELETE FROM message_attachment WHERE aster_id = ?1",
-                    [aster_id],
-                )?;
-                for a in attachments {
-                    conn.execute(
-                        "INSERT INTO message_attachment (aster_id, seq, name, content_type, content_id, is_inline, size, data)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        rusqlite::params![
-                            aster_id,
-                            a.seq,
-                            a.name,
-                            a.content_type,
-                            a.content_id,
-                            a.is_inline as i32,
-                            a.size,
-                            a.data,
-                        ],
-                    )?;
+                let current: Option<(Option<String>, Option<String>, i64)> = conn
+                    .query_row(
+                        "SELECT raw_headers, body_text, attachments_state FROM message_cache WHERE aster_id = ?1",
+                        [aster_id],
+                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    )
+                    .optional()?;
+                let Some((current_raw, current_body, state)) = current else {
+                    return Ok::<bool, rusqlite::Error>(false);
+                };
+                if expected_state.is_some_and(|expected| expected != state) {
+                    return Ok(false);
                 }
-                conn.execute(
-                    "UPDATE message_cache SET attachments_state = ?2, attachment_attempts = 0 WHERE aster_id = ?1",
-                    rusqlite::params![aster_id, ATTACHMENTS_STORED],
-                )?;
-                Ok::<(), rusqlite::Error>(())
+                if !still_wanted(current_raw.as_deref()) {
+                    return Ok(false);
+                }
+                match write {
+                    AttachmentWrite::Replace(attachments) => {
+                        conn.execute(
+                            "DELETE FROM message_attachment WHERE aster_id = ?1",
+                            [aster_id],
+                        )?;
+                        for a in attachments {
+                            conn.execute(
+                                "INSERT INTO message_attachment (aster_id, seq, name, content_type, content_id, is_inline, size, data)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                                rusqlite::params![
+                                    aster_id,
+                                    a.seq,
+                                    a.name,
+                                    a.content_type,
+                                    a.content_id,
+                                    a.is_inline as i32,
+                                    a.size,
+                                    a.data,
+                                ],
+                            )?;
+                        }
+                        conn.execute(
+                            "UPDATE message_cache SET attachments_state = ?2, attachment_attempts = 0 WHERE aster_id = ?1",
+                            rusqlite::params![aster_id, ATTACHMENTS_STORED],
+                        )?;
+                    }
+                    AttachmentWrite::Fill { advertised, contents } => {
+                        let mut stmt = conn.prepare(
+                            "SELECT seq, name, content_type, content_id, is_inline, size
+                             FROM message_attachment WHERE aster_id = ?1 ORDER BY seq ASC",
+                        )?;
+                        let rows = stmt
+                            .query_map([aster_id], |row| {
+                                Ok((
+                                    row.get::<_, i64>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                    row.get::<_, Option<String>>(3)?,
+                                    row.get::<_, i64>(4)? != 0,
+                                    row.get::<_, i64>(5)?,
+                                ))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?;
+                        let unchanged = rows.len() == advertised.len()
+                            && rows.iter().zip(advertised).all(|(row, a)| {
+                                row.0 == a.seq
+                                    && row.1 == a.name
+                                    && row.2 == a.content_type
+                                    && row.3 == a.content_id
+                                    && row.4 == a.is_inline
+                                    && row.5 == a.size
+                            });
+                        let complete = contents.len() == rows.len()
+                            && contents.iter().zip(&rows).all(|((seq, data), row)| {
+                                *seq == row.0 && data.len() as i64 == row.5
+                            });
+                        if !unchanged || !complete {
+                            return Ok(false);
+                        }
+                        for (seq, data) in contents {
+                            conn.execute(
+                                "UPDATE message_attachment SET data = ?3 WHERE aster_id = ?1 AND seq = ?2",
+                                rusqlite::params![aster_id, seq, data],
+                            )?;
+                        }
+                        conn.execute(
+                            "UPDATE message_cache SET attachments_state = ?2, attachment_attempts = 0 WHERE aster_id = ?1",
+                            rusqlite::params![aster_id, ATTACHMENTS_STORED],
+                        )?;
+                    }
+                    AttachmentWrite::Clear(new_state) => {
+                        conn.execute(
+                            "DELETE FROM message_attachment WHERE aster_id = ?1",
+                            [aster_id],
+                        )?;
+                        conn.execute(
+                            "UPDATE message_cache SET attachments_state = ?2 WHERE aster_id = ?1",
+                            rusqlite::params![aster_id, new_state],
+                        )?;
+                    }
+                }
+                if let Some(rewrite) = body {
+                    if current_raw.as_deref() == rewrite.seen_raw_headers
+                        && current_body.as_deref() == rewrite.seen_body
+                    {
+                        write_body_in(conn, aster_id, rewrite.body, rewrite.raw_headers, true)?;
+                    }
+                }
+                Ok(true)
             })();
             match result {
-                Ok(()) => {
-                    conn.execute_batch("COMMIT")?;
-                    Ok(())
+                Ok(written) => {
+                    conn.execute_batch(if written { "COMMIT" } else { "ROLLBACK" })?;
+                    Ok(written)
                 }
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK");
@@ -4368,49 +4483,6 @@ impl Database {
                 Ok(()) => {
                     conn.execute_batch("COMMIT")?;
                     Ok(())
-                }
-                Err(e) => {
-                    let _ = conn.execute_batch("ROLLBACK");
-                    Err(e)
-                }
-            }
-        })
-    }
-
-    pub fn fill_on_demand_attachments(
-        &self,
-        aster_id: &str,
-        contents: &[(i64, Vec<u8>)],
-    ) -> Result<bool, String> {
-        self.with_conn(|conn| {
-            conn.execute_batch("BEGIN IMMEDIATE")?;
-            let result = (|| {
-                let state: Option<i64> = conn
-                    .query_row(
-                        "SELECT attachments_state FROM message_cache WHERE aster_id = ?1",
-                        [aster_id],
-                        |r| r.get(0),
-                    )
-                    .optional()?;
-                if state != Some(ATTACHMENTS_ON_DEMAND) {
-                    return Ok(false);
-                }
-                for (seq, data) in contents {
-                    conn.execute(
-                        "UPDATE message_attachment SET data = ?3 WHERE aster_id = ?1 AND seq = ?2",
-                        rusqlite::params![aster_id, seq, data],
-                    )?;
-                }
-                conn.execute(
-                    "UPDATE message_cache SET attachments_state = ?2, attachment_attempts = 0 WHERE aster_id = ?1",
-                    rusqlite::params![aster_id, ATTACHMENTS_STORED],
-                )?;
-                Ok::<bool, rusqlite::Error>(true)
-            })();
-            match result {
-                Ok(filled) => {
-                    conn.execute_batch(if filled { "COMMIT" } else { "ROLLBACK" })?;
-                    Ok(filled)
                 }
                 Err(e) => {
                     let _ = conn.execute_batch("ROLLBACK");
@@ -4748,6 +4820,22 @@ pub struct JmapMailboxRow {
     pub role: Option<String>,
     pub sort_order: i32,
     pub folder_label: String,
+}
+
+pub enum AttachmentWrite<'a> {
+    Replace(&'a [CachedAttachment]),
+    Fill {
+        advertised: &'a [CachedAttachment],
+        contents: &'a [(i64, Vec<u8>)],
+    },
+    Clear(i64),
+}
+
+pub struct BodyRewrite<'a> {
+    pub seen_raw_headers: Option<&'a str>,
+    pub seen_body: Option<&'a str>,
+    pub body: &'a str,
+    pub raw_headers: Option<&'a str>,
 }
 
 pub const ATTACHMENTS_NONE: i64 = 0;

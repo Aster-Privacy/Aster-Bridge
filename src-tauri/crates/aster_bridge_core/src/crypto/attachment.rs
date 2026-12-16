@@ -125,9 +125,9 @@ fn manifest_entry(seq: usize, sealed: &serde_json::Value) -> Option<serde_json::
     Some(serde_json::Value::Object(entry))
 }
 
-pub fn send_attachment_manifest(payload: &serde_json::Value) -> Vec<serde_json::Value> {
+pub fn send_attachment_manifest(payload: &serde_json::Value) -> Option<Vec<serde_json::Value>> {
     let Some(list) = payload.get("attachments").and_then(|v| v.as_array()) else {
-        return Vec::new();
+        return Some(Vec::new());
     };
     let mut manifest = Vec::with_capacity(list.len());
     for (seq, sealed) in list.iter().enumerate() {
@@ -135,11 +135,11 @@ pub fn send_attachment_manifest(payload: &serde_json::Value) -> Vec<serde_json::
             Some(entry) => manifest.push(entry),
             None => {
                 tracing::warn!("attachment {} could not be listed in the message envelope", seq);
-                return Vec::new();
+                return None;
             }
         }
     }
-    manifest
+    Some(manifest)
 }
 
 pub fn placeholder_filename(seq: i64, content_type: &str) -> String {
@@ -302,6 +302,16 @@ fn decrypt_data(
     data_nonce: &[u8],
     key_b64: &str,
 ) -> Result<Vec<u8>> {
+    decrypt_data_at_slot(seq, encrypted_data, data_nonce, key_b64, true)
+}
+
+fn decrypt_data_at_slot(
+    seq: i64,
+    encrypted_data: &[u8],
+    data_nonce: &[u8],
+    key_b64: &str,
+    unbound_allowed: bool,
+) -> Result<Vec<u8>> {
     if data_nonce.len() != DATA_NONCE_LEN {
         return Err(BridgeError::Crypto(
             "attachment data nonce has the wrong length".to_string(),
@@ -320,6 +330,9 @@ fn decrypt_data(
         },
     ) {
         return Ok(plain);
+    }
+    if !unbound_allowed {
+        return Err(BridgeError::Crypto("attachment data decrypt failed".to_string()));
     }
     cipher
         .decrypt(nonce, encrypted_data)
@@ -436,8 +449,12 @@ fn decrypt_attachment_with_storage_keys(
         .decode(row.data_nonce.trim())
         .map_err(|e| BridgeError::Crypto(format!("attachment data nonce decode: {}", e)))?;
 
+    let unbound_allowed = !from_manifest
+        || entry
+            .and_then(|e| e.sha256.as_deref())
+            .is_some_and(|h| !h.trim().is_empty());
     let data = match session_key {
-        Some(key) => decrypt_data(seq, &encrypted_data, &data_nonce, &key)?,
+        Some(key) => decrypt_data_at_slot(seq, &encrypted_data, &data_nonce, &key, unbound_allowed)?,
         None if is_plaintext_data_nonce(&data_nonce) => encrypted_data,
         None => {
             return Err(BridgeError::Crypto(
@@ -717,7 +734,7 @@ mod tests {
             send_attachment_value(&seal_attachment_in_form(&first, b"p", None, None, 0).unwrap()),
             send_attachment_value(&seal_attachment_in_form(&second, b"p", None, None, 1).unwrap()),
         ];
-        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list }));
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
         assert_eq!(manifest.len(), 2);
         assert_eq!(manifest[1]["size"], 11);
         assert_eq!(manifest[1]["sha256"], sha256_hex(b"second body"));
@@ -993,6 +1010,36 @@ mod tests {
         assert_eq!(out.data, plain);
         assert!(!out.is_inline);
         assert_eq!(out.content_id, None);
+    }
+
+    #[test]
+    fn a_sealed_entry_without_a_hash_needs_the_slot_bound_form() {
+        let mut key = [0u8; 32];
+        OsRng.fill_bytes(&mut key);
+        let mut nonce = [0u8; DATA_NONCE_LEN];
+        OsRng.fill_bytes(&mut nonce);
+        let plain = b"unbound file body";
+        let unbound = Aes256Gcm::new_from_slice(&key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&nonce), plain.as_ref())
+            .unwrap();
+        let r = row(2, &unbound, &nonce, b"", &[0u8; 12]);
+        let listed = |sha256: Option<String>, from_manifest: bool| AttachmentKeyEntry {
+            key: Some(STANDARD.encode(key)),
+            filename: Some("notes.txt".to_string()),
+            content_type: Some("text/plain".to_string()),
+            content_id: None,
+            size: None,
+            sha256,
+            is_inline: None,
+            from_manifest,
+        };
+        assert!(decrypt_attachment(&r, Some(&listed(None, true)), b"pass", None, &[]).is_err());
+        assert!(decrypt_attachment(&r, Some(&listed(Some(" ".to_string()), true)), b"pass", None, &[]).is_err());
+        let hashed = decrypt_attachment(&r, Some(&listed(Some(sha256_hex(plain)), true)), b"pass", None, &[]).unwrap();
+        assert_eq!(hashed.data, plain);
+        let legacy = decrypt_attachment(&r, Some(&listed(None, false)), b"pass", None, &[]).unwrap();
+        assert_eq!(legacy.data, plain);
     }
 
     #[test]
@@ -1681,7 +1728,7 @@ mod tests {
             b"pass",
         )
         .unwrap();
-        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list }));
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
         assert_eq!(manifest.len(), 2);
         assert_eq!(manifest[0]["seq"], 0);
         assert_eq!(manifest[0]["filename"], "report.pdf");
@@ -1696,9 +1743,10 @@ mod tests {
         let (_, meta) = server_decrypt(&list[0]);
         assert_eq!(manifest[0]["key"], meta["session_key"]);
 
-        assert!(send_attachment_manifest(&serde_json::json!({})).is_empty());
+        assert_eq!(send_attachment_manifest(&serde_json::json!({})), Some(Vec::new()));
+        assert_eq!(send_attachment_manifest(&serde_json::json!({ "attachments": [] })), Some(Vec::new()));
         let broken = serde_json::json!({ "attachments": [list[0].clone(), {"encrypted_data": "AAAA"}] });
-        assert!(send_attachment_manifest(&broken).is_empty());
+        assert_eq!(send_attachment_manifest(&broken), None);
     }
 
     #[test]
@@ -1708,7 +1756,7 @@ mod tests {
             b"pass",
         )
         .unwrap();
-        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list }));
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
         let entry = manifest_key_entry(&manifest[0]);
         let (_, sender_meta) = server_decrypt(&list[0]);
         let hostile_meta = serde_json::json!({

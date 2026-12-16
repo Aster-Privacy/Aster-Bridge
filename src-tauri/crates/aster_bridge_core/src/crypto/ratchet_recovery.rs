@@ -751,7 +751,7 @@ fn bundle_attachment_manifest(payload: &str) -> Option<Vec<Value>> {
         return None;
     };
     match map.get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD) {
-        Some(Value::Array(entries)) if !entries.is_empty() => Some(entries.clone()),
+        Some(Value::Array(entries)) => Some(entries.clone()),
         _ => None,
     }
 }
@@ -768,13 +768,13 @@ fn bundle_payload(text: &str) -> Option<&str> {
 }
 
 pub fn wrap_subject_bundle(subject: &str, body: &str, attachment_manifest: &[Value]) -> String {
-    wrap_subject_bundle_with_details(subject, body, attachment_manifest, None)
+    wrap_subject_bundle_with_details(subject, body, Some(attachment_manifest), None)
 }
 
 pub fn wrap_subject_bundle_with_details(
     subject: &str,
     body: &str,
-    attachment_manifest: &[Value],
+    attachment_manifest: Option<&[Value]>,
     details: Option<&SealedMessageDetails>,
 ) -> String {
     let mut fields = format!(
@@ -782,7 +782,7 @@ pub fn wrap_subject_bundle_with_details(
         Value::String(subject.to_string()),
         Value::String(body.to_string()),
     );
-    if !attachment_manifest.is_empty() {
+    if let Some(attachment_manifest) = attachment_manifest {
         fields.push_str(&format!(
             ",\"{}\":{}",
             crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD,
@@ -1729,17 +1729,28 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         assert_eq!(extract_subject_bundle(&nested).attachment_manifest, None);
     }
 
+    #[test]
+    fn an_empty_sealed_attachment_list_means_no_attachments() {
+        let empty = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_manifest\":[]}");
+        assert_eq!(empty.attachment_manifest, Some(Vec::new()));
+        let wrapped = wrap_subject_bundle("x", "y", &[]);
+        assert_eq!(extract_subject_bundle(&wrapped).attachment_manifest, Some(Vec::new()));
+        let not_a_list = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_manifest\":{}}");
+        assert_eq!(not_a_list.attachment_manifest, None);
+    }
+
     const DETAILS_FIXTURE: &str = "{\"v\":1,\"from_name\":\"Ana Real\",\"to\":[{\"name\":\"\",\"email\":\"bo@astermail.org\"},{\"name\":\"Cy Real\",\"email\":\"cy@astermail.org\"}],\"cc\":[{\"name\":\"Di Real\",\"email\":\"di@astermail.org\"}],\"sent_at\":\"2026-11-12T10:15:00.000Z\"}";
 
     #[test]
     fn a_bundle_in_the_shared_shape_yields_its_details() {
         let text = format!(
-            "\u{1}ASTER_BUNDLE_V2\u{1}{{\"s\":\"Plan\",\"b\":\"<p>Hi</p>\",\"details\":{}}}",
+            "\u{1}ASTER_BUNDLE_V2\u{1}{{\"s\":\"Plan\",\"b\":\"<p>Hi</p>\",\"attachment_manifest\":[],\"details\":{}}}",
             DETAILS_FIXTURE
         );
         let opened = extract_subject_bundle(&text);
         assert_eq!(opened.subject.as_deref(), Some("Plan"));
         assert_eq!(opened.body, "<p>Hi</p>");
+        assert_eq!(opened.attachment_manifest, Some(Vec::new()));
         let details = opened.details.expect("details");
         assert_eq!(details.from_name, "Ana Real");
         assert_eq!(details.to.len(), 2);
@@ -1747,11 +1758,12 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         assert_eq!(details.cc[0].email, "di@astermail.org");
         assert_eq!(details.sent_at, "2026-11-12T10:15:00.000Z");
 
-        let rewrapped = wrap_subject_bundle_with_details("Plan", "<p>Hi</p>", &[], Some(&details));
+        let rewrapped = wrap_subject_bundle_with_details("Plan", "<p>Hi</p>", Some(&[]), Some(&details));
         assert_eq!(rewrapped, text);
 
         let manifest = vec![serde_json::json!({"seq": 0})];
-        let with_manifest = wrap_subject_bundle_with_details("Plan", "b", &manifest, Some(&details));
+        let with_manifest = wrap_subject_bundle_with_details("Plan", "b", Some(&manifest), Some(&details));
+        assert!(!wrap_subject_bundle_with_details("Plan", "b", None, Some(&details)).contains("attachment_manifest"));
         let manifest_at = with_manifest.find("\"attachment_manifest\":").unwrap();
         let details_at = with_manifest.find("\"details\":").unwrap();
         assert!(manifest_at < details_at);

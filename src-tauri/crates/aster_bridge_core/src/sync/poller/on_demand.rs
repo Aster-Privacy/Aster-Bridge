@@ -145,24 +145,12 @@ async fn fill(
         result,
     } = download;
     match result {
-        Ok(list) if same_shape(&advertised, &list) => {
-            let contents: Vec<(i64, Vec<u8>)> = list.into_iter().map(|a| (a.seq, a.data)).collect();
-            match db.fill_on_demand_attachments(&aster_id, &contents) {
-                Ok(true) => AttachmentFill::Ready,
-                _ if db.attachments_state(&aster_id).ok() == Some(ATTACHMENTS_STORED) => AttachmentFill::Ready,
-                _ => AttachmentFill::Unavailable,
-            }
-        }
         Ok(list) => {
-            if db.replace_message_attachments(&aster_id, &list).is_err() {
-                return AttachmentFill::Unavailable;
+            let outcome = store_filled_attachments(db, &msg, &advertised, meta_json.as_deref(), list);
+            if outcome == AttachmentFill::Replaced {
+                renumber(db, &msg, &folder, notify);
             }
-            if meta_json != msg.raw_headers {
-                let body = msg.body_text.clone().unwrap_or_default();
-                let _ = db.update_cached_body(&aster_id, &body, meta_json.as_deref());
-            }
-            renumber(db, &msg, &folder, notify);
-            AttachmentFill::Replaced
+            outcome
         }
         Err(AttachmentFetchError::Transport(e)) => {
             if is_rate_limit_message(&e) {
@@ -182,17 +170,72 @@ async fn fill(
     }
 }
 
+fn settled(db: &Database, aster_id: &str) -> AttachmentFill {
+    if is_on_demand(db, aster_id) {
+        AttachmentFill::Unavailable
+    } else {
+        AttachmentFill::Ready
+    }
+}
+
+pub(super) fn store_filled_attachments(
+    db: &Database,
+    msg: &CachedMessage,
+    advertised: &[CachedAttachment],
+    meta_json: Option<&str>,
+    list: Vec<CachedAttachment>,
+) -> AttachmentFill {
+    let snapshot = msg.raw_headers.as_deref();
+    if same_shape(advertised, &list) {
+        let contents: Vec<(i64, Vec<u8>)> = list.into_iter().map(|a| (a.seq, a.data)).collect();
+        let written: Vec<(i64, &[u8])> = contents.iter().map(|(seq, data)| (*seq, data.as_slice())).collect();
+        return match db.write_attachments_checked(
+            &msg.aster_id,
+            Some(ATTACHMENTS_ON_DEMAND),
+            AttachmentWrite::Fill {
+                advertised,
+                contents: &contents,
+            },
+            None,
+            |current| attachment_write_allowed(current, snapshot, &written),
+        ) {
+            Ok(true) => AttachmentFill::Ready,
+            _ => settled(db, &msg.aster_id),
+        };
+    }
+    let rewrite = (meta_json != snapshot).then(|| BodyRewrite {
+        seen_raw_headers: snapshot,
+        seen_body: msg.body_text.as_deref(),
+        body: msg.body_text.as_deref().unwrap_or_default(),
+        raw_headers: meta_json,
+    });
+    match store_checked_download(db, &msg.aster_id, Some(ATTACHMENTS_ON_DEMAND), snapshot, &list, rewrite) {
+        Ok(true) => AttachmentFill::Replaced,
+        Ok(false) => settled(db, &msg.aster_id),
+        Err(_) => AttachmentFill::Unavailable,
+    }
+}
+
 fn give_up(
     db: &Database,
     msg: &CachedMessage,
     folder: &str,
     notify: Option<&broadcast::Sender<StateChange>>,
 ) -> AttachmentFill {
-    if db.drop_attachment_parts(&msg.aster_id, ATTACHMENTS_FAILED).is_err() {
-        return AttachmentFill::Unavailable;
+    match db.write_attachments_checked(
+        &msg.aster_id,
+        Some(ATTACHMENTS_ON_DEMAND),
+        AttachmentWrite::Clear(ATTACHMENTS_FAILED),
+        None,
+        |_| true,
+    ) {
+        Ok(true) => {
+            renumber(db, msg, folder, notify);
+            AttachmentFill::Replaced
+        }
+        Ok(false) => settled(db, &msg.aster_id),
+        Err(_) => AttachmentFill::Unavailable,
     }
-    renumber(db, msg, folder, notify);
-    AttachmentFill::Replaced
 }
 
 fn renumber(
