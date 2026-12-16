@@ -941,6 +941,14 @@ pub fn evaluate_recipient_with_floor(
                 outcome: Err(retired_key(address)),
             };
         }
+        let identity_moved = !base.identity_fingerprint.is_empty()
+            && !base.identity_fingerprint.eq_ignore_ascii_case(&identity_fingerprint);
+        let newer_binding = signed
+            .as_ref()
+            .is_some_and(|signed| signed.epoch > base.binding_epoch);
+        let keeps_rooted_identity = identity_moved
+            && !newer_binding
+            && base.root_evidence >= ROOT_EVIDENCE_SIGNED_BUNDLE;
         let key_bound_floor = i64::from(X3DH_VERSION_KEY_BOUND);
         match &signed {
             Some(signed) => {
@@ -985,6 +993,13 @@ pub fn evaluate_recipient_with_floor(
         if one_time_verdict == OneTimePrekeyVerdict::Withheld {
             return Evaluation {
                 one_time_withheld: true,
+                pin: None,
+                outcome: Ok(SendRoute::Ratchet(target)),
+            };
+        }
+        if keeps_rooted_identity {
+            return Evaluation {
+                one_time_withheld: false,
                 pin: None,
                 outcome: Ok(SendRoute::Ratchet(target)),
             };
@@ -1628,28 +1643,96 @@ pub(crate) mod tests {
     #[test]
     fn a_replaced_identity_key_is_refused_even_when_signed() {
         let alice = owner("alice");
-        let original = signed_v2_bundle(&alice);
+        let original = signed_v3_bundle(&alice, 2, 1);
         let first = evaluate_recipient(BOB, Some(&original), Some(&alice.public_key), None)
             .pin
             .unwrap();
 
         let mut rotated = unsigned_bundle(Some(vec![0x22; ML_KEM_768_PUBLIC_KEY_BYTES]));
         rotated.kem_identity_key = STANDARD.encode([0x05u8; 65]);
-        let text = canonical_v2(&rotated).unwrap();
+        let text = canonical_v3(&rotated, "2", "2");
         sign(&mut rotated, &alice, &text);
         let moved = evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&first))
             .pin
             .unwrap();
         assert_ne!(moved.identity_fingerprint, first.identity_fingerprint);
+        assert_eq!(moved.retired_fingerprints, vec![first.identity_fingerprint.clone()]);
 
-        let replayed = evaluate_recipient(BOB, Some(&original), Some(&alice.public_key), Some(&moved));
-        assert!(replayed.outcome.is_err());
-        assert!(replayed
-            .pin
-            .is_none_or(|pin| pin.identity_fingerprint == moved.identity_fingerprint));
+        let legacy_original = account_bundle_with_identity(&alice, &original.kem_identity_key);
+        let unbound = RecipientPin {
+            binding_epoch: 0,
+            binding_fingerprint: String::new(),
+            ..moved.clone()
+        };
+        for (pin, bundle) in [(&moved, &original), (&unbound, &legacy_original)] {
+            let replayed = evaluate_recipient(BOB, Some(bundle), Some(&alice.public_key), Some(pin));
+            assert!(replayed.outcome.is_err());
+            assert!(replayed.pin.is_none());
+        }
         assert!(evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&moved))
             .outcome
             .is_ok());
+    }
+
+    fn sent_to(evaluation: Evaluation) -> String {
+        hex(&Sha256::digest(ratchet(evaluation).identity_public))
+    }
+
+    #[test]
+    fn an_older_bundle_without_an_epoch_never_replaces_a_pinned_identity() {
+        let alice = owner("alice");
+        let older = account_bundle_with_identity(&alice, &STANDARD.encode([0x07u8; 65]));
+        let current = account_bundle_with_identity(&alice, &STANDARD.encode([0x08u8; 65]));
+        let pin = evaluate_recipient(BOB, Some(&current), Some(&alice.public_key), None)
+            .pin
+            .unwrap();
+        assert_eq!(pin.root_evidence, ROOT_EVIDENCE_SIGNED_BUNDLE);
+
+        let replayed = evaluate_recipient(BOB, Some(&older), Some(&alice.public_key), Some(&pin));
+        assert!(replayed.pin.is_none(), "{:?}", replayed.pin);
+        assert_ne!(sent_to(replayed), pin.identity_fingerprint);
+
+        let restored = evaluate_recipient(BOB, Some(&current), Some(&alice.public_key), Some(&pin));
+        assert!(restored.pin.is_none());
+        assert_eq!(sent_to(restored), pin.identity_fingerprint);
+    }
+
+    #[test]
+    fn a_confirmed_identity_stays_pinned_across_bundles_without_an_epoch() {
+        let alice = owner("alice");
+        let current = account_bundle_with_identity(&alice, &STANDARD.encode([0x08u8; 65]));
+        let older = account_bundle_with_identity(&alice, &STANDARD.encode([0x07u8; 65]));
+        let mut pin = evaluate_recipient(BOB, Some(&current), Some(&alice.public_key), None)
+            .pin
+            .unwrap();
+        pin.root_evidence = ROOT_EVIDENCE_USER_CONFIRMED;
+
+        let mut stored = pin.clone();
+        for bundle in [&older, &current, &older, &current] {
+            let evaluation = evaluate_recipient(BOB, Some(bundle), Some(&alice.public_key), Some(&stored));
+            assert!(evaluation.outcome.is_ok());
+            if let Some(next) = evaluation.pin {
+                stored = next;
+            }
+            assert_eq!(stored.identity_fingerprint, pin.identity_fingerprint);
+        }
+    }
+
+    #[test]
+    fn a_first_contact_identity_still_follows_a_bundle_without_an_epoch() {
+        let alice = owner("alice");
+        let current = account_bundle_with_identity(&alice, &STANDARD.encode([0x08u8; 65]));
+        let rotated = account_bundle_with_identity(&alice, &STANDARD.encode([0x09u8; 65]));
+        let pin = RecipientPin {
+            root_evidence: ROOT_EVIDENCE_FIRST_CONTACT,
+            ..evaluate_recipient(BOB, Some(&current), Some(&alice.public_key), None)
+                .pin
+                .unwrap()
+        };
+        let moved = evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&pin))
+            .pin
+            .unwrap();
+        assert_ne!(moved.identity_fingerprint, pin.identity_fingerprint);
     }
 
     #[test]
@@ -1970,9 +2053,8 @@ X1OEWHpsCOAO
 
         let evaluation =
             evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&pin));
-        let rotated_pin = evaluation.pin.clone().unwrap();
-        assert_ne!(rotated_pin.identity_fingerprint, pin.identity_fingerprint);
-        assert!(rotated_pin.transcript_bound);
+        assert!(evaluation.pin.is_none());
+        assert!(pin.transcript_bound);
         assert!(ratchet(evaluation).transcript_bound);
     }
 
@@ -2533,6 +2615,15 @@ X1OEWHpsCOAO
 
         let evaluation =
             evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&first));
+        assert!(evaluation.pin.is_none());
+        assert_ne!(sent_to(evaluation), first.identity_fingerprint);
+
+        let mut bound = unsigned_bundle(Some(vec![0x22; ML_KEM_768_PUBLIC_KEY_BYTES]));
+        bound.kem_identity_key = rotated.kem_identity_key.clone();
+        let text = canonical_v3(&bound, "2", "1");
+        sign(&mut bound, &alice, &text);
+        let evaluation =
+            evaluate_recipient(BOB, Some(&bound), Some(&alice.public_key), Some(&first));
         let pin = evaluation.pin.clone().unwrap();
         assert!(evaluation.outcome.is_ok());
         assert_ne!(pin.identity_fingerprint, first.identity_fingerprint);

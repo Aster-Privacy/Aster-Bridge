@@ -439,18 +439,17 @@ pub async fn recipient_key_show(
     address: &str,
 ) -> CliResult<Value> {
     let address = recipient_address(address)?;
+    let account = state.account.as_ref().ok_or_else(CliError::not_signed_in)?;
     let key = fetch_recipient_key(client, access_token, &address).await?;
-    if let Some(account) = state.account.as_ref() {
-        let retired = recipient_trust::retired_recipient_key(db, &account.user_id, &address, key.as_deref())
-            .map_err(|e| {
-                CliError::coded(
-                    CODE_RECIPIENT_KEY_LOOKUP,
-                    format!("Couldn't read the saved key for {}: {}", address, e),
-                )
-            })?;
-        if retired.is_some() {
-            return Err(retired_recipient_key(&address));
-        }
+    let retired = recipient_trust::retired_recipient_key(db, &account.user_id, &address, key.as_deref())
+        .map_err(|e| {
+            CliError::coded(
+                CODE_RECIPIENT_KEY_LOOKUP,
+                format!("Couldn't read the saved key for {}: {}", address, e),
+            )
+        })?;
+    if retired.is_some() {
+        return Err(retired_recipient_key(&address));
     }
     let fingerprint = recipient_trust::key_fingerprint(key.as_deref())
         .ok_or_else(|| no_published_recipient_key(&address))?;
@@ -629,6 +628,18 @@ mod tests {
             account_state_label(AccountState::UpdateRequired),
             "Update required"
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn showing_a_recipient_key_needs_a_signed_in_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let client = ApiClient::new_with_base_url("http://127.0.0.1:9");
+        let err = recipient_key_show(&db, &CliState::default(), &client, "token", "bob@astermail.org")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, CliError::not_signed_in().code);
     }
 
     #[test]
