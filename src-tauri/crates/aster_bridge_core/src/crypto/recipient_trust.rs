@@ -82,8 +82,6 @@ pub struct RecipientPin {
     pub pending_identity: String,
 }
 
-pub const RETIRED_KEYS_LIMIT: usize = 64;
-
 pub fn is_retired_key(pin: &RecipientPin, fingerprint: &str) -> bool {
     let fingerprint = normalize_fingerprint(fingerprint);
     !fingerprint.is_empty()
@@ -96,18 +94,20 @@ pub fn is_retired_key(pin: &RecipientPin, fingerprint: &str) -> bool {
 }
 
 fn retired_with(retired: &[String], replaced: &str, current: &[&str]) -> Vec<String> {
-    let current: Vec<String> = current.iter().map(|value| normalize_fingerprint(value)).collect();
     let mut kept: Vec<String> = Vec::new();
-    for value in retired.iter().map(String::as_str).chain(std::iter::once(replaced)) {
-        let value = normalize_fingerprint(value);
-        if value.is_empty() || current.contains(&value) {
-            continue;
+    for value in retired.iter().map(|value| normalize_fingerprint(value)) {
+        if !value.is_empty() && !kept.contains(&value) {
+            kept.push(value);
         }
-        kept.retain(|existing| existing != &value);
-        kept.push(value);
     }
-    let excess = kept.len().saturating_sub(RETIRED_KEYS_LIMIT);
-    kept.split_off(excess)
+    let replaced = normalize_fingerprint(replaced);
+    let replaced_is_current = current
+        .iter()
+        .any(|value| normalize_fingerprint(value) == replaced);
+    if !replaced.is_empty() && !replaced_is_current && !kept.contains(&replaced) {
+        kept.push(replaced);
+    }
+    kept
 }
 
 pub const ONE_TIME_PREKEY_GRACE_SECS: i64 = 6 * 60 * 60;
@@ -475,6 +475,43 @@ pub enum KeyAcceptance {
     Retired { fingerprint: String },
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum KeyToConfirm {
+    Fingerprint(String),
+    Retired(String),
+    Missing,
+}
+
+fn key_to_confirm(existing: &RecipientPin, current: String) -> Result<String, String> {
+    if is_retired_key(existing, &current) {
+        return Err(current);
+    }
+    let pending = normalize_fingerprint(&existing.pending_identity);
+    if pending.is_empty() || existing.address_rooted {
+        return Ok(current);
+    }
+    if is_retired_key(existing, &pending) {
+        return Err(pending);
+    }
+    Ok(pending)
+}
+
+pub fn recipient_key_to_confirm(
+    db: &Database,
+    account_id: &str,
+    address: &str,
+    owner_public_key: Option<&str>,
+) -> Result<KeyToConfirm, String> {
+    let Some(current) = key_fingerprint(owner_public_key) else {
+        return Ok(KeyToConfirm::Missing);
+    };
+    let existing = read_recipient_pin(db, account_id, address)?.pin.unwrap_or_default();
+    Ok(match key_to_confirm(&existing, current) {
+        Ok(fingerprint) => KeyToConfirm::Fingerprint(fingerprint),
+        Err(fingerprint) => KeyToConfirm::Retired(fingerprint),
+    })
+}
+
 pub fn retired_recipient_key(
     db: &Database,
     account_id: &str,
@@ -536,22 +573,22 @@ pub fn accept_recipient_key(
     owner_public_key: Option<&str>,
     confirmed_fingerprint: &str,
 ) -> Result<KeyAcceptance, String> {
-    let current = key_fingerprint(owner_public_key);
+    let Some(current) = key_fingerprint(owner_public_key) else {
+        return Ok(KeyAcceptance::Mismatch { fingerprint: None });
+    };
     let read = read_recipient_pin(db, account_id, address)?;
     let id = read.id;
     let existing = read.pin.unwrap_or_default();
-    if let Some(fingerprint) = current.clone().filter(|current| is_retired_key(&existing, current)) {
-        return Ok(KeyAcceptance::Retired { fingerprint });
-    }
-    let confirmed = normalize_fingerprint(confirmed_fingerprint);
-    let Some(fingerprint) = current
-        .clone()
-        .filter(|current| !confirmed.is_empty() && normalize_fingerprint(current) == confirmed)
-    else {
-        return Ok(KeyAcceptance::Mismatch { fingerprint: current });
+    let shown = match key_to_confirm(&existing, current.clone()) {
+        Ok(shown) => shown,
+        Err(fingerprint) => return Ok(KeyAcceptance::Retired { fingerprint }),
     };
-    db.recipient_pin_put(&id, &accepted_pin(existing, &fingerprint))?;
-    Ok(KeyAcceptance::Accepted { fingerprint })
+    let confirmed = normalize_fingerprint(confirmed_fingerprint);
+    if confirmed.is_empty() || normalize_fingerprint(&shown) != confirmed {
+        return Ok(KeyAcceptance::Mismatch { fingerprint: Some(shown) });
+    }
+    db.recipient_pin_put(&id, &accepted_pin(existing, &current))?;
+    Ok(KeyAcceptance::Accepted { fingerprint: shown })
 }
 
 fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
@@ -690,7 +727,7 @@ fn untrusted(address: &str, fingerprint: Option<&str>) -> BridgeError {
 
 fn retired_key(address: &str) -> BridgeError {
     BridgeError::RecipientKey(format!(
-        "The encryption key offered for {} is an older key that was replaced, so it can't be trusted and the message was not sent. Accepting the key does not fix this. To send to this address, confirm their current key with them another way.",
+        "The encryption key offered for {} is an older key that was replaced, so the message was not sent. Aster Bridge never trusts a replaced key again, and accepting it does not fix this. To send to this address, ask the recipient to publish a new key, then send the message again.",
         address
     ))
 }
@@ -917,6 +954,10 @@ pub fn evaluate_recipient_with_floor(
         && owner_fingerprint
             .as_deref()
             .is_some_and(|current| is_retired_key(&base, current));
+    let identity_retired = matches!(verdict, Some(BundleVerdict::Verified { .. }))
+        && bundle
+            .and_then(|bundle| key_fingerprint_hex(&bundle.kem_identity_key))
+            .is_some_and(|offered| is_retired_key(&base, &offered));
 
     if verdict == Some(BundleVerdict::Tampered)
         || owner_changed
@@ -935,23 +976,25 @@ pub fn evaluate_recipient_with_floor(
             }
             _ => base.pending_identity.clone(),
         };
+        let flagged_pin = RecipientPin {
+            flagged: true,
+            pending_identity,
+            ..base
+        };
+        let outcome = Err(if verdict == Some(BundleVerdict::Tampered) {
+            tampered(address)
+        } else if owner_retired || identity_retired {
+            retired_key(address)
+        } else {
+            let shown = owner_fingerprint
+                .clone()
+                .and_then(|current| key_to_confirm(&flagged_pin, current).ok());
+            untrusted(address, shown.as_deref())
+        });
         return Evaluation {
             one_time_withheld: false,
-            pin: changed_pin(
-                existing,
-                RecipientPin {
-                    flagged: true,
-                    pending_identity,
-                    ..base
-                },
-            ),
-            outcome: Err(if verdict == Some(BundleVerdict::Tampered) {
-                tampered(address)
-            } else if owner_retired {
-                retired_key(address)
-            } else {
-                untrusted(address, owner_fingerprint.as_deref())
-            }),
+            pin: changed_pin(existing, flagged_pin),
+            outcome,
         };
     }
 
@@ -1021,11 +1064,11 @@ pub fn evaluate_recipient_with_floor(
                 pin: changed_pin(
                     existing,
                     RecipientPin {
-                        pending_identity: identity_fingerprint,
+                        pending_identity: identity_fingerprint.clone(),
                         ..base
                     },
                 ),
-                outcome: Err(untrusted(address, Some(&owner_fingerprint))),
+                outcome: Err(untrusted(address, Some(&identity_fingerprint))),
             };
         }
         let key_bound_floor = i64::from(X3DH_VERSION_KEY_BOUND);
@@ -1853,16 +1896,38 @@ pub(crate) mod tests {
         db.recipient_pin_put(&id, &pin).unwrap();
 
         let refused = evaluate_recipient(BOB, Some(&shown_key), Some(&alice.public_key), Some(&pin));
-        assert!(refused.outcome.is_err());
+        let account_fingerprint = key_fingerprint(Some(&alice.public_key)).unwrap();
+        let shown = identity_fingerprint_of(&shown_key.kem_identity_key);
+        let Err(BridgeError::RecipientKey(message)) = &refused.outcome else {
+            panic!("expected a refusal, got {:?}", refused.outcome);
+        };
+        assert!(message.contains(&format_fingerprint(&shown)), "{message}");
+        assert!(!message.contains(&format_fingerprint(&account_fingerprint)), "{message}");
+        let mut flagged = refused.pin.clone().unwrap();
+        flagged.flagged = true;
+        let refused_again = evaluate_recipient(BOB, Some(&shown_key), Some(&alice.public_key), Some(&flagged));
+        let Err(BridgeError::RecipientKey(message)) = &refused_again.outcome else {
+            panic!("expected a refusal, got {:?}", refused_again.outcome);
+        };
+        assert!(message.contains(&format_fingerprint(&shown)), "{message}");
+        assert!(!message.contains(&format_fingerprint(&account_fingerprint)), "{message}");
         db.recipient_pin_put(&id, &refused.pin.unwrap()).unwrap();
 
-        let shown = key_fingerprint(Some(&alice.public_key)).unwrap();
         assert_eq!(
-            accept_recipient_key(&db, "account", BOB, Some(&alice.public_key), &shown).unwrap(),
+            recipient_key_to_confirm(&db, "account", BOB, Some(&alice.public_key)).unwrap(),
+            KeyToConfirm::Fingerprint(shown.clone())
+        );
+        assert_eq!(
+            accept_recipient_key(&db, "account", BOB, Some(&alice.public_key), &account_fingerprint).unwrap(),
+            KeyAcceptance::Mismatch { fingerprint: Some(shown.clone()) }
+        );
+        assert_eq!(db.recipient_pin_get(&id).unwrap().unwrap().identity_fingerprint, pin.identity_fingerprint);
+        assert_eq!(
+            accept_recipient_key(&db, "account", BOB, Some(&alice.public_key), &format_fingerprint(&shown)).unwrap(),
             KeyAcceptance::Accepted { fingerprint: shown.clone() }
         );
         let accepted = db.recipient_pin_get(&id).unwrap().unwrap();
-        assert_eq!(accepted.identity_fingerprint, identity_fingerprint_of(&shown_key.kem_identity_key));
+        assert_eq!(accepted.identity_fingerprint, shown);
         assert_eq!(accepted.retired_fingerprints, vec![pin.identity_fingerprint.clone()]);
         assert!(accepted.pending_identity.is_empty());
 
@@ -1899,8 +1964,11 @@ pub(crate) mod tests {
         assert!(!pin_vouches_for_identity(Some(&noted), &new_identity));
         assert!(pin_vouches_for_identity(Some(&noted), &old_identity));
 
-        let shown = key_fingerprint(Some(&alice.public_key)).unwrap();
-        accept_recipient_key(&db, "account", BOB, Some(&alice.public_key), &shown).unwrap();
+        let shown = identity_fingerprint_of(&new_identity);
+        assert_eq!(
+            accept_recipient_key(&db, "account", BOB, Some(&alice.public_key), &shown).unwrap(),
+            KeyAcceptance::Accepted { fingerprint: shown.clone() }
+        );
         let accepted = db.recipient_pin_get(&id).unwrap().unwrap();
         assert!(pin_vouches_for_identity(Some(&accepted), &new_identity));
         assert!(!pin_vouches_for_identity(Some(&accepted), &old_identity));
@@ -2624,7 +2692,15 @@ X1OEWHpsCOAO
         db.recipient_pin_put(&id, &refused.pin.unwrap()).unwrap();
 
         let shown = key_fingerprint(Some(&reset.public_key)).unwrap();
-        accept_recipient_key(&db, "account", BOB, Some(&reset.public_key), &shown).unwrap();
+        let KeyToConfirm::Fingerprint(confirmed) =
+            recipient_key_to_confirm(&db, "account", BOB, Some(&reset.public_key)).unwrap()
+        else {
+            panic!("the new key can be confirmed");
+        };
+        assert!(matches!(
+            accept_recipient_key(&db, "account", BOB, Some(&reset.public_key), &confirmed).unwrap(),
+            KeyAcceptance::Accepted { .. }
+        ));
         let accepted = db.recipient_pin_get(&id).unwrap().unwrap();
         assert_eq!(accepted.owner_fingerprint, shown);
         assert!(!accepted.flagged);
@@ -3770,5 +3846,80 @@ X1OEWHpsCOAO
         assert!(!on_pin.transcript_bound);
         assert_eq!(on_pin.x3dh_floor, 0);
         assert_eq!(ratchet(on).x3dh_version(), 2);
+    }
+
+    #[test]
+    fn replaced_keys_are_never_dropped_from_the_retired_list() {
+        let many: Vec<String> = (0..100u8).map(|n| hex(&[n; 32])).collect();
+        let kept = retired_with(&many, &hex(&[0xffu8; 32]), &[]);
+        assert_eq!(kept.len(), 101);
+        assert_eq!(kept[0], many[0]);
+        let pin = RecipientPin {
+            owner_fingerprint: hex(&[0xeeu8; 32]),
+            retired_fingerprints: kept,
+            ..RecipientPin::default()
+        };
+        assert!(is_retired_key(&pin, &many[0]));
+        assert!(retired_with(&pin.retired_fingerprints, "", &[&many[0]]).contains(&many[0]));
+    }
+
+    #[test]
+    fn a_replaced_key_waiting_for_acceptance_can_never_be_accepted() {
+        let (_dir, db) = pin_db();
+        let alice = owner("alice");
+        let old_key = account_bundle_with_identity(&alice, &STANDARD.encode([0x08u8; 65]));
+        let replaced = identity_fingerprint_of(&STANDARD.encode([0x09u8; 65]));
+        let pin = evaluate_recipient(BOB, Some(&old_key), Some(&alice.public_key), None)
+            .pin
+            .unwrap();
+        let stale = RecipientPin {
+            flagged: true,
+            pending_identity: replaced.clone(),
+            retired_fingerprints: vec![replaced.clone()],
+            ..pin.clone()
+        };
+        let id = read_recipient_pin(&db, "account", BOB).unwrap().id;
+        db.recipient_pin_put(&id, &stale).unwrap();
+
+        let account_fingerprint = key_fingerprint(Some(&alice.public_key)).unwrap();
+        for typed in [replaced.clone(), account_fingerprint] {
+            assert_eq!(
+                accept_recipient_key(&db, "account", BOB, Some(&alice.public_key), &typed).unwrap(),
+                KeyAcceptance::Retired { fingerprint: replaced.clone() }
+            );
+        }
+        assert_eq!(
+            recipient_key_to_confirm(&db, "account", BOB, Some(&alice.public_key)).unwrap(),
+            KeyToConfirm::Retired(replaced.clone())
+        );
+        let kept = read_recipient_pin(&db, "account", BOB).unwrap().pin.unwrap();
+        assert_eq!(kept.identity_fingerprint, pin.identity_fingerprint);
+        assert!(kept.flagged);
+    }
+
+    #[test]
+    fn a_send_to_a_replaced_key_says_why_and_how_to_recover() {
+        let alice = owner("alice");
+        let old_key = account_bundle_with_identity(&alice, &STANDARD.encode([0x08u8; 65]));
+        let pin = evaluate_recipient(BOB, Some(&old_key), Some(&alice.public_key), None)
+            .pin
+            .unwrap();
+        for flagged in [false, true] {
+            let moved_on = RecipientPin {
+                identity_fingerprint: identity_fingerprint_of(&STANDARD.encode([0x09u8; 65])),
+                retired_fingerprints: vec![pin.identity_fingerprint.clone()],
+                root_evidence: ROOT_EVIDENCE_USER_CONFIRMED,
+                flagged,
+                ..pin.clone()
+            };
+            let refused = evaluate_recipient(BOB, Some(&old_key), Some(&alice.public_key), Some(&moved_on));
+            let Err(BridgeError::RecipientKey(message)) = &refused.outcome else {
+                panic!("expected a refusal, got {:?}", refused.outcome);
+            };
+            assert!(message.contains("replaced"), "{message}");
+            assert!(message.contains("publish a new key"), "{message}");
+            assert!(!offers_to_accept(&refused.outcome), "{message}");
+            assert!(refused.pin.is_none_or(|next| next.pending_identity.is_empty()));
+        }
     }
 }

@@ -319,7 +319,7 @@ pub const CATALOG: &[ErrorDoc] = &[
         code: CODE_RECIPIENT_KEY_RETIRED,
         exit_code: EXIT_ERROR,
         summary: "The key that this recipient publishes now is an older key that was replaced, so Aster Bridge can't trust it.",
-        resolution: "Contact the recipient another way, such as in person or by phone, and ask them to check their encryption key. Aster Bridge doesn't accept a key that was replaced.",
+        resolution: "Ask the recipient to publish a new key, then send the message again. Aster Bridge never accepts a key that was replaced.",
     },
     ErrorDoc {
         reference: "ASTER-2000",

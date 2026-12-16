@@ -2038,11 +2038,12 @@ async fn current_recipient_key(
 #[tauri::command]
 async fn recipient_key_fingerprint(state: State<'_, AppState>, address: String) -> Result<Option<String>, String> {
     let (db, account_id, address, key) = current_recipient_key(&state, &address).await?;
-    if crypto::recipient_trust::retired_recipient_key(&db, &account_id, &address, key.as_deref())?.is_some() {
-        return Err("recipient_key_retired".to_string());
+    use crypto::recipient_trust::{self, KeyToConfirm};
+    match recipient_trust::recipient_key_to_confirm(&db, &account_id, &address, key.as_deref())? {
+        KeyToConfirm::Fingerprint(fingerprint) => Ok(Some(recipient_trust::format_fingerprint(&fingerprint))),
+        KeyToConfirm::Retired(_) => Err("recipient_key_retired".to_string()),
+        KeyToConfirm::Missing => Ok(None),
     }
-    Ok(crypto::recipient_trust::key_fingerprint(key.as_deref())
-        .map(|fingerprint| crypto::recipient_trust::format_fingerprint(&fingerprint)))
 }
 
 #[tauri::command]

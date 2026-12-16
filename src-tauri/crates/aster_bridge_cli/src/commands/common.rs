@@ -402,7 +402,7 @@ fn retired_recipient_key(address: &str) -> CliError {
     CliError::coded(
         CODE_RECIPIENT_KEY_RETIRED,
         format!(
-            "The key that {} publishes now is an older key that was replaced, so Aster Bridge can't trust it and won't accept it. To send to this address, confirm the recipient's current key with them another way.",
+            "The key that {} publishes now is an older key that was replaced, so Aster Bridge won't send to it or accept it. Aster Bridge never trusts a replaced key again. To send to this address, ask the recipient to publish a new key.",
             address
         ),
     )
@@ -441,18 +441,18 @@ pub async fn recipient_key_show(
     let address = recipient_address(address)?;
     let account = state.account.as_ref().ok_or_else(CliError::not_signed_in)?;
     let key = fetch_recipient_key(client, access_token, &address).await?;
-    let retired = recipient_trust::retired_recipient_key(db, &account.user_id, &address, key.as_deref())
+    let to_confirm = recipient_trust::recipient_key_to_confirm(db, &account.user_id, &address, key.as_deref())
         .map_err(|e| {
             CliError::coded(
                 CODE_RECIPIENT_KEY_LOOKUP,
                 format!("Couldn't read the saved key for {}: {}", address, e),
             )
         })?;
-    if retired.is_some() {
-        return Err(retired_recipient_key(&address));
-    }
-    let fingerprint = recipient_trust::key_fingerprint(key.as_deref())
-        .ok_or_else(|| no_published_recipient_key(&address))?;
+    let fingerprint = match to_confirm {
+        recipient_trust::KeyToConfirm::Fingerprint(fingerprint) => fingerprint,
+        recipient_trust::KeyToConfirm::Retired(_) => return Err(retired_recipient_key(&address)),
+        recipient_trust::KeyToConfirm::Missing => return Err(no_published_recipient_key(&address)),
+    };
     Ok(json!({
         "address": address,
         "fingerprint": recipient_trust::format_fingerprint(&fingerprint),
