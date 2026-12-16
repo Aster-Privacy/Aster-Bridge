@@ -2948,6 +2948,17 @@ fn mark_cached_sender_unverified(db: &Database, cached: &crate::db::CachedMessag
     true
 }
 
+fn note_changed_sender_identity(ctx: &InternalDecryptContext<'_>, sender_email: &str, sender_identity: &str) {
+    if let Err(e) = crate::crypto::recipient_trust::note_sender_identity(
+        ctx.db,
+        ctx.account_id,
+        sender_email,
+        sender_identity,
+    ) {
+        tracing::warn!("sender key change could not be saved: {}", e);
+    }
+}
+
 fn bootstrap_sender_verified(
     pin: Option<&crate::crypto::recipient_trust::RecipientPin>,
     sender_identity: &str,
@@ -3091,6 +3102,9 @@ async fn try_decrypt_internal_mail(
                         Ok(pin) => !bootstrap_sender_verified(pin.as_ref(), sender_identity, published),
                         Err(()) => true,
                     };
+                    if sender_unverified && published && !retired_sender_key {
+                        note_changed_sender_identity(ctx, &sender_email, sender_identity);
+                    }
                     opened_account_bound = bootstrap.account_bound && account_bound;
                     trusted_bound_opening = opened_account_bound && !retired_sender_key && !sender_unverified;
                     opened = Some(bootstrap.plaintext);

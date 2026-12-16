@@ -53,6 +53,28 @@ pub fn sending_disabled_reply() -> String {
     format!("550 5.7.1 {}\r\n", crate::error::SENDING_DISABLED_TEXT)
 }
 
+fn send_failure_reply(err: &BridgeError) -> String {
+    match err {
+        BridgeError::PlanUpgradeRequired(_) => {
+            "550 5.7.1 Plan upgrade required to send via Aster Bridge\r\n".to_string()
+        }
+        BridgeError::MessageTooLarge(msg) => format!(
+            "552 5.3.4 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
+        BridgeError::RecipientKey(msg) if msg == crate::error::RECIPIENT_KEY_CHANGED_TEXT => format!(
+            "451 4.7.5 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
+        BridgeError::RecipientKey(msg) => format!(
+            "550 5.7.5 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
+        BridgeError::SendingDisabled(_) => sending_disabled_reply(),
+        _ => "550 Send rejected\r\n".to_string(),
+    }
+}
+
 async fn sender_is_blocked(
     session: &Arc<RwLock<Session>>,
     client: &ApiClient,
@@ -465,22 +487,7 @@ where
                                 }
                             }
                         } else {
-                            let smtp_reply: String = match &e {
-                                BridgeError::PlanUpgradeRequired(_) => {
-                                    "550 5.7.1 Plan upgrade required to send via Aster Bridge\r\n"
-                                        .to_string()
-                                }
-                                BridgeError::MessageTooLarge(msg) => format!(
-                                    "552 5.3.4 {}\r\n",
-                                    crate::protocol_text::response_text(msg)
-                                ),
-                                BridgeError::RecipientKey(msg) => format!(
-                                    "550 5.7.5 {}\r\n",
-                                    crate::protocol_text::response_text(msg)
-                                ),
-                                BridgeError::SendingDisabled(_) => sending_disabled_reply(),
-                                _ => "550 Send rejected\r\n".to_string(),
-                            };
+                            let smtp_reply = send_failure_reply(&e);
                             tracing::error!("Failed to send mail via API: {}", e);
                             log_send_failure(&format!("SMTP send failed: {}", e));
                             writer.write_all(smtp_reply.as_bytes()).await?;
@@ -1331,6 +1338,20 @@ mod tests {
         assert!(ends_data(b".\n", false));
         assert!(ends_data(b".\r\n", false));
         assert!(!ends_data(b"..\r\n", false));
+    }
+
+    #[test]
+    fn a_key_change_during_a_send_asks_the_client_to_try_again() {
+        let changed = BridgeError::RecipientKey(crate::error::RECIPIENT_KEY_CHANGED_TEXT.to_string());
+        let reply = send_failure_reply(&changed);
+        assert!(reply.starts_with("451 4.7.5 "), "{:?}", reply);
+        assert!(reply.ends_with("Send the message again.\r\n"), "{:?}", reply);
+        let untrusted = BridgeError::RecipientKey("bob@example.com changed keys".to_string());
+        assert!(send_failure_reply(&untrusted).starts_with("550 5.7.5 "));
+        assert_eq!(
+            send_failure_reply(&BridgeError::SendingDisabled("off".to_string())),
+            sending_disabled_reply()
+        );
     }
 
     #[test]

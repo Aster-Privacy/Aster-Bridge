@@ -42,6 +42,7 @@ pub const CODE_SYNC: &str = "sync_failed";
 pub const CODE_RECIPIENT_KEY: &str = "recipient_key_update_failed";
 pub const CODE_RECIPIENT_KEY_LOOKUP: &str = "recipient_key_lookup_failed";
 pub const CODE_RECIPIENT_KEY_MISMATCH: &str = "recipient_key_mismatch";
+pub const CODE_RECIPIENT_KEY_RETIRED: &str = "recipient_key_retired";
 pub const CODE_OUTBOX_READ: &str = "outbox_read_failed";
 pub const CODE_OUTBOX_NOT_FOUND: &str = "outbox_message_not_found";
 pub const CODE_OUTBOX_RETRY: &str = "outbox_retry_failed";
@@ -312,6 +313,13 @@ pub const CATALOG: &[ErrorDoc] = &[
         exit_code: EXIT_ERROR,
         summary: "macOS didn't trust the Aster Bridge certificate.",
         resolution: "Run aster-bridge tls trust again and enter your Mac password when macOS asks. This works on macOS only.",
+    },
+    ErrorDoc {
+        reference: "ASTER-1032",
+        code: CODE_RECIPIENT_KEY_RETIRED,
+        exit_code: EXIT_ERROR,
+        summary: "The key that this recipient publishes now is an older key that was replaced, so Aster Bridge doesn't trust it on its own.",
+        resolution: "If the recipient told you another way that they went back to this key, run aster-bridge recipient-key show, check that the fingerprint matches, and accept it with the fingerprint shown. Otherwise, ask the recipient to publish a new key.",
     },
     ErrorDoc {
         reference: "ASTER-2000",

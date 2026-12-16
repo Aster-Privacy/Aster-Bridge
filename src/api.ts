@@ -438,9 +438,15 @@ export async function trigger_sync(): Promise<void> {
 export interface RecipientKeyResult {
   accepted: boolean;
   fingerprint: string | null;
+  retired: boolean;
 }
 
-export async function recipient_key_fingerprint(address: string): Promise<string | null> {
+export interface RecipientKeyShown {
+  fingerprint: string | null;
+  previously_retired: boolean;
+}
+
+export async function recipient_key_fingerprint(address: string): Promise<RecipientKeyShown> {
   return tauri_invoke("recipient_key_fingerprint", { address });
 }
 

@@ -886,6 +886,117 @@ const USER_DATA_TABLES: &[&str] = &[
     "sqlite_sequence",
 ];
 
+fn pin_write_time() -> i64 {
+    use std::time::{SystemTime, UNIX_EPOCH};
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+fn read_pin_row(
+    conn: &Connection,
+    pin_id: &str,
+) -> rusqlite::Result<Option<crate::crypto::recipient_trust::RecipientPin>> {
+    use rusqlite::OptionalExtension;
+    conn.query_row(
+        "SELECT identity_fingerprint, owner_fingerprint, pq_seen, flagged,
+                pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
+                hosted, address_rooted, signature_level, x3dh_floor,
+                root_evidence, unverified_notice, opk_seen, opk_grace_at,
+                retired_fingerprints, pending_identity
+         FROM recipient_key_pin WHERE pin_id = ?1",
+        [pin_id],
+        |r| {
+            Ok(crate::crypto::recipient_trust::RecipientPin {
+                identity_fingerprint: r.get(0)?,
+                owner_fingerprint: r.get(1)?,
+                pq_seen: r.get::<_, i64>(2)? != 0,
+                flagged: r.get::<_, i64>(3)? != 0,
+                pq_fingerprint: r.get(4)?,
+                transcript_bound: r.get::<_, i64>(5)? != 0,
+                binding_epoch: r.get(6)?,
+                binding_fingerprint: r.get(7)?,
+                hosted: r.get::<_, i64>(8)? != 0,
+                address_rooted: r.get::<_, i64>(9)? != 0,
+                signature_level: r.get(10)?,
+                x3dh_floor: r.get(11)?,
+                root_evidence: r.get(12)?,
+                unverified_notice: r.get(13)?,
+                opk_seen: r.get::<_, i64>(14)? != 0,
+                opk_grace_at: r.get(15)?,
+                retired_fingerprints: r
+                    .get::<_, String>(16)?
+                    .split(',')
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+                    .collect(),
+                pending_identity: r.get(17)?,
+            })
+        },
+    )
+    .optional()
+}
+
+fn write_pin_row(
+    conn: &Connection,
+    pin_id: &str,
+    pin: &crate::crypto::recipient_trust::RecipientPin,
+    now: i64,
+) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO recipient_key_pin
+            (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
+             pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
+             address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
+             opk_seen, opk_grace_at, retired_fingerprints, pending_identity)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+         ON CONFLICT(pin_id) DO UPDATE SET
+            identity_fingerprint = excluded.identity_fingerprint,
+            owner_fingerprint = excluded.owner_fingerprint,
+            pq_seen = excluded.pq_seen,
+            flagged = excluded.flagged,
+            updated_at = excluded.updated_at,
+            pq_fingerprint = excluded.pq_fingerprint,
+            transcript_bound = excluded.transcript_bound,
+            binding_epoch = excluded.binding_epoch,
+            binding_fingerprint = excluded.binding_fingerprint,
+            hosted = excluded.hosted,
+            address_rooted = excluded.address_rooted,
+            signature_level = excluded.signature_level,
+            x3dh_floor = excluded.x3dh_floor,
+            root_evidence = excluded.root_evidence,
+            unverified_notice = excluded.unverified_notice,
+            opk_seen = excluded.opk_seen,
+            opk_grace_at = excluded.opk_grace_at,
+            retired_fingerprints = excluded.retired_fingerprints,
+            pending_identity = excluded.pending_identity",
+        rusqlite::params![
+            pin_id,
+            pin.identity_fingerprint,
+            pin.owner_fingerprint,
+            pin.pq_seen as i64,
+            pin.flagged as i64,
+            now,
+            pin.pq_fingerprint,
+            pin.transcript_bound as i64,
+            pin.binding_epoch,
+            pin.binding_fingerprint,
+            pin.hosted as i64,
+            pin.address_rooted as i64,
+            pin.signature_level,
+            pin.x3dh_floor,
+            pin.root_evidence,
+            pin.unverified_notice,
+            pin.opk_seen as i64,
+            pin.opk_grace_at,
+            pin.retired_fingerprints.join(","),
+            pin.pending_identity
+        ],
+    )?;
+    Ok(())
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -1234,6 +1345,14 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE recipient_key_pin ADD COLUMN opk_grace_at INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN retired_fingerprints TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN pending_identity TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -3479,38 +3598,7 @@ impl Database {
         &self,
         pin_id: &str,
     ) -> Result<Option<crate::crypto::recipient_trust::RecipientPin>, String> {
-        use rusqlite::OptionalExtension;
-        self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT identity_fingerprint, owner_fingerprint, pq_seen, flagged,
-                        pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
-                        hosted, address_rooted, signature_level, x3dh_floor,
-                        root_evidence, unverified_notice, opk_seen, opk_grace_at
-                 FROM recipient_key_pin WHERE pin_id = ?1",
-                [pin_id],
-                |r| {
-                    Ok(crate::crypto::recipient_trust::RecipientPin {
-                        identity_fingerprint: r.get(0)?,
-                        owner_fingerprint: r.get(1)?,
-                        pq_seen: r.get::<_, i64>(2)? != 0,
-                        flagged: r.get::<_, i64>(3)? != 0,
-                        pq_fingerprint: r.get(4)?,
-                        transcript_bound: r.get::<_, i64>(5)? != 0,
-                        binding_epoch: r.get(6)?,
-                        binding_fingerprint: r.get(7)?,
-                        hosted: r.get::<_, i64>(8)? != 0,
-                        address_rooted: r.get::<_, i64>(9)? != 0,
-                        signature_level: r.get(10)?,
-                        x3dh_floor: r.get(11)?,
-                        root_evidence: r.get(12)?,
-                        unverified_notice: r.get(13)?,
-                        opk_seen: r.get::<_, i64>(14)? != 0,
-                        opk_grace_at: r.get(15)?,
-                    })
-                },
-            )
-            .optional()
-        })
+        self.with_conn(|conn| read_pin_row(conn, pin_id))
     }
 
     pub fn recipient_pin_first(
@@ -3530,59 +3618,42 @@ impl Database {
         pin_id: &str,
         pin: &crate::crypto::recipient_trust::RecipientPin,
     ) -> Result<(), String> {
-        use std::time::{SystemTime, UNIX_EPOCH};
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_secs() as i64)
-            .unwrap_or(0);
+        let now = pin_write_time();
+        self.with_conn(|conn| write_pin_row(conn, pin_id, pin, now))
+    }
+
+    pub fn recipient_pin_swap(
+        &self,
+        pin_id: &str,
+        expected: Option<&crate::crypto::recipient_trust::RecipientPin>,
+        pin: &crate::crypto::recipient_trust::RecipientPin,
+    ) -> Result<bool, String> {
+        self.recipient_pins_commit(&[crate::crypto::recipient_trust::PinWrite {
+            id: pin_id.to_string(),
+            expected: expected.cloned(),
+            pin: Some(pin.clone()),
+        }])
+    }
+
+    pub fn recipient_pins_commit(
+        &self,
+        writes: &[crate::crypto::recipient_trust::PinWrite],
+    ) -> Result<bool, String> {
+        let now = pin_write_time();
         self.with_conn(|conn| {
-            conn.execute(
-                "INSERT INTO recipient_key_pin
-                    (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
-                     pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
-                     address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
-                     opk_seen, opk_grace_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
-                 ON CONFLICT(pin_id) DO UPDATE SET
-                    identity_fingerprint = excluded.identity_fingerprint,
-                    owner_fingerprint = excluded.owner_fingerprint,
-                    pq_seen = excluded.pq_seen,
-                    flagged = excluded.flagged,
-                    updated_at = excluded.updated_at,
-                    pq_fingerprint = excluded.pq_fingerprint,
-                    transcript_bound = excluded.transcript_bound,
-                    binding_epoch = excluded.binding_epoch,
-                    binding_fingerprint = excluded.binding_fingerprint,
-                    hosted = excluded.hosted,
-                    address_rooted = excluded.address_rooted,
-                    signature_level = excluded.signature_level,
-                    x3dh_floor = excluded.x3dh_floor,
-                    root_evidence = excluded.root_evidence,
-                    unverified_notice = excluded.unverified_notice,
-                    opk_seen = excluded.opk_seen,
-                    opk_grace_at = excluded.opk_grace_at",
-                rusqlite::params![
-                    pin_id,
-                    pin.identity_fingerprint,
-                    pin.owner_fingerprint,
-                    pin.pq_seen as i64,
-                    pin.flagged as i64,
-                    now,
-                    pin.pq_fingerprint,
-                    pin.transcript_bound as i64,
-                    pin.binding_epoch,
-                    pin.binding_fingerprint,
-                    pin.hosted as i64,
-                    pin.address_rooted as i64,
-                    pin.signature_level,
-                    pin.x3dh_floor,
-                    pin.root_evidence,
-                    pin.unverified_notice,
-                    pin.opk_seen as i64,
-                    pin.opk_grace_at
-                ],
-            )?;
-            Ok(())
+            let tx = conn.unchecked_transaction()?;
+            for write in writes {
+                if read_pin_row(&tx, &write.id)? != write.expected {
+                    return Ok(false);
+                }
+            }
+            for write in writes {
+                if let Some(pin) = &write.pin {
+                    write_pin_row(&tx, &write.id, pin, now)?;
+                }
+            }
+            tx.commit()?;
+            Ok(true)
         })
     }
 
@@ -7002,6 +7073,8 @@ mod db_tests {
             unverified_notice: 0,
             opk_seen: false,
             opk_grace_at: 0,
+            retired_fingerprints: Vec::new(),
+            pending_identity: String::new(),
         };
         db.recipient_pin_put("pin", &first).unwrap();
         assert_eq!(db.recipient_pin_get("pin").unwrap(), Some(first.clone()));
@@ -7022,12 +7095,30 @@ mod db_tests {
             unverified_notice: 1,
             opk_seen: true,
             opk_grace_at: 1_790_000_000,
+            retired_fingerprints: vec!["ff".to_string(), "aa".to_string()],
+            pending_identity: "11".to_string(),
             ..first
         };
         db.recipient_pin_put("pin", &rotated).unwrap();
         db.repair_cache().unwrap();
         db.clear_user_data().unwrap();
         assert_eq!(db.recipient_pin_get("pin").unwrap(), Some(rotated));
+    }
+
+    #[test]
+    fn a_pin_saved_before_key_history_reads_with_no_replaced_keys() {
+        let (_d, db) = open_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "INSERT INTO recipient_key_pin (pin_id, identity_fingerprint, owner_fingerprint, updated_at) VALUES ('old', 'if', 'of', 1);",
+            )
+        })
+        .unwrap();
+        let pin = db.recipient_pin_get("old").unwrap().unwrap();
+        assert_eq!(pin.owner_fingerprint, "of");
+        assert_eq!(pin.identity_fingerprint, "if");
+        assert!(pin.retired_fingerprints.is_empty());
+        assert!(pin.pending_identity.is_empty());
     }
 
     #[test]

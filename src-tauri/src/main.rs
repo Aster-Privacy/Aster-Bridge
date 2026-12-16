@@ -2002,6 +2002,7 @@ async fn trigger_sync(state: State<'_, AppState>) -> Result<(), String> {
 struct RecipientKeyResponse {
     accepted: bool,
     fingerprint: Option<String>,
+    retired: bool,
 }
 
 async fn current_recipient_key(
@@ -2034,11 +2035,30 @@ async fn current_recipient_key(
     Ok((db, account_id, address, key))
 }
 
+#[derive(serde::Serialize)]
+struct RecipientKeyShown {
+    fingerprint: Option<String>,
+    previously_retired: bool,
+}
+
 #[tauri::command]
-async fn recipient_key_fingerprint(state: State<'_, AppState>, address: String) -> Result<Option<String>, String> {
-    let (_, _, _, key) = current_recipient_key(&state, &address).await?;
-    Ok(crypto::recipient_trust::key_fingerprint(key.as_deref())
-        .map(|fingerprint| crypto::recipient_trust::format_fingerprint(&fingerprint)))
+async fn recipient_key_fingerprint(state: State<'_, AppState>, address: String) -> Result<RecipientKeyShown, String> {
+    let (db, account_id, address, key) = current_recipient_key(&state, &address).await?;
+    use crypto::recipient_trust::{self, KeyToConfirm};
+    Ok(match recipient_trust::recipient_key_to_confirm(&db, &account_id, &address, key.as_deref())? {
+        KeyToConfirm::Fingerprint(fingerprint) => RecipientKeyShown {
+            fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
+            previously_retired: false,
+        },
+        KeyToConfirm::Retired(fingerprint) => RecipientKeyShown {
+            fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
+            previously_retired: true,
+        },
+        KeyToConfirm::Missing => RecipientKeyShown {
+            fingerprint: None,
+            previously_retired: false,
+        },
+    })
 }
 
 #[tauri::command]
@@ -2054,10 +2074,17 @@ async fn accept_recipient_key(
             KeyAcceptance::Accepted { fingerprint } => RecipientKeyResponse {
                 accepted: true,
                 fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
+                retired: false,
             },
             KeyAcceptance::Mismatch { fingerprint } => RecipientKeyResponse {
                 accepted: false,
                 fingerprint: fingerprint.map(|current| recipient_trust::format_fingerprint(&current)),
+                retired: false,
+            },
+            KeyAcceptance::Retired { fingerprint } => RecipientKeyResponse {
+                accepted: false,
+                fingerprint: Some(recipient_trust::format_fingerprint(&fingerprint)),
+                retired: true,
             },
         },
     )

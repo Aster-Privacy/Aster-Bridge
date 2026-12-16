@@ -39,7 +39,7 @@ use crate::context::{self, Context};
 use crate::exit::{
     CliError, CliResult, CODE_APP_PASSWORD_REVOKE, CODE_APP_PASSWORD_SAVE, CODE_INTERNAL,
     CODE_NETWORK, CODE_OUTBOX_READ, CODE_PLAN_CHECK, CODE_RECIPIENT_KEY, CODE_RECIPIENT_KEY_LOOKUP,
-    CODE_RECIPIENT_KEY_MISMATCH, CODE_SETTINGS_READ,
+    CODE_RECIPIENT_KEY_MISMATCH, CODE_RECIPIENT_KEY_RETIRED, CODE_SETTINGS_READ,
     CODE_CODE_EXPIRED, CODE_SIGN_IN, CODE_SIGN_IN_DECLINED,
     EXIT_ACCESS, EXIT_DEVICE, EXIT_ERROR, EXIT_PENDING, UPGRADE_URL,
 };
@@ -398,6 +398,21 @@ pub fn recipient_address(address: &str) -> CliResult<String> {
     Ok(address)
 }
 
+fn retired_recipient_key(address: &str, fingerprint: &str) -> CliError {
+    CliError::coded(
+        CODE_RECIPIENT_KEY_RETIRED,
+        format!(
+            "The key that {} publishes now, with the fingerprint {}, is an older key that was replaced, and the fingerprint you entered doesn't match it, so Aster Bridge didn't accept it.",
+            address,
+            recipient_trust::format_fingerprint(fingerprint)
+        ),
+    )
+    .with_hint(format!(
+        "Accept a replaced key only if the recipient told you another way that they went back to it. To see it, run: aster-bridge recipient-key show {}",
+        address
+    ))
+}
+
 fn no_published_recipient_key(address: &str) -> CliError {
     CliError::coded(
         CODE_RECIPIENT_KEY_LOOKUP,
@@ -422,18 +437,39 @@ async fn fetch_recipient_key(
 }
 
 pub async fn recipient_key_show(
+    db: &Database,
+    state: &CliState,
     client: &ApiClient,
     access_token: &str,
     address: &str,
 ) -> CliResult<Value> {
     let address = recipient_address(address)?;
+    let account = state.account.as_ref().ok_or_else(CliError::not_signed_in)?;
     let key = fetch_recipient_key(client, access_token, &address).await?;
-    let fingerprint = recipient_trust::key_fingerprint(key.as_deref())
-        .ok_or_else(|| no_published_recipient_key(&address))?;
-    Ok(json!({
+    let to_confirm = recipient_trust::recipient_key_to_confirm(db, &account.user_id, &address, key.as_deref())
+        .map_err(|e| {
+            CliError::coded(
+                CODE_RECIPIENT_KEY_LOOKUP,
+                format!("Couldn't read the saved key for {}: {}", address, e),
+            )
+        })?;
+    let (fingerprint, previously_retired) = match to_confirm {
+        recipient_trust::KeyToConfirm::Fingerprint(fingerprint) => (fingerprint, false),
+        recipient_trust::KeyToConfirm::Retired(fingerprint) => (fingerprint, true),
+        recipient_trust::KeyToConfirm::Missing => return Err(no_published_recipient_key(&address)),
+    };
+    let mut shown = json!({
         "address": address,
         "fingerprint": recipient_trust::format_fingerprint(&fingerprint),
-    }))
+        "previously_retired": previously_retired,
+    });
+    if previously_retired {
+        shown["note"] = json!(format!(
+            "Previously replaced: this key for {} was replaced by a newer key before. Accept it only if the recipient told you another way that they went back to this key and the fingerprint matches.",
+            address
+        ));
+    }
+    Ok(shown)
 }
 
 pub async fn recipient_key_accept(
@@ -483,6 +519,9 @@ pub async fn recipient_key_accept(
         ))),
         recipient_trust::KeyAcceptance::Mismatch { fingerprint: None } => {
             Err(no_published_recipient_key(&address))
+        }
+        recipient_trust::KeyAcceptance::Retired { fingerprint } => {
+            Err(retired_recipient_key(&address, &fingerprint))
         }
     }
 }
@@ -604,6 +643,18 @@ mod tests {
             account_state_label(AccountState::UpdateRequired),
             "Update required"
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn showing_a_recipient_key_needs_a_signed_in_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let client = ApiClient::new_with_base_url("http://127.0.0.1:9");
+        let err = recipient_key_show(&db, &CliState::default(), &client, "token", "bob@astermail.org")
+            .await
+            .unwrap_err();
+        assert_eq!(err.code, CliError::not_signed_in().code);
     }
 
     #[test]

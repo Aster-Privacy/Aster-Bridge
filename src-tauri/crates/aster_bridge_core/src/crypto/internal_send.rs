@@ -39,7 +39,7 @@ use crate::crypto::sealed_details::{
 use crate::crypto::recipient_trust::{
     classify_scoped_entry, evaluate_address_entry, evaluate_recipient, is_address_scoped,
     needs_root_review, read_recipient_pin, review_legacy_root, verify_bundle, BundleVerdict,
-    DirectoryTrust, Evaluation, PinRead, RatchetTarget, RecipientPin, SendRoute,
+    DirectoryTrust, Evaluation, PinRead, PinWrite, RatchetTarget, RecipientPin, SendRoute,
 };
 use crate::crypto::address_directory::{AddressEntryDirectory, AddressEntryState, ADDRESS_ENTRIES};
 use crate::crypto::address_identity::{address_entry_forms, is_primary_address, SignedAddressEntry};
@@ -1136,6 +1136,7 @@ async fn seal_internal_body_with(
         };
         let pin_read = read_recipient_pin(db, &sender.account_id, address)
             .map_err(|_| unreadable_pin_error(address))?;
+        let stored = pin_read.stored();
         let pin_key = pin_read.id;
         let from_legacy = pin_read.from_legacy;
         let existing = pin_read.pin;
@@ -1153,21 +1154,22 @@ async fn seal_internal_body_with(
             Ok(route) => route,
             Err(error) => {
                 if let Some(pin) = &evaluation.pin {
-                    let _ = db.recipient_pin_put(&pin_key, pin);
+                    let _ = db.recipient_pin_swap(&pin_key, stored.as_ref(), pin);
                 }
                 return Err(error);
             }
         };
         let hosted_now = is_hosted && !lookup.hosted.routed_like_external(address);
-        match pin_to_save(evaluation.pin, existing.as_ref(), hosted_now) {
-            Some(pin) => pending_pins.push((pin_key, pin)),
-            None if from_legacy => {
-                if let Some(pin) = existing.clone() {
-                    pending_pins.push((pin_key, pin));
-                }
-            }
-            None => {}
-        }
+        let pin = match pin_to_save(evaluation.pin, existing.as_ref(), hosted_now) {
+            Some(pin) => Some(pin),
+            None if from_legacy => existing.clone(),
+            None => None,
+        };
+        pending_pins.push(PinWrite {
+            id: pin_key,
+            expected: stored,
+            pin,
+        });
         routed.push(RoutedRecipient {
             address: address.clone(),
             route,
@@ -1215,13 +1217,15 @@ async fn seal_internal_body_with(
             hidden_bodies.push((own.clone(), body.clone()));
         }
     }
-    for (pin_key, pin) in &pending_pins {
-        db.recipient_pin_put(pin_key, pin).map_err(|_| {
-            BridgeError::RecipientKey(
-                "The recipient key record could not be saved, so the message was not sent."
-                    .to_string(),
-            )
-        })?;
+    let committed = db.recipient_pins_commit(&pending_pins).map_err(|_| {
+        BridgeError::RecipientKey(
+            "The recipient key record could not be saved, so the message was not sent.".to_string(),
+        )
+    })?;
+    if !committed {
+        return Err(BridgeError::RecipientKey(
+            crate::error::RECIPIENT_KEY_CHANGED_TEXT.to_string(),
+        ));
     }
     apply_envelope(payload, envelope, split.has_external);
     apply_hidden_bodies(payload, hidden_bodies);
@@ -3439,6 +3443,95 @@ secret body
             .pin
             .unwrap();
         assert_eq!(kept.opk_grace_at, stored.opk_grace_at);
+    }
+
+    #[tokio::test]
+    async fn a_key_accepted_while_a_send_is_prepared_is_kept_and_the_send_stops() {
+        use crate::crypto::recipient_trust::tests::owner;
+        use crate::crypto::recipient_trust::{key_fingerprint, read_recipient_pin, ROOT_EVIDENCE_USER_CONFIRMED};
+        use axum::extract::Query;
+        use std::collections::HashMap;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        let session = sending_session(&owner("sender"));
+        let account_id = session.read().await.user_id.to_string();
+        let address = "olga@astermail.org";
+        let olga = owner("olga");
+        let olga_fingerprint = key_fingerprint(Some(&olga.public_key)).unwrap();
+        let mut olga_keys = recipient();
+        olga_keys.bundle.x3dh_max_version = Some(i16::from(crate::crypto::ratchet::X3DH_VERSION_KEY_BOUND));
+        sign_v2(&mut olga_keys.bundle, &olga);
+        let key_body = json!({"public_key": olga.public_key, "internal": true});
+        let bundle_body = bundle_json(&olga_keys.bundle);
+        let pin_key = pin_id(&account_id, address);
+        let first_contact = evaluate_recipient(address, Some(&olga_keys.bundle), Some(&olga.public_key), None)
+            .pin
+            .unwrap();
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs() as i64;
+        db.recipient_pin_put(
+            &pin_key,
+            &RecipientPin {
+                opk_seen: true,
+                opk_grace_at: now - 60,
+                ..first_contact
+            },
+        )
+        .unwrap();
+        let accepted = RecipientPin {
+            owner_fingerprint: key_fingerprint(Some(&owner("olga-new").public_key)).unwrap(),
+            root_evidence: ROOT_EVIDENCE_USER_CONFIRMED,
+            retired_fingerprints: vec![olga_fingerprint.clone()],
+            ..RecipientPin::default()
+        };
+
+        let requests = Arc::new(AtomicUsize::new(0));
+        let (writer_db, writer_pin, writer_key, counter) =
+            (db.clone(), accepted.clone(), pin_key.clone(), requests.clone());
+        let app = axum::Router::new()
+            .route(
+                "/crypto/v1/keys/public/:username",
+                axum::routing::get(move |Query(_): Query<HashMap<String, String>>| {
+                    let body = key_body.clone();
+                    async move { axum::Json(body) }
+                }),
+            )
+            .route(
+                "/crypto/v1/ratchet/prekey-bundle/:username",
+                axum::routing::get(move |Query(_): Query<HashMap<String, String>>| {
+                    let body = bundle_body.clone();
+                    let (writer_db, writer_pin, writer_key, counter) =
+                        (writer_db.clone(), writer_pin.clone(), writer_key.clone(), counter.clone());
+                    async move {
+                        if counter.fetch_add(1, Ordering::SeqCst) >= 1 {
+                            writer_db.recipient_pin_put(&writer_key, &writer_pin).unwrap();
+                        }
+                        axum::Json(body)
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port));
+
+        let mut payload = payload_with(vec![address]);
+        let outcome =
+            seal_internal_body_with(&mut payload, &session, &client, &db, "token", true, &AddressEntryDirectory::new())
+                .await;
+        assert!(requests.load(Ordering::SeqCst) >= 2, "the send fetched the bundle again after reading the pin");
+        let stored = read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap();
+        assert_eq!(stored, accepted, "the key accepted during the send is kept");
+        assert!(
+            matches!(outcome, Err(BridgeError::RecipientKey(_))),
+            "a send prepared against the replaced key stops"
+        );
     }
 
     #[test]

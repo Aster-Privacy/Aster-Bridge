@@ -70,8 +70,14 @@ async fn call(ctx: &Context, address: String, fingerprint: Option<String>) -> Cl
             .await
         }
         None => {
-            common::recipient_key_show(&client, &session.access_token, &address)
-                .await
+            common::recipient_key_show(
+                &offline.db,
+                &offline.state,
+                &client,
+                &session.access_token,
+                &address,
+            )
+            .await
         }
     }
 }
