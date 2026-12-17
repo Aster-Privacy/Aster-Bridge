@@ -1597,13 +1597,28 @@ mod e2e_tests {
             .is_ok());
         assert!(clock.is_signed_in(), "a good password must lift the pre-auth limits");
     }
-    async fn spawn_send_backend() -> (String, Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
-        use axum::{routing::post, Json, Router};
+    async fn spawn_send_backend(delete_fails: bool) -> (String, Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>>) {
+        use axum::{extract::Path, routing::{delete, post}, Json, Router};
         let calls: Arc<tokio::sync::Mutex<Vec<(String, serde_json::Value)>>> =
             Arc::new(tokio::sync::Mutex::new(Vec::new()));
         let drafts = calls.clone();
+        let removals = calls.clone();
         let sends = calls.clone();
         let app = Router::new()
+            .route(
+                "/mail/v1/drafts/:id",
+                delete(move |Path(id): Path<String>| {
+                    let calls = removals.clone();
+                    async move {
+                        calls.lock().await.push(("delete".to_string(), json!(id)));
+                        if delete_fails {
+                            (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"error": "draft store unavailable"})))
+                        } else {
+                            (StatusCode::OK, Json(json!({"success": true})))
+                        }
+                    }
+                }),
+            )
             .route(
                 "/mail/v1/drafts",
                 post(move |Json(body): Json<serde_json::Value>| {
@@ -1633,8 +1648,22 @@ mod e2e_tests {
     }
 
     #[tokio::test]
-    async fn an_imported_draft_survives_a_submission_that_moves_it_on_success() {
-        let (backend, calls) = spawn_send_backend().await;
+    async fn an_imported_draft_survives_a_submission_that_only_updates_it() {
+        imported_draft_submission(false, false).await;
+    }
+
+    #[tokio::test]
+    async fn an_imported_draft_is_removed_once_its_submission_files_it_as_sent() {
+        imported_draft_submission(true, false).await;
+    }
+
+    #[tokio::test]
+    async fn a_failed_draft_removal_after_sending_is_reported_without_undoing_the_send() {
+        imported_draft_submission(true, true).await;
+    }
+
+    async fn imported_draft_submission(files_as_sent: bool, delete_fails: bool) {
+        let (backend, calls) = spawn_send_backend(delete_fails).await;
         let (base, auth, _dir, _passwords, _pw, _tx, _task) = start_server_with(
             crate::shutdown::ConnectionShutdown::never(),
             ApiClient::new_with_base_url(&backend),
@@ -1704,6 +1733,16 @@ mod e2e_tests {
             .unwrap();
         let blob_id = upload["blobId"].as_str().unwrap().to_string();
 
+        let on_success_patch = if files_as_sent {
+            json!({
+                format!("mailboxIds/{}", sent): true,
+                format!("mailboxIds/{}", drafts): null,
+                "keywords/$draft": null,
+            })
+        } else {
+            json!({"keywords/$seen": true})
+        };
+
         let resp = call(json!({
             "using": using,
             "methodCalls": [
@@ -1725,11 +1764,7 @@ mod e2e_tests {
                             "rcptTo": [{"email": "friend@example.org"}, {"email": "hidden@example.net"}],
                         },
                     }},
-                    "onSuccessUpdateEmail": {"#s": {
-                        format!("mailboxIds/{}", sent): true,
-                        format!("mailboxIds/{}", drafts): null,
-                        "keywords/$draft": null,
-                    }},
+                    "onSuccessUpdateEmail": {"#s": on_success_patch},
                 }, "s"],
             ],
         }))
@@ -1748,12 +1783,29 @@ mod e2e_tests {
         assert_eq!(responses.len(), 3, "{}", resp);
         assert_eq!(responses[2][0], json!("Email/set"));
         assert_eq!(responses[2][2], json!("s"));
-        assert_eq!(responses[2][1]["destroyed"], json!([]));
-        assert!(responses[2][1]["notUpdated"][&email_id].is_object(), "{}", resp);
+        assert!(responses[2][1]["notUpdated"].as_object().map(|m| m.is_empty()).unwrap_or(true), "{}", resp);
+        if files_as_sent && delete_fails {
+            assert_eq!(responses[2][1]["destroyed"], json!([]), "{}", resp);
+            assert_eq!(responses[2][1]["notDestroyed"][&email_id]["type"], json!("serverFail"), "{}", resp);
+        } else if files_as_sent {
+            assert_eq!(responses[2][1]["destroyed"], json!([email_id]), "{}", resp);
+        } else {
+            assert_eq!(responses[2][1]["destroyed"], json!([]), "{}", resp);
+            assert!(responses[2][1]["updated"].as_object().is_some_and(|m| m.contains_key(&email_id)), "{}", resp);
+        }
 
-        let sent_bodies: Vec<serde_json::Value> = calls
-            .lock()
-            .await
+        let recorded = calls.lock().await.clone();
+        let removed: Vec<&serde_json::Value> = recorded
+            .iter()
+            .filter(|(kind, _)| kind == "delete")
+            .map(|(_, id)| id)
+            .collect();
+        if files_as_sent {
+            assert_eq!(removed, vec![&json!(email_id)], "the sent draft is deleted on the server");
+        } else {
+            assert!(removed.is_empty());
+        }
+        let sent_bodies: Vec<serde_json::Value> = recorded
             .iter()
             .filter(|(kind, _)| kind == "send")
             .map(|(_, body)| body.clone())
@@ -1773,6 +1825,10 @@ mod e2e_tests {
             }, "g"]],
         }))
         .await;
+        if files_as_sent && !delete_fails {
+            assert_eq!(got["methodResponses"][0][1]["notFound"], json!([email_id]), "{}", got);
+            return;
+        }
         let email = &got["methodResponses"][0][1]["list"][0];
         assert_eq!(email["mailboxIds"], json!({drafts.clone(): true}), "{}", got);
         assert_eq!(email["keywords"]["$draft"], json!(true), "{}", got);
