@@ -466,7 +466,12 @@ pub async fn on_success_email_set(
         let Some(email_id) = email_by_reference.get(reference) else {
             continue;
         };
-        if !destroy.contains(email_id) {
+        if destroy.contains(email_id) {
+            continue;
+        }
+        if files_draft_as_sent(ctx, email_id, patch) {
+            destroy.push(email_id.clone());
+        } else {
             update.insert(email_id.clone(), patch.clone());
         }
     }
@@ -476,6 +481,47 @@ pub async fn on_success_email_set(
 
     let request = json!({"accountId": account_id, "update": update, "destroy": destroy});
     Some(crate::jmap::methods::email::set(ctx, request, &mut HashMap::new()).await)
+}
+
+// The patch RFC 8621 7.5.1 uses to file a sent draft: out of Drafts, into Sent.
+// The server already keeps its own copy in Sent, and a message cannot be moved
+// into Sent, so the draft is removed instead. Anything else stays a plain update.
+fn files_draft_as_sent(ctx: &Arc<JmapContext>, email_id: &str, patch: &Value) -> bool {
+    let Some(patch) = patch.as_object() else {
+        return false;
+    };
+    match ctx.db.get_cached_message(email_id) {
+        Ok(Some(cached)) if cached.folder == "drafts" => {}
+        _ => return false,
+    }
+    let labels = crate::jmap::store::mailbox_id_to_label_map(&ctx.db);
+    let label_of = |id: &str| labels.get(id).map(String::as_str);
+    let mut leaves_drafts = false;
+    let mut enters_sent = false;
+    for (key, value) in patch {
+        let Some(key) = crate::jmap::methods::email::normalize_patch_key(key) else {
+            continue;
+        };
+        if key == "mailboxIds" {
+            let Some(set) = value.as_object() else {
+                return false;
+            };
+            let mut members = set.iter().filter(|(_, v)| v.as_bool() == Some(true));
+            return matches!(
+                (members.next(), members.next()),
+                (Some((id, _)), None) if label_of(id) == Some("sent")
+            );
+        }
+        let Some(id) = key.strip_prefix("/mailboxIds/") else {
+            continue;
+        };
+        match (label_of(id), value) {
+            (Some("drafts"), Value::Null | Value::Bool(false)) => leaves_drafts = true,
+            (Some("sent"), Value::Bool(true)) => enters_sent = true,
+            _ => {}
+        }
+    }
+    leaves_drafts && enters_sent
 }
 
 pub async fn set(
@@ -1332,25 +1378,45 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn follow_up_moving_a_draft_out_of_drafts_never_destroys_it() {
-        let (ctx, account, _d) = test_ctx();
+    async fn the_patch_that_files_a_sent_draft_is_recognised() {
+        let (ctx, _account, _d) = test_ctx();
         add_msg(&ctx, "e7");
         for patch in [
             json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_sent": true, "keywords/$draft": null}),
+            json!({"/mailboxIds/mbx_drafts": false, "/mailboxIds/mbx_sent": true}),
             json!({"mailboxIds": {"mbx_sent": true}}),
         ] {
-            let args = json!({
-                "create": {"c1": {"emailId": "e7"}},
-                "onSuccessUpdateEmail": {"#c1": patch},
-            });
-            let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e7"}}});
-            let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();
-            assert_eq!(done["destroyed"], json!([]));
-            assert!(done["notDestroyed"].as_object().map(|m| m.is_empty()).unwrap_or(true));
-            assert_eq!(done["notUpdated"]["e7"]["type"], json!("invalidProperties"));
-            let still = ctx.db.get_cached_message("e7").unwrap().unwrap();
-            assert_eq!(still.folder, "drafts");
+            assert!(files_draft_as_sent(&ctx, "e7", &patch), "{}", patch);
         }
+    }
+
+    #[tokio::test]
+    async fn other_patches_are_not_taken_for_filing_a_sent_draft() {
+        let (ctx, _account, _d) = test_ctx();
+        add_msg(&ctx, "e7");
+        for patch in [
+            json!({"keywords/$seen": true}),
+            json!({"mailboxIds/mbx_sent": true}),
+            json!({"mailboxIds/mbx_drafts": null}),
+            json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_archive": true}),
+            json!({"mailboxIds": {"mbx_archive": true}}),
+            json!({"mailboxIds": {"mbx_sent": true, "mbx_archive": true}}),
+            json!({"mailboxIds": {"mbx_ghost": true}}),
+            json!("not an object"),
+        ] {
+            assert!(!files_draft_as_sent(&ctx, "e7", &patch), "{}", patch);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_outside_drafts_is_never_taken_for_a_sent_draft() {
+        let (ctx, _account, _d) = test_ctx();
+        ctx.db
+            .upsert_cached_message("e7", "inbox", Some("Subj"), Some("a@b.com"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 10, Some("body"), Some("{}"))
+            .unwrap();
+        let patch = json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_sent": true});
+        assert!(!files_draft_as_sent(&ctx, "e7", &patch));
+        assert!(!files_draft_as_sent(&ctx, "missing", &patch));
     }
 
     #[tokio::test]
@@ -1377,7 +1443,7 @@ mod tests {
         add_msg(&ctx, "e9");
         let args = json!({
             "create": {"c1": {"emailId": "e9"}},
-            "onSuccessUpdateEmail": {"submission-e9": {"mailboxIds": {"mbx_sent": true}}},
+            "onSuccessUpdateEmail": {"submission-e9": {"keywords/$seen": true}},
         });
         let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e9"}}});
         let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();

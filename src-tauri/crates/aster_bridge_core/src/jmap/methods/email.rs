@@ -676,7 +676,7 @@ fn move_flags_for_label(label: &str) -> Option<Value> {
 // Patch keys are JSON pointers with an implicit leading "/" (RFC 8620 5.3),
 // so "keywords/$seen" and "/keywords/$seen" name the same path. Returns the
 // key as "keywords", "mailboxIds", "/keywords/<kw>" or "/mailboxIds/<id>".
-fn normalize_patch_key(key: &str) -> Option<String> {
+pub(super) fn normalize_patch_key(key: &str) -> Option<String> {
     let path = key.strip_prefix('/').unwrap_or(key);
     let mut segments = path.split('/').map(|s| s.replace("~1", "/").replace("~0", "~"));
     let property = segments.next()?;
