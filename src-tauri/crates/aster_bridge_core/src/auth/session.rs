@@ -637,7 +637,11 @@ pub async fn restore_or_login(
 
     let passphrase = device_identity::load_passphrase(&config.data_dir)
         .map_err(passphrase_load_error)?
-        .ok_or_else(|| BridgeError::Auth("no stored passphrase - first-time setup required".to_string()))?;
+        .ok_or_else(|| {
+            BridgeError::KeystoreUnavailable(
+                "keystore unavailable: the saved sign-in is not in the system keystore".to_string(),
+            )
+        })?;
     crate::crypto::mail_legacy_retirement::set_mail_legacy_pin_dir(&config.data_dir);
 
     crate::auth::vault_floor::use_data_dir(&config.data_dir);
@@ -1189,6 +1193,32 @@ pub async fn first_time_setup(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn linked_device_without_a_readable_saved_sign_in_is_retried() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+        device_identity::get_or_create_identity(dir.path()).unwrap();
+        device_identity::set_device_id(dir.path(), Uuid::new_v4()).unwrap();
+        let identity = device_identity::get_or_create_identity(dir.path()).unwrap();
+        let config = BridgeConfig {
+            data_dir: dir.path().to_path_buf(),
+            ..Default::default()
+        };
+        let client = ApiClient::new_with_base_url("http://127.0.0.1:9");
+
+        let error = match restore_or_login(&config, &identity, &client).await {
+            Ok(_) => panic!("sign-in must not succeed without the saved sign-in"),
+            Err(error) => error,
+        };
+
+        assert!(matches!(error, BridgeError::KeystoreUnavailable(_)), "{error}");
+        assert!(matches!(
+            crate::runtime::restore_failure_step(&error, 0, 1),
+            crate::runtime::RestoreStep::RetryIn(_)
+        ));
+        assert!(identity.device_id.is_some());
+    }
 
     fn sample_session() -> Session {
         Session {

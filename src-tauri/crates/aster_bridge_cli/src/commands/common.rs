@@ -224,6 +224,9 @@ pub fn map_login_error(data_dir: &Path, error: BridgeError) -> CliError {
         BridgeError::Auth(message) | BridgeError::Crypto(message) if is_secret_error(&message) => {
             map_store_error("Couldn't read the device keys", message)
         }
+        BridgeError::KeystoreUnavailable(message) => {
+            map_store_error("Couldn't read the device keys", message)
+        }
         BridgeError::Network(e) => network_error(&e.to_string()),
         other => CliError::coded(CODE_SIGN_IN, format!("Couldn't sign in to Aster Mail: {}", other)),
     }
@@ -627,6 +630,17 @@ mod tests {
         assert_eq!(err.exit_code, EXIT_ACCESS);
         let err = map_login_error(dir.path(), BridgeError::PlanUpgradeRequired("x".into()));
         assert_eq!(err.code, "bridge_access_required");
+    }
+
+    #[test]
+    fn unavailable_keystore_points_at_the_keyring() {
+        let dir = tempfile::tempdir().unwrap();
+        let err = map_login_error(
+            dir.path(),
+            BridgeError::KeystoreUnavailable("keystore unavailable: locked".into()),
+        );
+        assert_eq!(err.exit_code, crate::exit::EXIT_SECRET_STORE);
+        assert!(err.hint.is_some());
     }
 
     #[test]

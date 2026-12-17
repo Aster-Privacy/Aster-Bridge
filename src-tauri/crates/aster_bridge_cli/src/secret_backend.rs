@@ -222,6 +222,7 @@ pub fn activate_or_create(data_dir: &Path, choice: SecretBackendChoice) -> CliRe
 pub fn is_secret_error(message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     lower.contains("keyring")
+        || lower.contains("keystore")
         || lower.contains("secret")
         || lower.contains("key file")
         || lower.contains("db key")
@@ -279,6 +280,7 @@ mod tests {
     fn secret_errors_are_classified() {
         assert!(is_secret_error("db key: keyring get: platform failure"));
         assert!(is_secret_error("secret key file /x: cannot be opened with this key"));
+        assert!(is_secret_error("keystore unavailable: the saved sign-in is missing"));
         assert!(!is_secret_error("disk full"));
     }
 }
