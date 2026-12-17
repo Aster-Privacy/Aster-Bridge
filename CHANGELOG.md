@@ -2,6 +2,21 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.22 - 2026-12-17
+
+### What's new
+- Aster Bridge shows your display address.
+- On macOS, you can have Aster Bridge set its local certificate as trusted, so your mail apps connect without a warning.
+- JMAP apps can import messages, show text previews of HTML mail, and group received mail into conversations.
+
+### Fixed
+- Aster Bridge stays linked after you restart your computer. If the network or your system keyring isn't ready yet, it waits and tries again instead of asking you to link it again.
+- Messages that you move, delete, or read in your mail apps stay that way after a sync.
+- When you choose a different From address in your mail app, the message goes out from that address.
+- Attachments inside encrypted messages appear in your mail apps.
+- Older mail stays readable after you reset or renew your keys.
+- Drafts leave the Drafts folder after you send them from a JMAP app.
+
 ## 1.0.21 - 2026-12-04
 
 ### Fixed
