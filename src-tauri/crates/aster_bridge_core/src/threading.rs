@@ -98,6 +98,32 @@ pub fn thread_keys_from_raw_headers(raw_headers: Option<&str>, message_id_column
     thread_keys(own.or(message_id_column), field("in_reply_to"), field("references"))
 }
 
+/// The message a reply answers: the last id of In-Reply-To, or of References when it has none.
+pub fn reply_parent_key(raw_headers: Option<&str>) -> Option<String> {
+    let meta: Option<Value> = raw_headers.and_then(|raw| serde_json::from_str(raw).ok());
+    let last = |key| {
+        header_field(meta.as_ref(), key)
+            .and_then(|v| bounded_ids(v, MAX_REFERENCE_KEYS).pop())
+            .map(|id| thread_key(&id))
+    };
+    last("in_reply_to").or_else(|| last("references"))
+}
+
+/// The bare addresses in a header-style list ("Name <a@x>, b@y"), lowercased.
+pub fn addresses_in(list: &str) -> Vec<String> {
+    list.split(',')
+        .filter_map(|part| {
+            let part = part.trim();
+            let inner = match (part.rfind('<'), part.rfind('>')) {
+                (Some(open), Some(close)) if open < close => &part[open + 1..close],
+                _ => part,
+            };
+            let inner = inner.trim();
+            inner.contains('@').then(|| inner.to_ascii_lowercase())
+        })
+        .collect()
+}
+
 fn strip_reply_prefix(subject: &str) -> Option<&str> {
     for prefix in REPLY_PREFIXES {
         let Some(rest) = subject.strip_prefix(*prefix) else { continue };
@@ -241,5 +267,25 @@ mod tests {
         assert_eq!(base_subject(&format!("{}topic", nested)), base_subject(&"Re: [a] ".repeat(128)));
         let brackets = "[".repeat(100_000);
         assert_eq!(base_subject(&brackets), "[".repeat(MAX_SUBJECT_CHARS));
+    }
+
+    #[test]
+    fn reply_parent_key_is_the_last_in_reply_to_id_or_else_the_last_reference() {
+        let both = r#"{"in_reply_to":"<Old@x> <Parent@X>","references":"<root@x> <other@x>"}"#;
+        assert_eq!(reply_parent_key(Some(both)).as_deref(), Some("parent@x"));
+        assert_eq!(reply_parent_key(Some(r#"{"references":"<root@x> <Last@x>"}"#)).as_deref(), Some("last@x"));
+        assert_eq!(reply_parent_key(Some(r#"{"in_reply_to":"junk","references":"<r@x>"}"#)).as_deref(), Some("r@x"));
+        assert_eq!(reply_parent_key(Some(r#"{"message_id":"<m@x>"}"#)), None);
+        assert_eq!(reply_parent_key(Some("not json")), None);
+        assert_eq!(reply_parent_key(None), None);
+    }
+
+    #[test]
+    fn addresses_in_reads_names_angle_brackets_and_bare_addresses() {
+        assert_eq!(
+            addresses_in("Bob B <Bob@Example.Test>, carol@x.test ,  \"Doe, J\" <j@y.test>, not an address"),
+            ["bob@example.test", "carol@x.test", "j@y.test"]
+        );
+        assert!(addresses_in("").is_empty());
     }
 }

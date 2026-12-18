@@ -652,7 +652,7 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
         "custom_folder",
         &["label_token", "server_id", "name", "parent_token", "sort_order", "created_at"],
     ),
-    ("message_thread_key", &["msg_key", "aster_id"]),
+    ("message_thread_key", &["msg_key", "aster_id", "learned"]),
     ("jmap_state", &["type", "counter"]),
     ("jmap_change_log", &["seq", "type", "state", "object_id", "op", "ts"]),
     ("jmap_blob", &["blob_id", "data", "content_type", "size", "created_ts"]),
@@ -1235,6 +1235,10 @@ impl Database {
              CREATE INDEX IF NOT EXISTS idx_jmap_blob_created_ts ON jmap_blob(created_ts);
              CREATE UNIQUE INDEX IF NOT EXISTS idx_app_passwords_label ON app_passwords(label);",
         ).map_err(|e| e.to_string())?;
+        let _ = conn.execute(
+            "ALTER TABLE message_thread_key ADD COLUMN learned INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
 
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS custom_folder (
@@ -1767,6 +1771,15 @@ fn upsert_cached_message_on(
     }
     let keys = refresh_thread_keys_on(conn, aster_id)?;
     if was_inserted {
+        learn_reply_alias_on(
+            conn,
+            aster_id,
+            folder,
+            subject.as_deref(),
+            sender.as_deref(),
+            date,
+            raw_headers,
+        )?;
         place_in_thread_on(conn, aster_id, subject.as_deref(), &keys)?;
     }
     Ok(was_inserted)
@@ -1799,6 +1812,83 @@ fn store_thread_keys_on(conn: &Connection, aster_id: &str, keys: &[String]) -> r
     let mut stmt = conn.prepare("INSERT OR IGNORE INTO message_thread_key (msg_key, aster_id) VALUES (?1, ?2)")?;
     for key in keys {
         stmt.execute(rusqlite::params![key, aster_id])?;
+    }
+    Ok(())
+}
+
+const ALIAS_WINDOW_DAYS: i64 = 30;
+const ALIAS_CANDIDATE_LIMIT: i64 = 200;
+
+/// A server can send a message under a Message-ID the sender's own copy never recorded,
+/// so a reply names an id no cached message holds. When that happens, the reply's
+/// parent is taken to be the latest message sent to this correspondent under the same
+/// subject, and the id is remembered as one of that message's own.
+fn learn_reply_alias_on(
+    conn: &Connection,
+    aster_id: &str,
+    folder: &str,
+    subject: Option<&str>,
+    sender: Option<&str>,
+    date: Option<&str>,
+    raw_headers: Option<&str>,
+) -> rusqlite::Result<()> {
+    if matches!(folder.to_ascii_lowercase().as_str(), "sent" | "drafts") {
+        return Ok(());
+    }
+    let Some(parent) = crate::threading::reply_parent_key(raw_headers) else {
+        return Ok(());
+    };
+    let known: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM message_thread_key WHERE msg_key = ?1 AND aster_id != ?2)",
+        rusqlite::params![parent, aster_id],
+        |r| r.get(0),
+    )?;
+    if known {
+        return Ok(());
+    }
+    let own_subject = crate::threading::base_subject(subject.unwrap_or(""));
+    let senders = crate::threading::addresses_in(sender.unwrap_or(""));
+    if own_subject.is_empty() || senders.is_empty() {
+        return Ok(());
+    }
+    let reply_at = date.and_then(crate::imap::server::parse_datetime_lenient);
+    let mut stmt = conn.prepare(
+        "SELECT m.aster_id, m.subject, m.recipients, m.date FROM message_cache m
+         WHERE lower(m.folder) = 'sent' AND m.aster_id != ?1
+           AND NOT EXISTS (SELECT 1 FROM message_thread_key k WHERE k.aster_id = m.aster_id AND k.learned = 1)
+         ORDER BY m.rowid DESC LIMIT ?2",
+    )?;
+    let mut rows = stmt.query(rusqlite::params![aster_id, ALIAS_CANDIDATE_LIMIT])?;
+    let mut best: Option<(Option<chrono::DateTime<chrono::FixedOffset>>, String)> = None;
+    while let Some(row) = rows.next()? {
+        let candidate: String = row.get(0)?;
+        let candidate_subject: Option<String> = row.get(1)?;
+        let recipients: Option<String> = row.get(2)?;
+        let candidate_date: Option<String> = row.get(3)?;
+        if crate::threading::base_subject(candidate_subject.as_deref().unwrap_or("")) != own_subject {
+            continue;
+        }
+        let sent_to = crate::threading::addresses_in(recipients.as_deref().unwrap_or(""));
+        if !senders.iter().any(|s| sent_to.contains(s)) {
+            continue;
+        }
+        let sent_at = candidate_date.as_deref().and_then(crate::imap::server::parse_datetime_lenient);
+        if let (Some(sent_at), Some(reply_at)) = (sent_at, reply_at) {
+            let age = reply_at.signed_duration_since(sent_at);
+            if age < chrono::Duration::zero() || age > chrono::Duration::days(ALIAS_WINDOW_DAYS) {
+                continue;
+            }
+        }
+        if best.as_ref().is_none_or(|(held, _)| sent_at > *held) {
+            best = Some((sent_at, candidate));
+        }
+    }
+    drop(rows);
+    if let Some((_, candidate)) = best {
+        conn.execute(
+            "INSERT OR IGNORE INTO message_thread_key (msg_key, aster_id, learned) VALUES (?1, ?2, 1)",
+            rusqlite::params![parent, candidate],
+        )?;
     }
     Ok(())
 }
@@ -5655,6 +5745,151 @@ mod db_tests {
     fn insert(db: &Database, aster_id: &str, folder: &str) {
         db.upsert_cached_message(aster_id, folder, Some("subj"), Some("from@x"), Some("to@x"), Some("2026-01-01"), 10, Some("body"), Some("headers"))
             .unwrap();
+    }
+
+    const ME: &str = "alice@example.test";
+    const THEM: &str = "bob@example.test";
+    const TOPIC: &str = "Project question";
+
+    #[allow(clippy::too_many_arguments)]
+    fn thread_msg(db: &Database, id: &str, folder: &str, subject: &str, from: &str, to: &str, date: &str, meta: serde_json::Value) {
+        db.upsert_cached_message(id, folder, Some(subject), Some(from), Some(to), Some(date), 10, Some("body"), Some(&meta.to_string()))
+            .unwrap();
+    }
+
+    fn sent(db: &Database, id: &str, date: &str, meta: serde_json::Value) {
+        thread_msg(db, id, "sent", TOPIC, ME, THEM, date, meta);
+    }
+
+    fn received(db: &Database, id: &str, date: &str, meta: serde_json::Value) {
+        thread_msg(db, id, "inbox", &format!("Re: {}", TOPIC), &format!("Bob <{}>", THEM), ME, date, meta);
+    }
+
+    fn thread_id_of(db: &Database, id: &str) -> String {
+        let msg = db.get_cached_message(id).unwrap().unwrap();
+        msg.thread_id.unwrap_or(msg.aster_id)
+    }
+
+    fn learned_keys(db: &Database) -> Vec<(String, String)> {
+        db.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT msg_key, aster_id FROM message_thread_key WHERE learned = 1 ORDER BY msg_key")?;
+            let rows = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            rows.collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+    }
+
+    #[test]
+    fn a_conversation_whose_sent_copies_lack_the_ids_they_went_out_under_stays_one_thread() {
+        // The server sends mail under Message-IDs the Sent copy never recorded, and the
+        // Sent copy of a first message has no reply headers either.
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({}));
+        received(
+            &db,
+            "reply-1",
+            "2026-03-02T09:30:00Z",
+            serde_json::json!({"message_id": "<reply-1@mail.test>", "in_reply_to": "<sent-1-id@example.test>", "references": "<sent-1-id@example.test>"}),
+        );
+        let both = "<sent-1-id@example.test> <reply-1@mail.test>";
+        sent(&db, "sent-2", "2026-03-02T10:00:00Z", serde_json::json!({"in_reply_to": both, "references": both}));
+        received(
+            &db,
+            "reply-2",
+            "2026-03-02T10:30:00Z",
+            serde_json::json!({
+                "message_id": "<reply-2@mail.test>",
+                "in_reply_to": "<sent-2-id@example.test>",
+                "references": "<sent-1-id@example.test> <reply-1@mail.test> <sent-2-id@example.test>",
+            }),
+        );
+        let all = "<sent-1-id@example.test> <reply-1@mail.test> <sent-2-id@example.test> <reply-2@mail.test>";
+        sent(&db, "sent-3", "2026-03-02T18:00:00Z", serde_json::json!({"in_reply_to": all, "references": all}));
+
+        let root = thread_id_of(&db, "sent-1");
+        for id in ["reply-1", "sent-2", "reply-2", "sent-3"] {
+            assert_eq!(thread_id_of(&db, id), root, "{} should be in the first message's thread", id);
+        }
+        assert_eq!(
+            learned_keys(&db),
+            vec![
+                ("sent-1-id@example.test".to_string(), "sent-1".to_string()),
+                ("sent-2-id@example.test".to_string(), "sent-2".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_learned_id_matches_replies_that_arrive_later_without_guessing_again() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({}));
+        received(&db, "reply-1", "2026-03-02T09:30:00Z", serde_json::json!({"message_id": "<r1@host.test>", "in_reply_to": "<gone@me.test>"}));
+        // Another message to someone else under the same subject comes in between.
+        thread_msg(&db, "sent-other", "sent", TOPIC, ME, "other@example.test", "2026-03-03T09:00:00Z", serde_json::json!({}));
+        // A later reply to the same unknown id finds the learned one by its key alone.
+        received(&db, "reply-again", "2026-03-03T10:00:00Z", serde_json::json!({"message_id": "<r2@host.test>", "in_reply_to": "<gone@me.test>"}));
+        assert_eq!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"));
+        assert_eq!(thread_id_of(&db, "reply-again"), thread_id_of(&db, "sent-1"));
+        assert_eq!(learned_keys(&db), vec![("gone@me.test".to_string(), "sent-1".to_string())]);
+    }
+
+    #[test]
+    fn a_reply_to_the_older_of_two_sent_messages_is_not_given_to_the_newer_one() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-a", "2026-03-02T10:00:00Z", serde_json::json!({}));
+        sent(&db, "sent-b", "2026-03-02T11:00:00Z", serde_json::json!({}));
+        received(&db, "reply-b", "2026-03-02T12:00:00Z", serde_json::json!({"message_id": "<rb@host.test>", "in_reply_to": "<id-b@me.test>"}));
+        received(&db, "reply-a", "2026-03-02T13:00:00Z", serde_json::json!({"message_id": "<ra@host.test>", "in_reply_to": "<id-a@me.test>"}));
+        assert_eq!(thread_id_of(&db, "reply-b"), thread_id_of(&db, "sent-b"));
+        assert_eq!(thread_id_of(&db, "reply-a"), thread_id_of(&db, "sent-a"));
+        assert_ne!(thread_id_of(&db, "sent-a"), thread_id_of(&db, "sent-b"));
+    }
+
+    #[test]
+    fn a_reply_is_not_attached_to_a_sent_message_that_does_not_fit() {
+        let cases: [(&str, &str, &str, &str, &str); 5] = [
+            ("another subject", "Something else", ME, THEM, "2026-03-02T09:00:00Z"),
+            ("another correspondent", TOPIC, ME, "someone@else.test", "2026-03-02T09:00:00Z"),
+            ("sent after the reply", TOPIC, ME, THEM, "2026-03-02T13:00:00Z"),
+            ("sent over a month before", TOPIC, ME, THEM, "2026-01-05T09:00:00Z"),
+            ("not a sent message", TOPIC, ME, THEM, "2026-03-02T09:00:00Z"),
+        ];
+        for (name, subject, from, to, date) in cases {
+            let (_d, db) = open_db();
+            let folder = if name == "not a sent message" { "archive" } else { "sent" };
+            thread_msg(&db, "candidate", folder, subject, from, to, date, serde_json::json!({}));
+            received(&db, "reply", "2026-03-02T12:00:00Z", serde_json::json!({"message_id": "<r@host.test>", "in_reply_to": "<gone@me.test>"}));
+            assert_ne!(thread_id_of(&db, "reply"), thread_id_of(&db, "candidate"), "{}", name);
+            assert!(learned_keys(&db).is_empty(), "{}", name);
+        }
+    }
+
+    #[test]
+    fn a_reply_to_an_id_that_is_known_learns_nothing() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": "<known@me.test>"}));
+        received(&db, "reply", "2026-03-02T12:00:00Z", serde_json::json!({"message_id": "<r@host.test>", "in_reply_to": "<known@me.test>"}));
+        assert_eq!(thread_id_of(&db, "reply"), thread_id_of(&db, "sent-1"));
+        assert!(learned_keys(&db).is_empty());
+    }
+
+    #[test]
+    fn a_sent_message_never_learns_an_id_from_its_own_reply_headers() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({}));
+        sent(&db, "sent-2", "2026-03-02T10:00:00Z", serde_json::json!({"in_reply_to": "<gone@me.test>"}));
+        assert!(learned_keys(&db).is_empty());
+        assert_ne!(thread_id_of(&db, "sent-2"), thread_id_of(&db, "sent-1"));
+    }
+
+    #[test]
+    fn a_learned_id_goes_with_the_message_it_was_learned_for() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({}));
+        received(&db, "reply", "2026-03-02T12:00:00Z", serde_json::json!({"message_id": "<r@host.test>", "in_reply_to": "<gone@me.test>"}));
+        assert_eq!(learned_keys(&db).len(), 1);
+        db.delete_message_by_aster_id("sent-1").unwrap();
+        assert!(learned_keys(&db).is_empty());
     }
 
     #[test]

@@ -937,6 +937,51 @@ mod tests {
         assert_eq!(body["to"], json!(["to@x.com"]));
     }
 
+    #[tokio::test]
+    async fn a_reply_sent_over_jmap_keeps_its_reply_headers_in_the_sent_copy() {
+        let (ctx, _a, _d) = test_ctx();
+        {
+            let mut s = ctx.session.write().await;
+            s.identity_key = Some("ik".to_string());
+            s.vault_passphrase = b"vault-pass".to_vec();
+        }
+        ctx.db
+            .upsert_cached_message(
+                "parent",
+                "inbox",
+                Some("S"),
+                Some("them@x.test"),
+                None,
+                None,
+                1,
+                None,
+                Some(r#"{"message_id":"<parent@x.test>","references":"<root@x.test>"}"#),
+            )
+            .unwrap();
+        ctx.db
+            .upsert_cached_message("d1", "drafts", Some("Re: S"), None, Some("them@x.test"), None, 1, Some("hi"), Some(r#"{"reply_to_id":"parent"}"#))
+            .unwrap();
+        let msg = ctx.db.get_cached_message("d1").unwrap().unwrap();
+        let mut body = submission_body(&ctx, &msg, "d1", "tester@aster.test".to_string(), None, None)
+            .await
+            .unwrap();
+        // The order the submission follows: the reply is resolved, then the copy is made.
+        let reply = draft_reply(&ctx, &msg);
+        body["in_reply_to"] = json!(reply.in_reply_to.clone().unwrap());
+        attach_sent_copy(&ctx, &mut body).await;
+        let opened = crate::crypto::envelope::decrypt_envelope(
+            body["encrypted_envelope"].as_str().unwrap(),
+            body["envelope_nonce"].as_str(),
+            b"vault-pass",
+            Some("ik"),
+            &[],
+        )
+        .unwrap();
+        let env: Value = serde_json::from_str(&opened).unwrap();
+        assert_eq!(env["in_reply_to"], "<root@x.test> <parent@x.test>");
+        assert_eq!(env["references"], "<root@x.test> <parent@x.test>");
+    }
+
     #[test]
     fn strip_header_chars_removes_crlf_nul() {
         assert_eq!(strip_header_chars("a\r\nb\0c"), "abc");
