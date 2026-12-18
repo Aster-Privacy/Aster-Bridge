@@ -5476,6 +5476,65 @@ mod tests {
     }
 
     #[test]
+    fn a_conversation_with_a_correspondent_stays_one_thread_though_sent_copies_lack_the_ids_they_went_out_under() {
+        let me = "alice@example.test";
+        let them = "bob@example.test";
+        // What the bridge writes for a sent copy: no Message-ID of the server's choosing,
+        // and the chain of a reply when there is one.
+        let sent_copy = |subject: &str, at: &str, chain: Option<&str>| {
+            let mut json = serde_json::json!({
+                "subject": subject,
+                "from": {"name": "", "email": me},
+                "to": [{"name": "", "email": them}],
+                "date": at,
+                "body_text": "hi",
+            });
+            if let Some(chain) = chain {
+                json["in_reply_to"] = serde_json::json!(chain);
+                json["references"] = serde_json::json!(chain);
+            }
+            json
+        };
+        let reply = |at: &str, message_id: &str, in_reply_to: &str, references: &str| {
+            serde_json::json!({
+                "subject": "Re: Project question",
+                "from": {"name": "Bob", "email": them},
+                "to": [me],
+                "date": at,
+                "body_text": "hello",
+                "message_id": message_id,
+                "in_reply_to": in_reply_to,
+                "references": references,
+            })
+        };
+        let (_dir, db) = temp_db();
+        let chain_two = "<sent-1-id@example.test> <reply-1@mail.test>";
+        let chain_three = "<sent-1-id@example.test> <reply-1@mail.test> <sent-2-id@example.test> <reply-2@mail.test>";
+        let conversation = [
+            ("sent", "s1", sent_copy("Project question", "2026-03-02T09:00:00Z", None)),
+            ("inbox", "r1", reply("2026-03-02T09:30:00Z", "<reply-1@mail.test>", "<sent-1-id@example.test>", "<sent-1-id@example.test>")),
+            ("sent", "s2", sent_copy("Re: Project question", "2026-03-02T10:00:00Z", Some(chain_two))),
+            (
+                "inbox",
+                "r2",
+                reply("2026-03-02T10:30:00Z", "<reply-2@mail.test>", "<sent-2-id@example.test>", "<sent-1-id@example.test> <reply-1@mail.test> <sent-2-id@example.test>"),
+            ),
+            ("sent", "s3", sent_copy("Re: Project question", "2026-03-02T18:00:00Z", Some(chain_three))),
+        ];
+        for (folder, id, envelope) in &conversation {
+            let item = item_with_envelope(id, envelope);
+            assert!(cache_mail_item(&db, folder, &item, b"pass", IK, &[], &[]).was_new, "{}", id);
+        }
+        let thread = |id: &str| {
+            let msg = db.get_cached_message(id).unwrap().unwrap();
+            msg.thread_id.unwrap_or(msg.aster_id)
+        };
+        for (_, id, _) in &conversation {
+            assert_eq!(thread(id), "s1", "{} should be in the conversation's thread", id);
+        }
+    }
+
+    #[test]
     fn recaching_a_message_keeps_its_thread_id() {
         let (_dir, db) = temp_db();
         let json = serde_json::json!({
