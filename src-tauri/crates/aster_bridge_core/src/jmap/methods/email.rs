@@ -75,9 +75,11 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
         .db
         .get_attachment_meta_for_messages(&stored)
         .unwrap_or_default();
-    if !with_body && wants("size") {
-        let sized: Vec<String> = attachment_meta.keys().cloned().collect();
-        messages.extend(ctx.db.get_cached_messages(&sized, true).unwrap_or_default());
+    // The size of a message with attachments, and which of its attachments sit inside
+    // the body, both depend on the body text.
+    if !with_body && (wants("size") || wants("bodyStructure") || wants("attachments")) {
+        let needing_body: Vec<String> = attachment_meta.keys().cloned().collect();
+        messages.extend(ctx.db.get_cached_messages(&needing_body, true).unwrap_or_default());
     }
 
     for id in &want {
@@ -179,13 +181,15 @@ fn serialize_email(
         }
     }
 
+    let trust_note = crate::message_render::trust_note_suffix(&meta, is_html);
+    let text_to_search: Option<Vec<&str>> = m.body_text.as_deref().map(|b| vec![b, trust_note.as_str()]);
     let html_body = if is_html { vec![body_part.clone()] } else { vec![] };
     let text_body = if !is_html { vec![body_part.clone()] } else { vec![] };
     let attachment_parts: Vec<Value> = attachments
         .iter()
         .enumerate()
         .map(|(i, a)| {
-            let inline = a.is_inline && a.content_id.is_some();
+            let inline = is_html && crate::message_render::is_embedded_in(a, text_to_search.as_deref());
             json!({
                 "partId": format!("{}", i + 2),
                 "blobId": crate::jmap::blob::attachment_blob_id(&m.aster_id, a.seq),
@@ -1519,6 +1523,50 @@ mod tests {
         assert_eq!(v.pointer("/keywords/$seen"), Some(&json!(true)));
     }
 
+    fn photo_part(seq: i64, cid: &str) -> CachedAttachment {
+        CachedAttachment {
+            seq,
+            name: format!("IMG_{}.jpeg", seq),
+            content_type: "image/jpeg".to_string(),
+            content_id: Some(cid.to_string()),
+            is_inline: true,
+            size: 10,
+            data: vec![0; 10],
+        }
+    }
+
+    #[test]
+    fn serialize_email_calls_a_photo_inline_only_when_the_body_points_at_it() {
+        let mut m = cached("e5", "inbox");
+        m.body_text = Some("<p>see</p><img src=\"cid:shown@x\">".to_string());
+        m.raw_headers = Some(json!({"is_html": true}).to_string());
+        let parts = [photo_part(0, "<shown@x>"), photo_part(1, "<never-mentioned@x>")];
+        let v = serialize_email(&m, &HashMap::new(), &None, false, &parts, &[]);
+        let sub_parts = v.pointer("/bodyStructure/subParts").and_then(|p| p.as_array()).unwrap();
+        let disposition = |name: &str| {
+            sub_parts
+                .iter()
+                .find(|p| p["name"] == json!(name))
+                .map(|p| p["disposition"].clone())
+                .unwrap()
+        };
+        assert_eq!(disposition("IMG_0.jpeg"), json!("inline"));
+        assert_eq!(disposition("IMG_1.jpeg"), json!("attachment"));
+    }
+
+    #[test]
+    fn serialize_email_lists_every_photo_as_an_attachment_when_the_body_has_no_references() {
+        let mut m = cached("e6", "inbox");
+        m.body_text = Some("<div>On Fri, someone wrote:</div>".to_string());
+        m.raw_headers = Some(json!({"is_html": true}).to_string());
+        let parts = [photo_part(0, "<a@x>"), photo_part(1, "<b@x>")];
+        let v = serialize_email(&m, &HashMap::new(), &None, false, &parts, &[]);
+        let sub_parts = v.pointer("/bodyStructure/subParts").and_then(|p| p.as_array()).unwrap();
+        let named: Vec<_> = sub_parts.iter().filter(|p| p.get("name").is_some()).collect();
+        assert_eq!(named.len(), 2);
+        assert!(named.iter().all(|p| p["disposition"] == json!("attachment")));
+    }
+
     #[test]
     fn serialize_email_threadid_falls_back_to_id() {
         let mut m = cached("e2", "inbox");
@@ -1742,6 +1790,41 @@ mod tests {
                 "args: {}",
                 args
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn get_gives_the_structure_of_photos_the_body_never_mentions_as_attachments() {
+        // A client asks for the structure alone, with no body properties. The decision
+        // between inline and attachment needs the body text, so it must still be loaded.
+        let (ctx, _d) = test_ctx();
+        let mut m = cached("s1", "inbox");
+        m.raw_headers = Some(json!({"is_html": true, "attachment_count": 2}).to_string());
+        m.body_text = Some("<p>photos below</p><img src=\"cid:shown@x\">".to_string());
+        insert_msg(&ctx, &m);
+        let photo = |seq: i64, name: &str, cid: &str| CachedAttachment {
+            seq,
+            name: name.to_string(),
+            content_type: "image/jpeg".to_string(),
+            content_id: Some(cid.to_string()),
+            is_inline: true,
+            size: 16,
+            data: vec![b'x'; 16],
+        };
+        ctx.db
+            .replace_message_attachments("s1", &[photo(0, "shown.jpeg", "<shown@x>"), photo(1, "extra.jpeg", "<never@x>")])
+            .unwrap();
+        ctx.db.set_attachments_state("s1", ATTACHMENTS_STORED).unwrap();
+        for properties in [json!(["bodyStructure"]), json!(["attachments"]), json!(["bodyStructure", "hasAttachment"])] {
+            let res = ok(get(&ctx, json!({"ids": ["s1"], "properties": properties})).await);
+            let parts = res["list"][0]
+                .pointer("/bodyStructure/subParts")
+                .or_else(|| res["list"][0].pointer("/attachments"))
+                .and_then(|p| p.as_array())
+                .unwrap_or_else(|| panic!("no parts for {}: {}", properties, res));
+            let disposition = |name: &str| parts.iter().find(|p| p["name"] == json!(name)).map(|p| p["disposition"].clone());
+            assert_eq!(disposition("shown.jpeg"), Some(json!("inline")), "{}", properties);
+            assert_eq!(disposition("extra.jpeg"), Some(json!("attachment")), "{}", properties);
         }
     }
 

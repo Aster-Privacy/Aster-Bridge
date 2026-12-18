@@ -238,6 +238,41 @@ pub(crate) fn clean_content_id(cid: &str) -> String {
         .to_string()
 }
 
+/// Whether `html` points at the part with this content id as `cid:<id>`.
+fn html_references_cid(html: &str, cid: &str) -> bool {
+    let cid = cid.to_ascii_lowercase();
+    let html = html.to_ascii_lowercase();
+    for needle in [format!("cid:{}", cid), format!("cid:{}", percent_encode(&cid).to_ascii_lowercase())] {
+        let mut from = 0;
+        while let Some(at) = html[from..].find(&needle) {
+            let end = from + at + needle.len();
+            let next = html[end..].chars().next();
+            if !next.is_some_and(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '@' | '+' | '%')) {
+                return true;
+            }
+            from = end;
+        }
+    }
+    false
+}
+
+/// An attachment sits inside the message only when the message's HTML points at it.
+/// One that carries a content id but is never pointed at (a mail app often gives every
+/// attached file one) is an ordinary attachment, or a client shows it nowhere at all.
+/// Without the HTML at hand, the content id is all there is to go on.
+pub(crate) fn is_embedded_in(a: &CachedAttachment, html: Option<&[&str]>) -> bool {
+    let Some(cid) = a.content_id.as_deref().map(clean_content_id).filter(|c| !c.is_empty()) else {
+        return false;
+    };
+    if !a.is_inline {
+        return false;
+    }
+    match html {
+        Some(parts) => parts.iter().any(|h| html_references_cid(h, &cid)),
+        None => true,
+    }
+}
+
 fn split_content_type(ct: &str) -> (String, String) {
     let cleaned = sanitize_header(ct);
     let main = cleaned.split(';').next().unwrap_or("").trim();
@@ -805,14 +840,9 @@ fn render_with(
     );
     let mut inline: Vec<&CachedAttachment> = Vec::new();
     let mut regular: Vec<&CachedAttachment> = Vec::new();
+    let html_parts: Option<Vec<&str>> = text.body.map(|b| vec![b, text.suffix.as_str()]);
     for a in attachments {
-        if is_html
-            && a.is_inline
-            && a.content_id
-                .as_deref()
-                .map(|c| !c.trim().is_empty())
-                .unwrap_or(false)
-        {
+        if is_html && is_embedded_in(a, html_parts.as_deref()) {
             inline.push(a);
         } else {
             regular.push(a);
@@ -1310,7 +1340,11 @@ X-Evil"
         logo.is_inline = true;
         logo.content_id = Some("<logo@x>".to_string());
         let pdf = att(1, "doc.pdf", "application/pdf", b"pdf");
-        let both = render(&msg(Some("<p>b</p>"), Some("{\"is_html\":true}"), ATTACHMENTS_STORED), &[logo, pdf], true);
+        let both = render(
+            &msg(Some("<p>b</p><img src=\"cid:logo@x\">"), Some("{\"is_html\":true}"), ATTACHMENTS_STORED),
+            &[logo, pdf],
+            true,
+        );
         assert_eq!(outer_boundary_of(&both), format!("=_aster_{}_0", hex));
         assert!(both.part_header("1").unwrap().contains(&format!("=_aster_{}_1", hex)));
     }
@@ -1344,7 +1378,7 @@ X-Evil"
         logo.content_id = Some("<logo@x>".to_string());
         let pdf = att(1, "doc.pdf", "application/pdf", b"pdf");
         let inner = boundary_for("msg-1", 1, 0);
-        let body = format!("<p>--{}</p>", inner);
+        let body = format!("<p>--{}</p><img src=\"cid:logo@x\">", inner);
         let text = TextPart {
             body: Some(&body),
             body_len_hint: 0,
@@ -1358,5 +1392,89 @@ X-Evil"
         let r = render(&m, &[logo, pdf], true);
         assert!(r.part_header("1").unwrap().contains(&inner_used));
         assert_eq!(r.size, r.text.len());
+    }
+
+    fn photo(seq: i64, name: &str, cid: &str) -> CachedAttachment {
+        let mut a = att(seq, name, "image/jpeg", &[7u8; 20]);
+        a.is_inline = true;
+        a.content_id = Some(cid.to_string());
+        a
+    }
+
+    fn html_msg(body: &str) -> CachedMessage {
+        msg(Some(body), Some("{\"is_html\":true}"), ATTACHMENTS_STORED)
+    }
+
+    #[test]
+    fn photos_with_a_content_id_that_the_body_never_mentions_are_ordinary_attachments() {
+        // A mail app often gives every attached file a content id. A client shows an inline
+        // part only where the HTML points at it, so these would otherwise appear nowhere.
+        let atts = vec![photo(0, "IMG_1.jpeg", "<photo-a@example.test>"), photo(1, "IMG_2.jpeg", "<photo-b@example.test>")];
+        let r = render(&html_msg("<div dir=\"ltr\">On Fri, someone wrote:</div>"), &atts, true);
+        assert!(r.header().contains("multipart/mixed"), "{}", r.header());
+        assert!(!r.text.contains("multipart/related"));
+        for section in ["2", "3"] {
+            let header = r.part_header(section).unwrap();
+            assert!(header.contains("Content-Disposition: attachment"), "{}", header);
+        }
+        assert!(!r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn a_photo_the_body_points_at_stays_inline() {
+        let atts = vec![photo(0, "IMG_1.jpeg", "<pic1@x>")];
+        let r = render(&html_msg("<p>look</p><img src=\"cid:pic1@x\">"), &atts, true);
+        assert!(r.header().contains("multipart/related"), "{}", r.header());
+        assert!(r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn only_the_photos_the_body_points_at_are_inline_when_there_are_both() {
+        let atts = vec![photo(0, "inline.jpeg", "<in@x>"), photo(1, "attached.jpeg", "<other@x>")];
+        let r = render(&html_msg("<img src=\"cid:in@x\">"), &atts, true);
+        assert!(r.header().contains("multipart/mixed"));
+        assert!(r.text.contains("multipart/related"));
+        assert_eq!(r.text.matches("Content-Disposition: inline").count(), 1);
+        assert_eq!(r.text.matches("Content-Disposition: attachment").count(), 1);
+    }
+
+    #[test]
+    fn a_reference_is_found_whatever_its_case_quoting_or_encoding() {
+        for body in [
+            "<img src=\"CID:Pic1@X\">",
+            "<img src='cid:pic1@x'>",
+            "<img src=cid:pic1@x>",
+            "<img src=\"cid:pic1%40x\">",
+            "<div style=\"background:url(cid:pic1@x)\">",
+        ] {
+            let r = render(&html_msg(body), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+            assert!(r.text.contains("Content-Disposition: inline"), "{}", body);
+        }
+    }
+
+    #[test]
+    fn a_reference_to_a_longer_content_id_is_not_a_reference_to_a_shorter_one() {
+        let r = render(&html_msg("<img src=\"cid:pic10@x\">"), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+        assert!(!r.text.contains("Content-Disposition: inline"));
+        let r = render(&html_msg("<img src=\"cid:pic1@x.example\">"), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+        assert!(!r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn a_plain_text_message_never_has_inline_parts() {
+        let r = render(&msg(Some("see attached"), None, ATTACHMENTS_STORED), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+        assert!(!r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn without_the_body_the_content_id_decides_as_before() {
+        let a = photo(0, "p.jpeg", "<pic1@x>");
+        assert!(is_embedded_in(&a, None));
+        assert!(!is_embedded_in(&a, Some(&["<p>nothing</p>"])));
+        assert!(is_embedded_in(&a, Some(&["<p>nothing</p>", "<img src=\"cid:pic1@x\">"])));
+        let mut not_inline = photo(0, "p.jpeg", "<pic1@x>");
+        not_inline.is_inline = false;
+        assert!(!is_embedded_in(&not_inline, Some(&["<img src=\"cid:pic1@x\">"])));
+        assert!(!is_embedded_in(&att(0, "a.txt", "text/plain", b"x"), None));
     }
 }
