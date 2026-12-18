@@ -405,6 +405,30 @@ pub fn attach_sent_copy(
     )
 }
 
+/// The headers a sent copy keeps so the copy can be threaded like any other message.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct SentCopyHeaders {
+    pub message_id: Option<String>,
+    pub in_reply_to: Option<String>,
+    pub references: Option<String>,
+}
+
+impl SentCopyHeaders {
+    /// The reply headers of a message a client submitted, written as header values.
+    pub fn from_submitted(raw_message: &[u8], message_id: Option<&str>) -> Self {
+        let headers = ReplyHeaders::from_mime(raw_message);
+        let join = |ids: &[String]| {
+            let value = ids.iter().map(|id| format!("<{}>", id)).collect::<Vec<_>>().join(" ");
+            (!value.is_empty()).then_some(value)
+        };
+        Self {
+            message_id: message_id.map(str::to_string),
+            in_reply_to: join(&headers.in_reply_to),
+            references: join(&headers.references),
+        }
+    }
+}
+
 pub fn stores_sent_copy(payload: &Value) -> bool {
     payload
         .get("encrypted_envelope")
@@ -421,6 +445,30 @@ pub fn attach_sent_copy_with_message_id(
     seal_to_identity: bool,
     message_id: Option<&str>,
 ) {
+    let headers = SentCopyHeaders {
+        message_id: message_id.map(str::to_string),
+        ..Default::default()
+    };
+    attach_sent_copy_with_headers(
+        payload,
+        from_email,
+        plain_text,
+        identity_key,
+        passphrase,
+        seal_to_identity,
+        &headers,
+    );
+}
+
+pub fn attach_sent_copy_with_headers(
+    payload: &mut Value,
+    from_email: &str,
+    plain_text: Option<&str>,
+    identity_key: Option<&str>,
+    passphrase: &[u8],
+    seal_to_identity: bool,
+    headers: &SentCopyHeaders,
+) {
     let storage_key = crate::crypto::envelope_v2::envelope_v2_write_key();
     attach_sent_copy_with_storage_key(
         payload,
@@ -429,7 +477,7 @@ pub fn attach_sent_copy_with_message_id(
         identity_key,
         passphrase,
         seal_to_identity,
-        message_id,
+        headers,
         storage_key.as_deref(),
     );
 }
@@ -442,7 +490,7 @@ fn attach_sent_copy_with_storage_key(
     identity_key: Option<&str>,
     passphrase: &[u8],
     seal_to_identity: bool,
-    message_id: Option<&str>,
+    headers: &SentCopyHeaders,
     storage_key: Option<&[u8; 32]>,
 ) {
     let Some(identity_key) = identity_key.filter(|k| !k.is_empty()) else {
@@ -460,8 +508,18 @@ fn attach_sent_copy_with_storage_key(
         .unwrap_or(from_email)
         .to_string();
     let mut envelope = sent_envelope(payload, &sender, plain_text);
-    if let Some(message_id) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(message_id) = headers.message_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
         envelope["message_id"] = json!(message_id);
+    }
+    let non_empty = |v: Option<&str>| v.map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    let in_reply_to = non_empty(headers.in_reply_to.as_deref())
+        .or_else(|| non_empty(payload.get("in_reply_to").and_then(|v| v.as_str())));
+    let references = non_empty(headers.references.as_deref()).or_else(|| in_reply_to.clone());
+    if let Some(value) = in_reply_to {
+        envelope["in_reply_to"] = json!(value);
+    }
+    if let Some(value) = references {
+        envelope["references"] = json!(value);
     }
     let envelope = envelope.to_string();
     if seal_to_identity {
@@ -771,6 +829,66 @@ mod tests {
         assert_eq!(env["message_id"], "<chosen@client.example>");
     }
 
+    fn open_sent_copy(payload: &Value) -> Value {
+        let opened = crate::crypto::envelope::decrypt_envelope(
+            payload["encrypted_envelope"].as_str().unwrap(),
+            payload["envelope_nonce"].as_str(),
+            b"vault-pass",
+            Some("ik"),
+            &[],
+        )
+        .unwrap();
+        serde_json::from_str(&opened).unwrap()
+    }
+
+    #[test]
+    fn a_sent_reply_keeps_the_chain_it_answers_so_the_copy_threads_with_the_conversation() {
+        let mut payload = json!({
+            "to": ["a@x.test"], "subject": "Re: S", "body": "hello", "is_html": false,
+            "in_reply_to": "<root@x.test> <parent@x.test>",
+        });
+        attach_sent_copy(&mut payload, "me@aster.test", None, Some("ik"), b"vault-pass", false);
+        let env = open_sent_copy(&payload);
+        assert_eq!(env["in_reply_to"], "<root@x.test> <parent@x.test>");
+        assert_eq!(env["references"], "<root@x.test> <parent@x.test>");
+    }
+
+    #[test]
+    fn a_sent_message_that_answers_nothing_has_no_reply_headers() {
+        let mut payload = json!({"to": ["a@x.test"], "subject": "S", "body": "hello", "is_html": false});
+        attach_sent_copy(&mut payload, "me@aster.test", None, Some("ik"), b"vault-pass", false);
+        let env = open_sent_copy(&payload);
+        assert!(env.get("in_reply_to").is_none());
+        assert!(env.get("references").is_none());
+    }
+
+    #[test]
+    fn the_reply_headers_of_a_submitted_message_are_kept_as_the_client_wrote_them() {
+        let raw = b"Message-ID: <me@client.test>\r\nIn-Reply-To: <parent@x.test>\r\nReferences: <root@x.test>\r\n <parent@x.test>\r\nSubject: Re: S\r\n\r\nhi\r\n";
+        let headers = SentCopyHeaders::from_submitted(raw, Some("<me@client.test>"));
+        assert_eq!(headers.message_id.as_deref(), Some("<me@client.test>"));
+        assert_eq!(headers.in_reply_to.as_deref(), Some("<parent@x.test>"));
+        assert_eq!(headers.references.as_deref(), Some("<root@x.test> <parent@x.test>"));
+
+        let mut payload = json!({"to": ["a@x.test"], "subject": "Re: S", "body": "hello", "is_html": false});
+        attach_sent_copy_with_headers(&mut payload, "me@aster.test", None, Some("ik"), b"vault-pass", false, &headers);
+        let env = open_sent_copy(&payload);
+        assert_eq!(env["message_id"], "<me@client.test>");
+        assert_eq!(env["in_reply_to"], "<parent@x.test>");
+        assert_eq!(env["references"], "<root@x.test> <parent@x.test>");
+    }
+
+    #[test]
+    fn a_submitted_message_with_only_in_reply_to_uses_it_for_references_too() {
+        let raw = b"In-Reply-To: <parent@x.test>\r\nSubject: Re: S\r\n\r\nhi\r\n";
+        let headers = SentCopyHeaders::from_submitted(raw, None);
+        let mut payload = json!({"to": ["a@x.test"], "subject": "Re: S", "body": "hello", "is_html": false});
+        attach_sent_copy_with_headers(&mut payload, "me@aster.test", None, Some("ik"), b"vault-pass", false, &headers);
+        let env = open_sent_copy(&payload);
+        assert_eq!(env["references"], "<parent@x.test>");
+        assert!(SentCopyHeaders::from_submitted(b"Subject: S\r\n\r\nhi\r\n", None) == SentCopyHeaders::default());
+    }
+
     #[test]
     fn attach_sent_copy_seals_to_the_identity_key_when_enabled() {
         let key = crate::crypto::account_key::tests::protected_keypair("vault-pass")
@@ -930,7 +1048,10 @@ mod tests {
             Some(identity_key),
             b"vault-pass",
             seal_to_identity,
-            Some("<v2@client.example>"),
+            &SentCopyHeaders {
+                message_id: Some("<v2@client.example>".to_string()),
+                ..Default::default()
+            },
             key,
         );
         payload

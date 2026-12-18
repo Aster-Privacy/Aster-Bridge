@@ -1126,14 +1126,15 @@ pub async fn build_send_payload_blocking(
             .and_then(|m| m.message_id())
             .map(|id| format!("<{}>", id.trim().trim_matches(&['<', '>'][..]).trim()))
             .filter(|id| id.len() > 2);
-        crate::smtp::reply_thread::attach_sent_copy_with_message_id(
+        let headers = crate::smtp::reply_thread::SentCopyHeaders::from_submitted(&raw_message, message_id.as_deref());
+        crate::smtp::reply_thread::attach_sent_copy_with_headers(
             &mut payload,
             &session_email,
             plain_text.as_deref(),
             identity_key.as_deref().map(|k| k.as_str()),
             &passphrase,
             seal_to_identity,
-            message_id.as_deref(),
+            &headers,
         );
         Ok(payload)
     })
