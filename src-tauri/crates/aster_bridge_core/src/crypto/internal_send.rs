@@ -1036,9 +1036,6 @@ fn enforce_private_body(has_external: bool, required: bool) -> Result<()> {
     Ok(())
 }
 
-// SMTP and JMAP prepare the owner's copy before sealing the delivery body.
-// Only built-in addresses have a known route at that point. Hosted domains
-// need a directory lookup, so leave their evidence unset.
 pub(crate) fn requires_internal_seal(payload: &Value) -> bool {
     let split = split_recipients(payload);
     !split.internal.is_empty() && !split.has_external
