@@ -2676,18 +2676,28 @@ async fn try_escrow(
     if ctx.escrow_keys.is_empty() {
         return None;
     }
+    use sha2::Digest;
+    let item = dedupe_key.split(':').next()?;
+    if ctx.account_id.is_empty() || !crate::crypto::ratchet_recovery::valid_escrow_message_id(item) {
+        return None;
+    }
+    let digest: [u8; 32] = sha2::Sha256::digest(item.as_bytes()).into();
     match try_bound_escrow(ctx, dedupe_key).await {
         BoundEscrowLookup::Opened(bound) => {
             if !bound.matches(sender, conversation_ids) {
                 tracing::warn!("ratchet escrow entry belongs to another conversation; ignored");
                 return None;
             }
+            ctx.db.remember_bound_copy(ctx.account_id, &digest).ok()?;
             let unconfirmed = bound.unconfirmed();
             let account_bound = bound.exempts_floor();
             return Some((bound.plaintext, unconfirmed, account_bound));
         }
         BoundEscrowLookup::Refused => return None,
         BoundEscrowLookup::Absent => {}
+    }
+    if ctx.db.has_bound_copy(ctx.account_id, &digest).ok()? {
+        return None;
     }
     let entry = match ctx.client.get_escrow_plaintext(ctx.access_token, dedupe_key).await {
         Ok(Some(entry)) => entry,
@@ -2701,13 +2711,16 @@ async fn try_escrow(
         tracing::warn!("ratchet escrow returned an entry for a different message; ignored");
         return None;
     }
-    crate::crypto::ratchet_recovery::decrypt_escrow_entry(
+    let plaintext = crate::crypto::ratchet_recovery::decrypt_escrow_entry(
         ctx.escrow_keys,
         dedupe_key,
         &entry.encrypted_plaintext,
         &entry.plaintext_nonce,
-    )
-    .map(|plaintext| (plaintext, true, false))
+    )?;
+    if ctx.db.has_bound_copy(ctx.account_id, &digest).ok()? {
+        return None;
+    }
+    Some((plaintext, true, false))
 }
 
 fn escrow_conversations(our_email: &str, attempt_address: &str, sender_email: &str) -> Vec<String> {
@@ -6669,7 +6682,12 @@ mod tests {
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
-        for entries in [own, other] {
+        let older = ["alice-item", dedupe].into_iter().map(|id| {
+            let aad = crate::crypto::ratchet_recovery::escrow_aad_v2(id);
+            (id.to_string(), seal(b"older body", &aad))
+        }).collect();
+        let historical_client = escrow_entries_client(older, nonce_b64.clone()).await;
+        for (entries, matching_copy) in [(own, true), (other, false)] {
             let client = escrow_entries_client(entries, nonce_b64.clone()).await;
             let (_pin_dir, pin_db) = temp_db();
             let ctx = InternalDecryptContext {
@@ -6689,6 +6707,15 @@ mod tests {
                 account_id: "account-1",
             };
             outcomes.push(try_decrypt_internal_mail(&item, &ctx).await.map(|bundle| bundle.body));
+            let historical = InternalDecryptContext { client: &historical_client, ..ctx };
+            for id in [dedupe, "alice-item"] {
+                let older = try_escrow(&historical, id, "bob@astermail.org", &[]).await;
+                if matching_copy {
+                    assert!(older.is_none());
+                } else {
+                    assert_eq!(older.unwrap().0, "older body");
+                }
+            }
         }
 
         assert_eq!(outcomes[0].as_deref(), Some("bound body"), "an entry bound to this conversation must open");
