@@ -193,6 +193,15 @@ fn clear_peer_failures(key: FailureKey) {
     peer_settled().notify_waiters();
 }
 
+#[cfg(test)]
+pub(crate) fn peer_with_one_attempt_left(peer: IpAddr) {
+    let key = FailureKey::Peer(peer_bucket(peer));
+    clear_peer_failures(key);
+    for _ in 1..PEER_FAIL_LIMIT {
+        register_peer_failure(key);
+    }
+}
+
 tokio::task_local! {
     pub(crate) static MAIL_PEER: IpAddr;
 }

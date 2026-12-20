@@ -3150,7 +3150,7 @@ async fn try_decrypt_internal_mail(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let attempts =
+    let mut attempts =
         crate::crypto::ratchet_recovery::recipient_attempts(&ratchet_obj, ctx.our_email, ctx.aliases);
     let mut opened: Option<String> = None;
     let mut sender_unverified = false;
@@ -3163,8 +3163,17 @@ async fn try_decrypt_internal_mail(
     let mut failed_steps: Vec<&str> = Vec::new();
     let mut bound_owner_unknown = false;
     let mut opening_reused = false;
-    let remaining =
-        crate::crypto::ratchet_recovery::remaining_recipient_attempts(&ratchet_obj, &attempts, &sender_email);
+    let mut remaining = crate::crypto::ratchet_recovery::remaining_recipient_attempts(
+        &ratchet_obj,
+        ctx.our_email,
+        ctx.aliases,
+        &ctx.recovery.address_keys,
+        &attempts,
+        &sender_email,
+    );
+    if attempts.is_empty() {
+        std::mem::swap(&mut attempts, &mut remaining);
+    }
     for attempt in &attempts {
         if !claims_account_bound(attempt.data) {
             continue;
@@ -7802,7 +7811,7 @@ mod tests {
         ).await;
         let ctx = InternalDecryptContext {
             our_email: "me@astermail.org",
-            aliases: &[],
+            aliases: if with_alias { &["alias@astermail.org"] } else { &[] },
             passphrase: b"pass",
             identity_key: IK,
             previous_keys: &[],

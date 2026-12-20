@@ -1659,6 +1659,33 @@ mod tests {
         drop(dir);
     }
 
+    #[tokio::test]
+    async fn smtp_reconnect_keeps_the_peer_limit() {
+        use crate::sign_in_notice::test_support::{fixture, transcript, Fixture, APP_PASSWORD};
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let peer = "192.0.2.73".parse().unwrap();
+        crate::jmap::auth::peer_with_one_attempt_left(peer);
+        let Fixture { session, db, client, passwords, dir, .. } = fixture();
+        for (ip, pass, expected) in [
+            (peer, "wxyz-wxyz-wxyz-wxyz", "535 "),
+            (peer, APP_PASSWORD, "454 "),
+            ("192.0.2.74".parse().unwrap(), APP_PASSWORD, "235 "),
+        ] {
+            let plain = base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                format!("\0tester@aster.test\0{pass}"),
+            );
+            let script = format!("EHLO client\r\nAUTH PLAIN {plain}\r\nQUIT\r\n");
+            let reply = transcript(&script, |stream| {
+                crate::jmap::auth::MAIL_PEER.scope(ip, handle_session(
+                    stream, session.clone(), client.clone(), passwords.clone(), db.clone(), None, true,
+                ))
+            }).await;
+            assert!(reply.lines().any(|line| line.starts_with(expected)), "{reply:?}");
+        }
+        drop(dir);
+    }
+
     async fn smtp_transcript(script: &str, with_tls: bool) -> String {
         let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, tls, dir } =
             crate::sign_in_notice::test_support::fixture();

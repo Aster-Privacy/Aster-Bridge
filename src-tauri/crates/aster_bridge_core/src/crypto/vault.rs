@@ -153,6 +153,10 @@ pub struct VaultContents {
     pub legacy_keks: Option<Vec<LegacyKek>>,
     #[serde(default, deserialize_with = "lenient_string_list")]
     pub legacy_identity_keys: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient_string_list")]
+    pub confirmed_own_addresses: Option<Vec<String>>,
+    #[serde(default, deserialize_with = "lenient_string_list")]
+    pub proven_own_addresses: Option<Vec<String>>,
     #[serde(default, deserialize_with = "lenient_string")]
     pub prekey_seal_key: Option<String>,
     #[serde(default, deserialize_with = "lenient_bool")]

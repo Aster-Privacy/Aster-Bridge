@@ -5262,6 +5262,30 @@ mod tests {
         assert_eq!(text.matches('\n').count(), 3);
     }
 
+    #[tokio::test]
+    async fn imap_reconnect_keeps_the_peer_limit() {
+        use crate::sign_in_notice::test_support::{fixture, transcript, Fixture, APP_PASSWORD};
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let peer = "192.0.2.71".parse().unwrap();
+        crate::jmap::auth::peer_with_one_attempt_left(peer);
+        let Fixture { session, db, client, passwords, dir, .. } = fixture();
+        for (ip, pass, expected) in [
+            (peer, "wxyz-wxyz-wxyz-wxyz", "a NO [AUTHENTICATIONFAILED]"),
+            (peer, APP_PASSWORD, "a NO [UNAVAILABLE]"),
+            ("192.0.2.72".parse().unwrap(), APP_PASSWORD, "a OK"),
+        ] {
+            let script = format!("a LOGIN tester@aster.test {pass}\r\nb LOGOUT\r\n");
+            let (tx, _rx) = broadcast::channel(16);
+            let reply = transcript(&script, |stream| {
+                crate::jmap::auth::MAIL_PEER.scope(ip, run_session(
+                    stream, session.clone(), db.clone(), client.clone(), passwords.clone(), tx, None,
+                ))
+            }).await;
+            assert!(reply.lines().any(|line| line.starts_with(expected)), "{reply:?}");
+        }
+        drop(dir);
+    }
+
     async fn imap_transcript(script: &str, with_tls: bool) -> String {
         let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, tls, dir } =
             crate::sign_in_notice::test_support::fixture();

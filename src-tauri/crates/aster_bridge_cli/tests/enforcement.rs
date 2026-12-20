@@ -531,6 +531,20 @@ fn commands_explain_what_they_need() {
 }
 
 #[test]
+fn logout_preserves_saved_account_floors() {
+    for args in [&["logout"][..], &["logout", "--keep-cache"][..]] {
+        let env = Env::new();
+        env.login();
+        let floors = env.data.join("vault_floor");
+        std::fs::create_dir_all(&floors).unwrap();
+        let record = floors.join("test-account");
+        std::fs::write(&record, b"saved").unwrap();
+        env.json(args).expect(0);
+        assert_eq!(std::fs::read(record).unwrap(), b"saved");
+    }
+}
+
+#[test]
 fn logout_removes_the_account_and_keys() {
     let env = Env::new();
     env.login();
