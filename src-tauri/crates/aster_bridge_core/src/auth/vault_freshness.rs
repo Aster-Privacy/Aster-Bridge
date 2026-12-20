@@ -684,6 +684,26 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn protected_packets_require_complete_integrity_records() {
+        use pgp::crypto::sym::SymmetricKeyAlgorithm;
+        use pgp::packet::SymEncryptedProtectedData;
+
+        let algorithm = SymmetricKeyAlgorithm::AES128;
+        let key = [0u8; 16];
+        for size in 0..40 {
+            assert!(algorithm.decrypt_protected(&key, &mut vec![0; size]).is_err());
+        }
+        for complete in [0, 80] {
+            for tail in 1..16 {
+                let mut packet = vec![2, 7, 3, 0];
+                packet.resize(4 + 32 + complete + tail + 16, 0);
+                let encrypted = SymEncryptedProtectedData::from_slice(Default::default(), &packet).unwrap();
+                assert!(matches!(encrypted.decrypt(&key, None), Err(pgp::errors::Error::InvalidInput)));
+            }
+        }
+    }
+
+    #[test]
     fn invalid_wraps_are_skipped_before_a_valid_cross_identity_signature() {
         let previous = aster_crypto::generate_keypair("tester", "tester@aster.test").unwrap();
         let current = aster_crypto::generate_keypair("tester", "tester@aster.test").unwrap();

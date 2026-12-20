@@ -439,6 +439,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn control_accepts_new_calls_after_idle_connections_close() {
+        let dir = tempfile::tempdir().unwrap();
+        let _server = start(dir.path(), echo_handler()).await.unwrap();
+        let client = ControlClient::discover(dir.path()).unwrap();
+        let mut idle = Vec::new();
+        for _ in 0..32 {
+            idle.push(TcpStream::connect((LOOPBACK_HOST, client.port)).await.unwrap());
+        }
+        let result = tokio::time::timeout(Duration::from_secs(3), client.call("ping", Value::Null)).await;
+        assert!(matches!(result, Ok(Err(CallError::Unreachable))));
+        drop(idle);
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while client.call("ping", Value::Null).await.is_err() {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+    }
+
+    #[tokio::test]
     async fn control_file_is_removed_when_server_drops() {
         let dir = tempfile::tempdir().unwrap();
         let server = start(dir.path(), echo_handler()).await.unwrap();
