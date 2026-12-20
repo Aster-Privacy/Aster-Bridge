@@ -7756,7 +7756,11 @@ mod tests {
             &confirmed_pin(&sender_b64),
         )
         .unwrap();
-        let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
+        let client = sender_directory(
+            Some(sender_b64.clone()),
+            vec![history_entry(&sender_b64, Some("2026-06-01T00:00:00Z"), None)],
+            false,
+        ).await;
         let ctx = InternalDecryptContext {
             our_email: "me@astermail.org",
             aliases: &[],
@@ -8092,7 +8096,11 @@ mod tests {
             &confirmed_pin(&sender_b64),
         )
         .unwrap();
-        let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
+        let client = sender_directory(
+            Some(sender_b64.clone()),
+            vec![history_entry(&sender_b64, Some("2026-06-01T00:00:00Z"), None)],
+            false,
+        ).await;
         let ctx = InternalDecryptContext {
             our_email: "me@astermail.org",
             aliases: &[],
