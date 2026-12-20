@@ -231,8 +231,20 @@ fn serialize_email(
     full_map.insert("size".to_string(), message_size);
     full_map.insert("receivedAt".to_string(), json!(received_at));
     full_map.insert("messageId".to_string(), json!(message_id.map(|m| vec![m])));
-    full_map.insert("inReplyTo".to_string(), Value::Null);
-    full_map.insert("references".to_string(), Value::Null);
+    let message_id_list = |key: &str| -> Value {
+        let ids = meta
+            .get(key)
+            .and_then(|v| v.as_str())
+            .map(crate::threading::reply_header_ids)
+            .unwrap_or_default();
+        if ids.is_empty() {
+            Value::Null
+        } else {
+            json!(ids)
+        }
+    };
+    full_map.insert("inReplyTo".to_string(), message_id_list("in_reply_to"));
+    full_map.insert("references".to_string(), message_id_list("references"));
     full_map.insert("sender".to_string(), from.clone());
     full_map.insert("from".to_string(), from);
     full_map.insert("to".to_string(), to);
@@ -1529,6 +1541,30 @@ mod tests {
             Some(&json!(true))
         );
         assert_eq!(v.pointer("/keywords/$seen"), Some(&json!(true)));
+    }
+
+    #[test]
+    fn serialize_email_lists_the_messages_it_answers() {
+        let mut m = cached("e3", "inbox");
+        m.raw_headers = Some(
+            json!({
+                "message_id": "<c@x.test>",
+                "in_reply_to": "<b@x.test>",
+                "references": "<a@x.test> <b@x.test>",
+            })
+            .to_string(),
+        );
+        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        assert_eq!(v.get("inReplyTo"), Some(&json!(["b@x.test"])));
+        assert_eq!(v.get("references"), Some(&json!(["a@x.test", "b@x.test"])));
+    }
+
+    #[test]
+    fn serialize_email_has_no_reply_ids_for_a_message_that_answers_nothing() {
+        let m = cached("e4", "inbox");
+        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        assert_eq!(v.get("inReplyTo"), Some(&Value::Null));
+        assert_eq!(v.get("references"), Some(&Value::Null));
     }
 
     #[test]
