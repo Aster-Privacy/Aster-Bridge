@@ -156,9 +156,11 @@ impl ContactsKeys {
             ));
         }
 
+        let msg = super::field_binding::field_bytes(&ciphertext, aad)
+            .ok_or_else(|| BridgeError::Crypto("contact field format mismatch".to_string()))?;
         let plaintext = self
             .cipher()?
-            .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &ciphertext, aad })
+            .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg, aad })
             .map_err(|_| BridgeError::Crypto("contact decrypt failed".to_string()))?;
 
         let mut json = String::from_utf8(plaintext)
@@ -213,7 +215,11 @@ impl ContactsKeys {
             .map_err(|_| BridgeError::Crypto("contact encrypt failed".to_string()))?;
         plaintext.zeroize();
 
-        let encrypted_data = STANDARD.encode(&ciphertext);
+        let encrypted_data = if aad == super::field_binding::RESEALED {
+            STANDARD.encode([super::field_binding::PREFIX, ciphertext.as_slice()].concat())
+        } else {
+            STANDARD.encode(&ciphertext)
+        };
         let data_nonce = STANDARD.encode(nonce_bytes);
         let integrity_hash = self.integrity_hash(&encrypted_data, &data_nonce, CONTACT_DATA_VERSION);
 
@@ -258,6 +264,17 @@ mod tests {
         assert_eq!(opened, payload);
         assert!(opened.get("_version").is_none());
         assert!(opened.get("_encrypted_at").is_none());
+    }
+
+    #[test]
+    fn resealed_contact_round_trip_keeps_format() {
+        let keys = test_keys();
+        let aad = super::field_binding::RESEALED;
+        let data = serde_json::json!({"first_name":"Ada"});
+        let sealed = keys.encrypt_bound(&data, aad).unwrap();
+        let read = |binding| keys.decrypt_bound(&sealed.encrypted_data, &sealed.data_nonce, binding);
+        assert_eq!(read(aad).unwrap(), data);
+        assert!(read(&[]).is_err());
     }
 
     #[test]

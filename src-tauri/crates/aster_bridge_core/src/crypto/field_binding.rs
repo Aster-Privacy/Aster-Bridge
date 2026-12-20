@@ -22,7 +22,16 @@ use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, Nonce};
 use uuid::Uuid;
 
-pub(crate) const RESEALED: &[u8] = b"aster-resealed-field-v2";
+pub(crate) const RESEALED: &[u8] = b"aster-resealed-field-v2:ASTERR02";
+pub(crate) const PREFIX: &[u8] = b"ASTERR02";
+
+pub(crate) fn field_bytes<'a>(data: &'a [u8], aad: &[u8]) -> Option<&'a [u8]> {
+    if aad == RESEALED {
+        data.strip_prefix(PREFIX)
+    } else {
+        (!data.starts_with(PREFIX)).then_some(data)
+    }
+}
 
 pub(crate) fn row_aad(owner: &Uuid, id: &str, kind: &str, field: &str) -> Option<String> {
     if id.is_empty() || id.contains(['/', '|']) || id.chars().any(char::is_control) {
@@ -36,9 +45,10 @@ pub(crate) fn open_generic(cipher: &Aes256Gcm, nonce: &[u8], data: &[u8]) -> Opt
         return None;
     }
     let iv = Nonce::from_slice(nonce);
-    cipher.decrypt(iv, Payload { msg: data, aad: RESEALED })
-        .or_else(|_| cipher.decrypt(iv, data))
-        .ok()
+    match data.strip_prefix(PREFIX) {
+        Some(msg) => cipher.decrypt(iv, Payload { msg, aad: RESEALED }).ok(),
+        None => cipher.decrypt(iv, data).ok(),
+    }
 }
 
 #[cfg(test)]
@@ -53,7 +63,9 @@ mod tests {
         let row = row_aad(&Uuid::nil(), "row", "contact", "data").unwrap();
         for aad in [RESEALED, &[][..], row.as_bytes()] {
             let data = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: b"field", aad }).unwrap();
-            assert_eq!(open_generic(&cipher, &nonce, &data).is_some(), aad != row.as_bytes());
+            let framed = [PREFIX, data.as_slice()].concat();
+            assert_eq!(open_generic(&cipher, &nonce, &data).is_some(), aad.is_empty());
+            assert_eq!(open_generic(&cipher, &nonce, &framed).is_some(), aad == RESEALED);
         }
     }
 }

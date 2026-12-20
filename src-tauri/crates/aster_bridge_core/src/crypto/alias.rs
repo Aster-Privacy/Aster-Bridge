@@ -97,8 +97,10 @@ fn decrypt_field(derived_key: &[u8; 32], encrypted_b64: &str, nonce_b64: &str, a
     let cipher = Aes256Gcm::new_from_slice(derived_key)
         .map_err(|e| BridgeError::Crypto(format!("alias cipher init: {}", e)))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
+    let msg = super::field_binding::field_bytes(&ciphertext, aad)
+        .ok_or_else(|| BridgeError::Crypto("alias field format mismatch".to_string()))?;
     let plaintext = cipher
-        .decrypt(nonce, Payload { msg: &ciphertext, aad })
+        .decrypt(nonce, Payload { msg, aad })
         .map_err(|_| BridgeError::Crypto("alias field decrypt failed".to_string()))?;
 
     String::from_utf8(plaintext)

@@ -7759,6 +7759,7 @@ mod tests {
         let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
         let ctx = InternalDecryptContext {
             our_email: "me@astermail.org",
+            aliases: &[],
             passphrase: b"pass",
             identity_key: IK,
             previous_keys: &[],
@@ -8094,6 +8095,7 @@ mod tests {
         let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
         let ctx = InternalDecryptContext {
             our_email: "me@astermail.org",
+            aliases: &[],
             passphrase: b"pass",
             identity_key: IK,
             previous_keys: &[],
