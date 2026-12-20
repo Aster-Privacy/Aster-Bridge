@@ -95,6 +95,7 @@ pub struct RecoveryMaterial {
     pub lane_candidates: Vec<LaneCandidate>,
     pub address_keys: AddressKeyring,
     pub prekey_seal: PrekeySeal,
+    pub opening_records: crate::crypto::opening_records::OpeningRecords,
 }
 
 impl Drop for RecoveryMaterial {
@@ -116,6 +117,7 @@ impl RecoveryMaterial {
             lane_candidates: build_lane_candidates(vault),
             address_keys: AddressKeyring::from_vault(vault),
             prekey_seal: PrekeySeal::from_vault(vault),
+            opening_records: crate::crypto::opening_records::OpeningRecords::from_value(vault.bootstrap_replay.as_ref()),
         }
     }
 
@@ -645,6 +647,26 @@ pub fn recipient_attempts<'a>(ratchet: &'a Value, our_email: &str, aliases: &[&s
         }
     }
     attempts
+}
+
+pub fn remaining_recipient_attempts<'a>(
+    ratchet: &'a Value,
+    tried: &[RecipientAttempt<'_>],
+    sender_email: &str,
+) -> Vec<RecipientAttempt<'a>> {
+    let Some(recipients) = ratchet.get("recipients").and_then(|v| v.as_object()) else {
+        return Vec::new();
+    };
+    let sender_lower = sender_email.to_lowercase();
+    recipients
+        .iter()
+        .filter(|(k, _)| k.to_lowercase() != sender_lower && !tried.iter().any(|a| a.address == **k))
+        .take(MAX_ALIAS_RECIPIENT_ATTEMPTS)
+        .map(|(k, data)| RecipientAttempt {
+            address: k.clone(),
+            data,
+        })
+        .collect()
 }
 
 fn is_bundle_framing(c: char) -> bool {

@@ -160,6 +160,9 @@ pub struct VaultContents {
     #[serde(default, deserialize_with = "lenient_retired_marker")]
     #[zeroize(skip)]
     pub mail_legacy_retired: bool,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub bootstrap_replay: Option<serde_json::Value>,
     #[serde(skip)]
     #[zeroize(skip)]
     pub vault_bound: bool,

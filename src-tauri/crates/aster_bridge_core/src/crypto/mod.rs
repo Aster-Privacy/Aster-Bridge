@@ -38,6 +38,7 @@ pub mod key_commitment;
 pub mod own_address;
 pub mod mail_legacy_retirement;
 pub mod one_time_prekeys;
+pub mod opening_records;
 pub mod pgp_mime;
 pub mod preferences;
 pub mod ratchet;
