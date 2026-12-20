@@ -410,19 +410,17 @@ pub fn not_end_to_end_encrypted(meta: &serde_json::Value) -> bool {
         .unwrap_or(false)
 }
 
-pub fn trust_note_suffix(meta: &serde_json::Value, is_html: bool) -> String {
-    format!(
-        "{}{}{}",
-        note_suffix(
-            not_end_to_end_encrypted(meta).then_some(NOT_END_TO_END_ENCRYPTED_NOTE),
-            is_html
-        ),
-        note_suffix(sender_unverified(meta).then_some(SENDER_UNVERIFIED_NOTE), is_html),
-        note_suffix(
-            attachments_unverified(meta).then_some(ATTACHMENTS_UNVERIFIED_NOTE),
-            is_html
-        )
-    )
+pub fn trust_notice(meta: &serde_json::Value) -> String {
+    let mut notice = String::new();
+    for note in [
+        sender_unverified(meta).then_some(SENDER_UNVERIFIED_NOTE),
+        not_end_to_end_encrypted(meta).then_some(NOT_END_TO_END_ENCRYPTED_NOTE),
+        attachments_unverified(meta).then_some(ATTACHMENTS_UNVERIFIED_NOTE),
+    ].into_iter().flatten() {
+        notice.push_str(note);
+        notice.push_str("\r\n\r\n");
+    }
+    notice
 }
 
 pub fn strip_legacy_note(body: &str) -> Option<String> {
@@ -530,12 +528,14 @@ fn text_content_type(is_html: bool) -> &'static str {
 struct TextPart<'a> {
     body: Option<&'a str>,
     body_len_hint: usize,
+    prefix: String,
     suffix: String,
     is_html: bool,
 }
 
 impl<'a> TextPart<'a> {
     fn write(&self, out: &mut Out) {
+        out.push(&self.prefix);
         match self.body {
             Some(b) if out.materialize => out.push(&to_crlf(b)),
             Some(b) => out.len += crlf_normalized_len(b),
@@ -545,7 +545,7 @@ impl<'a> TextPart<'a> {
     }
 
     fn contains(&self, needle: &str) -> bool {
-        self.body.is_some_and(|b| b.contains(needle)) || self.suffix.contains(needle)
+        self.prefix.contains(needle) || self.body.is_some_and(|b| b.contains(needle)) || self.suffix.contains(needle)
     }
 
     fn structure(&self, text: &str) -> String {
@@ -751,7 +751,8 @@ fn render_with(
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(serde_json::Value::Null);
     let body_present = msg.body_text.as_deref();
-    let is_html = detect_html(&meta, body_present.unwrap_or(""));
+    let prefix = trust_notice(&meta);
+    let is_html = prefix.is_empty() && detect_html(&meta, body_present.unwrap_or(""));
     let note = attachment_status_note(msg);
     let text = TextPart {
         body: if materialize {
@@ -760,11 +761,8 @@ fn render_with(
             body_present
         },
         body_len_hint: msg.size.max(0) as usize,
-        suffix: format!(
-            "{}{}",
-            trust_note_suffix(&meta, is_html),
-            note_suffix(note.as_deref(), is_html)
-        ),
+        prefix,
+        suffix: note_suffix(note.as_deref(), is_html),
         is_html,
     };
 
@@ -782,6 +780,9 @@ fn render_with(
     };
 
     let mut top = top_headers(msg, &meta);
+    if sender_unverified(&meta) {
+        top.push_str("X-Aster-Sender-Verified: no\r\n");
+    }
 
     if attachments.is_empty() {
         top.push_str(text_content_type(is_html));
@@ -943,12 +944,13 @@ mod tests {
     fn a_message_stored_without_encryption_shows_a_note_in_text_and_html() {
         let plain = msg(Some("hello"), Some("{\"is_html\":false,\"not_end_to_end_encrypted\":true}"), 0);
         let r = render(&plain, &[], true);
-        assert!(r.text.ends_with(&format!("hello\r\n\r\n{}", NOT_END_TO_END_ENCRYPTED_NOTE)));
+        assert!(r.body().starts_with(&format!("{}\r\n\r\nhello", NOT_END_TO_END_ENCRYPTED_NOTE)));
         assert_eq!(rendered_size(&plain, &[]), r.text.len());
 
         let html = msg(Some("<p>hi</p>"), Some("{\"is_html\":true,\"not_end_to_end_encrypted\":true}"), 0);
         let r = render(&html, &[], true);
-        assert!(r.text.contains("<p>hi</p>\r\n<p>[Aster stored this message without end-to-end encryption"));
+        assert!(r.body().starts_with(NOT_END_TO_END_ENCRYPTED_NOTE));
+        assert!(r.body().ends_with("<p>hi</p>"));
 
         let sealed = msg(Some("hello"), Some("{\"is_html\":false}"), 0);
         assert!(!render(&sealed, &[], true).text.contains("without end-to-end encryption"));
@@ -958,12 +960,13 @@ mod tests {
     fn unverified_sender_shows_a_note_in_text_and_html() {
         let plain = msg(Some("hello"), Some("{\"is_html\":false,\"sender_unverified\":true}"), 0);
         let r = render(&plain, &[], true);
-        assert!(r.text.ends_with(&format!("hello\r\n\r\n{}", SENDER_UNVERIFIED_NOTE)));
+        assert!(r.body().starts_with(&format!("{}\r\n\r\nhello", SENDER_UNVERIFIED_NOTE)));
         assert_eq!(rendered_size(&plain, &[]), r.text.len());
 
         let html = msg(Some("<p>hi</p>"), Some("{\"is_html\":true,\"sender_unverified\":true}"), 0);
         let r = render(&html, &[], true);
-        assert!(r.text.contains("<p>hi</p>\r\n<p>[Aster Bridge could not confirm"));
+        assert!(r.body().starts_with(SENDER_UNVERIFIED_NOTE));
+        assert!(r.body().ends_with("<p>hi</p>"));
 
         let verified = msg(Some("hello"), Some("{\"is_html\":false}"), 0);
         assert!(!render(&verified, &[], true).text.contains("could not confirm"));
@@ -972,15 +975,28 @@ mod tests {
     }
 
     #[test]
+    fn body_notice_precedes_content_in_render_and_layout() {
+        let m = msg(Some("<p>hello</p>"), Some(r#"{"is_html":true,"sender_unverified":true}"#), 0);
+        let r = render(&m, &[], true);
+        assert!(r.text.contains("\r\nX-Aster-Sender-Verified: no\r\n"));
+        assert!(r.body().starts_with(SENDER_UNVERIFIED_NOTE));
+        assert!(r.body().contains("hello"));
+        assert!(r.bodystructure.starts_with("(\"TEXT\" \"PLAIN\""));
+        assert_eq!(rendered_size(&m, &[]), r.text.len());
+        assert_eq!(render_layout(&m, &[]).text, r.text);
+    }
+
+    #[test]
     fn unverified_attachments_show_a_note_in_text_and_html() {
         let plain = msg(Some("hello"), Some("{\"is_html\":false,\"attachments_unverified\":true}"), 0);
         let r = render(&plain, &[], true);
-        assert!(r.text.ends_with(&format!("hello\r\n\r\n{}", ATTACHMENTS_UNVERIFIED_NOTE)));
+        assert!(r.body().starts_with(&format!("{}\r\n\r\nhello", ATTACHMENTS_UNVERIFIED_NOTE)));
         assert_eq!(rendered_size(&plain, &[]), r.text.len());
 
         let html = msg(Some("<p>hi</p>"), Some("{\"is_html\":true,\"attachments_unverified\":true}"), 0);
         let r = render(&html, &[], true);
-        assert!(r.text.contains("<p>hi</p>\r\n<p>[Aster Bridge could not confirm that the attachments"));
+        assert!(r.body().starts_with(ATTACHMENTS_UNVERIFIED_NOTE));
+        assert!(r.body().ends_with("<p>hi</p>"));
 
         let verified = msg(Some("hello"), Some("{\"is_html\":false}"), 0);
         assert!(!render(&verified, &[], true).text.contains("the attachments on this message"));
@@ -1348,6 +1364,7 @@ X-Evil"
         let text = TextPart {
             body: Some(&body),
             body_len_hint: 0,
+            prefix: String::new(),
             suffix: String::new(),
             is_html: true,
         };
