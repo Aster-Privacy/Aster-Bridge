@@ -269,7 +269,7 @@ mod tests {
     #[test]
     fn resealed_contact_round_trip_keeps_format() {
         let keys = test_keys();
-        let aad = super::field_binding::RESEALED;
+        let aad = crate::crypto::field_binding::RESEALED;
         let data = serde_json::json!({"first_name":"Ada"});
         let sealed = keys.encrypt_bound(&data, aad).unwrap();
         let read = |binding| keys.decrypt_bound(&sealed.encrypted_data, &sealed.data_nonce, binding);
