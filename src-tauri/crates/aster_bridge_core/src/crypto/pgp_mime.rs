@@ -166,12 +166,45 @@ pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
             data: data.to_vec(),
         });
     }
-    let protected_sender = parsed.from().and_then(|addresses| {
-        let mut senders = addresses.iter();
-        let sender = senders.next()?.address()?.trim();
-        senders.next().is_none().then(|| sender.to_string())
-    });
+    let protected_sender = corroborated_sender(&parsed);
     DecryptedMime { html, text, attachments, protected_sender, owner_signature_verified: false }
+}
+
+fn single_sender(message: &mail_parser::Message<'_>) -> Option<String> {
+    if message.headers().iter().filter(|h| h.name == mail_parser::HeaderName::From).count() != 1 {
+        return None;
+    }
+    let mut senders = message.from()?.iter();
+    let sender = senders.next()?.address()?.trim();
+    (!sender.is_empty() && senders.next().is_none()).then(|| sender.to_string())
+}
+
+fn corroborated_sender(message: &mail_parser::Message<'_>) -> Option<String> {
+    let sender = single_sender(message)?;
+    let root = message.root_part();
+    for &id in root.sub_parts().unwrap_or_default() {
+        let part = message.part(id)?;
+        if part_type(part) != "text/rfc822-headers"
+            || part.content_disposition().is_some_and(|d| d.is_attachment())
+        {
+            continue;
+        }
+        let version = part.content_type().and_then(|ct| ct.attribute("protected-headers"))
+            .or_else(|| root.content_type().and_then(|ct| ct.attribute("protected-headers")));
+        let Some(version) = version else { continue };
+        if !version.eq_ignore_ascii_case("v1") || part.is_encoding_problem || part.contents().len() > MAX_PART_BYTES {
+            return None;
+        }
+        let mut bytes = part.contents().to_vec();
+        bytes.extend_from_slice(b"\r\n\r\n");
+        let headers = MessageParser::default().parse_headers(bytes.as_slice())?;
+        if headers.headers().iter().any(|h| h.name == mail_parser::HeaderName::From)
+            && !sender.eq_ignore_ascii_case(&single_sender(&headers)?)
+        {
+            return None;
+        }
+    }
+    Some(sender)
 }
 
 fn looks_like_mime(plain: &[u8]) -> bool {
@@ -503,6 +536,55 @@ mod tests {
             let report = by_name(&opened.attachments, REPORT_NAME);
             assert_eq!(sha256_hex(&report.data), sha256_hex(&big));
         }
+    }
+
+    fn message_with_reported_sender(root: &str, part_type: &str, headers: &str) -> DecryptedMime {
+        let source = format!(
+            "{root}Content-Type: multipart/mixed; boundary=base; protected-headers=v1\r\n\r\n\
+             --base\r\nContent-Type: {part_type}\r\n\r\n{headers}\r\n\
+             --base\r\nContent-Type: text/plain\r\n\r\nhello\r\n--base--\r\n"
+        );
+        parse_decrypted(source.as_bytes())
+    }
+
+    #[test]
+    fn protected_sender_must_agree_with_the_signed_message() {
+        let root = "From: Me <me@example.org>\r\n";
+        let kind = "text/rfc822-headers; protected-headers=\"v1\"";
+        for (headers, matches) in [
+            ("From: ME@example.org", true),
+            ("Subject: hello", true),
+            ("From: other@example.org", false),
+            ("From: me@example.org, other@example.org", false),
+            ("From: me@example.org\r\nFrom: other@example.org", false),
+        ] {
+            let mut opened = message_with_reported_sender(root, kind, headers);
+            assert!(!opened.confirms_sender("me@example.org"));
+            opened.owner_signature_verified = true;
+            assert_eq!(opened.confirms_sender("me@example.org"), matches, "{headers}");
+            assert_eq!(opened.body().unwrap().0.trim(), "hello");
+            assert!(opened.attachments.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_header_part_cannot_supply_or_replace_the_message_sender() {
+        let kind = "text/rfc822-headers; protected-headers=v1";
+        for root in ["", "From: me@example.org\r\nFrom: other@example.org\r\n"] {
+            let mut opened = message_with_reported_sender(root, kind, "From: me@example.org");
+            opened.owner_signature_verified = true;
+            assert!(!opened.confirms_sender("me@example.org"));
+        }
+        let mut forwarded = message_with_reported_sender(
+            "From: me@example.org\r\n",
+            "message/rfc822",
+            "From: original@example.org\r\nContent-Type: multipart/mixed; boundary=nested\r\n\r\n\
+             --nested\r\nContent-Type: text/rfc822-headers; protected-headers=v1\r\n\r\n\
+             From: original@example.org\r\n--nested--",
+        );
+        forwarded.owner_signature_verified = true;
+        assert!(forwarded.confirms_sender("me@example.org"));
+        assert!(!forwarded.confirms_sender("original@example.org"));
     }
 
     #[test]
