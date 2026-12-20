@@ -325,7 +325,7 @@ fn notify_update_required(app_handle: &tauri::AppHandle) {
         .notification()
         .builder()
         .title("Update Aster Bridge")
-        .body("This version of Aster Bridge can't connect anymore. Open Aster Bridge to update it.")
+        .body("Your account requires a newer version. Open Aster Bridge, install the update and try again.")
         .show();
 }
 
@@ -619,10 +619,10 @@ async fn get_user_preferences(
     let client = guard.client.clone();
     drop(guard);
 
-    let (token, identity_key, account_keys) = {
+    let (token, owner, identity_key, previous_keys, account_keys) = {
         let s = session_arc.read().await;
         match &s.identity_key {
-            Some(k) => ((*s.access_token).clone(), k.clone(), s.account_keys.clone()),
+            Some(k) => ((*s.access_token).clone(), s.user_id, k.clone(), s.previous_keys.clone(), s.account_keys.clone()),
             None => return Ok(UserPreferencesResponse::default()),
         }
     };
@@ -635,18 +635,14 @@ async fn get_user_preferences(
         }
     };
 
-    let (encrypted, nonce) = match (prefs.encrypted_preferences, prefs.preferences_nonce) {
-        (Some(e), Some(n)) if !e.is_empty() && !n.is_empty() => (e, n),
-        _ => return Ok(UserPreferencesResponse::default()),
+    let keys = crypto::preferences::PreferencesKeys {
+        identity_key: Some(&identity_key),
+        previous_keys: &previous_keys,
+        account_keys: &account_keys,
     };
-
-    match crypto::preferences::decrypt_preferences_with_account_keys(
-        &identity_key,
-        &account_keys,
-        &encrypted,
-        &nonce,
-    ) {
-        Ok(p) => Ok(UserPreferencesResponse {
+    match crypto::preferences::read_account_preferences(&owner, &keys, &prefs) {
+        Ok(None) => Ok(UserPreferencesResponse::default()),
+        Ok(Some(p)) => Ok(UserPreferencesResponse {
             theme: p.theme,
             color_theme: p.color_theme,
             accent_color: p.accent_color,

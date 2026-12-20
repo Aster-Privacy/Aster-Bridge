@@ -42,12 +42,20 @@ const SKIPPED_TYPES: [&str; 7] = [
 
 #[derive(Debug, Default)]
 pub struct DecryptedMime {
+    pub owner_signature_verified: bool,
+    protected_sender: Option<String>,
     pub html: Option<String>,
     pub text: Option<String>,
     pub attachments: Vec<CachedAttachment>,
 }
 
 impl DecryptedMime {
+    pub fn confirms_sender(&self, outer_sender: &str) -> bool {
+        self.owner_signature_verified && self.protected_sender.as_deref().is_some_and(|sender| {
+            !sender.is_empty() && sender.eq_ignore_ascii_case(outer_sender.trim())
+        })
+    }
+
     pub fn body(&self) -> Option<(String, bool)> {
         self.html
             .clone()
@@ -89,7 +97,7 @@ pub fn open_armored_body(
     if !is_armored_message(armored) {
         return None;
     }
-    let plain = crate::crypto::envelope::decrypt_own_or_external_pgp(
+    let (plain, origin) = crate::crypto::envelope::open_own_pgp(
         armored.trim(),
         identity_key,
         previous_keys,
@@ -97,7 +105,9 @@ pub fn open_armored_body(
         external_key,
     )
     .ok()?;
-    Some(parse_decrypted(&plain))
+    let mut opened = parse_decrypted(&plain);
+    opened.owner_signature_verified = origin.authenticated();
+    Some(opened)
 }
 
 pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
@@ -156,17 +166,20 @@ pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
             data: data.to_vec(),
         });
     }
-    DecryptedMime { html, text, attachments }
+    let protected_sender = parsed.from().and_then(|addresses| {
+        let mut senders = addresses.iter();
+        let sender = senders.next()?.address()?.trim();
+        senders.next().is_none().then(|| sender.to_string())
+    });
+    DecryptedMime { html, text, attachments, protected_sender, owner_signature_verified: false }
 }
 
 fn looks_like_mime(plain: &[u8]) -> bool {
-    let head_len = plain.len().min(16 * 1024);
-    let head = String::from_utf8_lossy(&plain[..head_len]);
-    let normalized = head.replace("\r\n", "\n");
-    let header_block = normalized.split("\n\n").next().unwrap_or("");
-    header_block
-        .lines()
-        .any(|line| line.to_ascii_lowercase().starts_with("content-type:"))
+    plain
+        .split(|&byte| byte == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+        .any(|line| line.get(..13).is_some_and(|name| name.eq_ignore_ascii_case(b"content-type:")))
 }
 
 fn part_type(part: &mail_parser::MessagePart<'_>) -> String {
@@ -453,6 +466,13 @@ mod tests {
     }
 
     #[test]
+    fn detects_mime_after_long_headers_but_never_in_the_body() {
+        let long = format!("{}Content-Type: text/plain\r\n\r\nhello", "X-Trace: abcdef\r\n".repeat(1100));
+        assert!(looks_like_mime(long.as_bytes()));
+        assert!(!looks_like_mime(b"Hello\r\n\r\nContent-Type: text/plain"));
+    }
+
+    #[test]
     fn plain_payload_without_headers_is_body_text_only() {
         let opened = parse_decrypted(b"Hello there,\r\n\r\nNo files here.");
         assert_eq!(opened.body(), Some(("Hello there,\r\n\r\nNo files here.".to_string(), false)));
@@ -474,14 +494,24 @@ mod tests {
         let tree = forwarded_tree(&big);
         let unsigned = aster_crypto::encrypt_message(&tree, &[&key.public_key()]).unwrap();
         let signed = aster_crypto::encrypt_and_sign_with_passphrase(&tree, &[&key.public_key()], &key, "").unwrap();
-        for armored in [unsigned, signed] {
+        for (armored, verified) in [(unsigned, false), (signed, true)] {
             let armored = String::from_utf8(armored).unwrap();
             assert!(is_armored_message(&armored));
             let opened = open_armored_body(&armored, Some(&secret), &[], b"", None).unwrap();
+            assert_eq!(opened.owner_signature_verified, verified);
             assert_eq!(opened.attachments.len(), 4);
             let report = by_name(&opened.attachments, REPORT_NAME);
             assert_eq!(sha256_hex(&report.data), sha256_hex(&big));
         }
+    }
+
+    #[test]
+    fn protected_from_must_match_and_be_signed() {
+        let mut opened = parse_decrypted(b"From: me@example.org\r\nContent-Type: text/plain\r\n\r\nhello");
+        assert!(!opened.confirms_sender("me@example.org"));
+        opened.owner_signature_verified = true;
+        assert!(opened.confirms_sender("ME@example.org"));
+        assert!(!opened.confirms_sender("other@example.org"));
     }
 
     #[test]

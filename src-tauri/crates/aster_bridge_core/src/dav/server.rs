@@ -998,6 +998,7 @@ mod tests {
 
     fn sample_entry() -> ContactEntry {
         ContactEntry {
+            binding: Vec::new(),
             uid: "abc-123".to_string(),
             contact_id: "server-id".to_string(),
             etag: "\"deadbeef\"".to_string(),

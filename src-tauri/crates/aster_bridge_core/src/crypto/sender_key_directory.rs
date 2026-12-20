@@ -275,7 +275,10 @@ impl SenderKeyDirectory {
         let backoff = self.backoff_for(scope);
         let started = SERIAL.load(Ordering::SeqCst);
         let first = self.evaluate(&key, email, identity_key, received_at_us, None, &backoff, source).await;
-        if first.standing.confirms() || first.standing == SenderKeyStanding::Unavailable {
+        if first.standing.confirms()
+            || first.standing == SenderKeyStanding::Unavailable
+            || (received_at_us.is_none() && first.standing == SenderKeyStanding::Undated)
+        {
             return first.standing;
         }
         let judged_key = format!("{}|{}|{}", (self.generation_of)(), key, identity_key);
@@ -420,7 +423,7 @@ mod tests {
         fn new(current: &str) -> Self {
             Self {
                 current: Mutex::new(Some(current.to_string())),
-                history: Mutex::new(Vec::new()),
+                history: Mutex::new(vec![Self::published(current)]),
                 failure: Mutex::new(None),
                 current_calls: AtomicUsize::new(0),
                 history_calls: AtomicUsize::new(0),
@@ -428,7 +431,16 @@ mod tests {
             }
         }
 
+        fn published(key: &str) -> IdentityHistoryEntry {
+            IdentityHistoryEntry {
+                kem_identity_key: key.to_string(),
+                first_published_at: Some("2025-01-01T00:00:00Z".into()),
+                last_published_at: None,
+            }
+        }
+
         fn publish(&self, key: &str) {
+            *self.history.lock().unwrap() = vec![Self::published(key)];
             *self.current.lock().unwrap() = Some(key.to_string());
         }
 
@@ -495,6 +507,14 @@ mod tests {
 
     async fn check(directory: &SenderKeyDirectory, scope: &str, key: &str, source: &FakeSource) -> SenderKeyStanding {
         directory.standing(scope, SENDER, key, Some(1_790_000_000_000_000), source).await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_directory_without_publication_dates_does_not_confirm_a_sender() {
+        let directory = directory();
+        let source = FakeSource::new(KEY_A);
+        source.history.lock().unwrap().clear();
+        assert_eq!(check(&directory, "u1", KEY_A, &source).await, SenderKeyStanding::Undated);
     }
 
     #[tokio::test(start_paused = true)]

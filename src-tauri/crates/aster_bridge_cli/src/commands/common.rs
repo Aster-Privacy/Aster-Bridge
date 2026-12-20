@@ -160,8 +160,8 @@ pub fn account_state_error(account_state: AccountState) -> CliError {
             format!("To continue, turn on two-factor authentication at {}/settings.", APP_URL),
         ),
         AccountState::UpdateRequired => (
-            "This version of Aster Bridge can't connect to your account.",
-            "To continue, install the latest version of Aster Bridge, then start it again. You stay signed in.".to_string(),
+            "Your account requires a newer version of Aster Bridge.",
+            "Install the latest version of Aster Bridge, then restart it and try again.".to_string(),
         ),
         AccountState::GuardPending => (
             guard_text::PENDING_MESSAGE,

@@ -98,6 +98,14 @@ pub fn open_token(
     own_keys: &[aster_crypto::KeyPair],
     passphrase: &str,
 ) -> Option<AccountKey> {
+    open_serial_token(token, own_keys, passphrase).map(|(key, _)| key)
+}
+
+fn open_serial_token(
+    token: &str,
+    own_keys: &[aster_crypto::KeyPair],
+    passphrase: &str,
+) -> Option<(AccountKey, u64)> {
     if own_keys.is_empty() {
         return None;
     }
@@ -115,7 +123,14 @@ pub fn open_token(
         .ok()?,
     );
     let owners: Vec<String> = own_keys.iter().map(|k| k.fingerprint()).collect();
-    parse_token_payload(&plaintext, &owners)
+    let key = parse_token_payload(&plaintext, &owners)?;
+    let payload: serde_json::Value = serde_json::from_slice(&plaintext).ok()?;
+    let serial = if payload.get("version")?.as_u64()? == TOKEN_VERSION {
+        payload.get("serial")?.as_u64()?
+    } else {
+        0
+    };
+    Some((key, serial))
 }
 
 pub struct AccountKeyring {
@@ -190,6 +205,17 @@ pub fn open_keyring(
     previous_keys: &[String],
     passphrase: &[u8],
 ) -> AccountKeyring {
+    open_keyring_for(None, current_token, history_tokens, identity_key, previous_keys, passphrase)
+}
+
+fn open_keyring_for(
+    owner: Option<&uuid::Uuid>,
+    current_token: Option<&str>,
+    history_tokens: &[String],
+    identity_key: &str,
+    previous_keys: &[String],
+    passphrase: &[u8],
+) -> AccountKeyring {
     let passphrase = match std::str::from_utf8(passphrase) {
         Ok(p) => Zeroizing::new(p.to_string()),
         Err(_) => {
@@ -201,14 +227,18 @@ pub fn open_keyring(
         }
     };
     let own_keys = own_key_pairs(identity_key, previous_keys);
-    let current = current_token.and_then(|token| open_token(token, &own_keys, &passphrase));
+    let opened = current_token.and_then(|token| open_serial_token(token, &own_keys, &passphrase));
+    let serial = opened.as_ref().map_or(0, |(_, serial)| *serial);
+    let mut highest = serial;
+    let mut current = opened.map(|(key, _)| key);
     let mut all: Vec<AccountKey> = Vec::new();
     let mut opened_count = usize::from(current.is_some());
     if let Some(key) = current.as_ref() {
         all.push(Zeroizing::new(**key));
     }
     for token in history_tokens {
-        if let Some(key) = open_token(token, &own_keys, &passphrase) {
+        if let Some((key, seen)) = open_serial_token(token, &own_keys, &passphrase) {
+            highest = highest.max(seen);
             opened_count += 1;
             if !contains_key_ct(&all, &key) {
                 all.push(key);
@@ -219,10 +249,17 @@ pub fn open_keyring(
         opened_count,
         usize::from(current_token.is_some()) + history_tokens.len(),
     );
+    let admitted = owner.map_or(serial >= highest, |id| {
+        crate::auth::vault_floor::admit_account_serial(id, serial, highest).unwrap_or(false)
+    });
+    if !admitted {
+        current = None;
+    }
     AccountKeyring { current, all }
 }
 
 pub async fn load_account_keyring(
+    owner: Option<&uuid::Uuid>,
     client: &ApiClient,
     access_token: &str,
     identity_key: &str,
@@ -247,7 +284,8 @@ pub async fn load_account_keyring(
         .into_iter()
         .map(|h| h.token)
         .collect();
-    open_keyring(
+    open_keyring_for(
+        owner,
         Some(current.token.as_str()),
         &history,
         identity_key,
@@ -263,7 +301,7 @@ pub async fn load_account_keys(
     previous_keys: &[String],
     passphrase: &[u8],
 ) -> Vec<AccountKey> {
-    load_account_keyring(client, access_token, identity_key, previous_keys, passphrase)
+    load_account_keyring(None, client, access_token, identity_key, previous_keys, passphrase)
         .await
         .all
 }

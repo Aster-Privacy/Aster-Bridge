@@ -166,6 +166,8 @@ pub struct VaultContents {
     #[serde(skip)]
     #[zeroize(skip)]
     pub vault_digest: String,
+    #[serde(skip)]
+    pub opened_iterations: u32,
 }
 
 pub fn vault_kdf_iterations(stored: Option<u32>) -> Result<u32> {
@@ -265,6 +267,7 @@ pub fn decrypt_vault_with_iterations(
         .map(|b| format!("{:02x}", b))
         .collect();
     parsed.map(|mut contents| {
+        contents.opened_iterations = iterations;
         contents.vault_bound = vault_bound;
         contents.vault_digest = vault_digest;
         contents

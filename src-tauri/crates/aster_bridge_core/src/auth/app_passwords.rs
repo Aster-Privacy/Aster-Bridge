@@ -352,7 +352,12 @@ impl AppPasswords {
     }
 
     pub async fn verify_mail_outcome(&self, username: &str, password: &str) -> VerifyOutcome {
-        self.outcome_through(&self.mail_gate, username, password).await
+        if username.trim().is_empty() {
+            return VerifyOutcome::NoMatch;
+        }
+        crate::jmap::auth::check_mail_attempt(
+            self.outcome_through(&self.mail_gate, username, password),
+        ).await
     }
 
     pub async fn spend_verify(&self, password: &str) -> VerifyOutcome {

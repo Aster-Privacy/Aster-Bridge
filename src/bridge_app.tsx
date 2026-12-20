@@ -201,6 +201,7 @@ type SetupState =
   | "idle"
   | "requesting_code"
   | "showing_code"
+  | "update_required"
   | "expired"
   | "denied"
   | "error";
@@ -867,7 +868,13 @@ function SetupView({
             if (status === "activation_pending") { stop_polling(); set_code(null); on_activation_pending(); return; }
             if (status === "denied") { stop_polling(); set_code(null); set_state("denied"); return; }
             if (status === "expired") { stop_polling(); set_state("expired"); return; }
-          } catch {
+          } catch (error) {
+            if (api.requires_bridge_update(error)) {
+              stop_polling();
+              set_code(null);
+              set_state("update_required");
+              return;
+            }
             /* keep polling on transient errors */
           }
           schedule_poll();
@@ -875,8 +882,8 @@ function SetupView({
       };
 
       schedule_poll();
-    } catch {
-      set_state("error");
+    } catch (error) {
+      set_state(api.requires_bridge_update(error) ? "update_required" : "error");
     }
   }, [stop_polling, on_enrolled, on_activation_pending]);
 
@@ -991,10 +998,14 @@ function SetupView({
             </>
           )}
 
-          {state === "error" && (
+          {(state === "error" || state === "update_required") && (
             <>
-              <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">{t("setup_error_title")}</h1>
-              <p className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">{t("setup_error_subtitle")}</p>
+              <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">
+                {state === "update_required" ? t("notif_update_title") : t("setup_error_title")}
+              </h1>
+              <p role="alert" className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">
+                {state === "update_required" ? t("toast_bridge_update_required") : t("setup_error_subtitle")}
+              </p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_try_again")}</Button>
               {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
             </>
@@ -3266,6 +3277,8 @@ export function BridgeApp() {
       if (state.update_required && !update_required_shown.current) {
         update_required_shown.current = true;
         show_toast(i18next.t("toast_bridge_update_required"), "error", 10000);
+      } else if (!state.update_required) {
+        update_required_shown.current = false;
       }
       if (state.sign_in_again && !sign_in_again_shown.current) {
         sign_in_again_shown.current = true;

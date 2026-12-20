@@ -33,7 +33,7 @@ vi.mock("@aster/ui", () => ({
 }));
 
 import "./i18n";
-import { guard_pending_from_status, setup_confirmation_from } from "./api";
+import { guard_pending_from_status, requires_bridge_update, setup_confirmation_from } from "./api";
 import { should_notify_activation } from "./notify";
 import { format_countdown, GuardPendingPanel, seconds_until } from "./guard_pending_panel";
 
@@ -41,6 +41,14 @@ const activates_at = "2030-01-01T10:00:00+00:00";
 const at_ms = Date.parse(activates_at);
 
 describe("bridge status mapping", () => {
+  it("distinguishes a required app update from an expired session or plan change", () => {
+    expect(requires_bridge_update("client_upgrade_required: Update the app.")).toBe(true);
+    expect(requires_bridge_update(new Error("client_upgrade_required: Update the app."))).toBe(true);
+    expect(requires_bridge_update("plan_upgrade_required: upgrade")).toBe(false);
+    expect(requires_bridge_update("401 Unauthorized")).toBe(false);
+    expect(requires_bridge_update(null)).toBe(false);
+  });
+
   it("reads the held activation time only while signed out", () => {
     expect(guard_pending_from_status({ connected: false, activates_at })).toEqual({ activates_at });
     expect(guard_pending_from_status({ connected: true, activates_at })).toBeNull();

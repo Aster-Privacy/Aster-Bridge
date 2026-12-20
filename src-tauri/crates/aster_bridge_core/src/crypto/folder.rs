@@ -65,7 +65,7 @@ pub fn encrypt_folder_name(name: &str, identity_key: &str) -> Result<(String, St
 fn decrypt_with_key(ciphertext: &[u8], nonce: &[u8], identity_key: &str) -> Option<String> {
     let key = derive_folder_key(identity_key);
     let cipher = Aes256Gcm::new_from_slice(key.as_ref()).ok()?;
-    let plaintext = cipher.decrypt(Nonce::from_slice(nonce), ciphertext).ok()?;
+    let plaintext = super::field_binding::open_generic(&cipher, nonce, ciphertext)?;
     String::from_utf8(plaintext).ok()
 }
 

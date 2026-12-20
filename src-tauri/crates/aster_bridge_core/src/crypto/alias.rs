@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -80,6 +80,10 @@ fn normalize_local_part(local_part: &str) -> String {
 
 // AES-256-GCM decrypt of a base64 ciphertext + base64 nonce using the derived key.
 fn aes_gcm_decrypt(derived_key: &[u8; 32], encrypted_b64: &str, nonce_b64: &str) -> Result<String> {
+    decrypt_field(derived_key, encrypted_b64, nonce_b64, &[])
+}
+
+fn decrypt_field(derived_key: &[u8; 32], encrypted_b64: &str, nonce_b64: &str, aad: &[u8]) -> Result<String> {
     let ciphertext = STANDARD
         .decode(encrypted_b64)
         .map_err(|e| BridgeError::Crypto(format!("alias ciphertext decode: {}", e)))?;
@@ -94,11 +98,36 @@ fn aes_gcm_decrypt(derived_key: &[u8; 32], encrypted_b64: &str, nonce_b64: &str)
         .map_err(|e| BridgeError::Crypto(format!("alias cipher init: {}", e)))?;
     let nonce = Nonce::from_slice(&nonce_bytes);
     let plaintext = cipher
-        .decrypt(nonce, ciphertext.as_ref())
+        .decrypt(nonce, Payload { msg: &ciphertext, aad })
         .map_err(|_| BridgeError::Crypto("alias field decrypt failed".to_string()))?;
 
     String::from_utf8(plaintext)
         .map_err(|e| BridgeError::Crypto(format!("alias field utf8 decode: {}", e)))
+}
+
+pub(crate) fn migrated_alias_field(
+    keys: &[Zeroizing<[u8; 32]>],
+    owner: &uuid::Uuid,
+    alias: &crate::api_client::AliasResponse,
+    display: bool,
+) -> Option<String> {
+    let (field, data, nonce) = if display {
+        ("display_name", alias.encrypted_display_name.as_deref()?, alias.display_name_nonce.as_deref()?)
+    } else {
+        ("local_part", alias.encrypted_local_part.as_str(), alias.local_part_nonce.as_str())
+    };
+    let aad = super::field_binding::row_aad(owner, &alias.id, "alias", field)?;
+    let private = || keys.iter().filter(|key| !super::ratchet_recovery::is_public_storage_key(key));
+    for binding in [aad.as_bytes(), super::field_binding::RESEALED] {
+        for key in private() {
+            if let Ok(value) = decrypt_field(key, data, nonce, binding) {
+                if display || private().any(|old| compute_alias_hash(old, &value, &alias.domain) == alias.alias_address_hash) {
+                    return Some(value);
+                }
+            }
+        }
+    }
+    None
 }
 
 fn aes_gcm_decrypt_with_candidates(

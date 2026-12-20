@@ -159,18 +159,19 @@ pub async fn refresh_send_identities(
     session: &std::sync::Arc<tokio::sync::RwLock<Session>>,
     client: &ApiClient,
 ) {
-    let (access_token, email, passphrase, storage_keys) = {
+    let (access_token, email, passphrase, storage_keys, owner) = {
         let s = session.read().await;
         (
             s.access_token.to_string(),
             s.email.clone(),
             Zeroizing::new(s.vault_passphrase.clone()),
             s.ratchet_recovery.storage_keys.clone(),
+            s.user_id,
         )
     };
 
     let identities =
-        build_send_identities(client, &access_token, &email, None, &passphrase, &storage_keys).await;
+        build_send_identities(client, &access_token, &owner, &email, None, &passphrase, &storage_keys).await;
     let default_sender_id = fetch_default_sender_id(client, &access_token).await;
 
     let mut s = session.write().await;
@@ -252,6 +253,7 @@ pub async fn fetch_default_sender_id(client: &ApiClient, access_token: &str) -> 
 pub async fn build_send_identities(
     client: &ApiClient,
     access_token: &str,
+    owner: &Uuid,
     primary_email: &str,
     primary_display_name: Option<String>,
     passphrase: &[u8],
@@ -280,7 +282,7 @@ pub async fn build_send_identities(
                     &a.encrypted_local_part,
                     &a.local_part_nonce,
                     a.is_random,
-                ) {
+                ).or_else(|err| alias::migrated_alias_field(&derived_key, owner, &a, false).ok_or(err)) {
                     Ok(lp) if !lp.is_empty() => lp,
                     other => {
                         tracing::warn!(
@@ -298,6 +300,7 @@ pub async fn build_send_identities(
                 let display_name = match (&a.encrypted_display_name, &a.display_name_nonce) {
                     (Some(enc), Some(nonce)) => {
                         alias::decrypt_display_name(&derived_key, enc, nonce).ok()
+                            .or_else(|| alias::migrated_alias_field(&derived_key, owner, &a, true))
                     }
                     _ => None,
                 };
@@ -415,6 +418,7 @@ pub struct VaultKeyMaterial {
     pub mail_legacy_retired: bool,
     pub vault_bound: bool,
     pub vault_digest: String,
+    pub opened_iterations: u32,
     pub recovered_write_count: Option<i64>,
 }
 
@@ -457,6 +461,7 @@ pub fn decrypt_vault_key_material(
         mail_legacy_retired: v.mail_legacy_retired,
         vault_bound: v.vault_bound,
         vault_digest: v.vault_digest.clone(),
+        opened_iterations: v.opened_iterations,
         recovered_write_count: None,
     })
 }
@@ -508,7 +513,11 @@ async fn fetch_external_pgp_key(
     )
     .await;
     if let Err(ref e) = result {
-        tracing::debug!("external PGP key fetch failed: {}", e);
+        if matches!(e, BridgeError::Crypto(_)) {
+            tracing::warn!("external PGP key could not be verified or opened");
+        } else {
+            tracing::debug!("external PGP key fetch failed: {}", e);
+        }
     }
     result
 }
@@ -773,6 +782,7 @@ async fn sign_in_with_passphrase(
     let send_identities = build_send_identities(
         client,
         &access_token,
+        &login_resp.user_id,
         &login_resp.email,
         None,
         &passphrase,
@@ -1133,6 +1143,7 @@ pub async fn first_time_setup(
                 let send_identities = build_send_identities(
                     client,
                     &access_token,
+                    &login_resp.user_id,
                     &login_resp.email,
                     None,
                     &passphrase,
@@ -1947,7 +1958,7 @@ mod tests {
         let (_, body) = wrapped_external_record(&data_kek, &Uuid::new_v4());
         let (session, client, _reply) = session_with_external_key_server(body, &data_kek, Uuid::new_v4()).await;
 
-        refresh_external_pgp_key(&session, &client).await.unwrap();
+        assert!(refresh_external_pgp_key(&session, &client).await.is_err());
         assert_eq!(loaded_external_fingerprint(&session).await, None);
     }
 

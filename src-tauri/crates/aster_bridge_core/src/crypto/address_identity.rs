@@ -317,6 +317,10 @@ impl AddressKeyring {
             hasher.update(part.as_bytes());
         }
         hasher.update((self.previous_identity_jwks.len() as u32).to_be_bytes());
+        for previous in &self.previous_identity_jwks {
+            hasher.update((previous.len() as u32).to_be_bytes());
+            hasher.update(previous.as_bytes());
+        }
         hasher
             .finalize()
             .iter()
@@ -505,6 +509,7 @@ fn verify_entry_for_form(form: &str, entry: &EntryKeys, signature_b64: &str) -> 
     let identity = decode_b64(&entry.kem_identity_key)?;
     if identity.len() != POINT_LEN
         || signature.len() < SIGNATURE_LEN
+        || signature.len() > SIGNATURE_LEN + MAX_ENTRY_ENDORSEMENTS * ENDORSEMENT_LEN
         || !(signature.len() - SIGNATURE_LEN).is_multiple_of(ENDORSEMENT_LEN)
     {
         return Ok(None);
@@ -518,9 +523,14 @@ fn verify_entry_for_form(form: &str, entry: &EntryKeys, signature_b64: &str) -> 
     while offset < signature.len() && endorsers.len() < MAX_ENTRY_ENDORSEMENTS {
         let endorser = &signature[offset..offset + POINT_LEN];
         let endorsement = &signature[offset + POINT_LEN..offset + ENDORSEMENT_LEN];
-        if verify_digest(&endorsement_digest, endorsement, endorser) {
-            endorsers.push(STANDARD.encode(endorser));
+        let encoded = STANDARD.encode(endorser);
+        if endorser == identity.as_slice()
+            || endorsers.contains(&encoded)
+            || !verify_digest(&endorsement_digest, endorsement, endorser)
+        {
+            return Ok(None);
         }
+        endorsers.push(encoded);
         offset += ENDORSEMENT_LEN;
     }
     Ok(Some(AddressEntryVerification { valid: true, endorsers }))
@@ -651,6 +661,23 @@ pub(crate) mod tests {
         assert!(address_entry_forms("jo@").is_empty());
         assert!(address_entry_forms("+tag@example.org").is_empty());
         assert_eq!(address_entry_forms(" Plain@Example.org "), vec!["plain@example.org".to_string()]);
+    }
+
+    #[test]
+    fn history_replacement_changes_the_publication_fingerprint() {
+        let mut ring = fixed_keyring();
+        let before = ring.fingerprint();
+        ring.previous_identity_jwks[0] = Zeroizing::new(fixed_key(57).0);
+        assert_ne!(ring.fingerprint(), before);
+    }
+
+    #[test]
+    fn repeated_endorsements_are_refused() {
+        let mut entry = fixed_keyring().sign_entry("test@example.org").unwrap();
+        let mut bytes = STANDARD.decode(&entry.signed_prekey_signature).unwrap();
+        bytes.extend_from_within(SIGNATURE_LEN..);
+        entry.signed_prekey_signature = STANDARD.encode(bytes);
+        assert!(!verify_signed_entry(&entry.address, &entry).valid);
     }
 
     #[test]

@@ -30,6 +30,7 @@ pub mod envelope_capability;
 pub mod envelope_v2;
 pub mod login_salt_guard;
 pub mod external_pgp_key;
+pub(crate) mod field_binding;
 pub mod folder;
 pub mod inbound;
 pub mod internal_send;

@@ -387,20 +387,16 @@ async fn synced_pq_floor(
     account_keys: &[AccountKey],
 ) -> Result<bool> {
     let response = client.get_preferences(token).await?;
-    let (Some(encrypted), Some(nonce)) = (response.encrypted_preferences, response.preferences_nonce) else {
-        return Ok(false);
+    let keys = crate::crypto::preferences::PreferencesKeys {
+        identity_key: Some(identity_key),
+        previous_keys: &[],
+        account_keys,
     };
-    Ok(preferences_floor(
-        crate::crypto::preferences::decrypt_preferences_with_account_keys(
-            identity_key,
-            account_keys,
-            &encrypted,
-            &nonce,
-        )
-        .ok()
-        .map(|preferences| preferences.calendar_v3_only == Some(true)),
-        user_id,
-    ))
+    Ok(match crate::crypto::preferences::read_account_preferences(user_id, &keys, &response) {
+        Ok(Some(prefs)) => preferences_floor(prefs.calendar_v3_only, user_id),
+        Ok(None) => false,
+        Err(_) => preferences_floor(None, user_id),
+    })
 }
 
 fn preferences_floor(required: Option<bool>, user_id: &uuid::Uuid) -> bool {
@@ -464,7 +460,7 @@ pub async fn load_calendar_keyring(
         &vault,
     );
     let accounts =
-        load_account_keyring(client, &token, &identity_key, &previous_keys, &passphrase).await;
+        load_account_keyring(Some(&user_id), client, &token, &identity_key, &previous_keys, &passphrase).await;
     let vault_pq = vault_pq_secrets(&vault);
     let pq_floor = if vault_pq.is_empty() {
         crate::auth::vault_floor::pq_seen(&user_id).map_err(BridgeError::Crypto)?

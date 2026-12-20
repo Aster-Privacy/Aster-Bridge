@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use aes_gcm::aead::Aead;
+use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -134,6 +134,10 @@ impl ContactsKeys {
     }
 
     pub fn decrypt_data(&self, encrypted_data_b64: &str, data_nonce_b64: &str) -> Result<Value> {
+        self.decrypt_bound(encrypted_data_b64, data_nonce_b64, &[])
+    }
+
+    pub(crate) fn decrypt_bound(&self, encrypted_data_b64: &str, data_nonce_b64: &str, aad: &[u8]) -> Result<Value> {
         let ciphertext = STANDARD
             .decode(encrypted_data_b64)
             .map_err(|e| BridgeError::Crypto(format!("contact data decode: {}", e)))?;
@@ -154,7 +158,7 @@ impl ContactsKeys {
 
         let plaintext = self
             .cipher()?
-            .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext.as_slice())
+            .decrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &ciphertext, aad })
             .map_err(|_| BridgeError::Crypto("contact decrypt failed".to_string()))?;
 
         let mut json = String::from_utf8(plaintext)
@@ -166,6 +170,9 @@ impl ContactsKeys {
         let mut value =
             parsed.map_err(|e| BridgeError::Crypto(format!("contact json parse: {}", e)))?;
 
+        if value.get("_version").and_then(Value::as_u64) != Some(u64::from(CONTACT_DATA_VERSION)) {
+            return Err(BridgeError::Crypto("contact decrypt failed".to_string()));
+        }
         if let Some(object) = value.as_object_mut() {
             object.remove("_version");
             object.remove("_encrypted_at");
@@ -175,6 +182,10 @@ impl ContactsKeys {
     }
 
     pub fn encrypt_data(&self, data: &Value) -> Result<EncryptedContact> {
+        self.encrypt_bound(data, &[])
+    }
+
+    pub(crate) fn encrypt_bound(&self, data: &Value, aad: &[u8]) -> Result<EncryptedContact> {
         let mut object: Map<String, Value> = match data {
             Value::Object(map) => map.clone(),
             _ => {
@@ -198,7 +209,7 @@ impl ContactsKeys {
 
         let ciphertext = self
             .cipher()?
-            .encrypt(Nonce::from_slice(&nonce_bytes), plaintext.as_slice())
+            .encrypt(Nonce::from_slice(&nonce_bytes), Payload { msg: &plaintext, aad })
             .map_err(|_| BridgeError::Crypto("contact encrypt failed".to_string()))?;
         plaintext.zeroize();
 
@@ -247,6 +258,20 @@ mod tests {
         assert_eq!(opened, payload);
         assert!(opened.get("_version").is_none());
         assert!(opened.get("_encrypted_at").is_none());
+    }
+
+    #[test]
+    fn migrated_contact_keeps_its_owner_and_row() {
+        let keys = test_keys();
+        let owner = uuid::Uuid::new_v4();
+        let aad = |user, row| crate::crypto::field_binding::row_aad(&user, row, "contact", "data").unwrap();
+        let data = serde_json::json!({"first_name":"Ada"});
+        let sealed = keys.encrypt_bound(&data, aad(owner, "1").as_bytes()).unwrap();
+        let read = |binding: &str| keys.decrypt_bound(&sealed.encrypted_data, &sealed.data_nonce, binding.as_bytes());
+        assert_eq!(read(&aad(owner, "1")).unwrap(), data);
+        assert!(read(&aad(owner, "2")).is_err());
+        assert!(read(&aad(uuid::Uuid::new_v4(), "1")).is_err());
+        assert!(read("").is_err());
     }
 
     #[test]

@@ -158,6 +158,16 @@ pub fn unwrap_external_key(
     if key.fingerprint().to_ascii_lowercase() != fingerprint {
         return Err(BridgeError::Crypto("external key fingerprint does not match".to_string()));
     }
+    key.secret_key()
+        .verify()
+        .map_err(|_| BridgeError::Crypto("external key could not be parsed".to_string()))?;
+    let certificate = key.public_key_armored()
+        .map_err(|_| BridgeError::Crypto("external key could not be parsed".to_string()))?;
+    use aster_crypto::external_key::{validate_external_key, ExternalKeyRejection};
+    match validate_external_key(&certificate) {
+        Ok(_) | Err(ExternalKeyRejection::KeyExpired | ExternalKeyRejection::KeyRevoked) => {}
+        Err(_) => return Err(BridgeError::Crypto("external key could not be parsed".to_string())),
+    }
     if !every_secret_is_unprotected(&key) {
         return Err(BridgeError::Crypto("external key is passphrase protected".to_string()));
     }
@@ -187,13 +197,7 @@ pub async fn load_external_pgp_key(
     else {
         return Ok(None);
     };
-    match unwrap_external_key(data_kek_b64, user_id, &record.fingerprint, wrapped) {
-        Ok(key) => Ok(Some(key)),
-        Err(e) => {
-            tracing::debug!("external PGP key skipped: {}", e);
-            Ok(None)
-        }
-    }
+    unwrap_external_key(data_kek_b64, user_id, &record.fingerprint, wrapped).map(Some)
 }
 
 #[cfg(test)]

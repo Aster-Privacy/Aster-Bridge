@@ -1131,20 +1131,20 @@ pub fn evaluate_recipient_with_floor(
             }
             None => target.key_bound = target.key_bound || base.x3dh_floor >= key_bound_floor,
         }
-        let x3dh_floor = match &signed {
-            Some(signed) if enforce_floor => i64::from(signed.x3dh_version)
-                .min(key_bound_floor)
-                .max(base.x3dh_floor),
-            Some(signed) => i64::from(signed.x3dh_version).min(key_bound_floor),
-            None => base.x3dh_floor,
-        };
         target.transcript_bound = match &signed {
             Some(signed) => signed.x3dh_version >= i16::from(X3DH_VERSION_TRANSCRIPT_BOUND),
             None => target.transcript_bound || base.transcript_bound,
         };
+        let x3dh_floor = match &signed {
+            Some(signed) if enforce_floor => i64::from(signed.x3dh_version)
+                .min(i64::from(target.x3dh_version()))
+                .max(base.x3dh_floor),
+            Some(signed) => i64::from(signed.x3dh_version).min(key_bound_floor),
+            None => base.x3dh_floor,
+        };
         if enforce_floor && i64::from(target.x3dh_version()) < required_handshake_version(&base) {
             return Evaluation {
-                one_time_withheld: false,
+                one_time_withheld: base.opk_seen && target.one_time_prekey.is_none(),
                 pin: None,
                 outcome: Err(older_handshake(address)),
             };
@@ -1166,7 +1166,7 @@ pub fn evaluate_recipient_with_floor(
             return Evaluation {
                 one_time_withheld: true,
                 pin: None,
-                outcome: Ok(SendRoute::Ratchet(target)),
+                outcome: Err(older_handshake(address)),
             };
         }
         let (opk_seen, opk_grace_at) = watched_one_time_state(&base, one_time_verdict, now);
@@ -1487,7 +1487,7 @@ pub fn evaluate_address_entry_with_floor(
     };
     if enforce_floor && i64::from(target.x3dh_version()) < required_handshake_version(&base) {
         return Evaluation {
-            one_time_withheld: false,
+            one_time_withheld: base.opk_seen && target.one_time_prekey.is_none(),
             pin: None,
             outcome: Err(older_handshake(address)),
         };
@@ -1506,7 +1506,7 @@ pub fn evaluate_address_entry_with_floor(
         return Evaluation {
             one_time_withheld: true,
             pin: None,
-            outcome: Ok(SendRoute::Ratchet(target)),
+            outcome: Err(older_handshake(address)),
         };
     }
     let (opk_seen, opk_grace_at) = watched_one_time_state(&base, one_time_verdict, now);
@@ -1538,7 +1538,11 @@ pub fn evaluate_address_entry_with_floor(
         flagged: false,
         address_rooted,
         signature_level: base.signature_level,
-        x3dh_floor: base.x3dh_floor,
+        x3dh_floor: if enforce_floor && rooted_in_signed_evidence && target.x3dh_version() == X3DH_VERSION_ONE_TIME_BOUND {
+            base.x3dh_floor.max(i64::from(X3DH_VERSION_ONE_TIME_BOUND))
+        } else {
+            base.x3dh_floor
+        },
         root_evidence,
         unverified_notice: if first_contact && base.unverified_notice == UNVERIFIED_NOTICE_NONE {
             UNVERIFIED_NOTICE_PENDING
@@ -2114,7 +2118,7 @@ X1OEWHpsCOAO
             signed_prekey_signature: None,
             pq_prekey: None,
             pq_kem_public_key: pq_identity.map(|key| STANDARD.encode(key)),
-            x3dh_max_version: None,
+            x3dh_max_version: Some(2),
             ec_one_time_prekey: None,
             address_scoped: None,
         }
@@ -2336,7 +2340,7 @@ X1OEWHpsCOAO
     #[test]
     fn an_unsigned_handshake_version_never_lowers_the_pinned_one() {
         let alice = owner("alice");
-        let mut bundle = signed_v2_bundle(&alice);
+        let mut bundle = signed_v3_bundle(&alice, 2, 1);
         bundle.x3dh_max_version = Some(2);
         let first = evaluate_recipient(BOB, Some(&bundle), Some(&alice.public_key), None);
         let pin = first.pin.clone().unwrap();
@@ -2355,7 +2359,7 @@ X1OEWHpsCOAO
     #[test]
     fn the_first_send_after_a_key_rotation_keeps_the_pinned_handshake_version() {
         let alice = owner("alice");
-        let mut bundle = signed_v2_bundle(&alice);
+        let mut bundle = signed_v3_bundle(&alice, 2, 1);
         bundle.x3dh_max_version = Some(2);
         let pin = evaluate_recipient(BOB, Some(&bundle), Some(&alice.public_key), None)
             .pin
@@ -2364,17 +2368,17 @@ X1OEWHpsCOAO
         let mut rotated = unsigned_bundle(Some(vec![0x66; ML_KEM_768_PUBLIC_KEY_BYTES]));
         rotated.kem_identity_key = STANDARD.encode([0x05u8; 65]);
         rotated.x3dh_max_version = Some(1);
-        let text = canonical_v2(&rotated).unwrap();
+        let text = canonical_v3(&rotated, "2", "2");
         sign(&mut rotated, &alice, &text);
 
         let evaluation =
             evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&pin));
-        assert!(evaluation.outcome.is_err());
-        let accepted = accepted_pin(evaluation.pin.unwrap(), &pin.owner_fingerprint);
+        let accepted = evaluation.pin.clone().unwrap();
         assert!(pin.transcript_bound);
         assert!(accepted.transcript_bound);
-        let evaluation =
-            evaluate_recipient(BOB, Some(&rotated), Some(&alice.public_key), Some(&accepted));
+        assert_eq!(accepted.x3dh_floor, 2);
+        assert_eq!(accepted.binding_epoch, 2);
+        assert_ne!(accepted.identity_fingerprint, pin.identity_fingerprint);
         assert!(ratchet(evaluation).transcript_bound);
     }
 
@@ -2393,10 +2397,8 @@ X1OEWHpsCOAO
         older_device.x3dh_max_version = Some(2);
         let evaluation =
             evaluate_recipient(BOB, Some(&older_device), Some(&alice.public_key), Some(&pin));
-        let lowered = evaluation.pin.clone().unwrap();
-        assert!(!ratchet(evaluation).transcript_bound);
-        assert!(!lowered.transcript_bound);
-        assert_eq!(lowered.binding_epoch, 5);
+        assert!(evaluation.pin.is_none());
+        assert!(evaluation.outcome.is_err());
     }
 
     #[test]
@@ -3001,68 +3003,35 @@ X1OEWHpsCOAO
     fn a_bundle_advertising_the_bound_handshake_selects_it() {
         let alice = owner("alice");
         let mut bundle = signed_v2_bundle(&alice);
-        assert!(
-            !ratchet(evaluate_recipient(
-                BOB,
-                Some(&bundle),
-                Some(&alice.public_key),
-                None
-            ))
-            .transcript_bound
-        );
-
-        bundle.x3dh_max_version = Some(1);
-        assert!(
-            !ratchet(evaluate_recipient(
-                BOB,
-                Some(&bundle),
-                Some(&alice.public_key),
-                None
-            ))
-            .transcript_bound
-        );
-
+        for advertised in [None, Some(1)] {
+            bundle.x3dh_max_version = advertised;
+            assert!(with_floor(&bundle, &alice, None, true).outcome.is_err());
+            assert!(!ratchet(with_floor(&bundle, &alice, None, false)).transcript_bound);
+        }
         bundle.x3dh_max_version = Some(2);
-        assert!(
-            ratchet(evaluate_recipient(
-                BOB,
-                Some(&bundle),
-                Some(&alice.public_key),
-                None
-            ))
-            .transcript_bound
-        );
+        assert!(ratchet(with_floor(&bundle, &alice, None, true)).transcript_bound);
     }
 
     #[test]
-    fn a_bundle_advertising_the_key_bound_handshake_selects_it() {
+    fn unsigned_advertisements_cannot_weaken_the_handshake_floor() {
         let alice = owner("alice");
         let mut bundle = signed_v2_bundle(&alice);
-        let version = |bundle: &PrekeyBundle, pin: Option<&RecipientPin>| {
-            ratchet(evaluate_recipient(BOB, Some(bundle), Some(&alice.public_key), pin)).x3dh_version()
-        };
-
-        assert_eq!(version(&bundle, None), 1);
-
         bundle.x3dh_max_version = Some(3);
-        assert_eq!(version(&bundle, None), 3);
-        let evaluation = evaluate_recipient(BOB, Some(&bundle), Some(&alice.public_key), None);
+        let evaluation = with_floor(&bundle, &alice, None, true);
         let pin = evaluation.pin.clone().unwrap();
-        assert!(pin.transcript_bound);
+        assert_eq!(ratchet(evaluation).x3dh_version(), 3);
+        assert!(!pin.transcript_bound);
         assert_eq!(pin.x3dh_floor, 0);
 
         bundle.x3dh_max_version = Some(2);
-        assert_eq!(version(&bundle, Some(&pin)), 2);
-
-        bundle.x3dh_max_version = Some(1);
-        assert_eq!(version(&bundle, Some(&pin)), 2);
-
-        bundle.x3dh_max_version = None;
-        assert_eq!(version(&bundle, Some(&pin)), 2);
-        assert_eq!(version(&bundle, None), 1);
-
+        assert_eq!(ratchet(with_floor(&bundle, &alice, Some(&pin), true)).x3dh_version(), 2);
+        for version in [Some(1), None] {
+            bundle.x3dh_max_version = version;
+            assert!(with_floor(&bundle, &alice, Some(&pin), true).outcome.is_err());
+            assert_eq!(ratchet(with_floor(&bundle, &alice, None, false)).x3dh_version(), 1);
+        }
         bundle.x3dh_max_version = Some(99);
-        assert_eq!(version(&bundle, Some(&pin)), 3);
+        assert_eq!(ratchet(with_floor(&bundle, &alice, Some(&pin), true)).x3dh_version(), 3);
     }
 
     fn p256_public() -> Vec<u8> {
@@ -3111,9 +3080,13 @@ X1OEWHpsCOAO
 
         for advertised in [Some(3i16), Some(2), Some(1), None] {
             bundle.x3dh_max_version = advertised;
+            if advertised.unwrap_or(1) < 2 {
+                assert!(with_floor(&bundle, &alice, None, true).outcome.is_err());
+                continue;
+            }
             let chosen = chosen_target(&bundle, &alice);
             assert_eq!(chosen.one_time_prekey, None);
-            assert_eq!(i16::from(chosen.x3dh_version()), advertised.unwrap_or(1));
+            assert_eq!(i16::from(chosen.x3dh_version()), advertised.unwrap());
         }
     }
 
@@ -3150,7 +3123,7 @@ X1OEWHpsCOAO
         assert_eq!(pin.opk_grace_at, start + 10);
 
         let withheld = evaluate_recipient_at(address, Some(&stripped), Some(&alice.public_key), Some(&pin), start + 70);
-        assert_eq!(ratchet_with(&withheld), Some(false));
+        assert!(withheld.outcome.is_err());
         assert!(withheld.one_time_withheld);
         assert!(withheld.pin.is_none());
 
@@ -3215,6 +3188,10 @@ X1OEWHpsCOAO
             let mut bundle = signed_v3_bundle(&alice, signed_version, 5);
             bundle.x3dh_max_version = Some(4);
             bundle.ec_one_time_prekey = advertised_one_time_prekey(41, &public);
+            if signed_version < 2 {
+                assert!(with_floor(&bundle, &alice, None, true).outcome.is_err());
+                continue;
+            }
             assert_eq!(
                 chosen_target(&bundle, &alice).x3dh_version(),
                 expected,
@@ -3796,7 +3773,8 @@ X1OEWHpsCOAO
     #[test]
     fn with_the_handshake_floor_switch_a_first_handshake_below_version_two_is_refused() {
         let alice = owner("alice");
-        let legacy = signed_v1_bundle(&alice, Some(vec![0x22; ML_KEM_768_PUBLIC_KEY_BYTES]));
+        let mut legacy = signed_v1_bundle(&alice, Some(vec![0x22; ML_KEM_768_PUBLIC_KEY_BYTES]));
+        legacy.x3dh_max_version = None;
         assert_eq!(
             ratchet(with_floor(&legacy, &alice, None, false)).x3dh_version(),
             1
@@ -3814,6 +3792,20 @@ X1OEWHpsCOAO
             ratchet(with_floor(&signed_two, &alice, None, true)).x3dh_version(),
             2
         );
+    }
+
+    #[test]
+    fn a_signed_one_time_handshake_remembers_version_four() {
+        let alice = owner("alice");
+        let mut first = signed_v3_bundle(&alice, 4, 1);
+        first.x3dh_max_version = Some(4);
+        first.ec_one_time_prekey = advertised_one_time_prekey(41, &p256_public());
+        let allowed = with_floor(&first, &alice, None, true);
+        assert!(allowed.outcome.is_ok());
+        let pin = allowed.pin.unwrap();
+        assert_eq!(pin.x3dh_floor, 4);
+        first.ec_one_time_prekey = None;
+        assert!(with_floor(&first, &alice, Some(&pin), true).outcome.is_err());
     }
 
     #[test]

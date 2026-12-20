@@ -64,14 +64,33 @@ fn rust_sources(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-fn production_part(source: &str) -> &str {
-    let normalized_marker = source
-        .find("#[cfg(test)]\nmod tests")
-        .or_else(|| source.find("#[cfg(test)]\r\nmod tests"));
-    match normalized_marker {
-        Some(index) => &source[..index],
-        None => source,
-    }
+fn production_part(source: &str) -> String {
+    use quote::ToTokens;
+
+    let mut file = syn::parse_file(source).expect("Rust source should parse");
+    file.items.retain(|item| {
+        let attrs = match item {
+            syn::Item::Fn(f) => &f.attrs,
+            syn::Item::Mod(m) => &m.attrs,
+            syn::Item::Impl(i) => &i.attrs,
+            _ => return true,
+        };
+        !attrs.iter().any(|attr| {
+            attr.path().is_ident("cfg")
+                && attr.parse_args::<syn::Path>().is_ok_and(|path| path.is_ident("test"))
+        })
+    });
+    file.into_token_stream().to_string().replace(' ', "")
+}
+
+#[test]
+fn production_items_after_test_modules_are_still_checked() {
+    let source = r#"
+        #[cfg(test)]
+        mod tests { fn fixture() { derive_storage_key(); } }
+        fn production() { derive_storage_key (); }
+    "#;
+    assert_eq!(production_part(source).matches("derive_storage_key(").count(), 1);
 }
 
 fn password_key_call_sites() -> BTreeMap<(String, String), usize> {
@@ -137,8 +156,8 @@ fn the_call_site_scan_finds_the_known_sites() {
 }
 
 #[test]
-fn production_part_stops_at_the_test_module() {
-    let source = "fn a() { derive_storage_key(x) }\n#[cfg(test)]\nmod tests {\n derive_storage_key(y)\n}\n";
+fn production_part_skips_test_modules() {
+    let source = "fn a() { derive_storage_key(x) }\n#[cfg(test)]\nmod tests {\n fn fixture() { derive_storage_key(y) }\n}\n";
     assert_eq!(production_part(source).matches("derive_storage_key(").count(), 1);
 }
 

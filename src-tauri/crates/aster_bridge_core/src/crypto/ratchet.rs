@@ -33,7 +33,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::crypto::key_commitment::key_commitment_holds;
+use crate::crypto::key_commitment::message_commitment_holds;
 use crate::crypto::vault::VaultContents;
 
 type MlKemDecapKey = <MlKem768 as KemCore>::DecapsulationKey;
@@ -560,7 +560,12 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     message_key.copy_from_slice(&chain_out[32..64]);
     chain_out.zeroize();
 
-    if !key_commitment_holds(&message_key, msg.key_commitment.as_ref()) {
+    if !message_commitment_holds(
+        &message_key,
+        msg.key_commitment.as_ref(),
+        u64::from(msg.header_version.unwrap_or(1)),
+        u64::from(msg.x3dh_version.unwrap_or(1)),
+    ) {
         message_key.zeroize();
         return Err("ratchet key commitment mismatch".to_string());
     }
@@ -582,6 +587,12 @@ fn bootstrap_header_ad(
     expected_binding: Option<&[u8; 32]>,
 ) -> Result<Option<Vec<u8>>, String> {
     let version = msg.header_version.unwrap_or(1);
+    if !(1..=RATCHET_HEADER_VERSION_BOUND).contains(&version)
+        || (version < 2 && (msg.x3dh_version.unwrap_or(1) >= X3DH_VERSION_TRANSCRIPT_BOUND
+            || super::mail_legacy_retirement::is_mail_legacy_retired()))
+    {
+        return Err("unsupported ratchet header".to_string());
+    }
     if let Some(expected) = expected_binding {
         if version < RATCHET_HEADER_VERSION_BOUND || msg.session_binding.as_deref() != Some(&expected[..]) {
             return Err("ratchet header does not match the handshake".to_string());
@@ -662,6 +673,7 @@ pub fn decrypt_pq_secret_for(
     });
     match bound {
         Some(secret) => Ok(secret),
+        None if key_id.is_some() => Err("pq secret decrypt failed".to_string()),
         None => cipher
             .decrypt(nonce, ciphertext.as_ref())
             .map_err(|_| "pq secret decrypt failed".to_string()),
@@ -770,18 +782,16 @@ pub fn parse_recipient_entry(ratchet: &Value, rec: &Value) -> Option<RatchetMess
 
     let header = rec.get("header")?;
     let header_dh_public = b64_decode(header.get("dh_public")?.as_str()?).ok()?;
-    let previous_chain_length = header
-        .get("previous_chain_length")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let message_number = header
-        .get("message_number")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let header_version = header
-        .get("v")
-        .and_then(|v| v.as_u64())
-        .map(|v| u8::try_from(v).unwrap_or(u8::MAX));
+    let counter = |field| match header.get(field) {
+        None => Some(0u32),
+        Some(value) => u32::try_from(value.as_u64()?).ok(),
+    };
+    let previous_chain_length = counter("previous_chain_length")?;
+    let message_number = counter("message_number")?;
+    let header_version = match header.get("v") {
+        None => None,
+        Some(value) => Some(u8::try_from(value.as_u64()?).ok()?),
+    };
     let session_binding = header
         .get("sb")
         .and_then(|v| v.as_str())
@@ -795,11 +805,14 @@ pub fn parse_recipient_entry(ratchet: &Value, rec: &Value) -> Option<RatchetMess
         .get("pq_ciphertext")
         .and_then(|v| v.as_str())
         .and_then(|s| b64_decode(s).ok());
-    let pq_key_id = rec.get("pq_key_id").and_then(|v| v.as_i64()).map(|v| v as i32);
-    let x3dh_version = rec
-        .get("x3dh_v")
-        .and_then(|v| v.as_u64())
-        .map(|v| u8::try_from(v).unwrap_or(u8::MAX));
+    let pq_key_id = match rec.get("pq_key_id") {
+        None | Some(Value::Null) => None,
+        Some(value) => Some(i32::try_from(value.as_i64()?).ok()?),
+    };
+    let x3dh_version = match rec.get("x3dh_v") {
+        None => None,
+        Some(value) => Some(u8::try_from(value.as_u64()?).ok()?),
+    };
     let one_time_bound = matches!(
         x3dh_version,
         Some(X3DH_VERSION_ONE_TIME_BOUND | X3DH_VERSION_ACCOUNT_BOUND)
@@ -902,8 +915,8 @@ pub fn encrypt_bootstrap_versioned(
     plaintext: &str,
 ) -> Result<RatchetMessage, String> {
     let version = match x3dh_version {
-        X3DH_VERSION_TRANSCRIPT_BOUND | X3DH_VERSION_KEY_BOUND => x3dh_version,
-        _ => X3DH_VERSION_LEGACY,
+        X3DH_VERSION_LEGACY | X3DH_VERSION_TRANSCRIPT_BOUND | X3DH_VERSION_KEY_BOUND => x3dh_version,
+        _ => return Err("unsupported handshake for this sender".to_string()),
     };
     seal_bootstrap(
         sender_identity_secret_d,
@@ -1072,7 +1085,9 @@ fn seal_bootstrap(
         initiator_fingerprint_hex: None,
         session_binding: None,
         binding: None,
-        key_commitment: None,
+        key_commitment: Some(Value::String(STANDARD.encode(
+            crate::crypto::key_commitment::derive_key_commitment(&chain_out[32..64])?.as_slice(),
+        ))),
     })
 }
 
@@ -1119,6 +1134,8 @@ pub(crate) fn seal_account_bound_for_tests(
     msg.ciphertext = cipher
         .encrypt(Nonce::from_slice(&msg.nonce), Payload { msg: plaintext.as_bytes(), aad: &ad })
         .unwrap();
+    let commitment = crate::crypto::key_commitment::derive_key_commitment(&chain_out[32..64]).unwrap();
+    msg.key_commitment = Some(Value::String(STANDARD.encode(commitment.as_slice())));
     msg.session_binding = Some(session_binding.to_vec());
     msg.binding = None;
     msg
@@ -1487,6 +1504,8 @@ mod tests {
         msg.nonce = nonce_bytes.to_vec();
         msg.header_dh_public = sender_ratchet_pub;
         msg.header_version = Some(RATCHET_HEADER_VERSION_BOUND);
+        let commitment = crate::crypto::key_commitment::derive_key_commitment(&chain_out[32..64]).unwrap();
+        msg.key_commitment = Some(Value::String(STANDARD.encode(commitment.as_slice())));
         msg.session_binding = Some(sb.to_vec());
         (keys, msg)
     }
@@ -1550,9 +1569,13 @@ mod tests {
             entry["x3dh_v"] = json!(4);
             entry["header"]["v"] = json!(300);
         }
+        assert!(parse_recipient_message(&ratchet, our_email).is_none());
+        for entry in ratchet["recipients"].as_object_mut().unwrap().values_mut() {
+            entry["header"]["v"] = json!(2);
+        }
         let parsed = parse_recipient_message(&ratchet, our_email).unwrap();
         assert_eq!(parsed.initiator_fingerprint_hex, None);
-        assert_eq!(parsed.header_version, Some(u8::MAX));
+        assert_eq!(parsed.header_version, Some(2));
     }
 
     #[test]
@@ -1808,7 +1831,7 @@ mod tests {
     fn the_versioned_sender_never_writes_the_one_time_bound_version() {
         let sender = <SecretKey as p256::elliptic_curve::Generate>::generate();
         let recipient = peer();
-        for version in [1, 2, 3, X3DH_VERSION_ONE_TIME_BOUND, 5] {
+        for version in [1, 2, 3] {
             let message = encrypt_bootstrap_versioned(
                 sender.to_bytes().as_slice(),
                 &recipient.identity_public,
@@ -1819,6 +1842,7 @@ mod tests {
                 "earlier",
             )
             .unwrap();
+            assert!(message.key_commitment.is_some());
             assert_ne!(message.x3dh_version, Some(X3DH_VERSION_ONE_TIME_BOUND));
             assert!(message.opk_id.is_none());
             assert!(message.spk_id.is_none());
@@ -1983,22 +2007,21 @@ mod tests {
     }
 
     #[test]
-    fn an_unknown_sender_version_falls_back_to_the_first_handshake() {
+    fn unsupported_versions_are_never_sent_as_legacy_handshakes() {
         let sender = <SecretKey as p256::elliptic_curve::Generate>::generate();
         let recipient = peer();
-        let message = encrypt_bootstrap_versioned(
-            sender.to_bytes().as_slice(),
-            &recipient.identity_public,
-            &recipient.keys.signed_prekey_public,
-            None,
-            None,
-            9,
-            "legacy",
-        )
-        .unwrap();
-
-        assert_eq!(message.x3dh_version, None);
-        assert_eq!(decrypt_bootstrap(&recipient.keys, &message).unwrap(), "legacy");
+        for version in [0, X3DH_VERSION_ONE_TIME_BOUND, X3DH_VERSION_ACCOUNT_BOUND, 9] {
+            assert!(encrypt_bootstrap_versioned(
+                sender.to_bytes().as_slice(),
+                &recipient.identity_public,
+                &recipient.keys.signed_prekey_public,
+                None,
+                None,
+                version,
+                "message",
+            )
+            .is_err());
+        }
     }
 
     #[test]
@@ -2273,6 +2296,9 @@ mod tests {
         let ct = cipher
             .encrypt(Nonce::from_slice(&nonce_bytes), secret.as_slice())
             .unwrap();
+        assert!(decrypt_pq_secret_for(
+            Some(77), &sync_key, &STANDARD.encode(&ct), &STANDARD.encode(nonce_bytes)
+        ).is_err());
         let recovered = decrypt_pq_secret(
             &sync_key,
             &STANDARD.encode(&ct),

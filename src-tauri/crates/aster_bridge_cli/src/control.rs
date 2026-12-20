@@ -116,12 +116,15 @@ pub async fn start(data_dir: &Path, handler: Handler) -> std::io::Result<Control
     aster_bridge_core::secrets::restrict_permissions(&path, false);
 
     let token = Arc::new(token);
+    let connections = Arc::new(tokio::sync::Semaphore::new(32));
     let accept_loop = tokio::spawn(async move {
         loop {
             match listener.accept().await {
                 Ok((stream, _)) => {
+                    let Ok(slot) = connections.clone().try_acquire_owned() else { continue };
                     let (token, handler) = (token.clone(), handler.clone());
                     tokio::spawn(async move {
+                        let _slot = slot;
                         let _ = serve_connection(stream, token.as_str(), handler).await;
                     });
                 }

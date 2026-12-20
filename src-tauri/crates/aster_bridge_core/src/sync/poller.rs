@@ -787,6 +787,7 @@ async fn fetch_and_decrypt_attachments(
     identity_key: Option<&str>,
     previous_keys: &[String],
     external_key: Option<&ExternalPgpKey>,
+    owner: Option<[u8; 16]>,
     timeout: Option<std::time::Duration>,
 ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
     let resp = client
@@ -805,14 +806,16 @@ async fn fetch_and_decrypt_attachments(
     let previous_keys = Zeroizing::new(previous_keys.to_vec());
     let external_key = external_key.cloned();
     tokio::task::spawn_blocking(move || {
-        decrypt_listed_rows(
-            &rows,
-            &entries,
-            &passphrase,
-            identity_key.as_deref(),
-            &previous_keys,
-            external_key.as_ref(),
-        )
+        crate::crypto::login_salt_guard::with_owner(owner, || {
+            decrypt_listed_rows(
+                &rows,
+                &entries,
+                &passphrase,
+                identity_key.as_deref(),
+                &previous_keys,
+                external_key.as_ref(),
+            )
+        })
     })
     .await
     .map_err(|e| AttachmentFetchError::Content(format!("attachment decrypt task: {}", e)))?
@@ -1050,6 +1053,7 @@ async fn download_backlog_item(
         identity_key,
         previous_keys,
         external_key,
+        inbound_keys.iter().find_map(|key| key.owner),
         Some(crate::api_client::ATTACHMENT_TRANSFER_TIMEOUT),
     )
     .await;
@@ -1607,31 +1611,13 @@ fn prepare_mail_item(
         external_key,
     );
 
-    let mut unencrypted = false;
-    let mut origin_kind = None;
-    let plaintext = match plaintext_result {
-        Ok((p, origin)) => {
-            origin_kind = Some(origin);
-            p
-        }
+    let (plaintext, origin) = match plaintext_result {
+        Ok(opened) => opened,
         Err(_) => {
             let inbound = crate::crypto::inbound::is_inbound_payload(
                 &item.encrypted_envelope,
                 &item.envelope_nonce,
             );
-            let stored_in_the_clear = if inbound {
-                None
-            } else {
-                crate::crypto::envelope::unencrypted_envelope_json(
-                    &item.encrypted_envelope,
-                    &item.envelope_nonce,
-                )
-            };
-            if let Some(text) = stored_in_the_clear {
-                tracing::warn!("message stored without end-to-end encryption; caching it marked");
-                unencrypted = true;
-                text
-            } else {
             if inbound {
                 if inbound_keys.is_empty() {
                     tracing::error!(
@@ -1649,9 +1635,10 @@ fn prepare_mail_item(
                 decrypt_failed: true,
                 ..CacheOutcome::default()
             });
-            }
         }
     };
+    let origin_kind = Some(origin);
+    let unencrypted = false;
 
     let parsed: serde_json::Value = match serde_json::from_str(&plaintext) {
         Ok(v) => v,
@@ -1659,19 +1646,16 @@ fn prepare_mail_item(
     };
 
     let is_ratchet_envelope = crate::crypto::ratchet::find_ratchet_object(&parsed).is_some();
-    if unencrypted && is_ratchet_envelope {
-        tracing::debug!("envelope decrypt skipped");
-        return Prepared::Done(CacheOutcome::default());
-    }
 
     let sender_address = envelope_sender_address(&parsed);
     let authenticated = origin_kind.is_some_and(crate::crypto::envelope::EnvelopeOrigin::authenticated);
     let server_delivered_system_mail = origin_kind == Some(crate::crypto::envelope::EnvelopeOrigin::Inbound)
         && crate::crypto::internal_send::is_aster_system_address(&sender_address);
-    let sender_unverified = !authenticated
-        && !is_ratchet_envelope
+    let mut sender_unverified = !is_ratchet_envelope
+        && (origin == crate::crypto::envelope::EnvelopeOrigin::UnsignedPgp
+        || (!authenticated
         && !server_delivered_system_mail
-        && crate::crypto::internal_send::claims_aster_identity(db, &sender_address);
+        && crate::crypto::internal_send::claims_aster_identity(db, &sender_address)));
 
     let subject = json_str(&parsed, "subject");
     let sender = extract_from_field(&parsed);
@@ -1700,6 +1684,7 @@ fn prepare_mail_item(
             crate::crypto::pgp_mime::open_armored_body(armored, identity_key, previous_keys, passphrase, external_key)
         });
     if let Some(opened) = opened {
+        sender_unverified |= !authenticated || !opened.confirms_sender(&sender_address);
         let (body, html) = opened.body().unwrap_or_default();
         body_text = Some(body);
         is_html = html;
@@ -2266,6 +2251,7 @@ fn looks_like_html(s: &str) -> bool {
 }
 
 struct InternalDecryptContext<'a> {
+    aliases: &'a [&'a str],
     our_email: &'a str,
     passphrase: &'a [u8],
     identity_key: Option<&'a str>,
@@ -3062,7 +3048,7 @@ async fn try_decrypt_internal_mail(
         .unwrap_or("");
 
     let attempts =
-        crate::crypto::ratchet_recovery::recipient_attempts(&ratchet_obj, ctx.our_email, &sender_email);
+        crate::crypto::ratchet_recovery::recipient_attempts(&ratchet_obj, ctx.our_email, ctx.aliases);
     let mut opened: Option<String> = None;
     let mut sender_unverified = false;
     let mut sender_held = false;
@@ -3164,9 +3150,10 @@ async fn try_decrypt_internal_mail(
             failed_steps.push("escrow");
         }
     }
-    if opened.is_none() && attempts.is_empty() {
+    if opened.is_none() && attempts.is_empty() && crate::crypto::ratchet_recovery::valid_escrow_message_id(&item.id) {
         let conversations: Vec<String> = std::iter::once(ctx.our_email.to_string())
-            .chain(envelope_recipient_addresses(&parsed))
+            .chain(envelope_recipient_addresses(&parsed).into_iter()
+                .filter(|address| ctx.aliases.iter().any(|alias| alias.eq_ignore_ascii_case(address))))
             .map(|address| crate::crypto::ratchet_recovery::conversation_id(&address, &sender_email))
             .collect();
         if let Some((plaintext, unverified, escrow_bound)) =
@@ -3456,6 +3443,12 @@ fn repair_cached_bundles(db: &Database) -> Vec<String> {
             continue;
         };
         let mut bundle = crate::crypto::ratchet_recovery::extract_subject_bundle(&body);
+        if bundle.subject.is_none() && body.contains(['\r', '\n']) {
+            let escaped = body.replace('\r', "\\r").replace('\n', "\\n");
+            let repaired = crate::crypto::ratchet_recovery::extract_subject_bundle(&escaped);
+            bundle.subject = repaired.subject;
+            bundle.body = repaired.body;
+        }
         bundle.details = None;
         bundle.sender_unverified = meta_map_of(&cached)
             .is_some_and(|meta| crate::message_render::sender_unverified(&serde_json::Value::Object(meta)));
@@ -4067,7 +4060,7 @@ async fn run_sync_pass(
     let indexing_history = history::is_enabled(db);
     let mut listing_totals: Vec<(String, usize)> = Vec::new();
 
-    let (access_token, account_id, passphrase, identity_key, previous_keys, our_email, ratchet_keys, inbound_keys, recovery) = {
+    let (access_token, account_id, passphrase, identity_key, previous_keys, our_email, ratchet_keys, inbound_keys, recovery, identities) = {
         let s = session.read().await;
         crate::crypto::internal_send::note_aster_sender_scope(db, &s);
         (
@@ -4080,13 +4073,17 @@ async fn run_sync_pass(
             s.ratchet_keys.clone(),
             s.inbound_keys.clone(),
             s.ratchet_recovery.clone(),
+            s.send_identities.clone(),
         )
     };
     refresh_external_key_if_due(session, client).await;
     let external_key = session.read().await.external_pgp_key.clone();
     let sync_keys = recovery.sync_keys();
     let escrow_keys = recovery.escrow_keys();
+    let aliases = identities.iter().filter(|identity| identity.enabled)
+        .map(|identity| identity.address.as_str()).collect::<Vec<_>>();
     let ratchet_ctx = InternalDecryptContext {
+        aliases: &aliases,
         our_email: &our_email,
         passphrase: &passphrase,
         identity_key: identity_key.as_deref(),
@@ -4305,6 +4302,7 @@ async fn run_sync_pass(
                                         identity_key.as_deref(),
                                         &previous_keys,
                                         external_key.as_ref().filter(|_| prepared.external_key_allowed),
+                                        inbound_keys.iter().find_map(|key| key.owner),
                                         None,
                                     )
                                     .await
@@ -4935,7 +4933,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unencrypted_envelope_is_cached_marked_and_never_as_encrypted() {
+    fn plaintext_is_never_cached_as_inbound_mail() {
         let (_dir, db) = temp_db();
         let envelope = serde_json::json!({
             "subject": "legacy",
@@ -4946,17 +4944,8 @@ mod tests {
         let mut item = unencrypted_item("legacy", &envelope);
         item.has_attachments = Some(true);
         item.attachment_count = Some(1);
-        assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).was_new);
-        let cached = db.get_cached_message("legacy").unwrap().unwrap();
-        assert_eq!(cached.body_text.as_deref(), Some("b"));
-        let raw = cached.raw_headers.as_deref().unwrap();
-        let meta: serde_json::Value = serde_json::from_str(raw).unwrap();
-        assert_eq!(meta["not_end_to_end_encrypted"], true);
-        assert!(meta.get("attachments").is_none());
-        assert!(cached_attachment_entries(Some(raw)).is_empty());
-        assert!(cached_without_encryption(Some(raw)));
-        assert_eq!(db.attachments_state("legacy").unwrap(), ATTACHMENTS_FAILED);
-        assert!(db.list_attachment_backlog(10).unwrap().is_empty());
+        assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).decrypt_failed);
+        assert!(db.get_cached_message("legacy").unwrap().is_none());
 
         let sealed = item_with_envelope("sealed", &serde_json::json!({"subject": "s", "body_text": "b"}));
         assert!(cache_mail_item(&db, "inbox", &sealed, b"pass", IK, &[], &[]).was_new);
@@ -6419,6 +6408,7 @@ mod tests {
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -6522,6 +6512,7 @@ mod tests {
             let client = escrow_entries_client(entries, nonce_b64.clone()).await;
             let (_pin_dir, pin_db) = temp_db();
             let ctx = InternalDecryptContext {
+                aliases: &["alias@astermail.org", "bound@astermail.org"],
                 our_email: "me@astermail.org",
                 passphrase: b"pass",
                 identity_key: IK,
@@ -6581,6 +6572,7 @@ mod tests {
             let client = escrow_entries_client(entries, nonce_b64.clone()).await;
             let (_pin_dir, pin_db) = temp_db();
             let ctx = InternalDecryptContext {
+                aliases: &["alias@astermail.org", "bound@astermail.org"],
                 our_email: "me@astermail.org",
                 passphrase: b"pass",
                 identity_key: IK,
@@ -6687,6 +6679,7 @@ mod tests {
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -6760,13 +6753,19 @@ mod tests {
         crate::crypto::ratchet_recovery::RecoveryMaterial::from_vault_with_iterations(&vault, b"pass", 1)
     }
 
-    fn wrap_under_sync_key(recovery: &crate::crypto::ratchet_recovery::RecoveryMaterial, secret: &[u8]) -> (String, String) {
-        use aes_gcm::aead::Aead;
+    fn wrap_under_sync_key(
+        recovery: &crate::crypto::ratchet_recovery::RecoveryMaterial,
+        kind: &str,
+        key_id: u32,
+        secret: &[u8],
+    ) -> (String, String) {
+        use aes_gcm::aead::{Aead, Payload};
         use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
         let sync_key = recovery.sync_keys().into_iter().next().expect("sync key");
         let nonce: [u8; 12] = rand::random();
         let cipher = Aes256Gcm::new_from_slice(sync_key.as_slice()).unwrap();
-        let wrapped = cipher.encrypt(Nonce::from_slice(&nonce), secret).unwrap();
+        let aad = format!("aster-prekey-secret:{}:v1:{}", kind, key_id);
+        let wrapped = cipher.encrypt(Nonce::from_slice(&nonce), Payload { msg: secret, aad: aad.as_bytes() }).unwrap();
         (STANDARD.encode(wrapped), STANDARD.encode(nonce))
     }
 
@@ -6835,6 +6834,7 @@ mod tests {
         let sync_keys = recovery.sync_keys();
         let (_pin_dir, pin_db) = temp_db();
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "pq-seal@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -6856,7 +6856,7 @@ mod tests {
     async fn a_pq_prekey_secret_for_another_key_id_is_not_used() {
         let recovery = prekey_seal_recovery(None, false);
         let secret = vec![0x21u8; 2400];
-        let client = prekey_secret_server(4199, wrap_under_sync_key(&recovery, &secret)).await;
+        let client = prekey_secret_server(4199, wrap_under_sync_key(&recovery, "pq", 4199, &secret)).await;
 
         assert!(fetch_pq_secret_with(&recovery, &client, 4105).await.is_empty());
     }
@@ -6873,10 +6873,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_pq_prekey_secret_in_the_older_format_still_opens_after_migration() {
+    async fn a_pq_prekey_secret_bound_to_its_id_still_opens_after_migration() {
         let recovery = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), true);
         let secret = vec![0x23u8; 2400];
-        let client = prekey_secret_server(4105, wrap_under_sync_key(&recovery, &secret)).await;
+        let client = prekey_secret_server(4105, wrap_under_sync_key(&recovery, "pq", 4105, &secret)).await;
 
         let opened = fetch_pq_secret_with(&recovery, &client, 4105).await;
         assert_eq!(opened.len(), 1);
@@ -6920,6 +6920,7 @@ mod tests {
         let sync_keys = recovery.sync_keys();
         let (_pin_dir, pin_db) = temp_db();
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: account,
             passphrase: b"pass",
             identity_key: IK,
@@ -7169,8 +7170,14 @@ mod tests {
         }
         let previous_keys = vec![keys.own.to_armored().unwrap()];
         let current = (trust == SenderTrust::Current).then(|| sender_b64.clone());
+        let history = history.or_else(|| current.as_deref().map(|key| serde_json::json!({
+            "user_id": "u",
+            "entries": [history_entry(key, Some("2026-06-01T00:00:00Z"), None)],
+            "history_complete": true,
+        })));
         let client = owner_key_server(case.published_owner, history, current).await;
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -7308,6 +7315,7 @@ mod tests {
         }];
         let escrow_keys = vec![key];
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -7424,6 +7432,18 @@ mod tests {
         item_id: &str,
         derived: bool,
     ) -> crate::crypto::ratchet_recovery::SubjectBundle {
+        let bundle = try_bootstrap_with(db, address, created_at, item_id, derived).await.unwrap();
+        assert_eq!(bundle.body, "hello bob");
+        bundle
+    }
+
+    async fn try_bootstrap_with(
+        db: &Database,
+        address: &str,
+        created_at: &str,
+        item_id: &str,
+        derived: bool,
+    ) -> Option<crate::crypto::ratchet_recovery::SubjectBundle> {
         use p256::elliptic_curve::sec1::ToSec1Point;
 
         let public = |key: &p256::SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
@@ -7477,8 +7497,13 @@ mod tests {
             &confirmed_pin(&sender_b64),
         )
         .unwrap();
-        let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
+        let client = sender_directory(
+            Some(sender_b64.clone()),
+            vec![history_entry(&sender_b64, Some("2026-06-01T00:00:00Z"), None)],
+            false,
+        ).await;
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -7493,9 +7518,7 @@ mod tests {
             db,
             account_id: "account-1",
         };
-        let bundle = try_decrypt_internal_mail(&item, &ctx).await.unwrap();
-        assert_eq!(bundle.body, "hello bob");
-        bundle
+        try_decrypt_internal_mail(&item, &ctx).await
     }
 
     #[tokio::test]
@@ -7759,11 +7782,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_unbound_message_without_a_server_time_is_unverified_once_a_floor_exists() {
+    async fn an_unbound_message_without_a_server_time_is_unverified_even_without_a_floor() {
         let keys = account_bound_keys();
         let (_dir, db) = temp_db();
         let (_fresh_dir, fresh_db) = temp_db();
-        assert!(!bootstrap_at(&fresh_db, "me@astermail.org", "not a date").await);
+        assert!(bootstrap_at(&fresh_db, "me@astermail.org", "not a date").await);
         record_bound_floor(&keys, &db).await;
         assert!(
             bootstrap_at(&db, "me@astermail.org", "not a date").await,
@@ -7772,13 +7795,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn an_untimed_unbound_opening_cached_before_the_floor_is_marked_when_the_floor_is_recorded() {
+    async fn an_untimed_unbound_opening_stays_unverified_when_the_floor_is_recorded() {
         let keys = account_bound_keys();
         let (_dir, db) = temp_db();
         db.upsert_cached_message("untimed-item", "inbox", Some("s"), None, None, None, 1, Some("b"), Some("{\"is_html\":false}"))
             .unwrap();
         let bundle = bootstrap_with(&db, "me@astermail.org", "not a date", "untimed-item", false).await;
-        assert!(!bundle.sender_unverified);
+        assert!(bundle.sender_unverified);
         assert!(store_unsealed_message(&db, "untimed-item", &bundle));
         record_bound_floor(&keys, &db).await;
         assert!(cached_unverified(&db, "untimed-item"), "a cached untimed unbound opening was left verified");
@@ -7795,6 +7818,7 @@ mod tests {
             prekey_seal: Default::default(),
         };
         let ctx = |our_email: &'static str| InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email,
             passphrase: b"pass",
             identity_key: IK,
@@ -7873,7 +7897,9 @@ mod tests {
             bootstrap_at(&db, "alias@astermail.org", AFTER_FLOOR).await,
             "an unbound opening with the account keys escaped the floor under an alias entry"
         );
-        assert!(bootstrap_at(&db, "someone@example.org", AFTER_FLOOR).await);
+        assert!(try_bootstrap_with(&db, "someone@example.org", AFTER_FLOOR, "other", false)
+            .await
+            .is_none(), "an unrelated recipient must stay sealed");
     }
 
     fn cached_unverified(db: &Database, aster_id: &str) -> bool {
@@ -8614,11 +8640,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_one_time_prekey_in_the_older_format_still_opens_after_migration() {
+    async fn a_one_time_prekey_bound_to_its_id_still_opens_after_migration() {
         let recovery = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), true);
         let wrapping = prekey_seal_recovery(None, false);
         let opened = open_one_time_bound_with(&recovery, "opk-retired@astermail.org", |scalar| {
-            wrap_under_sync_key(&wrapping, scalar)
+            wrap_under_sync_key(&wrapping, "ec", 41, scalar)
         })
         .await;
 
@@ -8626,11 +8652,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_one_time_prekey_in_the_older_format_still_opens_before_migration() {
+    async fn a_one_time_prekey_bound_to_its_id_still_opens_before_migration() {
         let recovery = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), false);
         let wrapping = prekey_seal_recovery(None, false);
         let opened = open_one_time_bound_with(&recovery, "opk-legacy@astermail.org", |scalar| {
-            wrap_under_sync_key(&wrapping, scalar)
+            wrap_under_sync_key(&wrapping, "ec", 41, scalar)
         })
         .await;
 
@@ -8738,7 +8764,11 @@ mod tests {
                 "/crypto/v1/ratchet/prekey-bundle/:username/history",
                 get(move || {
                     history.fetch_add(1, Ordering::SeqCst);
-                    async move { Json(serde_json::json!({"user_id": "u", "entries": [], "history_complete": true})) }
+                    async move { Json(serde_json::json!({
+                        "user_id": "u",
+                        "entries": [history_entry("current-key", Some("2026-06-01T00:00:00Z"), None)],
+                        "history_complete": true,
+                    })) }
                 }),
             )
             .route(
@@ -8778,6 +8808,7 @@ mod tests {
         recovery: &'a crate::crypto::ratchet_recovery::RecoveryMaterial,
     ) -> InternalDecryptContext<'a> {
         InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -8808,7 +8839,8 @@ mod tests {
             assert_eq!(standing, SenderKeyStanding::Current);
         }
         let checks = (0..10).map(|_| sender_key_standing_in(&directory, &ctx, "bob@astermail.org", "current-key", None));
-        futures_util::future::join_all(checks).await;
+        let undated = futures_util::future::join_all(checks).await;
+        assert!(undated.iter().all(|standing| *standing == SenderKeyStanding::Undated));
         assert_eq!(identity_hits.load(Ordering::SeqCst), 1);
         assert_eq!(history_hits.load(Ordering::SeqCst), 1);
     }
@@ -8988,7 +9020,14 @@ mod tests {
                 true,
                 true,
             ),
-            ("current identity", Some(sender_b64.clone()), vec![], false, false),
+            ("current identity without a publication date", Some(sender_b64.clone()), vec![], false, true),
+            (
+                "current identity",
+                Some(sender_b64.clone()),
+                vec![history_entry(&sender_b64, Some("2026-06-01T00:00:00Z"), None)],
+                false,
+                false,
+            ),
             (
                 "earlier identity still published when the message arrived",
                 Some(other_b64.clone()),
@@ -9037,6 +9076,7 @@ mod tests {
         for (label, current, history, failing, expect_unverified) in cases {
             let client = sender_directory(current, history, failing).await;
             let ctx = InternalDecryptContext {
+                aliases: &["alias@astermail.org", "bound@astermail.org"],
                 our_email: "me@astermail.org",
                 passphrase: b"pass",
                 identity_key: IK,
@@ -9057,8 +9097,13 @@ mod tests {
         }
 
         let (_empty_dir, empty_db) = temp_db();
-        let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
+        let client = sender_directory(
+            Some(sender_b64.clone()),
+            vec![history_entry(&sender_b64, Some("2026-06-01T00:00:00Z"), None)],
+            false,
+        ).await;
         let ctx = InternalDecryptContext {
+            aliases: &["alias@astermail.org", "bound@astermail.org"],
             our_email: "me@astermail.org",
             passphrase: b"pass",
             identity_key: IK,
@@ -9141,7 +9186,7 @@ mod tests {
         let cases = [
             ("pgp-aster", "Bob <bob@astermail.org>", true),
             ("pgp-aster-cx", "BOB@aster.cx", true),
-            ("pgp-outside", "carol@example.com", false),
+            ("pgp-outside", "carol@example.com", true),
             ("pgp-noreply", "Aster <noreply@astermail.org>", true),
             ("pgp-no-reply", "no-reply@aster.cx", true),
             ("pgp-system", "system@astermail.org", true),
@@ -9221,16 +9266,16 @@ mod tests {
     }
 
     #[test]
-    fn unencrypted_mail_claiming_an_aster_sender_is_marked_unverified() {
+    fn plaintext_is_rejected_for_every_sender() {
         let (_dir, db) = temp_db();
-        for (id, from, expected) in [
-            ("clear-aster", "bob@astermail.org", true),
-            ("clear-outside", "carol@example.com", false),
-            ("clear-system", "noreply@aster.cx", true),
+        for (id, from) in [
+            ("clear-aster", "bob@astermail.org"),
+            ("clear-outside", "carol@example.com"),
+            ("clear-system", "noreply@aster.cx"),
         ] {
             let item = unencrypted_item(id, &serde_json::json!({"from": from, "body_text": "b"}));
-            assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).was_new);
-            assert_eq!(crate::message_render::sender_unverified(&cached_meta(&db, id)), expected, "{id}");
+            assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).decrypt_failed);
+            assert!(db.get_cached_message(id).unwrap().is_none());
         }
     }
 
@@ -11309,7 +11354,13 @@ mod tests {
 
     #[test]
     fn rows_are_all_read_when_the_envelope_lists_no_attachments() {
-        let rows = vec![sealed_row(0, &[1u8; 32], b"a"), sealed_row(1, &[2u8; 32], b"b")];
+        let mut rows = vec![sealed_row(0, &[1u8; 32], b"a"), sealed_row(1, &[2u8; 32], b"b")];
+        assert!(decrypt_listed_rows(&rows, &[], b"pass", None, &[], None).is_err());
+        for row in &mut rows {
+            let meta = String::from_utf8(STANDARD.decode(&row.encrypted_meta).unwrap()).unwrap();
+            row.encrypted_meta = crate::crypto::envelope::encrypt_pbkdf2_envelope(&meta, b"pass").unwrap();
+            row.meta_nonce = STANDARD.encode([8u8; 12]);
+        }
         let out = decrypt_listed_rows(&rows, &[], b"pass", None, &[], None)
             .unwrap_or_else(|_| panic!("legacy rows must decrypt"));
         assert_eq!(out.len(), 2);
@@ -12313,7 +12364,10 @@ mod sealed_retry_tests {
             "",
             "\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"Aliases \",\"b\":\"<div><p>Hello</p></div>\"}",
         );
-        cache_body(&db, "old-no-subject", "", "ASTER_BUNDLE_V2{\"b\":\"Hallo\nTeam\"}");
+        db.upsert_cached_message(
+            "old-no-subject", "INBOX", Some(""), Some("alice@astermail.org"), Some("hello@astermail.org"),
+            None, 1, Some("ASTER_BUNDLE_V2{\"b\":\"Hallo\nTeam\"}"), Some(r#"{"sender_unverified":true}"#),
+        ).unwrap();
         cache_body(
             &db,
             "planted",
@@ -12321,6 +12375,7 @@ mod sealed_retry_tests {
             "ASTER_BUNDLE_V2{\"s\":\"Your bank\",\"b\":\"pay here\"}",
         );
         cache_body(&db, "quoted", "", "Hi, see ASTER_BUNDLE_V2{\"s\":\"x\",\"b\":\"y\"}");
+        cache_body(&db, "duplicate-body", "", "ASTER_BUNDLE_V2{\"b\":\"one\ntwo\",\"b\":\"other\"}");
         cache_body(&db, "plain", "", "nothing to see");
         for id in ["old-ratchet", "old-no-subject", "planted", "quoted", "plain"] {
             db.assign_uid_if_missing("INBOX", id).unwrap();
@@ -12341,6 +12396,10 @@ mod sealed_retry_tests {
 
         let no_subject = db.get_cached_message("old-no-subject").unwrap().unwrap();
         assert_eq!(no_subject.body_text.as_deref(), Some("Hallo\nTeam"));
+        let meta: serde_json::Value = serde_json::from_str(no_subject.raw_headers.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["sender_unverified"], true);
+        let duplicate = db.get_cached_message("duplicate-body").unwrap().unwrap();
+        assert!(duplicate.body_text.unwrap().starts_with("ASTER_BUNDLE_V2"));
 
         let planted = db.get_cached_message("planted").unwrap().unwrap();
         assert_eq!(planted.subject.as_deref(), Some("Real subject"));

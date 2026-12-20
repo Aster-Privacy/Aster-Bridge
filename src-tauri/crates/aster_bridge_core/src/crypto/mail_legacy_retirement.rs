@@ -93,7 +93,8 @@ fn read_pin(dir: Option<&Path>, user_id: &Uuid) -> Result<bool, String> {
     };
     let path = pin_path(d, user_id);
     match std::fs::read_to_string(&path) {
-        Ok(text) => Ok(text.trim() == "1"),
+        Ok(text) if text.trim() == "1" => Ok(true),
+        Ok(_) => Err(format!("the stored mail key state in {} is invalid", path.display())),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound && d.is_dir() => Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Err(format!(
             "the folder {} for the stored mail key state is missing or is not a folder",
@@ -156,6 +157,7 @@ pub fn sync_mail_legacy_retirement(marked: bool, user_id: &Uuid) -> Result<bool,
     sync_mail_legacy_retirement_in(dir.as_deref(), marked, user_id)
 }
 
+#[cfg(test)]
 pub fn reset_mail_legacy_retirement() {
     store_retired(false);
 }
@@ -314,6 +316,15 @@ mod tests {
         );
         assert!(is_mail_legacy_retired());
         assert_eq!(std::fs::read(&path).unwrap(), vec![0xff, 0xfe, 0x80]);
+    }
+
+    #[test]
+    fn malformed_text_never_resets_a_retired_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let user = Uuid::new_v4();
+        std::fs::write(pin_path(dir.path(), &user), "0").unwrap();
+        assert!(sync_mail_legacy_retirement_in(Some(dir.path()), false, &user).is_err());
+        assert!(is_mail_legacy_retired());
     }
 
     #[test]

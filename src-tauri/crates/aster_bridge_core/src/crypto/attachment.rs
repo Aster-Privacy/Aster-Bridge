@@ -161,10 +161,6 @@ fn is_sealed_meta_nonce(nonce: &[u8]) -> bool {
     nonce.len() == DATA_NONCE_LEN && nonce.iter().any(|b| *b != 0)
 }
 
-fn is_plaintext_data_nonce(nonce: &[u8]) -> bool {
-    nonce.len() == DATA_NONCE_LEN && nonce.iter().all(|b| *b == 0)
-}
-
 fn json_string(v: &serde_json::Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -177,11 +173,15 @@ fn row_meta_from_json(v: &serde_json::Value) -> Option<RowMeta> {
     if !v.is_object() {
         return None;
     }
-    let filename = json_string(v, "filename")?;
+    let filename = json_string(v, "filename");
+    let session_key = json_string(v, "session_key");
+    if filename.is_none() {
+        decode_session_key(session_key.as_deref()?).ok()?;
+    }
     Some(RowMeta {
-        filename: Some(filename),
+        filename,
         content_type: json_string(v, "content_type"),
-        session_key: json_string(v, "session_key"),
+        session_key,
         content_id: json_string(v, "content_id"),
         is_inline: v.get("is_inline").and_then(|x| x.as_bool()),
     })
@@ -253,13 +253,6 @@ fn open_client_authored_meta(
     external_key: Option<&ExternalPgpKey>,
 ) -> Option<RowMeta> {
     if let Ok(text) = std::str::from_utf8(encrypted_meta) {
-        if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(text) {
-            if let Some(meta) = row_meta_from_json(&parsed) {
-                if meta.session_key.is_some() {
-                    return Some(meta);
-                }
-            }
-        }
         if text.starts_with("-----BEGIN PGP MESSAGE-----") {
             let decrypted = crate::crypto::envelope::decrypt_own_or_external_pgp(
                 text,
@@ -449,13 +442,12 @@ fn decrypt_attachment_with_storage_keys(
         .decode(row.data_nonce.trim())
         .map_err(|e| BridgeError::Crypto(format!("attachment data nonce decode: {}", e)))?;
 
-    let unbound_allowed = !from_manifest
+    let unbound_allowed = (!from_manifest && (entry_key.is_some() || row_meta.session_key.is_some()))
         || entry
             .and_then(|e| e.sha256.as_deref())
             .is_some_and(|h| !h.trim().is_empty());
     let data = match session_key {
         Some(key) => decrypt_data_at_slot(seq, &encrypted_data, &data_nonce, &key, unbound_allowed)?,
-        None if is_plaintext_data_nonce(&data_nonce) => encrypted_data,
         None => {
             return Err(BridgeError::Crypto(
                 "attachment key unavailable".to_string(),
@@ -625,6 +617,9 @@ fn seal_attachment_in_form(
                     crate::crypto::envelope::encrypt_storage_key_envelope(&plain_meta, key)?
                 }
                 None => {
+                    if super::mail_legacy_retirement::is_mail_legacy_retired() {
+                        return Err(BridgeError::Crypto("attachment metadata requires an account key".to_string()));
+                    }
                     OsRng.fill_bytes(&mut sender_meta_nonce);
                     encrypt_pbkdf2_envelope(&plain_meta, passphrase)?
                 }
@@ -810,7 +805,7 @@ mod tests {
     }
 
     #[test]
-    fn sealed_send_attachment_received_copy_opens_from_plain_meta() {
+    fn a_received_copy_cannot_get_its_key_from_plain_meta() {
         let att = outgoing("notes.txt", "text/plain", None, b"plain notes");
         let sealed = seal_attachment(&att, b"vault-pass", 0).unwrap();
         let received_row = row(
@@ -820,9 +815,7 @@ mod tests {
             sealed.plain_meta.as_bytes(),
             &[0u8; 12],
         );
-        let opened = decrypt_attachment(&received_row, None, b"other-pass", None, &[]).unwrap();
-        assert_eq!(opened.data, b"plain notes");
-        assert_eq!(opened.filename, "notes.txt");
+        assert!(decrypt_attachment(&received_row, None, b"other-pass", None, &[]).is_err());
     }
 
     #[test]
@@ -1234,7 +1227,7 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_json_meta_carries_its_own_session_key() {
+    fn plaintext_json_meta_cannot_authorize_a_session_key() {
         let key = random_key();
         let nonce = random_nonce();
         let plain = b"csv,data".to_vec();
@@ -1246,10 +1239,7 @@ mod tests {
         })
         .to_string();
         let r = row(0, &ct, &nonce, meta.as_bytes(), &[0u8; 12]);
-        let out = decrypt_attachment(&r, None, b"pass", None, &[]).unwrap();
-        assert_eq!(out.filename, "x.csv");
-        assert_eq!(out.content_type, "text/csv");
-        assert_eq!(out.data, plain);
+        assert!(decrypt_attachment(&r, None, b"pass", None, &[]).is_err());
     }
 
     const VECTOR_DATA_KEK: [u8; 32] = [
@@ -1320,13 +1310,26 @@ mod tests {
     }
 
     #[test]
-    fn vector_blob_as_meta_has_no_filename_and_keeps_the_default_name() {
+    fn a_vector_without_a_session_key_cannot_admit_raw_bytes() {
         let r = AttachmentResponse {
             encrypted_meta: VECTOR_CURRENT.to_string(),
             ..row(0, b"raw stored bytes", &[0u8; 12], b"", &V2_META_NONCE)
         };
+        assert!(open_with(&r, None, b"pass", &[VECTOR_DATA_KEK]).is_err());
+    }
+
+    #[test]
+    fn a_sealed_attachment_without_a_filename_gets_the_default_name() {
+        let key = random_key();
+        let nonce = random_nonce();
+        let ct = seal(&key, &nonce, b"contents", &attachment_data_aad(0));
+        let metadata = serde_json::json!({"session_key": STANDARD.encode(key)}).to_string();
+        let r = v2_row(&metadata, &VECTOR_DATA_KEK, &V2_META_NONCE, &ct, &nonce);
         let out = open_with(&r, None, b"pass", &[VECTOR_DATA_KEK]).unwrap();
         assert_eq!(out.filename, "attachment-1.bin");
+        assert_eq!(out.data, b"contents");
+        assert!(row_meta_from_json(&serde_json::json!({"session_key": "invalid"})).is_none());
+        assert!(row_meta_from_json(&serde_json::json!({})).is_none());
     }
 
     #[test]
@@ -1413,14 +1416,10 @@ mod tests {
         assert!(open_with(&r, None, b"wrong", &keys).is_err());
         assert!(open_with(&r, None, b"wrong", &[]).is_err());
 
-        let (nonce, plain, ct, meta) = sealed_attachment("plain.png");
+        let (nonce, _, ct, meta) = sealed_attachment("plain.png");
         let r = row(0, &ct, &nonce, meta.as_bytes(), &[0u8; 12]);
-        let with = open_with(&r, None, b"pass", &keys).unwrap();
-        let without = open_with(&r, None, b"pass", &[]).unwrap();
-        assert_eq!(with.filename, "plain.png");
-        assert_eq!(with.filename, without.filename);
-        assert_eq!(with.data, plain);
-        assert_eq!(with.data, without.data);
+        assert!(open_with(&r, None, b"pass", &keys).is_err());
+        assert!(open_with(&r, None, b"pass", &[]).is_err());
 
         let key = random_key();
         let data_nonce = random_nonce();
@@ -1445,18 +1444,14 @@ mod tests {
         assert_eq!(with.data, without.data);
 
         let r = row(0, b"raw stored bytes", &[0u8; 12], b"", &[0u8; 12]);
-        let with = open_with(&r, None, b"pass", &keys).unwrap();
-        assert_eq!(with.filename, "attachment-1.bin");
-        assert_eq!(with.data, b"raw stored bytes".to_vec());
+        assert!(open_with(&r, None, b"pass", &keys).is_err());
     }
 
     #[test]
-    fn stored_plaintext_attachment_is_returned_only_with_the_zero_nonce() {
+    fn stored_plaintext_attachment_is_refused_even_with_a_zero_nonce() {
         let plain = b"raw stored bytes".to_vec();
         let r = row(0, &plain, &[0u8; 12], b"", &[0u8; 12]);
-        let out = decrypt_attachment(&r, None, b"pass", None, &[]).unwrap();
-        assert_eq!(out.data, plain);
-        assert_eq!(out.filename, "attachment-1.bin");
+        assert!(decrypt_attachment(&r, None, b"pass", None, &[]).is_err());
 
         let r = row(0, &plain, &random_nonce(), b"", &[0u8; 12]);
         assert!(decrypt_attachment(&r, None, b"pass", None, &[]).is_err());
