@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::external_pgp_key::ExternalPgpKey;
 use crate::crypto::inbound::{
-    decrypt_inbound_envelope, is_inbound_marker, InboundKeyCandidate,
+    decrypt_inbound_envelope, has_inbound_header, InboundKeyCandidate,
 };
 use crate::error::{BridgeError, Result};
 
@@ -113,7 +113,6 @@ pub(crate) fn mail_storage_envelope_keys() -> Vec<Zeroizing<[u8; 32]>> {
 
 pub fn forget_storage_envelope_keys() {
     crate::crypto::envelope_v2::forget_envelope_v2_state();
-    crate::crypto::mail_legacy_retirement::reset_mail_legacy_retirement();
     CURRENT_STORAGE_KEYS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -324,46 +323,49 @@ pub fn decrypt_envelope_noting_origin_with_external_key(
     inbound_keys: &[InboundKeyCandidate],
     external_key: Option<&ExternalPgpKey>,
 ) -> Result<(String, EnvelopeOrigin)> {
-    let nonce_bytes = match nonce_b64 {
-        Some(n) if !n.is_empty() => STANDARD
-            .decode(n)
-            .map_err(|e| BridgeError::Crypto(format!("nonce decode: {}", e)))?,
-        _ => Vec::new(),
-    };
+    let owner = inbound_keys.first().and_then(|key| key.owner)
+        .filter(|id| inbound_keys.iter().all(|key| key.owner == Some(*id)));
+    crate::crypto::login_salt_guard::with_owner(owner, || {
+        let nonce_bytes = match nonce_b64 {
+            Some(n) if !n.is_empty() => STANDARD
+                .decode(n)
+                .map_err(|e| BridgeError::Crypto(format!("nonce decode: {}", e)))?,
+            _ => Vec::new(),
+        };
 
-    if nonce_bytes.is_empty() {
-        return decrypt_pgp_envelope(encrypted_data_b64, identity_key, previous_keys, passphrase, external_key);
-    }
+        if nonce_bytes.is_empty() {
+            return decrypt_pgp_envelope(encrypted_data_b64, identity_key, previous_keys, passphrase, external_key);
+        }
 
-    if nonce_bytes.len() == 1 && nonce_bytes[0] == 0x01 {
-        return decrypt_pbkdf2_envelope(encrypted_data_b64, passphrase)
-            .map(|plaintext| (plaintext, passphrase_origin(passphrase)));
-    }
+        if nonce_bytes.len() == 1 && nonce_bytes[0] == 0x01 {
+            return decrypt_pbkdf2_envelope(encrypted_data_b64, passphrase)
+                .map(|plaintext| (plaintext, passphrase_origin(passphrase)));
+        }
 
-    if nonce_bytes.len() == 1 && nonce_bytes[0] == STORAGE_KEY_ENVELOPE_MARKER {
-        let keys = mail_storage_envelope_keys();
-        return open_storage_key_envelope_noting_origin(encrypted_data_b64, &keys);
-    }
+        if nonce_bytes.len() == 1 && nonce_bytes[0] == STORAGE_KEY_ENVELOPE_MARKER {
+            let keys = mail_storage_envelope_keys();
+            return open_storage_key_envelope_noting_origin(encrypted_data_b64, &keys);
+        }
 
-    if nonce_bytes.len() == NONCE_LEN && !inbound_keys.is_empty() {
-        if let Ok(data) = STANDARD.decode(encrypted_data_b64) {
-            if data.first().copied().is_some_and(is_inbound_marker) {
-                if let Ok(result) = decrypt_inbound_envelope(&data, &nonce_bytes, inbound_keys) {
-                    return Ok((result, EnvelopeOrigin::Inbound));
+        if nonce_bytes.len() == NONCE_LEN {
+            if let Ok(data) = STANDARD.decode(encrypted_data_b64) {
+                if has_inbound_header(&data) {
+                    return decrypt_inbound_envelope(&data, &nonce_bytes, inbound_keys)
+                        .map(|result| (result, EnvelopeOrigin::Inbound));
                 }
             }
         }
-    }
 
-    let retired = crate::crypto::mail_legacy_retirement::is_mail_legacy_retired();
-    open_identity_or_passphrase_envelope(
-        encrypted_data_b64,
-        &nonce_bytes,
-        passphrase,
-        identity_key,
-        previous_keys,
-        retired,
-    )
+        let retired = crate::crypto::mail_legacy_retirement::is_mail_legacy_retired();
+        open_identity_or_passphrase_envelope(
+            encrypted_data_b64,
+            &nonce_bytes,
+            passphrase,
+            identity_key,
+            previous_keys,
+            retired,
+        )
+    })
 }
 
 fn passphrase_origin(passphrase: &[u8]) -> EnvelopeOrigin {
@@ -540,22 +542,6 @@ fn decrypt_pgp_envelope(
     Err(BridgeError::Crypto("envelope is not encrypted".to_string()))
 }
 
-pub fn unencrypted_envelope_json(encrypted_data_b64: &str, nonce_b64: &str) -> Option<String> {
-    if !nonce_b64.trim().is_empty() {
-        return None;
-    }
-    let data = STANDARD.decode(encrypted_data_b64.trim()).ok()?;
-    let text = String::from_utf8(data).ok()?;
-    if text.trim_start().starts_with("-----BEGIN PGP") {
-        return None;
-    }
-    matches!(
-        serde_json::from_str::<serde_json::Value>(&text),
-        Ok(serde_json::Value::Object(_))
-    )
-    .then_some(text)
-}
-
 #[cfg(test)]
 pub(crate) const FIXTURE_IDENTITY_KEY: &str = "test-ik";
 
@@ -586,7 +572,7 @@ fn own_pgp_keys(identity_key: Option<&str>, previous_keys: &[String]) -> Result<
     Ok(own_keys)
 }
 
-fn open_own_pgp(
+pub(crate) fn open_own_pgp(
     armored: &str,
     identity_key: Option<&str>,
     previous_keys: &[String],
@@ -713,23 +699,6 @@ mod tests {
         let b64 = STANDARD.encode(json.as_bytes());
         assert!(decrypt_envelope(&b64, Some(""), b"unused-pass", None, &[]).is_err());
         assert!(decrypt_envelope(&b64, None, b"p", Some("ignored-ik"), &[]).is_err());
-    }
-
-    #[test]
-    fn only_a_bare_json_object_counts_as_an_unencrypted_envelope() {
-        let json = r#"{"subject":"hello","body_text":"world"}"#;
-        let b64 = STANDARD.encode(json.as_bytes());
-        assert_eq!(unencrypted_envelope_json(&b64, "").as_deref(), Some(json));
-        assert_eq!(unencrypted_envelope_json(&b64, "AAAAAAAAAAAAAAAA"), None);
-        assert_eq!(unencrypted_envelope_json(&STANDARD.encode(b"[1,2]"), ""), None);
-        assert_eq!(unencrypted_envelope_json(&STANDARD.encode(b"plain words"), ""), None);
-        assert_eq!(
-            unencrypted_envelope_json(&STANDARD.encode(b"-----BEGIN PGP MESSAGE-----\n{}"), ""),
-            None
-        );
-        let (sealed, nonce) = sealed_fixture(json);
-        assert_eq!(unencrypted_envelope_json(&sealed, &nonce), None);
-        assert_eq!(unencrypted_envelope_json(&sealed, ""), None);
     }
 
     #[test]

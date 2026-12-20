@@ -58,7 +58,11 @@ impl EnvelopeV2State {
     }
 
     pub fn begin_unlock(&mut self, data_kek_b64: Option<&str>) {
-        self.write_key = data_kek_b64.and_then(decode_write_key);
+        let next = data_kek_b64.and_then(decode_write_key);
+        if self.admission == Level2Admission::Admitted && self.write_key == next && next.is_some() {
+            return;
+        }
+        self.write_key = next;
         self.admission = Level2Admission::Unknown;
         self.last_attempt = None;
         self.generation = self.generation.wrapping_add(1);
@@ -123,7 +127,7 @@ fn decode_write_key(key_b64: &str) -> Option<Zeroizing<[u8; 32]>> {
     }
     let mut key = Zeroizing::new([0u8; 32]);
     key.copy_from_slice(&raw);
-    Some(key)
+    (!super::ratchet_recovery::is_public_storage_key(&key)).then_some(key)
 }
 
 static STATE: RwLock<EnvelopeV2State> = RwLock::new(EnvelopeV2State::new());
@@ -269,6 +273,8 @@ mod tests {
         state.record(generation, Level2Admission::Admitted);
         state.update_write_key(Some(DATA_KEK));
         assert!(state.write_key().is_some());
+        state.begin_unlock(Some(DATA_KEK));
+        assert_eq!(state.admission(), Level2Admission::Admitted);
         state.forget();
         assert!(state.write_key().is_none());
         assert_eq!(state.admission(), Level2Admission::Unknown);

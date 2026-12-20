@@ -31,7 +31,7 @@ use zeroize::Zeroizing;
 
 use crate::crypto::ratchet::{
     encrypt_bootstrap_one_time_bound, encrypt_bootstrap_versioned, RatchetMessage,
-    X3DH_VERSION_KEY_BOUND, X3DH_VERSION_ONE_TIME_BOUND,
+    X3DH_VERSION_ONE_TIME_BOUND,
 };
 use crate::crypto::sealed_details::{
     build_sealed_details, format_sent_at, sealed_sender_name, SealedMessageDetails,
@@ -356,6 +356,9 @@ pub fn recipient_entry(message: &RatchetMessage) -> Value {
         "ciphertext": STANDARD.encode(&message.ciphertext),
         "nonce": STANDARD.encode(&message.nonce),
     });
+    if let Some(commitment) = &message.key_commitment {
+        entry["kc"] = commitment.clone();
+    }
     if let (Some(ciphertext), Some(key_id)) = (&message.pq_ciphertext, message.pq_key_id) {
         entry["pq_ciphertext"] = json!(STANDARD.encode(ciphertext));
         entry["pq_key_id"] = json!(key_id);
@@ -431,23 +434,19 @@ fn seal_for_recipient(
     target: &RatchetTarget,
     plaintext: &str,
 ) -> Result<RatchetMessage> {
-    let mut version = target.x3dh_version();
-    if version == X3DH_VERSION_ONE_TIME_BOUND {
-        if let Some(one_time) = &target.one_time_prekey {
-            if let Ok(message) = encrypt_bootstrap_one_time_bound(
-                sender_identity_secret_d,
-                &target.identity_public,
-                &target.signed_prekey,
-                target.pq_target.as_ref().map(|pq| pq.public_key.as_slice()),
-                target.pq_target.as_ref().map(|pq| pq.key_id),
-                one_time.key_id,
-                &one_time.public_key,
-                plaintext,
-            ) {
-                return Ok(message);
-            }
-        }
-        version = X3DH_VERSION_KEY_BOUND;
+    let version = target.x3dh_version();
+    if let Some(one_time) = target.one_time_prekey.as_ref().filter(|_| version == X3DH_VERSION_ONE_TIME_BOUND) {
+        return encrypt_bootstrap_one_time_bound(
+            sender_identity_secret_d,
+            &target.identity_public,
+            &target.signed_prekey,
+            target.pq_target.as_ref().map(|pq| pq.public_key.as_slice()),
+            target.pq_target.as_ref().map(|pq| pq.key_id),
+            one_time.key_id,
+            &one_time.public_key,
+            plaintext,
+        )
+        .map_err(BridgeError::Crypto);
     }
     encrypt_bootstrap_versioned(
         sender_identity_secret_d,
@@ -965,17 +964,9 @@ async fn resolve_recipient_route(
         {
             Ok(retry)
         }
-        _ => {
-            if evaluation.one_time_withheld {
-                tracing::warn!("{}", ONE_TIME_PREKEY_WITHHELD_WARNING);
-            }
-            Ok(evaluation)
-        }
+        _ => Ok(evaluation),
     }
 }
-
-pub const ONE_TIME_PREKEY_WITHHELD_WARNING: &str =
-    "A recipient's server sent no one-time prekey, so the message was sealed with the signed prekey alone and has downgraded forward secrecy for its first reply.";
 
 async fn resolve_recipient_route_once(
     client: &ApiClient,
@@ -1729,7 +1720,7 @@ mod tests {
             signed_prekey_signature: None,
             pq_prekey: None,
             pq_kem_public_key: Some(STANDARD.encode(encap.as_bytes())),
-            x3dh_max_version: None,
+            x3dh_max_version: Some(2),
             ec_one_time_prekey: None,
             address_scoped: None,
         };
@@ -1928,6 +1919,10 @@ mod tests {
             bob.bundle.x3dh_max_version = advertised;
             bob.bundle.ec_one_time_prekey = offered_one_time_prekey(41, &one_time);
             sign_v2(&mut bob.bundle, &account);
+            if advertised.unwrap_or(1) < 2 {
+                assert!(evaluate_recipient("user@astermail.org", Some(&bob.bundle), Some(&account.public_key), None).outcome.is_err());
+                continue;
+            }
             let envelope = seal_routed(
                 &sender(&me),
                 &[routed("user@astermail.org", Some(&bob.bundle), &account)],
@@ -1996,7 +1991,7 @@ mod tests {
     }
 
     #[test]
-    fn an_unusable_one_time_prekey_falls_back_to_the_key_bound_handshake() {
+    fn an_unusable_negotiated_one_time_prekey_never_lowers_the_handshake() {
         use crate::crypto::recipient_trust::tests::owner;
         use crate::crypto::recipient_trust::OneTimePrekeyTarget;
 
@@ -2029,43 +2024,19 @@ mod tests {
             },
         ] {
             target.one_time_prekey = Some(unusable);
-            let message = seal_for_recipient(&sender_secret, &target, "fallback").expect("sealed");
-            assert_eq!(message.x3dh_version, Some(3));
-            assert_eq!(message.opk_id, None);
-            assert_eq!(message.spk_id, None);
-            let entry = recipient_entry(&message);
-            assert_eq!(entry["x3dh_v"], json!(3));
-            assert!(entry.get("opk_id").is_none());
-            assert!(entry.get("spk_id").is_none());
+            assert!(seal_for_recipient(&sender_secret, &target, "bound").is_err());
         }
     }
 
     #[test]
-    fn a_peer_that_does_not_advertise_the_bound_handshake_gets_the_first_version() {
-        use crate::crypto::recipient_trust::tests::owner;
-
-        let account = owner("user");
-        let me = owner("sender");
+    fn a_peer_that_does_not_advertise_the_bound_handshake_is_refused_by_default() {
+        let account = crate::crypto::recipient_trust::tests::owner("user");
         let mut bob = recipient();
+        bob.bundle.x3dh_max_version = None;
         sign_v2(&mut bob.bundle, &account);
-
-        let envelope = seal_routed(
-            &sender(&me),
-            &[routed("user@astermail.org", Some(&bob.bundle), &account)],
-            "first version",
-        )
-        .expect("sealed");
-
-        let parsed: Value = serde_json::from_str(&envelope).expect("envelope json");
-        assert!(parsed["recipients"]["user@astermail.org"].get("x3dh_v").is_none());
-        let mut message = parse_recipient_message(&parsed, "user@astermail.org").expect("parsed");
-        message.pq_secret = Some(bob.pq_secret.clone());
-        let keys = RatchetReceiverKeys {
-            identity_secret_d: bob.identity.to_bytes().to_vec(),
-            signed_prekey_secret_d: bob.prekey.to_bytes().to_vec(),
-            signed_prekey_public: bob.prekey_public.clone(),
-        };
-        assert_eq!(decrypt_bootstrap(&keys, &message).expect("decrypted"), "first version");
+        let evaluation = evaluate_recipient("user@astermail.org", Some(&bob.bundle), Some(&account.public_key), None);
+        assert!(evaluation.outcome.is_err());
+        assert!(evaluation.pin.is_none());
     }
 
     #[test]
@@ -3434,10 +3405,9 @@ secret body
         assert!(stored.opk_grace_at > 0, "the first send without a one-time prekey starts the grace window");
 
         let mut again = payload_with(vec![address]);
-        seal_internal_body_with(&mut again, &session, &client, &db, "token", true, &AddressEntryDirectory::new())
-            .await
-            .unwrap();
-        assert_eq!(again["is_e2e_encrypted"], json!(true));
+        assert!(seal_internal_body_with(
+            &mut again, &session, &client, &db, "token", true, &AddressEntryDirectory::new()
+        ).await.is_err());
         let kept = crate::crypto::recipient_trust::read_recipient_pin(&db, &account_id, address)
             .unwrap()
             .pin

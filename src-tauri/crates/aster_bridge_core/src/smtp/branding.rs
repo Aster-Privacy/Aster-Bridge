@@ -30,7 +30,7 @@ use crate::api_client::ApiClient;
 use crate::auth::session::Session;
 use crate::crypto::account_key::{load_account_keys, merge_account_keys, AccountKey};
 use crate::crypto::preferences::{
-    decrypt_preferences_with_candidates, is_usable_identity_key, PreferencesKeys, UserPreferences,
+    read_account_preferences, is_usable_identity_key, PreferencesKeys, UserPreferences,
 };
 
 const BRANDING_SHOWN_WHEN_UNSET: bool = true;
@@ -55,9 +55,9 @@ fn recall_choice(user_id: Uuid) -> Option<bool> {
 }
 
 struct PreferenceKeyMaterial {
+    owner: Uuid,
     identity_key: Option<Zeroizing<String>>,
     previous_keys: Zeroizing<Vec<String>>,
-    storage_keys: Vec<Zeroizing<[u8; 32]>>,
     account_keys: Vec<AccountKey>,
     passphrase: Zeroizing<Vec<u8>>,
 }
@@ -66,9 +66,9 @@ impl PreferenceKeyMaterial {
     async fn capture(session: &Arc<RwLock<Session>>) -> Self {
         let s = session.read().await;
         Self {
+            owner: s.user_id,
             identity_key: s.identity_key.clone().map(Zeroizing::new),
             previous_keys: s.previous_keys.clone(),
-            storage_keys: s.ratchet_recovery.storage_keys.clone(),
             account_keys: s.account_keys.clone(),
             passphrase: Zeroizing::new(s.vault_passphrase.clone()),
         }
@@ -81,21 +81,13 @@ impl PreferenceKeyMaterial {
             .filter(|k| is_usable_identity_key(k))
     }
 
-    fn open(&self, encrypted: &str, nonce: &str) -> Result<UserPreferences, usize> {
+    fn open(&self, response: &crate::api_client::PreferencesResponse) -> Result<Option<UserPreferences>, crate::error::BridgeError> {
         let keys = PreferencesKeys {
             identity_key: self.usable_identity_key(),
             previous_keys: &self.previous_keys,
-            storage_keys: &self.storage_keys,
             account_keys: &self.account_keys,
         };
-        decrypt_preferences_with_candidates(&keys, encrypted, nonce).map_err(|failure| {
-            tracing::warn!(
-                "could not decrypt the watermark setting with {} candidate keys: {}",
-                failure.candidates_tried,
-                failure.error
-            );
-            failure.candidates_tried
-        })
+        read_account_preferences(&self.owner, &keys, response)
     }
 
     async fn reload_account_keys(
@@ -138,12 +130,7 @@ async fn read_branding_choice(
             return None;
         }
     };
-    let (Some(encrypted), Some(nonce)) =
-        (response.encrypted_preferences, response.preferences_nonce)
-    else {
-        return Some(BRANDING_SHOWN_WHEN_UNSET);
-    };
-    let preferences = match material.open(&encrypted, &nonce) {
+    let preferences = match material.open(&response) {
         Ok(preferences) => preferences,
         Err(_) => {
             if !material
@@ -152,12 +139,12 @@ async fn read_branding_choice(
             {
                 return None;
             }
-            material.open(&encrypted, &nonce).ok()?
+            material.open(&response).ok()?
         }
     };
     Some(
         preferences
-            .show_aster_branding
+            .and_then(|prefs| prefs.show_aster_branding)
             .unwrap_or(BRANDING_SHOWN_WHEN_UNSET),
     )
 }
@@ -266,6 +253,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_turned_off_watermark_suppresses_the_footer() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let client = serve_preferences(seal_preferences(IDENTITY_KEY, WATERMARK_OFF)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut payload = outgoing();
@@ -275,6 +263,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_turned_on_watermark_keeps_the_footer() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let client = serve_preferences(seal_preferences(IDENTITY_KEY, WATERMARK_ON)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut payload = outgoing();
@@ -284,6 +273,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unset_watermark_keeps_the_footer() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let client = serve_preferences(seal_preferences(IDENTITY_KEY, r#"{"theme":"dark"}"#)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut payload = outgoing();
@@ -300,6 +290,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_setting_is_read_again_for_every_message() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let turned_off = Arc::new(AtomicBool::new(true));
         let flag = turned_off.clone();
         let app = Router::new().route(
@@ -331,6 +322,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_failed_read_keeps_the_last_known_choice() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let failing = Arc::new(AtomicBool::new(false));
         let flag = failing.clone();
         let app = Router::new().route(
@@ -361,6 +353,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreadable_setting_with_no_history_leaves_the_footer_off() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let client = serve_preferences(seal_preferences("another-key", WATERMARK_ON)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut payload = outgoing();
@@ -375,6 +368,7 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_setting_with_no_history_leaves_the_footer_off() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let app = Router::new().route(
             "/settings/v1/preferences",
             get(|| async { (StatusCode::SERVICE_UNAVAILABLE, "down").into_response() }),
@@ -388,6 +382,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_setting_saved_before_rotation_is_read_with_the_previous_key() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let client =
             serve_preferences(seal_preferences("key-before-rotation", WATERMARK_OFF)).await;
         let session = session_with(Some(IDENTITY_KEY));
@@ -404,7 +399,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_setting_saved_before_rotation_is_read_with_the_vault_legacy_kek() {
+    async fn an_unscoped_storage_key_cannot_restore_preferences() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let client = serve_preferences(seal_preferences("key-before-rotation", WATERMARK_ON)).await;
         let session = session_with(Some(IDENTITY_KEY));
         let mut hasher = Sha256::new();
@@ -418,11 +414,12 @@ mod tests {
             .push(Zeroizing::new(hasher.finalize().into()));
         let mut payload = outgoing();
         apply_branding_preference(&mut payload, &session, &client, "tok").await;
-        assert!(payload.get("suppress_branding").is_none());
+        assert_eq!(payload["suppress_branding"], true);
     }
 
     #[tokio::test]
     async fn account_keys_are_reloaded_once_when_the_setting_is_unreadable() {
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
         use crate::crypto::account_key::tests::{
             keypair, payload as token_payload, seal, PASSPHRASE,
         };

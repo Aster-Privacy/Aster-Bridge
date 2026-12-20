@@ -487,6 +487,10 @@ fn attach_sent_copy_with_storage_key(
             Err(e) => tracing::warn!("sent copy storage key encryption failed: {}", e),
         }
     }
+    if crate::crypto::mail_legacy_retirement::is_mail_legacy_retired() {
+        tracing::warn!("sent copy requires an account key");
+        return;
+    }
     match crate::crypto::envelope::encrypt_pbkdf2_envelope(&envelope, passphrase) {
         Ok(encrypted) => {
             payload["encrypted_envelope"] = json!(encrypted);

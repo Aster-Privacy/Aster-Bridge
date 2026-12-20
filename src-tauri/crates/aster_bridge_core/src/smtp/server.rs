@@ -253,12 +253,12 @@ pub async fn serve(
         let db = db.clone();
         let tls_config = tls_config.clone();
 
-        shutdown.spawn(async move {
+        shutdown.spawn(crate::jmap::auth::MAIL_PEER.scope(peer.ip(), async move {
             let _permit = permit;
             if let Err(e) = handle_session(stream, session, client, passwords, db, tls_config, true).await {
                 tracing::error!("SMTP connection error: {}", e);
             }
-        });
+        }));
     }
 }
 
@@ -298,7 +298,7 @@ pub async fn run_implicit_tls(
         let db = db.clone();
         let acceptor = acceptor.clone();
 
-        shutdown.spawn(async move {
+        shutdown.spawn(crate::jmap::auth::MAIL_PEER.scope(peer.ip(), async move {
             let _permit = permit;
             let tls_stream = match crate::tls::accept_with_timeout(&acceptor, stream, "SMTPS").await {
                 Some(s) => s,
@@ -307,7 +307,7 @@ pub async fn run_implicit_tls(
             if let Err(e) = handle_session(tls_stream, session, client, passwords, db, None, true).await {
                 tracing::error!("SMTPS connection error: {}", e);
             }
-        });
+        }));
     }
 }
 
@@ -626,7 +626,7 @@ where
                         .ok()
                         .and_then(|decoded| {
                             let parts: Vec<&[u8]> = decoded.splitn(3, |&b| b == 0).collect();
-                            let (name_bytes, pw_bytes) = if parts.len() >= 3 { (Some(parts[1]), parts[2]) } else if parts.len() == 2 { (None, parts[1]) } else { return None; };
+                            let (name_bytes, pw_bytes) = if parts.len() >= 3 { (Some(parts[1]), parts[2]) } else if parts.len() == 2 { (Some(parts[0]), parts[1]) } else { return None; };
                             Some((
                                 name_bytes.map(|n| String::from_utf8_lossy(n).into_owned()),
                                 String::from_utf8_lossy(pw_bytes).into_owned(),
@@ -1135,6 +1135,11 @@ pub async fn build_send_payload_blocking(
             seal_to_identity,
             message_id.as_deref(),
         );
+        if crate::crypto::mail_legacy_retirement::is_mail_legacy_retired()
+            && payload.get("encrypted_envelope").is_none()
+        {
+            return Err(crate::error::BridgeError::Smtp("Could not encrypt the sent copy.".to_string()));
+        }
         Ok(payload)
     })
     .await

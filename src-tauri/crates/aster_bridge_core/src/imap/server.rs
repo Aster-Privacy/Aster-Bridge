@@ -1175,7 +1175,16 @@ async fn read_append_literal<R: AsyncRead + Unpin>(
 ) -> std::io::Result<Vec<u8>> {
     use tokio::io::AsyncReadExt;
     let mut buf = Vec::with_capacity(literal_len.min(APPEND_INITIAL_CAPACITY));
-    let read = reader.take(literal_len as u64).read_to_end(&mut buf).await?;
+    let mut limited = reader.take(literal_len as u64);
+    let mut read = 0;
+    while read < literal_len {
+        let n = tokio::time::timeout(
+            std::time::Duration::from_secs(60),
+            limited.read_buf(&mut buf),
+        ).await.map_err(|_| std::io::ErrorKind::TimedOut)??;
+        if n == 0 { break; }
+        read += n;
+    }
     if read < literal_len {
         return Err(std::io::ErrorKind::UnexpectedEof.into());
     }
@@ -1383,7 +1392,7 @@ pub async fn serve(
         let broadcaster = broadcaster.clone();
         let tls_config = tls_config.clone();
 
-        shutdown.spawn(async move {
+        shutdown.spawn(crate::jmap::auth::MAIL_PEER.scope(peer.ip(), async move {
             let _permit = permit;
             if let Err(e) = run_session(
                 stream, session, db, client, passwords, broadcaster, tls_config,
@@ -1392,7 +1401,7 @@ pub async fn serve(
             {
                 tracing::error!("IMAP connection error: {}", e);
             }
-        });
+        }));
     }
 }
 
@@ -1434,7 +1443,7 @@ pub async fn run_implicit_tls(
         let broadcaster = broadcaster.clone();
         let acceptor = acceptor.clone();
 
-        shutdown.spawn(async move {
+        shutdown.spawn(crate::jmap::auth::MAIL_PEER.scope(peer.ip(), async move {
             let _permit = permit;
             let tls_stream = match crate::tls::accept_with_timeout(&acceptor, stream, "IMAPS").await {
                 Some(s) => s,
@@ -1447,7 +1456,7 @@ pub async fn run_implicit_tls(
             {
                 tracing::error!("IMAPS connection error: {}", e);
             }
-        });
+        }));
     }
 }
 
@@ -1809,8 +1818,8 @@ where
                             if signed_in {
                                 let outcome = match passwords.verify_mail_outcome(&authcid, &password).await {
                                     VerifyOutcome::Matched(_)
-                                        if !authcid.is_empty()
-                                            && !session.read().await.accepts_login_name(&authcid) =>
+                                        if authcid.trim().is_empty()
+                                            || !session.read().await.accepts_login_name(&authcid) =>
                                     {
                                         VerifyOutcome::NoMatch
                                     }
@@ -2503,12 +2512,17 @@ where
                             let mut sink = tokio::io::sink();
                             let mut limited =
                                 tokio::io::AsyncReadExt::take(&mut reader, cmd.literal_len as u64);
-                            if tokio::io::copy(&mut limited, &mut sink).await.is_err() {
+                            if !matches!(
+                                tokio::time::timeout(std::time::Duration::from_secs(60),
+                                    tokio::io::copy(&mut limited, &mut sink)).await,
+                                Ok(Ok(n)) if n == cmd.literal_len as u64
+                            ) {
                                 break;
                             }
                             let mut trailer = [0u8; 2];
-                            let _ = tokio::io::AsyncReadExt::read_exact(&mut reader, &mut trailer)
-                                .await;
+                            if !matches!(tokio::time::timeout(std::time::Duration::from_secs(60),
+                                tokio::io::AsyncReadExt::read_exact(&mut reader, &mut trailer)).await,
+                                Ok(Ok(_))) || trailer != *b"\r\n" { break; }
                         }
                         write_no(&mut writer, &tag, "[TOOBIG] APPEND literal too large").await?;
                     }
@@ -2523,11 +2537,12 @@ where
                             Err(e) => {
                                 tracing::warn!("APPEND read failed: {}", e);
                                 write_bad(&mut writer, &tag, "APPEND read failed").await?;
-                                continue;
+                                break;
                             }
                         };
                         let mut trailer = [0u8; 2];
-                        let _ = reader.read_exact(&mut trailer).await;
+                        if !matches!(tokio::time::timeout(std::time::Duration::from_secs(60),
+                            reader.read_exact(&mut trailer)).await, Ok(Ok(_))) || trailer != *b"\r\n" { break; }
                         match target_folder.as_deref() {
                             None => {
                                 write_no(&mut writer, &tag, "[TRYCREATE] No such mailbox").await?;

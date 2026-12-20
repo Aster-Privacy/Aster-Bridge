@@ -336,8 +336,7 @@ fn file_set(dir: &Path, key: &[u8; 32], user: &str, value: &str) -> Result<(), S
     out.extend_from_slice(FILE_MAGIC);
     out.extend_from_slice(&nonce_bytes);
     out.extend_from_slice(&ct);
-    let tmp = path.with_extension("sealed.tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = crate::atomic_file::temp_path_beside(&path);
     crate::system_tools::write_limited_file(&tmp, &out, crate::system_tools::restrict_to_current_user)
         .map_err(|e| format!("secret write: {}", e))?;
     std::fs::rename(&tmp, &path).map_err(|e| {

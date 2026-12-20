@@ -193,6 +193,28 @@ fn clear_peer_failures(key: FailureKey) {
     peer_settled().notify_waiters();
 }
 
+tokio::task_local! {
+    pub(crate) static MAIL_PEER: IpAddr;
+}
+
+pub(crate) async fn check_mail_attempt(
+    verify: impl std::future::Future<Output = VerifyOutcome>,
+) -> VerifyOutcome {
+    let Ok(peer) = MAIL_PEER.try_with(|ip| *ip) else {
+        return verify.await;
+    };
+    let Reservation::Granted(slot) = try_reserve(FailureKey::Peer(peer_bucket(peer))) else {
+        return VerifyOutcome::Busy;
+    };
+    let outcome = verify.await;
+    match &outcome {
+        VerifyOutcome::Matched(_) => slot.matched(),
+        VerifyOutcome::NoMatch => slot.failed(),
+        VerifyOutcome::Busy => slot.released(),
+    }
+    outcome
+}
+
 enum Reservation {
     Granted(AttemptSlot),
     Blocked,
@@ -687,6 +709,25 @@ mod tests {
         reset_auth_throttle();
         let guard = auth_throttle().lock().unwrap();
         assert_eq!(guard.0, 0);
+    }
+
+    #[test]
+    fn mail_failures_persist_between_connections_and_are_peer_scoped() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let peer: IpAddr = "192.0.2.61".parse().unwrap();
+        let key = FailureKey::Peer(peer_bucket(peer));
+        clear_peer_failures(key);
+        let attempt = |ip| MAIL_PEER.scope(ip, check_mail_attempt(async { VerifyOutcome::NoMatch }));
+        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
+            for _ in 0..PEER_FAIL_LIMIT {
+                assert!(matches!(attempt(peer).await, VerifyOutcome::NoMatch));
+            }
+            assert!(matches!(attempt(peer).await, VerifyOutcome::Busy));
+            let other = "198.51.100.42".parse().unwrap();
+            assert!(matches!(attempt(other).await, VerifyOutcome::NoMatch));
+            clear_peer_failures(FailureKey::Peer(peer_bucket(other)));
+        });
+        clear_peer_failures(key);
     }
 
     #[test]

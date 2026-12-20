@@ -37,12 +37,16 @@ const USER_AGENT: &str = concat!("AsterBridge/", env!("CARGO_PKG_VERSION"));
 
 pub const VAULT_LEVEL_HEADER: &str = "x-aster-vault-level";
 pub const VAULT_LEVEL: &str = "2";
+pub const CLIENT_LEVEL_HEADER: &str = "x-aster-client-level";
+pub const CLIENT_LEVEL: &str = "1";
+const UPDATE_REQUIRED: &str = "Your account requires a newer version of Aster Bridge. Install the latest version, then try again.";
 pub const CRYPTO_VERSION_PARAM: &str = "crypto_version";
 pub const CRYPTO_VERSION: u32 = 1;
 
 fn default_headers() -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert("x-aster-client", reqwest::header::HeaderValue::from_static("aster-bridge"));
+    headers.insert(CLIENT_LEVEL_HEADER, reqwest::header::HeaderValue::from_static(CLIENT_LEVEL));
     headers.insert(VAULT_LEVEL_HEADER, reqwest::header::HeaderValue::from_static(VAULT_LEVEL));
     headers.insert(crate::guard::error::GUARD_HEADER, reqwest::header::HeaderValue::from_static("1"));
     headers
@@ -151,14 +155,7 @@ fn legacy_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
     if status == reqwest::StatusCode::UPGRADE_REQUIRED || status == reqwest::StatusCode::CONFLICT {
         if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(body) {
             if parsed.get("code").and_then(|v| v.as_str()) == Some("CLIENT_UPGRADE_REQUIRED") {
-                let msg = parsed
-                    .get("error")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("This version of Aster Bridge can't open your account.")
-                    .chars()
-                    .take(200)
-                    .collect::<String>();
-                return BridgeError::ClientUpgradeRequired(msg);
+                return BridgeError::ClientUpgradeRequired(UPDATE_REQUIRED.to_string());
             }
         }
     }
@@ -664,6 +661,8 @@ pub struct AccountKeyTokenHistoryResponse {
 
 #[derive(Debug, Deserialize)]
 pub struct PreferencesResponse {
+    #[serde(default)]
+    pub preferences_version: Option<u64>,
     pub encrypted_preferences: Option<String>,
     pub preferences_nonce: Option<String>,
 }
@@ -2839,6 +2838,8 @@ mod tests {
             Some("2")
         );
         assert_eq!(headers.get_all(VAULT_LEVEL_HEADER).iter().count(), 1);
+        assert_eq!(headers[CLIENT_LEVEL_HEADER], "1");
+        assert_eq!(headers.get_all(CLIENT_LEVEL_HEADER).iter().count(), 1);
     }
 
     #[tokio::test]
@@ -2850,6 +2851,7 @@ mod tests {
             get(move |headers: axum::http::HeaderMap| {
                 let cap = cap.clone();
                 async move {
+                    assert_eq!(headers["x-aster-client-level"], "1");
                     cap.lock().await.push(
                         headers
                             .get("x-aster-vault-level")
@@ -3115,7 +3117,7 @@ mod tests {
             let client = ApiClient::new_with_base_url(&base);
             let err = client.get_plan_info("tok").await.unwrap_err();
             match &err {
-                BridgeError::ClientUpgradeRequired(msg) => assert_eq!(msg, "Update the app to continue."),
+                BridgeError::ClientUpgradeRequired(msg) => assert_eq!(msg, UPDATE_REQUIRED),
                 other => panic!("expected ClientUpgradeRequired, got {:?}", other),
             }
             let text = err.to_string().to_lowercase();
@@ -3368,6 +3370,47 @@ mod guard_tests {
         DeviceLoginRequest {
             challenge_id: Uuid::parse_str(DEVICE_ID).unwrap(),
             signature: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn login_and_refresh_advertise_client_level_and_explain_an_update() {
+        async fn require_update(headers: AxumHeaderMap) -> impl IntoResponse {
+            assert_eq!(headers["x-aster-client-level"], "1");
+            assert_eq!(headers["x-aster-vault-level"], "2");
+            (
+                StatusCode::UPGRADE_REQUIRED,
+                Json(serde_json::json!({"code": "CLIENT_UPGRADE_REQUIRED"})),
+            )
+        }
+        let app = Router::new()
+            .route("/core/v1/auth/device/code", post(require_update))
+            .route("/core/v1/auth/device/code/status", axum::routing::get(require_update))
+            .route("/core/v1/auth/device/challenge", post(require_update))
+            .route("/core/v1/auth/device/login", post(require_update))
+            .route("/core/v1/auth/refresh", post(require_update));
+        let client = ApiClient::new_with_base_url(&spawn(app).await);
+        let refresh = RefreshSessionRequest {
+            refresh_token: String::new(),
+            expected_user_id: DEVICE_ID.to_string(),
+        };
+        let code = DeviceCodeRequest {
+            ed25519_pk: String::new(),
+            mlkem_pk: String::new(),
+            x25519_pk: String::new(),
+            machine_name: String::new(),
+            device_type: String::new(),
+            envelope_versions: vec![],
+        };
+        for error in [
+            client.generate_device_code(&code).await.unwrap_err(),
+            client.poll_device_code_status("code").await.unwrap_err(),
+            client.device_challenge(Uuid::nil()).await.unwrap_err(),
+            client.device_login(&sample_login()).await.unwrap_err(),
+            client.refresh_session(&refresh).await.unwrap_err(),
+        ] {
+            assert!(matches!(error, BridgeError::ClientUpgradeRequired(ref text)
+                if text.contains("newer version") && text.contains("try again")));
         }
     }
 

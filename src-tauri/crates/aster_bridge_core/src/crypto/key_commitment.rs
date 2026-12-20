@@ -32,6 +32,17 @@ fn decode_key_commitment(encoded: &str) -> Option<Vec<u8>> {
     (bytes.len() == KEY_COMMITMENT_LEN && STANDARD.encode(&bytes) == encoded).then_some(bytes)
 }
 
+pub fn message_commitment_holds(
+    message_key: &[u8],
+    commitment: Option<&Value>,
+    header_version: u64,
+    handshake_version: u64,
+) -> bool {
+    let required = header_version >= u64::from(super::ratchet::RATCHET_HEADER_VERSION_BOUND)
+        || handshake_version >= u64::from(super::ratchet::X3DH_VERSION_ACCOUNT_BOUND);
+    (!required || matches!(commitment, Some(Value::String(_)))) && key_commitment_holds(message_key, commitment)
+}
+
 pub fn key_commitment_holds(message_key: &[u8], commitment: Option<&Value>) -> bool {
     let encoded = match commitment {
         None | Some(Value::Null) => return true,
@@ -63,6 +74,13 @@ mod tests {
     fn matches_the_web_vectors() {
         assert_eq!(STANDARD.encode(derive_key_commitment(&KEY_SEVEN).unwrap().as_slice()), KEY_SEVEN_COMMITMENT);
         assert_eq!(STANDARD.encode(derive_key_commitment(&counting_key()).unwrap().as_slice()), KEY_COUNTING_COMMITMENT);
+    }
+
+    #[test]
+    fn modern_messages_require_a_commitment() {
+        assert!(!message_commitment_holds(&KEY_SEVEN, None, 3, 0));
+        assert!(!message_commitment_holds(&KEY_SEVEN, Some(&Value::Null), 2, 5));
+        assert!(message_commitment_holds(&KEY_SEVEN, None, 2, 4));
     }
 
     #[test]

@@ -40,6 +40,7 @@ const MAX_VCARD_BYTES: usize = 512 * 1024;
 
 #[derive(Clone)]
 pub struct ContactEntry {
+    pub(crate) binding: Vec<u8>,
     pub uid: String,
     pub contact_id: String,
     pub etag: String,
@@ -98,6 +99,7 @@ enum DecodeError {
 }
 
 struct ContactsKeyring {
+    owner: Option<uuid::Uuid>,
     current: ContactsKeys,
     previous: Vec<ContactsKeys>,
 }
@@ -116,6 +118,7 @@ impl ContactsKeyring {
         }
         Self {
             current,
+            owner: None,
             previous: ring,
         }
     }
@@ -125,31 +128,41 @@ fn decode_with_keyring(
     keyring: &ContactsKeyring,
     record: &ContactRecord,
 ) -> std::result::Result<ContactEntry, DecodeError> {
-    let first = match decode_record(&keyring.current, record) {
+    let first = match decode_record_for(&keyring.current, record, keyring.owner) {
         Ok(entry) => return Ok(entry),
         Err(e) => e,
     };
     for keys in &keyring.previous {
-        if let Ok(entry) = decode_record(keys, record) {
+        if let Ok(entry) = decode_record_for(keys, record, keyring.owner) {
             return Ok(entry);
         }
     }
     Err(first)
 }
 
-fn decode_record(
+#[cfg(test)]
+fn decode_record(keys: &ContactsKeys, record: &ContactRecord) -> std::result::Result<ContactEntry, DecodeError> {
+    decode_record_for(keys, record, None)
+}
+
+fn decode_record_for(
     keys: &ContactsKeys,
     record: &ContactRecord,
+    owner: Option<uuid::Uuid>,
 ) -> std::result::Result<ContactEntry, DecodeError> {
-    if let (Some(hash), Some(version)) = (record.integrity_hash.as_deref(), record.data_version) {
-        if !keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, version, hash) {
-            return Err(DecodeError::Integrity);
-        }
+    let (Some(hash), Some(CONTACT_DATA_VERSION)) = (record.integrity_hash.as_deref(), record.data_version) else {
+        return Err(DecodeError::Integrity);
+    };
+    if !keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, CONTACT_DATA_VERSION, hash) {
+        return Err(DecodeError::Integrity);
     }
 
-    let payload = keys
-        .decrypt_data(&record.encrypted_data, &record.data_nonce)
-        .map_err(DecodeError::Decrypt)?;
+    let row = owner.and_then(|id| crate::crypto::field_binding::row_aad(&id, &record.id, "contact", "data"));
+    let (payload, binding) = row.as_deref().map(str::as_bytes).into_iter()
+        .chain([crate::crypto::field_binding::RESEALED, &[][..]])
+        .find_map(|aad| keys.decrypt_bound(&record.encrypted_data, &record.data_nonce, aad)
+            .ok().map(|payload| (payload, aad.to_vec())))
+        .ok_or_else(|| DecodeError::Decrypt(BridgeError::Crypto("contact decrypt failed".to_string())))?;
 
     let uid = payload
         .get(DAV_UID_FIELD)
@@ -161,6 +174,7 @@ fn decode_record(
 
     let vcard = super::vcard::contact_to_vcard(&uid, &payload, &record.updated_at);
     Ok(ContactEntry {
+        binding,
         uid,
         contact_id: record.id.clone(),
         etag: entry_etag(&vcard),
@@ -218,10 +232,9 @@ impl ContactsStore {
     async fn keyring(&self) -> Result<ContactsKeyring> {
         let current = self.keys().await?;
         let session = self.session.read().await;
-        Ok(ContactsKeyring::new(
-            current,
-            &session.ratchet_recovery.storage_keys,
-        ))
+        let mut ring = ContactsKeyring::new(current, &session.ratchet_recovery.storage_keys);
+        ring.owner = Some(session.user_id);
+        Ok(ring)
     }
 
     async fn access_token(&self) -> String {
@@ -385,7 +398,11 @@ impl ContactsStore {
         let keys = self.keys().await?;
         let token = self.access_token().await;
 
-        let sealed = keys.encrypt_data(&Value::Object(payload.clone()))?;
+        let data = Value::Object(payload.clone());
+        let sealed = match existing.as_ref() {
+            Some(entry) => keys.encrypt_bound(&data, &entry.binding)?,
+            None => keys.encrypt_data(&data)?,
+        };
         let tokens = search_tokens(&keys, &payload);
 
         let stored = match &existing {
@@ -522,6 +539,7 @@ mod tests {
 
     fn entry(uid: &str, vcard: &str) -> ContactEntry {
         ContactEntry {
+            binding: Vec::new(),
             uid: uid.to_string(),
             contact_id: uid.to_string(),
             etag: entry_etag(vcard),
@@ -602,6 +620,20 @@ mod tests {
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
+    }
+
+    #[test]
+    fn contacts_require_the_authenticated_format_and_hash() {
+        let keys = ContactsKeys::from_raw(&[8u8; 32]);
+        let mut record = record_sealed_with(&keys, &serde_json::json!({"first_name": "Ada"}));
+        record.data_version = None;
+        assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
+        record.data_version = Some(1);
+        record.integrity_hash = Some(keys.integrity_hash(&record.encrypted_data, &record.data_nonce, 1));
+        assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
+        record.data_version = Some(CONTACT_DATA_VERSION);
+        record.integrity_hash = None;
+        assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
     }
 
     #[test]

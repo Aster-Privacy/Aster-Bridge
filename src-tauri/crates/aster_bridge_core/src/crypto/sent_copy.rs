@@ -66,6 +66,7 @@ pub fn parse_format_writes(body: &[u8]) -> bool {
 #[derive(Default)]
 pub struct FormatWritesCache {
     cached: Option<(bool, Instant)>,
+    scope: Option<[u8; 32]>,
 }
 
 impl FormatWritesCache {
@@ -86,15 +87,32 @@ fn format_writes_cache() -> &'static Mutex<FormatWritesCache> {
 }
 
 pub async fn format_writes_enabled(client: &ApiClient, access_token: &str) -> bool {
+    use sha2::{Digest, Sha256};
+    if super::mail_legacy_retirement::is_mail_legacy_retired() {
+        return true;
+    }
+    let mut hash = Sha256::new();
+    hash.update(client.base_url().as_bytes());
+    hash.update([0]);
+    hash.update(access_token.as_bytes());
+    let scope: [u8; 32] = hash.finalize().into();
     if let Some(value) = format_writes_cache()
         .lock()
         .ok()
-        .and_then(|cache| cache.get(Instant::now()))
+        .filter(|cache| cache.scope == Some(scope))
+        .and_then(|cache| match cache.cached {
+            Some((true, _)) => Some(true),
+            _ => cache.get(Instant::now()),
+        })
     {
         return value;
     }
     let value = client.get_account_key_format_writes(access_token).await;
     if let Ok(mut cache) = format_writes_cache().lock() {
+        if cache.scope == Some(scope) && matches!(cache.cached, Some((true, _))) {
+            return true;
+        }
+        cache.scope = Some(scope);
         cache.store(value, Instant::now());
     }
     value

@@ -20,8 +20,9 @@
 //
 use std::collections::HashMap;
 
-use aes_gcm::aead::Aead;
-use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use aes_gcm::aead::{Aead, Payload};
+use aes_gcm::Nonce;
+use aes_gcm::{Aes256Gcm, KeyInit};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde::Deserialize;
@@ -29,43 +30,14 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::account_key::{context_keys, AccountKey, PREFERENCES_CONTEXT};
-use crate::crypto::ratchet_recovery::is_public_storage_key;
 use crate::error::{BridgeError, Result};
 
 const PREFERENCES_KEY_SUFFIX: &str = "astermail-preferences-v1";
-const PREVIOUS_KEY_CONTEXTS: [&str; 11] = [
-    "astermail-tags-v1",
-    "astermail-labels-v1",
-    "astermail-preferences-v1",
-    "astermail-devmode-v1",
-    "astermail-draft-v1",
-    "astermail-draft-v2",
-    "astermail-scheduled-v1",
-    "astermail-onboarding-v1",
-    "astermail-subscriptions-v1",
-    "astermail-recovery-email-v1",
-    "astermail-calendar-v1",
-];
-const ACCOUNT_DATA_CONTEXTS: [&str; 11] = [
-    "astermail-tags-v1",
-    "astermail-labels-v1",
-    "astermail-preferences-v1",
-    "astermail-devmode-v1",
-    "astermail-draft-v1",
-    "astermail-draft-v2",
-    "astermail-scheduled-v1",
-    "astermail-onboarding-v1",
-    "astermail-subscriptions-v1",
-    "astermail-recovery-email-v1",
-    "astermail-calendar-v2",
-];
-const RETIRED_PREFERENCES_MATERIAL: &str = "undefined";
 const UNUSABLE_IDENTITY_KEYS: [&str; 5] = ["", "undefined", "null", "nan", "[object object]"];
 
 pub struct PreferencesKeys<'a> {
     pub identity_key: Option<&'a str>,
     pub previous_keys: &'a [String],
-    pub storage_keys: &'a [Zeroizing<[u8; 32]>],
     pub account_keys: &'a [AccountKey],
 }
 
@@ -113,6 +85,9 @@ pub fn decrypt_preferences(
     encrypted_b64: &str,
     nonce_b64: &str,
 ) -> Result<UserPreferences> {
+    if !is_usable_identity_key(identity_key) {
+        return Err(BridgeError::Crypto("preferences decrypt failed".to_string()));
+    }
     let mut key = derive_preferences_key(identity_key);
     let result = decrypt_preferences_with_key(&key, encrypted_b64, nonce_b64);
     key.zeroize();
@@ -158,10 +133,6 @@ fn push_candidate(candidates: &mut Vec<Zeroizing<[u8; 32]>>, key: Zeroizing<[u8;
     }
 }
 
-fn retired_preferences_key() -> Zeroizing<[u8; 32]> {
-    hash_with_context(RETIRED_PREFERENCES_MATERIAL, PREFERENCES_KEY_SUFFIX)
-}
-
 pub fn preferences_candidate_keys(keys: &PreferencesKeys) -> Vec<Zeroizing<[u8; 32]>> {
     let mut candidates: Vec<Zeroizing<[u8; 32]>> = Vec::new();
     if let Some(identity_key) = keys.identity_key.filter(|k| is_usable_identity_key(k)) {
@@ -170,34 +141,15 @@ pub fn preferences_candidate_keys(keys: &PreferencesKeys) -> Vec<Zeroizing<[u8; 
             Zeroizing::new(derive_preferences_key(identity_key)),
         );
     }
-    for key in keys
-        .storage_keys
-        .iter()
-        .filter(|key| !is_public_storage_key(key))
-    {
-        push_candidate(&mut candidates, key.clone());
-    }
     for previous in keys
         .previous_keys
         .iter()
         .filter(|k| is_usable_identity_key(k))
     {
-        for context in PREVIOUS_KEY_CONTEXTS {
-            push_candidate(&mut candidates, hash_with_context(previous, context));
-        }
+        push_candidate(&mut candidates, hash_with_context(previous, PREFERENCES_CONTEXT));
     }
-    for context in ACCOUNT_DATA_CONTEXTS {
-        for key in context_keys(keys.account_keys, context) {
-            push_candidate(&mut candidates, key);
-        }
-    }
-    let retired = retired_preferences_key();
-    if keys
-        .storage_keys
-        .iter()
-        .any(|key| key.as_slice() == retired.as_slice())
-    {
-        push_candidate(&mut candidates, retired);
+    for key in context_keys(keys.account_keys, PREFERENCES_CONTEXT) {
+        push_candidate(&mut candidates, key);
     }
     candidates
 }
@@ -225,6 +177,49 @@ pub fn decrypt_preferences_with_candidates(
     ))
 }
 
+const PREFERENCES_V2: &[u8] = b"ASTERP02";
+
+pub fn read_account_preferences(
+    owner: &uuid::Uuid,
+    keys: &PreferencesKeys,
+    response: &crate::api_client::PreferencesResponse,
+) -> Result<Option<UserPreferences>> {
+    let refuse = || BridgeError::Crypto("preferences could not be authenticated".to_string());
+    let admit = |stamp| match crate::auth::vault_floor::admit_preferences(owner, stamp) {
+        Ok(true) => Ok(()),
+        _ => Err(refuse()),
+    };
+    let (encrypted, nonce) = match (&response.encrypted_preferences, &response.preferences_nonce) {
+        (Some(data), Some(iv)) => (data, iv),
+        (None, None) => {
+            admit(None)?;
+            return Ok(None);
+        }
+        _ => return Err(refuse()),
+    };
+    let (blob, iv) = decode_sealed(encrypted, nonce)?;
+    let Some(ciphertext) = blob.strip_prefix(PREFERENCES_V2) else {
+        let prefs = decrypt_preferences_with_candidates(keys, encrypted, nonce).map_err(|f| f.error)?;
+        admit(None)?;
+        return Ok(Some(prefs));
+    };
+    let version = response.preferences_version
+        .filter(|v| (1..=9_007_199_254_740_991).contains(v))
+        .ok_or_else(refuse)?;
+    let aad = serde_json::to_vec(&("aster-preferences-v2", owner.to_string(), version))
+        .map_err(|_| refuse())?;
+    for key in preferences_candidate_keys(keys) {
+        let cipher = Aes256Gcm::new_from_slice(&key[..]).map_err(|_| refuse())?;
+        if let Ok(plain) = cipher.decrypt(Nonce::from_slice(&iv), Payload { msg: ciphertext, aad: &aad }) {
+            let prefs = parse_preferences(plain)?;
+            let digest = Sha256::new().chain_update(&iv).chain_update(&blob).finalize();
+            admit(Some((version, digest.into())))?;
+            return Ok(Some(prefs));
+        }
+    }
+    Err(refuse())
+}
+
 fn decode_sealed(encrypted_b64: &str, nonce_b64: &str) -> Result<(Vec<u8>, Vec<u8>)> {
     let ciphertext = STANDARD
         .decode(encrypted_b64)
@@ -245,9 +240,7 @@ fn decode_sealed(encrypted_b64: &str, nonce_b64: &str) -> Result<(Vec<u8>, Vec<u
 
 fn open_sealed(key: &[u8; 32], ciphertext: &[u8], nonce_bytes: &[u8]) -> Option<Vec<u8>> {
     let cipher = Aes256Gcm::new_from_slice(key).ok()?;
-    cipher
-        .decrypt(Nonce::from_slice(nonce_bytes), ciphertext)
-        .ok()
+    super::field_binding::open_generic(&cipher, nonce_bytes, ciphertext)
 }
 
 fn decrypt_preferences_with_key(
@@ -272,6 +265,45 @@ fn parse_preferences(plaintext: Vec<u8>) -> Result<UserPreferences> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn account_settings_bind_the_version_and_reject_legacy_after_upgrade() {
+        use crate::api_client::PreferencesResponse;
+        let (_guard, _dir) = crate::auth::vault_floor::tests::isolated_root();
+        let owner = uuid::Uuid::parse_str("00112233-4455-6677-8899-aabbccddeeff").unwrap();
+        let keys = PreferencesKeys { identity_key: Some("ik-1"), previous_keys: &[], account_keys: &[] };
+        let open = |user, version, encoded: &str, iv: u8| read_account_preferences(
+            &user,
+            &keys,
+            &PreferencesResponse {
+                encrypted_preferences: Some(encoded.to_string()),
+                preferences_nonce: Some(STANDARD.encode([iv; 12])),
+                preferences_version: version,
+            },
+        );
+        let v7 = "QVNURVJQMDKXP+m1FFtjkVdACJgddX+EZsOKPI+PTDaMziE8a6ikBwLV3ovUdjH/8g==";
+        let other_v7 = "QVNURVJQMDL9yhccXpZqZqLFr7rFjpo/zBwXS3vHLQTy0fRFvlTDWeR7cTE5vP1Ioxg=";
+        let v8 = "QVNURVJQMDKlINEBVyrmNK0KVLivCWQ3HI6VMycP29luUBj4QLCkeLdNaUIXKmIxcQ==";
+        let invalid_json = "QVNURVJQMDKCBXZ03XiY64Z+a5HoHvKCzytALZjnoGA=";
+        let (legacy, _) = encrypt_for_test("ik-1", b"{}", &[6; 12]);
+        assert!(open(uuid::Uuid::new_v4(), Some(7), v7, 7).is_err());
+        assert!(open(owner, Some(9), v7, 7).is_err());
+        assert!(open(owner, None, v7, 7).is_err());
+        assert!(open(owner, Some(10), invalid_json, 11).is_err());
+        assert!(open(owner, Some(12), &legacy, 6).is_ok());
+        let prefs = open(owner, Some(7), v7, 7).unwrap().unwrap();
+        assert_eq!(prefs.calendar_v3_only, Some(true));
+        assert!(open(owner, Some(7), v7, 7).is_ok());
+        assert!(open(owner, Some(7), other_v7, 8).is_err());
+        assert!(open(owner, Some(8), v8, 9).is_ok());
+        assert!(open(owner, Some(7), v7, 7).is_err());
+        assert!(open(owner, Some(15), &legacy, 6).is_err());
+        assert!(read_account_preferences(&owner, &keys, &PreferencesResponse {
+            encrypted_preferences: None,
+            preferences_nonce: None,
+            preferences_version: None,
+        }).is_err());
+    }
 
     fn encrypt_for_test(
         identity_key: &str,
@@ -379,21 +411,13 @@ mod tests {
     fn keys<'a>(
         identity_key: Option<&'a str>,
         previous_keys: &'a [String],
-        storage_keys: &'a [Zeroizing<[u8; 32]>],
         account_keys: &'a [AccountKey],
     ) -> PreferencesKeys<'a> {
         PreferencesKeys {
             identity_key,
             previous_keys,
-            storage_keys,
             account_keys,
         }
-    }
-
-    fn raw_key(b64: &str) -> Zeroizing<[u8; 32]> {
-        let mut key = Zeroizing::new([0u8; 32]);
-        key.copy_from_slice(&STANDARD.decode(b64).unwrap());
-        key
     }
 
     #[test]
@@ -414,7 +438,7 @@ mod tests {
         )
         .is_err());
         let failure = decrypt_preferences_with_candidates(
-            &keys(Some("new-identity-key"), &[], &[], &[]),
+            &keys(Some("new-identity-key"), &[], &[]),
             ROTATED_CIPHERTEXT,
             KNOWN_NONCE,
         )
@@ -427,7 +451,7 @@ mod tests {
     fn a_blob_sealed_before_rotation_opens_with_a_previous_identity_key() {
         let previous = vec![ROTATED_IDENTITY_KEY.to_string()];
         let prefs = decrypt_preferences_with_candidates(
-            &keys(Some("new-identity-key"), &previous, &[], &[]),
+            &keys(Some("new-identity-key"), &previous, &[]),
             ROTATED_CIPHERTEXT,
             KNOWN_NONCE,
         )
@@ -438,26 +462,7 @@ mod tests {
     }
 
     #[test]
-    fn a_blob_sealed_before_rotation_opens_with_the_vault_legacy_kek() {
-        let vault: crate::crypto::vault::VaultContents =
-            serde_json::from_value(serde_json::json!({
-                "identity_key": "new-identity-key",
-                "legacy_keks": [{ "k": ROTATED_PREFERENCES_KEK }],
-            }))
-            .unwrap();
-        let storage = crate::crypto::ratchet_recovery::derive_storage_base_keys(&vault, &[], 1);
-        let prefs = decrypt_preferences_with_candidates(
-            &keys(Some("new-identity-key"), &[], &storage, &[]),
-            ROTATED_CIPHERTEXT,
-            KNOWN_NONCE,
-        )
-        .ok()
-        .unwrap();
-        assert_eq!(prefs.show_aster_branding, Some(false));
-    }
-
-    #[test]
-    fn a_blob_sealed_under_another_account_data_context_opens() {
+    fn a_blob_sealed_under_another_account_data_context_is_refused() {
         let account_key = Zeroizing::new([3u8; 32]);
         let context_key =
             crate::crypto::account_key::derive_context_key(&account_key, "astermail-calendar-v2");
@@ -469,33 +474,21 @@ mod tests {
             )
             .unwrap();
         let account_keys = vec![account_key];
-        let prefs = decrypt_preferences_with_candidates(
-            &keys(None, &[], &[], &account_keys),
+        assert!(decrypt_preferences_with_candidates(
+            &keys(None, &[], &account_keys),
             &STANDARD.encode(sealed),
             &STANDARD.encode([5u8; 12]),
-        )
-        .ok()
-        .unwrap();
-        assert_eq!(prefs.show_aster_branding, Some(false));
+        ).is_err());
     }
 
     #[test]
-    fn the_retired_key_opens_only_when_the_vault_holds_it() {
+    fn the_retired_key_cannot_open_preferences() {
         assert!(decrypt_preferences_with_candidates(
-            &keys(Some("undefined"), &[], &[], &[]),
+            &keys(Some("undefined"), &[], &[]),
             RETIRED_CIPHERTEXT,
             KNOWN_NONCE,
-        )
-        .is_err());
-        let storage = vec![raw_key("4sDP//h1X8SaDfMlfF3ZpA1aonHUNtIXpI5RXIdKGBw=")];
-        let prefs = decrypt_preferences_with_candidates(
-            &keys(None, &[], &storage, &[]),
-            RETIRED_CIPHERTEXT,
-            KNOWN_NONCE,
-        )
-        .ok()
-        .unwrap();
-        assert_eq!(prefs.show_aster_branding, Some(false));
+        ).is_err());
+        assert!(decrypt_preferences("undefined", RETIRED_CIPHERTEXT, KNOWN_NONCE).is_err());
     }
 
     #[test]
@@ -505,6 +498,6 @@ mod tests {
         }
         assert!(is_usable_identity_key("real-key"));
         let previous = vec!["undefined".to_string()];
-        assert!(preferences_candidate_keys(&keys(Some("null"), &previous, &[], &[])).is_empty());
+        assert!(preferences_candidate_keys(&keys(Some("null"), &previous, &[])).is_empty());
     }
 }

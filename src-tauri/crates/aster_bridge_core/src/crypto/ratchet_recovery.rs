@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::address_identity::AddressKeyring;
 use crate::crypto::inbound::decode_pq_decap_key;
-use crate::crypto::key_commitment::key_commitment_holds;
+use crate::crypto::key_commitment::message_commitment_holds;
 use crate::crypto::one_time_prekeys::PrekeySeal;
 use crate::crypto::ratchet::{
     b64_decode, ecdh_p256, hkdf_sha256, jwk_d_bytes, ml_kem768_decapsulate, serialize_bound_header_ad,
@@ -408,14 +408,23 @@ fn header_u32(header: &Value, key: &str) -> Option<u32> {
 }
 
 pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option<String> {
-    if !key_commitment_holds(message_key, recipient.get("kc")) {
-        return None;
-    }
     let header = recipient.get("header")?;
     let version = match header.get("v") {
         None | Some(Value::Null) => 1,
         Some(v) => v.as_u64()?,
     };
+    let handshake_version = match recipient.get("x3dh_v") {
+        None | Some(Value::Null) => 1,
+        Some(v) => v.as_u64()?,
+    };
+    if !(1..=u64::from(RATCHET_HEADER_VERSION_BOUND)).contains(&version)
+        || !(1..=5).contains(&handshake_version)
+        || (version < 2 && (handshake_version > 1 || super::mail_legacy_retirement::is_mail_legacy_retired()))
+        || (handshake_version == 5 && version < u64::from(RATCHET_HEADER_VERSION_BOUND))
+        || !message_commitment_holds(message_key, recipient.get("kc"), version, handshake_version)
+    {
+        return None;
+    }
     let ciphertext = b64_decode(json_str(recipient, "ciphertext")?).ok()?;
     let nonce = b64_decode(json_str(recipient, "nonce")?).ok()?;
     let aad = if version >= u64::from(RATCHET_HEADER_VERSION_BOUND) {
@@ -454,12 +463,29 @@ pub fn decrypt_via_recovery_lane(
     decrypt_with_message_key(recipient, &message_key)
 }
 
+pub fn valid_escrow_message_id(id: &str) -> bool {
+    !id.is_empty() && id.len() <= 256 && !id.contains(':') && !id.chars().any(char::is_control)
+}
+
 pub fn escrow_dedupe_key(message_id: &str, recipient: &Value) -> Option<String> {
     let header = recipient.get("header")?;
     let dh_public = json_str(header, "dh_public")?;
-    let message_number = match header.get("message_number") {
-        Some(Value::Number(n)) => n.to_string(),
-        Some(Value::String(s)) => s.clone(),
+    if !valid_escrow_message_id(message_id)
+        || dh_public.is_empty()
+        || dh_public.len() > 256
+        || !dh_public.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'+' | b'/' | b'=' | b'_' | b'-'))
+    {
+        return None;
+    }
+    let message_number = match header.get("message_number")? {
+        Value::Number(n) => u32::try_from(n.as_u64()?).ok()?,
+        Value::String(s) => {
+            let n = s.parse::<u32>().ok()?;
+            if n.to_string() != *s {
+                return None;
+            }
+            n
+        }
         _ => return None,
     };
     Some(format!("{}:{}:{}", message_id, dh_public, message_number))
@@ -497,7 +523,9 @@ fn bound_address(address: &str) -> String {
 
 impl BoundEscrow {
     pub fn matches(&self, sender: &str, conversation_ids: &[String]) -> bool {
-        bound_address(&self.sender) == bound_address(sender)
+        !sender.trim().is_empty()
+            && !self.conversation_id.trim().is_empty()
+            && bound_address(&self.sender) == bound_address(sender)
             && conversation_ids.contains(&self.conversation_id)
     }
 
@@ -555,10 +583,8 @@ pub fn decrypt_escrow_entry(
     }
     let bound_aad = escrow_aad_v2(dedupe_key);
     for key in escrow_keys {
-        for aad in [bound_aad.as_slice(), &[][..]] {
-            if let Some(plaintext) = aes_gcm_open(key.as_slice(), &nonce, &ciphertext, aad) {
-                return String::from_utf8(plaintext.to_vec()).ok();
-            }
+        if let Some(plaintext) = aes_gcm_open(key.as_slice(), &nonce, &ciphertext, &bound_aad) {
+            return String::from_utf8(plaintext.to_vec()).ok();
         }
     }
     None
@@ -573,7 +599,9 @@ pub fn normalize_address_ignoring_dots(address: &str) -> String {
 }
 
 fn same_address_ignoring_dots(left: &str, right: &str) -> bool {
-    !left.is_empty()
+    left.rsplit_once('@').is_some_and(|(_, domain)| {
+        domain.eq_ignore_ascii_case("astermail.org") || domain.eq_ignore_ascii_case("aster.cx")
+    })
         && !right.is_empty()
         && normalize_address_ignoring_dots(left) == normalize_address_ignoring_dots(right)
 }
@@ -600,7 +628,7 @@ pub struct RecipientAttempt<'a> {
     pub data: &'a Value,
 }
 
-pub fn recipient_attempts<'a>(ratchet: &'a Value, our_email: &str, sender_email: &str) -> Vec<RecipientAttempt<'a>> {
+pub fn recipient_attempts<'a>(ratchet: &'a Value, our_email: &str, aliases: &[&str]) -> Vec<RecipientAttempt<'a>> {
     let Some(recipients) = ratchet.get("recipients").and_then(|v| v.as_object()) else {
         return Vec::new();
     };
@@ -608,28 +636,15 @@ pub fn recipient_attempts<'a>(ratchet: &'a Value, our_email: &str, sender_email:
         return vec![RecipientAttempt { address, data }];
     }
     let mut attempts: Vec<RecipientAttempt<'a>> = Vec::new();
-    let our_lower = our_email.to_lowercase();
-    let sender_lower = sender_email.to_lowercase();
-    if !sender_lower.is_empty() && sender_lower != our_lower {
-        if let Some((address, data)) = resolve_recipient(sender_email, recipients) {
-            attempts.push(RecipientAttempt { address, data });
+    for alias in aliases {
+        if let Some((address, data)) = resolve_recipient(alias, recipients) {
+            if !attempts.iter().any(|a| a.address == address) {
+                attempts.push(RecipientAttempt { address, data });
+                if attempts.len() == MAX_ALIAS_RECIPIENT_ATTEMPTS {
+                    break;
+                }
+            }
         }
-    }
-    let aliases = recipients
-        .iter()
-        .filter(|(k, _)| {
-            let lower = k.to_lowercase();
-            lower != our_lower && lower != sender_lower
-        })
-        .take(MAX_ALIAS_RECIPIENT_ATTEMPTS);
-    for (key, data) in aliases {
-        if attempts.iter().any(|a| a.address == *key) {
-            continue;
-        }
-        attempts.push(RecipientAttempt {
-            address: key.clone(),
-            data,
-        });
     }
     attempts
 }
@@ -660,112 +675,6 @@ fn is_bundle_framing(c: char) -> bool {
         || c == '\u{7f}'
         || c == '\u{feff}'
         || ('\u{200b}'..='\u{200f}').contains(&c)
-}
-
-fn push_utf16(units: &mut Vec<u16>, c: char) {
-    let mut buf = [0u16; 2];
-    units.extend_from_slice(c.encode_utf16(&mut buf));
-}
-
-fn read_lenient_json_string(chars: &[char], open: usize) -> Option<(String, usize)> {
-    if chars.get(open) != Some(&'"') {
-        return None;
-    }
-    let mut units: Vec<u16> = Vec::new();
-    let mut i = open + 1;
-    while i < chars.len() {
-        let c = chars[i];
-        if c == '"' {
-            return Some((String::from_utf16_lossy(&units), i + 1));
-        }
-        if c != '\\' {
-            push_utf16(&mut units, c);
-            i += 1;
-            continue;
-        }
-        let Some(&escape) = chars.get(i + 1) else {
-            break;
-        };
-        if escape == 'u' {
-            let code: String = chars.iter().skip(i + 2).take(4).collect();
-            if code.chars().count() == 4 && code.chars().all(|c| c.is_ascii_hexdigit()) {
-                if let Ok(unit) = u16::from_str_radix(&code, 16) {
-                    units.push(unit);
-                    i += 6;
-                    continue;
-                }
-            }
-            push_utf16(&mut units, escape);
-            i += 2;
-            continue;
-        }
-        let mapped = match escape {
-            'b' => '\u{8}',
-            'f' => '\u{c}',
-            'n' => '\n',
-            'r' => '\r',
-            't' => '\t',
-            other => other,
-        };
-        push_utf16(&mut units, mapped);
-        i += 2;
-    }
-    Some((String::from_utf16_lossy(&units), chars.len()))
-}
-
-fn find_char(chars: &[char], from: usize, target: char) -> Option<usize> {
-    chars
-        .iter()
-        .skip(from)
-        .position(|&c| c == target)
-        .map(|p| p + from)
-}
-
-fn scan_bundle_payload(payload: &str) -> Option<(Option<String>, String)> {
-    let chars: Vec<char> = payload.chars().collect();
-    let open_brace = find_char(&chars, 0, '{')?;
-    let mut subject: Option<String> = None;
-    let mut body: Option<String> = None;
-    let mut index = open_brace + 1;
-    while index < chars.len() {
-        let Some(key_quote) = find_char(&chars, index, '"') else {
-            break;
-        };
-        let Some((key, after_key)) = read_lenient_json_string(&chars, key_quote) else {
-            break;
-        };
-        let Some(colon) = find_char(&chars, after_key, ':') else {
-            break;
-        };
-        let mut value_start = colon + 1;
-        while value_start < chars.len() && chars[value_start].is_whitespace() {
-            value_start += 1;
-        }
-        if value_start >= chars.len() {
-            break;
-        }
-        if chars[value_start] != '"' {
-            let Some(comma) = find_char(&chars, value_start, ',') else {
-                break;
-            };
-            index = comma + 1;
-            continue;
-        }
-        let Some((value, after_value)) = read_lenient_json_string(&chars, value_start) else {
-            break;
-        };
-        if key == "s" {
-            subject = Some(value.clone());
-        }
-        if key == "b" {
-            body = Some(value);
-        }
-        if subject.is_some() && body.is_some() {
-            break;
-        }
-        index = after_value;
-    }
-    Some((subject, body?))
 }
 
 fn bundle_attachment_manifest(payload: &str) -> Option<Vec<Value>> {
@@ -843,12 +752,13 @@ fn unwrap_subject_bundle_layer(text: &str) -> Option<(Option<String>, String)> {
     if let Some(rest) = payload.strip_prefix(SUBJECT_BUNDLE_DELIMITER) {
         payload = rest;
     }
-    if let Ok(Value::Object(map)) = serde_json::from_str::<Value>(payload) {
-        if let (Some(Value::String(s)), Some(Value::String(b))) = (map.get("s"), map.get("b")) {
-            return Some((Some(s.clone()), b.clone()));
-        }
+    #[derive(serde::Deserialize)]
+    struct Bundle {
+        s: Option<String>,
+        b: String,
     }
-    scan_bundle_payload(payload)
+    let bundle: Bundle = serde_json::from_str(payload).ok()?;
+    Some((bundle.s, bundle.b))
 }
 
 pub struct SubjectBundle {
@@ -907,9 +817,13 @@ pub(crate) fn seal_lane_recipient_for_tests(
 
     let message_key = [5u8; 32];
     let message_nonce = [3u8; 12];
+    let sb = [9u8; 32];
+    let dh_public = [4u8; 65];
+    let aad = serialize_bound_header_ad(RATCHET_HEADER_VERSION_BOUND, &sb, &dh_public, 2, 5);
+    let commitment = crate::crypto::key_commitment::derive_key_commitment(&message_key).unwrap();
     let ciphertext = Aes256Gcm::new_from_slice(&message_key)
         .unwrap()
-        .encrypt(Nonce::from_slice(&message_nonce), Payload { msg: plaintext.as_bytes(), aad: &[] })
+        .encrypt(Nonce::from_slice(&message_nonce), Payload { msg: plaintext.as_bytes(), aad: &aad })
         .unwrap();
     let ephemeral = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
     let epk = ephemeral.public_key().to_sec1_point(false).as_bytes().to_vec();
@@ -926,7 +840,8 @@ pub(crate) fn seal_lane_recipient_for_tests(
         )
         .unwrap();
     serde_json::json!({
-        "header": {"dh_public": STANDARD.encode([4u8; 65]), "previous_chain_length": 2, "message_number": 5},
+        "header": {"v": RATCHET_HEADER_VERSION_BOUND, "sb": STANDARD.encode(sb), "dh_public": STANDARD.encode(dh_public), "previous_chain_length": 2, "message_number": 5},
+        "kc": STANDARD.encode(commitment.as_slice()),
         "ciphertext": STANDARD.encode(ciphertext),
         "nonce": STANDARD.encode(message_nonce),
         "recovery": {
@@ -1173,13 +1088,16 @@ mod tests {
         assert!(decrypt_with_message_key(&malformed, &key).is_none());
         let mut null = sealed.clone();
         null["kc"] = Value::Null;
-        assert_eq!(decrypt_with_message_key(&null, &key).as_deref(), Some("committed"));
+        assert!(decrypt_with_message_key(&null, &key).is_none());
+        assert!(decrypt_with_message_key(&sealed, &key).is_none());
     }
 
     #[test]
     fn message_key_decrypt_binds_the_session_for_v3() {
         let key = [9u8; 32];
-        let v3 = sealed_recipient(&key, Some(3), "hello v3");
+        let mut v3 = sealed_recipient(&key, Some(3), "hello v3");
+        let commitment = crate::crypto::key_commitment::derive_key_commitment(&key).unwrap();
+        v3["kc"] = json!(b64(commitment.as_slice()));
         assert_eq!(decrypt_with_message_key(&v3, &key).as_deref(), Some("hello v3"));
 
         let mut unbound = v3.clone();
@@ -1259,7 +1177,7 @@ mod tests {
     }
 
     #[test]
-    fn escrow_opens_web_entries_with_and_without_aad() {
+    fn escrow_requires_the_row_binding() {
         let v: Value = serde_json::from_str(STORAGE_VECTORS).unwrap();
         let pass = v["passphrase"].as_str().unwrap().as_bytes();
         let iterations = v["v2_iterations"].as_u64().unwrap() as u32;
@@ -1270,10 +1188,7 @@ mod tests {
         let nonce = v["escrow_nonce"].as_str().unwrap();
         let unbound = v["escrow_no_aad"].as_str().unwrap();
         let bound = v["escrow_v2_aad"].as_str().unwrap();
-        assert_eq!(
-            decrypt_escrow_entry(&keys, dedupe, unbound, nonce).as_deref(),
-            Some("escrowed body without aad")
-        );
+        assert!(decrypt_escrow_entry(&keys, dedupe, unbound, nonce).is_none());
         assert_eq!(
             decrypt_escrow_entry(&keys, dedupe, bound, nonce).as_deref(),
             Some("escrowed body with aad")
@@ -1553,33 +1468,34 @@ mod tests {
     }
 
     #[test]
-    fn recipient_attempts_follow_web_order() {
+    fn recipient_attempts_only_use_our_primary_or_known_aliases() {
         let ratchet = json!({ "recipients": {
             "Jo.Hn@astermail.org": { "id": "dotted" },
             "alias@astermail.org": { "id": "alias" },
             "sender@astermail.org": { "id": "self" },
         }});
-        let direct = recipient_attempts(&ratchet, "john@astermail.org", "sender@astermail.org");
+        let direct = recipient_attempts(&ratchet, "john@astermail.org", &[]);
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].address, "Jo.Hn@astermail.org");
 
-        let exact = recipient_attempts(&ratchet, "ALIAS@astermail.org", "sender@astermail.org");
+        let exact = recipient_attempts(&ratchet, "ALIAS@astermail.org", &[]);
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].data["id"], "alias");
 
-        let fallback = recipient_attempts(&ratchet, "other@astermail.org", "Sender@astermail.org");
+        assert!(recipient_attempts(&ratchet, "other@astermail.org", &[]).is_empty());
+        let fallback = recipient_attempts(&ratchet, "other@astermail.org", &["alias@astermail.org"]);
         let ids: Vec<&str> = fallback.iter().map(|a| a.data["id"].as_str().unwrap()).collect();
-        assert_eq!(ids[0], "self");
-        assert_eq!(ids.len(), 3);
+        assert_eq!(ids, vec!["alias"]);
 
         let mut many = serde_json::Map::new();
         for i in 0..20 {
             many.insert(format!("a{}@x.org", i), json!({}));
         }
         let many_ratchet = json!({ "recipients": many });
-        let capped = recipient_attempts(&many_ratchet, "me@x.org", "you@x.org");
+        let aliases = many_ratchet["recipients"].as_object().unwrap().keys().map(String::as_str).collect::<Vec<_>>();
+        let capped = recipient_attempts(&many_ratchet, "me@x.org", &aliases);
         assert_eq!(capped.len(), MAX_ALIAS_RECIPIENT_ATTEMPTS);
-        assert!(recipient_attempts(&json!({}), "me@x.org", "you@x.org").is_empty());
+        assert!(recipient_attempts(&json!({}), "me@x.org", &[]).is_empty());
         assert_eq!(normalize_address_ignoring_dots(" J.O.E@Ex.Ample.org "), "joe@ex.ample.org");
     }
 
@@ -1723,6 +1639,8 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         assert_eq!(escrow_dedupe_key("mail-123", &data).as_deref(), Some("mail-123:BAbc==:4"));
         assert!(escrow_dedupe_key("mail-123", &json!({ "header": {} })).is_none());
         assert!(escrow_dedupe_key("mail-123", &json!({})).is_none());
+        assert!(escrow_dedupe_key("mail:123", &data).is_none());
+        assert!(escrow_dedupe_key("", &data).is_none());
         assert_eq!(escrow_aad_v2("k"), b"aster.escrow.v2\0k".to_vec());
     }
 
@@ -1853,8 +1771,8 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         let lenient = extract_subject_bundle(
             "ASTER_BUNDLE_V2{\"s\":\"Caf\\u00e9 \\\"q\\\"\",\"x\":1,\"b\":\"line\\nnext\" trailing",
         );
-        assert_eq!(lenient.subject.as_deref(), Some("Café \"q\""));
-        assert_eq!(lenient.body, "line\nnext");
+        assert_eq!(lenient.subject, None);
+        assert!(lenient.body.starts_with("ASTER_BUNDLE_V2"));
 
         let quoted = "Please look: ASTER_BUNDLE_V2{\"s\":\"spoof\",\"b\":\"x\"}";
         let untouched = extract_subject_bundle(quoted);

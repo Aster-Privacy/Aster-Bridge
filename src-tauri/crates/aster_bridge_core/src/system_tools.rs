@@ -201,20 +201,12 @@ where
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    drop(
-        options
-            .open(path)
-            .map_err(|e| format!("cannot create {}: {}", path.display(), e))?,
-    );
-    limit_or_discard(path, restrict)?;
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .truncate(true)
+    let mut file = options
         .open(path)
-        .and_then(|mut file| {
-            file.write_all(bytes)?;
-            file.sync_all()
-        });
+        .map_err(|e| format!("cannot create {}: {}", path.display(), e))?;
+    limit_or_discard(path, restrict)?;
+    let written = file.write_all(bytes).and_then(|_| file.sync_all());
+    drop(file);
     if let Err(e) = written {
         let _ = std::fs::remove_file(path);
         return Err(format!("cannot write {}: {}", path.display(), e));

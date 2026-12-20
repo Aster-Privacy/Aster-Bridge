@@ -113,6 +113,11 @@ export function setup_confirmation_from(result: { status: string; done: boolean 
   return "pending";
 }
 
+export function requires_bridge_update(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : error;
+  return typeof message === "string" && message.startsWith("client_upgrade_required:");
+}
+
 async function tauri_invoke<T>(
   cmd: string,
   args?: Record<string, unknown>,

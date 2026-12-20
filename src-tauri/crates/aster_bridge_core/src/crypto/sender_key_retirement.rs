@@ -91,10 +91,10 @@ pub fn current_standing(
     received_at_us: Option<i64>,
 ) -> SenderKeyStanding {
     let Some(received_at_us) = received_at_us else {
-        return SenderKeyStanding::Current;
+        return SenderKeyStanding::Undated;
     };
     let Some(first_seen) = first_published_at_us(identity_key, entries) else {
-        return SenderKeyStanding::Current;
+        return SenderKeyStanding::Undated;
     };
     if received_at_us < first_seen.saturating_sub(RETIREMENT_GRACE_US) {
         SenderKeyStanding::Retired
@@ -264,16 +264,16 @@ mod tests {
         assert_eq!(current_standing(NEWER_KEY, &entries, Some(opens_at)), SenderKeyStanding::Current);
         assert_eq!(current_standing(NEWER_KEY, &entries, Some(opens_at - 1)), SenderKeyStanding::Retired);
         assert_eq!(current_standing(NEWER_KEY, &entries, Some(NEW_FIRST + 3 * DAY)), SenderKeyStanding::Current);
-        assert_eq!(current_standing(NEWER_KEY, &entries, None), SenderKeyStanding::Current);
+        assert_eq!(current_standing(NEWER_KEY, &entries, None), SenderKeyStanding::Undated);
     }
 
     #[test]
-    fn a_current_key_without_a_readable_first_publication_stays_current() {
-        assert_eq!(current_standing(NEWER_KEY, &[], Some(0)), SenderKeyStanding::Current);
+    fn a_current_key_without_a_readable_first_publication_is_undated() {
+        assert_eq!(current_standing(NEWER_KEY, &[], Some(0)), SenderKeyStanding::Undated);
         let unreadable = vec![entry(NEWER_KEY, Some("not a time".to_string()), None)];
-        assert_eq!(current_standing(NEWER_KEY, &unreadable, Some(0)), SenderKeyStanding::Current);
+        assert_eq!(current_standing(NEWER_KEY, &unreadable, Some(0)), SenderKeyStanding::Undated);
         let missing = vec![entry(NEWER_KEY, None, None)];
-        assert_eq!(current_standing(NEWER_KEY, &missing, Some(0)), SenderKeyStanding::Current);
+        assert_eq!(current_standing(NEWER_KEY, &missing, Some(0)), SenderKeyStanding::Undated);
         assert_eq!(current_standing(NEWER_KEY, &history(), Some(i64::MIN)), SenderKeyStanding::Retired);
     }
 }

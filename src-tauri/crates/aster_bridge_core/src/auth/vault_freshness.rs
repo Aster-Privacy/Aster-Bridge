@@ -22,7 +22,6 @@ use std::time::{Duration, Instant};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
-use pgp::composed::{Deserializable, Message};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
 use zeroize::Zeroizing;
@@ -243,59 +242,51 @@ pub fn open_newest_wrap(
     let passphrase_text =
         Zeroizing::new(std::str::from_utf8(passphrase).unwrap_or("").to_string());
 
+    let key_refs: Vec<_> = key_pairs.iter().collect();
+    let signers: Vec<_> = key_pairs.iter().map(|key| key.public_key()).collect();
+    let public_refs: Vec<_> = signers.iter().collect();
     for wrap in wraps {
         if wrap.nonce.as_deref().is_some_and(|n| !n.trim().is_empty()) {
             continue;
         }
-        let Ok(bytes) = STANDARD.decode(wrap.wrap.trim()) else {
+        let encoded = wrap.wrap.trim();
+        if encoded.len() > MAX_WRAP_BYTES.div_ceil(3) * 4 {
+            continue;
+        }
+        let Ok(bytes) = STANDARD.decode(encoded) else {
             continue;
         };
         if bytes.is_empty() || bytes.len() > MAX_WRAP_BYTES {
             continue;
         }
         let expected_id = wrap.key_id.trim().to_ascii_lowercase();
-        for key_pair in &key_pairs {
-            for candidate in [passphrase_text.as_str(), ""] {
-                if let Some(key) = open_wrap(&bytes, key_pair, candidate, &key_pairs) {
-                    if storage_key_id(&key) == expected_id {
-                        return Some(key);
-                    }
+        let mut armored = Vec::new();
+        armored.extend_from_slice(b"-----BEGIN PGP MESSAGE-----\n\n");
+        for line in encoded.as_bytes().chunks(64) {
+            armored.extend_from_slice(line);
+            armored.push(b'\n');
+        }
+        armored.extend_from_slice(b"-----END PGP MESSAGE-----\n");
+        for candidate in [passphrase_text.as_str(), ""] {
+            let Ok(data) = aster_crypto::decrypt_and_verify_with_passphrase(
+                &armored,
+                &key_refs,
+                &public_refs,
+                candidate,
+            ) else {
+                continue;
+            };
+            let data = Zeroizing::new(data);
+            let mut key = Zeroizing::new([0u8; 32]);
+            if data.len() == key.len() {
+                key.copy_from_slice(&data);
+                if storage_key_id(&key) == expected_id {
+                    return Some(key);
                 }
             }
         }
     }
     None
-}
-
-fn open_wrap(
-    bytes: &[u8],
-    key_pair: &aster_crypto::KeyPair,
-    passphrase: &str,
-    signers: &[aster_crypto::KeyPair],
-) -> Option<Zeroizing<[u8; 32]>> {
-    let msg = Message::from_bytes(bytes).ok()?;
-    let (decrypted, _) = msg
-        .decrypt(|| passphrase.to_string(), &[key_pair.secret_key()])
-        .ok()?;
-    if !signed_by_own_key(&decrypted, signers) {
-        return None;
-    }
-    let data = match decrypted.get_literal() {
-        Some(literal) => Zeroizing::new(literal.data().to_vec()),
-        None => match &decrypted {
-            Message::Literal(literal) => Zeroizing::new(literal.data().to_vec()),
-            _ => return None,
-        },
-    };
-    let array: [u8; 32] = data.as_slice().try_into().ok()?;
-    Some(Zeroizing::new(array))
-}
-
-fn signed_by_own_key(msg: &Message, signers: &[aster_crypto::KeyPair]) -> bool {
-    signers.iter().any(|signer| {
-        let secret = signer.secret_key();
-        msg.verify(secret).is_ok() || secret.secret_subkeys.iter().any(|sub| msg.verify(sub).is_ok())
-    })
 }
 
 fn apply_storage_keys(
@@ -372,6 +363,7 @@ pub(crate) mod tests {
     use axum::response::IntoResponse;
     use axum::routing::get;
     use axum::{Json, Router};
+    use pgp::composed::{Deserializable, Message};
     use pgp::ser::Serialize as PgpSerialize;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::Arc;
@@ -689,6 +681,30 @@ pub(crate) mod tests {
         let s = session.read().await;
         assert_eq!(data_kek_of(&s), a);
         assert!(!holds(&s, minted));
+    }
+
+    #[test]
+    fn invalid_wraps_are_skipped_before_a_valid_cross_identity_signature() {
+        let previous = aster_crypto::generate_keypair("tester", "tester@aster.test").unwrap();
+        let current = aster_crypto::generate_keypair("tester", "tester@aster.test").unwrap();
+        let keys = vec![current.to_armored().unwrap(), previous.to_armored().unwrap()];
+        let b = [4u8; 32];
+        let wrap = |data| StorageKeyWrap {
+            key_id: storage_key_id(&b),
+            wrap: data,
+            nonce: None,
+        };
+        let valid = signed_wrap(&current, &previous, &b);
+        let mut bytes = STANDARD.decode(&valid).unwrap();
+        bytes.pop();
+        let mut wraps = vec![
+            wrap(STANDARD.encode(&bytes)),
+            wrap(STANDARD.encode(vec![0u8; MAX_WRAP_BYTES + 1])),
+            wrap(unsigned_wrap(&current, &b)),
+        ];
+        assert!(open_newest_wrap(&wraps, &keys, PASSPHRASE).is_none());
+        wraps.push(wrap(valid));
+        assert_eq!(*open_newest_wrap(&wraps, &keys, PASSPHRASE).unwrap(), b);
     }
 
     #[test]

@@ -161,6 +161,12 @@ pub fn build_inbound_key_candidates(vault: &VaultContents) -> Vec<InboundKeyCand
     candidates
 }
 
+pub(crate) fn has_inbound_header(data: &[u8]) -> bool {
+    data.first().copied().is_some_and(is_inbound_marker)
+        && data.get(1..1 + EPHEMERAL_POINT_LEN)
+            .is_some_and(|point| p256::PublicKey::from_sec1_bytes(point).is_ok())
+}
+
 pub fn is_inbound_payload(encrypted_data_b64: &str, nonce_b64: &str) -> bool {
     let Ok(nonce_bytes) = STANDARD.decode(nonce_b64) else {
         return false;
@@ -335,6 +341,11 @@ pub fn decrypt_inbound_envelope(
     };
     let pq = is_pq_marker(marker);
     let bound = is_bound_marker(marker);
+    if !bound && candidates.iter().any(|candidate| candidate.owner.is_some())
+        && super::mail_legacy_retirement::is_mail_legacy_retired()
+    {
+        return Err(BridgeError::Crypto("inbound envelope requires account binding".to_string()));
+    }
     let header_len = if pq {
         1 + EPHEMERAL_POINT_LEN + ML_KEM_768_CT_LEN
     } else {
@@ -789,6 +800,18 @@ mod tests {
             decrypt_inbound_envelope(&payload, &nonce, &candidates).unwrap(),
             "{}"
         );
+    }
+
+    #[test]
+    fn retired_accounts_require_owned_inbound_envelopes() {
+        let recipient = <SecretKey as p256::elliptic_curve::Generate>::generate();
+        let nonce = [11u8; 12];
+        let payload = encrypt_ecdh(b"{}", &recipient, &nonce);
+        let candidates = [owned(candidate_from(&recipient, None), OWNER)];
+        super::super::mail_legacy_retirement::note_vault_mail_legacy_marker(true);
+        let result = decrypt_inbound_envelope(&payload, &nonce, &candidates);
+        super::super::mail_legacy_retirement::reset_mail_legacy_retirement();
+        assert!(result.is_err());
     }
 
     #[test]

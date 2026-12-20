@@ -657,6 +657,12 @@ pub async fn set(
                 )
                 .await;
                 attach_sent_copy(ctx, &mut b).await;
+                if crate::crypto::mail_legacy_retirement::is_mail_legacy_retired()
+                    && b.get("encrypted_envelope").is_none()
+                {
+                    not_created.insert(creation_id, json!({"type": "serverFail"}));
+                    continue;
+                }
                 let unsealed = b.clone();
                 if let Err(e) = crate::crypto::internal_send::seal_internal_body(
                     &mut b,

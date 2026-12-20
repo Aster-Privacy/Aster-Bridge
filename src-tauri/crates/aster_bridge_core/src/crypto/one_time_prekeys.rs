@@ -211,7 +211,6 @@ pub fn unwrap_one_time_secret(
     );
     let secret = Zeroizing::new(
         bound
-            .or_else(|_| cipher.decrypt(Nonce::from_slice(&nonce), wrapped.as_slice()))
             .map_err(|_| "one-time prekey secret did not authenticate".to_string())?,
     );
     checked_one_time_scalar(secret)
@@ -326,13 +325,12 @@ mod tests {
     }
 
     #[test]
-    fn a_wrapped_one_time_secret_opens_with_the_sync_key() {
+    fn an_unbound_one_time_secret_is_refused() {
         let (wrapped, nonce) = wrap(&SYNC_KEY, &wrap_nonce(), &scalar());
         assert_eq!(STANDARD.decode(&wrapped).unwrap().len(), 48);
         assert_eq!(STANDARD.decode(&nonce).unwrap().len(), 12);
 
-        let opened = unwrap_one_time_secret(41, &SYNC_KEY, &wrapped, &nonce).expect("opened");
-        assert_eq!(opened.as_slice(), scalar().as_slice());
+        assert!(unwrap_one_time_secret(41, &SYNC_KEY, &wrapped, &nonce).is_err());
     }
 
     #[test]

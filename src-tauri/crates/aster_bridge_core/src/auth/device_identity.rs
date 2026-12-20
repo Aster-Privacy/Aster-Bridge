@@ -180,21 +180,11 @@ pub(crate) fn write_private_file(path: &Path, data: &[u8]) -> Result<(), String>
 }
 
 fn atomic_write(path: &Path, data: &[u8]) -> Result<(), String> {
-    use std::io::Write as _;
-    let tmp = path.with_extension("tmp");
-    let written = (|| -> Result<(), String> {
-        let mut f = std::fs::File::create(&tmp).map_err(|e| e.to_string())?;
-        set_file_permissions_restrictive(&tmp)?;
-        f.write_all(data).map_err(|e| e.to_string())?;
-        f.sync_all().map_err(|e| e.to_string())
-    })();
-    let replaced =
-        written.and_then(|()| std::fs::rename(&tmp, path).map_err(|e| e.to_string()));
-
-    if replaced.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    replaced
+    let tmp = crate::atomic_file::temp_path_beside(path);
+    crate::system_tools::write_limited_file(&tmp, data, set_file_permissions_restrictive)?;
+    crate::atomic_file::replace(&tmp, path)?;
+    crate::atomic_file::sync_parent_dir(path);
+    Ok(())
 }
 
 fn seal_verified(
@@ -1056,6 +1046,17 @@ pub(crate) mod tests {
     #[test]
     fn aead_open_short_input_is_rejected() {
         assert!(aead_open(&[0u8; 32], MAGIC_ID, b"tiny").is_err());
+    }
+
+    #[test]
+    fn identity_write_leaves_unrelated_sibling_files_intact() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("identity.bin");
+        let sibling = path.with_extension("tmp");
+        std::fs::write(&sibling, b"keep").unwrap();
+        atomic_write(&path, b"new").unwrap();
+        assert_eq!(std::fs::read(&sibling).unwrap(), b"keep");
+        assert_eq!(std::fs::read(&path).unwrap(), b"new");
     }
 
     fn temp_leftovers(dir: &Path) -> Vec<String> {

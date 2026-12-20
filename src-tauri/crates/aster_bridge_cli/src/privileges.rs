@@ -74,7 +74,7 @@ pub fn id_from_env(name: &str, value: Option<String>) -> CliResult<u32> {
 #[cfg(unix)]
 fn take_ownership(dir: &Path, uid: u32, gid: u32) -> CliResult<Option<String>> {
     use std::os::unix::fs::{DirBuilderExt, MetadataExt};
-    let meta = match std::fs::metadata(dir) {
+    let meta = match std::fs::symlink_metadata(dir) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             std::fs::DirBuilder::new()
@@ -82,11 +82,14 @@ fn take_ownership(dir: &Path, uid: u32, gid: u32) -> CliResult<Option<String>> {
                 .mode(0o700)
                 .create(dir)
                 .map_err(|e| ownership_error(dir, uid, gid, &e.to_string(), None))?;
-            std::fs::metadata(dir)
+            std::fs::symlink_metadata(dir)
                 .map_err(|e| ownership_error(dir, uid, gid, &e.to_string(), None))?
         }
         Err(e) => return Err(ownership_error(dir, uid, gid, &e.to_string(), None)),
     };
+    if !meta.is_dir() {
+        return Err(ownership_error(dir, uid, gid, "Expected a directory", None));
+    }
     let found = (meta.uid(), meta.gid());
     if found == (uid, gid) {
         return Ok(None);
@@ -112,7 +115,7 @@ fn chown_tree(path: &Path, uid: u32, gid: u32, device: u64) -> std::io::Result<(
     let fd = unsafe {
         libc::open(
             c_path.as_ptr(),
-            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW,
         )
     };
     if fd < 0 {
@@ -268,6 +271,19 @@ mod tests {
         assert!(id_from_env("PUID", Some("0".into())).is_err());
         assert!(id_from_env("PGID", Some("abc".into())).is_err());
         assert!(id_from_env("PGID", Some("-1".into())).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ownership_refuses_a_link_at_the_root() {
+        use std::os::unix::fs::{symlink, MetadataExt};
+        let source = tempfile::tempdir().unwrap();
+        let target = tempfile::tempdir().unwrap();
+        let link = source.path().join("data");
+        symlink(target.path(), &link).unwrap();
+        let meta = std::fs::metadata(target.path()).unwrap();
+        assert!(take_ownership(&link, meta.uid(), meta.gid()).is_err());
+        assert!(chown_tree(&link, meta.uid(), meta.gid(), meta.dev()).is_err());
     }
 
     #[cfg(unix)]

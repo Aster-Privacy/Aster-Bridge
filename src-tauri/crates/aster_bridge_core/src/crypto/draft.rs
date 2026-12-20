@@ -285,10 +285,8 @@ fn decrypt_draft_content_with_key(
     let cipher = Aes256Gcm::new_from_slice(key)
         .map_err(|e| BridgeError::Crypto(format!("cipher init: {}", e)))?;
 
-    let nonce = Nonce::from_slice(&nonce_bytes);
-    let plaintext = cipher
-        .decrypt(nonce, ciphertext.as_ref())
-        .map_err(|_| BridgeError::Crypto("draft decrypt failed".to_string()))?;
+    let plaintext = super::field_binding::open_generic(&cipher, &nonce_bytes, &ciphertext)
+        .ok_or_else(|| BridgeError::Crypto("draft decrypt failed".to_string()))?;
 
     serde_json::from_slice(&plaintext)
         .map_err(|e| BridgeError::Crypto(format!("draft json parse: {}", e)))

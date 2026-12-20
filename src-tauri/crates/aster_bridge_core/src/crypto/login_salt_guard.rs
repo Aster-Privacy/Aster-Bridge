@@ -18,7 +18,7 @@
 // You should have received a copy of the AGPLv3
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::RwLock;
 
@@ -27,12 +27,22 @@ use uuid::Uuid;
 
 pub const ENVELOPE_SALT_BYTES: usize = 16;
 const MAX_SAVED_LOGIN_SALTS: usize = 1024;
-const MAX_KNOWN_LOGIN_SALTS: usize = MAX_SAVED_LOGIN_SALTS * 16;
 const FILE_PREFIX: &str = "known_login_salts_";
 
 type LoginSalt = [u8; ENVELOPE_SALT_BYTES];
 
-static KNOWN_LOGIN_SALTS: RwLock<BTreeSet<LoginSalt>> = RwLock::new(BTreeSet::new());
+static KNOWN_LOGIN_SALTS: RwLock<BTreeMap<Uuid, BTreeSet<LoginSalt>>> = RwLock::new(BTreeMap::new());
+
+tokio::task_local! {
+    static OWNER: Uuid;
+}
+
+pub(crate) fn with_owner<T>(owner: Option<[u8; 16]>, open: impl FnOnce() -> T) -> T {
+    match owner {
+        Some(id) => OWNER.sync_scope(Uuid::from_bytes(id), open),
+        None => open(),
+    }
+}
 
 fn salts_path(dir: &Path, user_id: &Uuid) -> PathBuf {
     dir.join(format!("{}{}", FILE_PREFIX, user_id))
@@ -58,8 +68,7 @@ fn read_saved(dir: &Path, user_id: &Uuid) -> Result<Vec<LoginSalt>, String> {
 fn write_saved(dir: &Path, user_id: &Uuid, saved: &[LoginSalt]) -> Result<(), String> {
     let text: Vec<String> = saved.iter().map(|salt| STANDARD.encode(salt)).collect();
     let path = salts_path(dir, user_id);
-    let tmp = path.with_extension("tmp");
-    let _ = std::fs::remove_file(&tmp);
+    let tmp = crate::atomic_file::temp_path_beside(&path);
     crate::system_tools::write_limited_file(
         &tmp,
         text.join("\n").as_bytes(),
@@ -71,13 +80,14 @@ fn write_saved(dir: &Path, user_id: &Uuid, saved: &[LoginSalt]) -> Result<(), St
     })
 }
 
-fn add_known(saved: &[LoginSalt], added: &[LoginSalt]) {
+fn add_known(user_id: &Uuid, saved: &[LoginSalt], added: &[LoginSalt]) {
     let mut known = KNOWN_LOGIN_SALTS
         .write()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let known = known.entry(*user_id).or_default();
     known.extend(saved.iter().copied());
     for salt in added {
-        if known.len() >= MAX_KNOWN_LOGIN_SALTS {
+        if known.len() >= MAX_SAVED_LOGIN_SALTS {
             tracing::warn!("too many sign-in salts reported, ignoring the rest");
             return;
         }
@@ -102,13 +112,13 @@ fn newly_reported(saved: &[LoginSalt], reported: &[Vec<u8>]) -> Vec<LoginSalt> {
 
 pub fn remember_login_salts(dir: Option<&Path>, user_id: &Uuid, reported: &[Vec<u8>]) {
     let Some(d) = dir else {
-        add_known(&[], &newly_reported(&[], reported));
+        add_known(user_id, &[], &newly_reported(&[], reported));
         return;
     };
     let mut saved = match read_saved(d, user_id) {
         Ok(saved) => saved,
         Err(e) => {
-            add_known(&[], &newly_reported(&[], reported));
+            add_known(user_id, &[], &newly_reported(&[], reported));
             tracing::warn!(
                 "could not read the saved sign-in salts, leaving the file as it is: {}",
                 e
@@ -117,7 +127,7 @@ pub fn remember_login_salts(dir: Option<&Path>, user_id: &Uuid, reported: &[Vec<
         }
     };
     let added = newly_reported(&saved, reported);
-    add_known(&saved, &added);
+    add_known(user_id, &saved, &added);
     if added.is_empty() {
         return;
     }
@@ -136,16 +146,28 @@ pub fn decode_reported_salts(encoded: &[String]) -> Vec<Vec<u8>> {
 
 pub fn is_known_login_salt(salt: &[u8]) -> bool {
     as_envelope_salt(salt).is_some_and(|salt| {
-        KNOWN_LOGIN_SALTS
+        let known = KNOWN_LOGIN_SALTS
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .contains(&salt)
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        OWNER.try_with(|id| known.get(id).is_some_and(|set| set.contains(&salt)))
+            .unwrap_or_else(|_| known.values().any(|set| set.contains(&salt)))
     })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scopes_login_salts_to_the_bound_account() {
+        let user = Uuid::new_v4();
+        let other = Uuid::new_v4();
+        let salt = random_salt();
+        remember_login_salts(None, &user, std::slice::from_ref(&salt));
+        assert!(with_owner(Some(*user.as_bytes()), || is_known_login_salt(&salt)));
+        assert!(!with_owner(Some(*other.as_bytes()), || is_known_login_salt(&salt)));
+        assert!(is_known_login_salt(&salt));
+    }
 
     fn random_salt() -> Vec<u8> {
         rand::random::<[u8; ENVELOPE_SALT_BYTES]>().to_vec()
