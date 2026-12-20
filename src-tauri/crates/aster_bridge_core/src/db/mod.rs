@@ -999,6 +999,7 @@ fn write_pin_row(
 
 const OPENING_RECORD_TABLES: &[&str] = &[
     "opened_bootstrap",
+    "opened_recovery_copy",
     "opening_record_settled",
     "opening_record_evicted",
     "opening_record_filter_key",
@@ -1500,6 +1501,13 @@ impl Database {
                 first_seen INTEGER NOT NULL,
                 PRIMARY KEY (account_id, record_key)
              );
+             CREATE TABLE IF NOT EXISTS opened_recovery_copy (
+                account_id TEXT NOT NULL,
+                record_key BLOB NOT NULL,
+                aster_id TEXT NOT NULL,
+                PRIMARY KEY (account_id, record_key)
+             );
+             CREATE INDEX IF NOT EXISTS recovery_copy_account ON opened_recovery_copy(account_id);
              CREATE TABLE IF NOT EXISTS opening_record_settled (
                 account_id TEXT PRIMARY KEY,
                 settled_at INTEGER NOT NULL
@@ -3571,6 +3579,39 @@ impl Database {
             )?;
             tx.commit()?;
             Ok(evicted.len())
+        })
+    }
+
+    pub(crate) fn claim_recovery_copy(
+        &self,
+        account_id: &str,
+        record_key: &[u8; 32],
+        aster_id: &str,
+    ) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let inserted = tx.execute(
+                "INSERT INTO opened_recovery_copy (account_id, record_key, aster_id) VALUES (?1, ?2, ?3) \
+                 ON CONFLICT(account_id, record_key) DO NOTHING",
+                rusqlite::params![account_id, &record_key[..], aster_id],
+            )?;
+            let accepted = if inserted == 1 {
+                tx.execute(
+                    "DELETE FROM opened_recovery_copy WHERE rowid IN ( \
+                     SELECT rowid FROM opened_recovery_copy WHERE account_id = ?1 \
+                     ORDER BY rowid DESC LIMIT -1 OFFSET 4096)",
+                    [account_id],
+                )?;
+                true
+            } else {
+                tx.query_row(
+                    "SELECT aster_id = ?3 FROM opened_recovery_copy WHERE account_id = ?1 AND record_key = ?2",
+                    rusqlite::params![account_id, &record_key[..], aster_id],
+                    |row| row.get::<_, bool>(0),
+                )?
+            };
+            tx.commit()?;
+            Ok(accepted)
         })
     }
 
@@ -7275,6 +7316,39 @@ mod db_tests {
 
     fn lookup(owner: Option<OpeningOwner>, unknown_history: bool) -> OpeningLookup {
         OpeningLookup { owner, unknown_history }
+    }
+
+    #[test]
+    fn recovery_copy_history_is_scoped_to_the_account_and_survives_cache_repair() {
+        let (_d, db) = open_db();
+        let key = [8; 32];
+        assert!(db.claim_recovery_copy("one", &key, "a").unwrap());
+        assert!(db.claim_recovery_copy("two", &key, "b").unwrap());
+        db.repair_cache().unwrap();
+        assert!(!db.claim_recovery_copy("one", &key, "b").unwrap());
+        assert!(db.claim_recovery_copy("one", &key, "a").unwrap());
+        db.forget_openings().unwrap();
+        assert!(db.claim_recovery_copy("one", &key, "b").unwrap());
+    }
+
+    #[test]
+    fn recovery_copy_history_keeps_the_latest_entries_per_account() {
+        let (_d, db) = open_db();
+        let first = [3; 32];
+        assert!(db.claim_recovery_copy("one", &first, "a").unwrap());
+        assert!(db.claim_recovery_copy("two", &first, "b").unwrap());
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "WITH RECURSIVE entries(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM entries WHERE i < 4095) \
+                 INSERT INTO opened_recovery_copy (account_id, record_key, aster_id) \
+                 SELECT 'one', CAST(i AS BLOB), 'item' FROM entries;",
+            )
+        })
+        .unwrap();
+        assert!(db.claim_recovery_copy("one", &[4; 32], "last").unwrap());
+        assert!(!db.claim_recovery_copy("one", &[4; 32], "other").unwrap());
+        assert!(!db.claim_recovery_copy("two", &first, "other").unwrap());
+        assert!(db.claim_recovery_copy("one", &first, "other").unwrap());
     }
 
     #[test]
