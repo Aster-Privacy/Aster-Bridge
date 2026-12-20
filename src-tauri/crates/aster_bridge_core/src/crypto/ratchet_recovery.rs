@@ -651,16 +651,31 @@ pub fn recipient_attempts<'a>(ratchet: &'a Value, our_email: &str, aliases: &[&s
 
 pub fn remaining_recipient_attempts<'a>(
     ratchet: &'a Value,
+    primary: &str,
+    aliases: &[&str],
+    keys: &AddressKeyring,
     tried: &[RecipientAttempt<'_>],
     sender_email: &str,
 ) -> Vec<RecipientAttempt<'a>> {
     let Some(recipients) = ratchet.get("recipients").and_then(|v| v.as_object()) else {
         return Vec::new();
     };
+    if recipients.len() == tried.len() {
+        return Vec::new();
+    }
+    use crate::crypto::own_address::canonical_own_form;
+    let known: std::collections::HashSet<String> = std::iter::once(primary)
+        .chain(aliases.iter().copied())
+        .map(canonical_own_form)
+        .collect();
     let sender_lower = sender_email.to_lowercase();
     recipients
         .iter()
         .filter(|(k, _)| k.to_lowercase() != sender_lower && !tried.iter().any(|a| a.address == **k))
+        .filter(|(address, _)| {
+            let form = canonical_own_form(address);
+            known.contains(&form) || keys.holds_address_form(&form)
+        })
         .take(MAX_ALIAS_RECIPIENT_ATTEMPTS)
         .map(|(k, data)| RecipientAttempt {
             address: k.clone(),
@@ -1465,6 +1480,38 @@ mod tests {
         assert_eq!(candidates[0].identity_secret_d, current.secret.to_bytes().to_vec());
         assert_eq!(candidates[1].identity_secret_d, previous.secret.to_bytes().to_vec());
         assert!(candidates.iter().all(|c| c.pq_decap_key.is_none() && c.pq_identity_public.is_empty()));
+    }
+
+    #[test]
+    fn additional_entries_use_current_and_held_addresses_only() {
+        let ratchet = json!({ "recipients": {
+            "me@astermail.org": {},
+            "alias@astermail.org": {},
+            "old+tag@astermail.org": {},
+            "unknown@astermail.org": {},
+            "sender@astermail.org": {},
+            "stale@astermail.org": {}
+        }});
+        let aliases = ["alias@astermail.org"];
+        let direct = recipient_attempts(&ratchet, "me@astermail.org", &aliases);
+        let check = |fields: Value| {
+            let keys = AddressKeyring::from_vault(&vault_from(fields));
+            let mut addresses = remaining_recipient_attempts(
+                &ratchet, "me@astermail.org", &aliases, &keys, &direct, "sender@astermail.org",
+            ).into_iter().map(|entry| entry.address).collect::<Vec<_>>();
+            addresses.sort();
+            addresses
+        };
+        let expected = vec!["alias@astermail.org", "old+tag@astermail.org"];
+        assert_eq!(check(json!({"proven_own_addresses": ["old@astermail.org"]})), expected);
+        assert_eq!(check(json!({
+            "confirmed_own_addresses": ["old@astermail.org", "sender@astermail.org"],
+            "proven_own_addresses": ["stale@astermail.org"]
+        })), expected);
+        assert_eq!(check(json!({
+            "confirmed_own_addresses": [],
+            "proven_own_addresses": ["stale@astermail.org"]
+        })), vec!["alias@astermail.org"]);
     }
 
     #[test]

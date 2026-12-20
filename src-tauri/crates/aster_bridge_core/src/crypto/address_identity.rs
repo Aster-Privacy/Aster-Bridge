@@ -251,6 +251,7 @@ pub struct AddressKeyring {
     current: Option<AddressKeySource>,
     previous: Vec<AddressKeySource>,
     account_identity_jwks: Vec<Zeroizing<String>>,
+    held_addresses: Zeroizing<Vec<String>>,
     previous_identity_jwks: Vec<Zeroizing<String>>,
 }
 
@@ -286,9 +287,22 @@ impl AddressKeyring {
             account_identity_jwks.push(Zeroizing::new(jwk.to_string()));
         }
         account_identity_jwks.extend(previous_identity_jwks.iter().cloned());
+        let mut held_addresses = Zeroizing::new(Vec::new());
+        if let Some(forms) = vault.confirmed_own_addresses.as_ref().or(vault.proven_own_addresses.as_ref()) {
+            for form in forms.iter().take(2000) {
+                if form.split_once('@').is_some_and(|(local, domain)| {
+                    !local.is_empty() && !domain.is_empty() && !domain.contains('@')
+                }) && crate::crypto::own_address::canonical_own_form(form) == *form {
+                    held_addresses.push(form.clone());
+                }
+            }
+            held_addresses.sort_unstable();
+            held_addresses.dedup();
+        }
         Self {
             current,
             previous,
+            held_addresses,
             account_identity_jwks,
             previous_identity_jwks,
         }
@@ -296,6 +310,10 @@ impl AddressKeyring {
 
     pub fn is_empty(&self) -> bool {
         self.current.is_none() && self.previous.is_empty()
+    }
+
+    pub(crate) fn holds_address_form(&self, form: &str) -> bool {
+        self.held_addresses.binary_search_by(|entry| entry.as_str().cmp(form)).is_ok()
     }
 
     pub fn current_identity_public(&self) -> Option<&str> {
