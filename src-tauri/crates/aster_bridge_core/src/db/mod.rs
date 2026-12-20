@@ -999,6 +999,7 @@ fn write_pin_row(
 
 const OPENING_RECORD_TABLES: &[&str] = &[
     "opened_bootstrap",
+    "message_copy_format",
     "opened_recovery_copy",
     "opening_record_settled",
     "opening_record_evicted",
@@ -1501,6 +1502,11 @@ impl Database {
                 first_seen INTEGER NOT NULL,
                 PRIMARY KEY (account_id, record_key)
              );
+             CREATE TABLE IF NOT EXISTS message_copy_format (
+                account_id TEXT NOT NULL,
+                item_digest BLOB NOT NULL,
+                PRIMARY KEY (account_id, item_digest)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS opened_recovery_copy (
                 account_id TEXT NOT NULL,
                 record_key BLOB NOT NULL,
@@ -3579,6 +3585,27 @@ impl Database {
             )?;
             tx.commit()?;
             Ok(evicted.len())
+        })
+    }
+
+    pub(crate) fn remember_bound_copy(&self, account_id: &str, item: &[u8; 32]) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO message_copy_format (account_id, item_digest) VALUES (?1, ?2)
+                 ON CONFLICT(account_id, item_digest) DO NOTHING",
+                rusqlite::params![account_id, &item[..]],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub(crate) fn has_bound_copy(&self, account_id: &str, item: &[u8; 32]) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM message_copy_format WHERE account_id = ?1 AND item_digest = ?2)",
+                rusqlite::params![account_id, &item[..]],
+                |row| row.get(0),
+            )
         })
     }
 
@@ -7296,6 +7323,20 @@ mod db_tests {
 
         db.set_message_keywords("t-z", &["MAIS=20TARDE".to_string(), "$label2".to_string()]).unwrap();
         assert_eq!(db.message_keywords("t-z").unwrap(), vec!["$label2", "Mais&ACA-tarde"]);
+    }
+
+    #[test]
+    fn message_copy_format_is_account_scoped_and_survives_cache_repair() {
+        let (_dir, db) = open_db();
+        let digest = [8; 32];
+        db.remember_bound_copy("one", &digest).unwrap();
+        db.remember_bound_copy("one", &digest).unwrap();
+        db.repair_cache().unwrap();
+        assert!(db.has_bound_copy("one", &digest).unwrap());
+        assert!(!db.has_bound_copy("two", &digest).unwrap());
+        assert!(!db.has_bound_copy("one", &[9; 32]).unwrap());
+        db.forget_openings().unwrap();
+        assert!(!db.has_bound_copy("one", &digest).unwrap());
     }
 
     #[test]
