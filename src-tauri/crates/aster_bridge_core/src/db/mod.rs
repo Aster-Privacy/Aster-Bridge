@@ -997,6 +997,106 @@ fn write_pin_row(
     Ok(())
 }
 
+const OPENING_RECORD_TABLES: &[&str] = &[
+    "opened_bootstrap",
+    "opening_record_settled",
+    "opening_record_evicted",
+    "opening_record_filter_key",
+];
+const EVICTED_FILTER_BITS: usize = 1 << 21;
+const EVICTED_FILTER_BYTES: usize = EVICTED_FILTER_BITS / 8;
+const EVICTED_FILTER_HASHES: usize = 8;
+const EVICTED_FILTER_FILL_LIMIT: usize = EVICTED_FILTER_BITS / 4;
+const EVICTED_FILTER_KEY_LEN: usize = 32;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningOwner {
+    pub aster_id: String,
+    pub unrecorded: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpeningLookup {
+    pub owner: Option<OpeningOwner>,
+    pub unknown_history: bool,
+}
+
+fn evicted_positions(filter_key: &[u8], value: &str) -> [usize; EVICTED_FILTER_HASHES] {
+    use hmac::{Hmac, Mac};
+
+    let mut mac = <Hmac<sha2::Sha256> as Mac>::new_from_slice(filter_key).expect("hmac accepts any key length");
+    mac.update(value.as_bytes());
+    let digest = mac.finalize().into_bytes();
+    let mut positions = [0usize; EVICTED_FILTER_HASHES];
+    for (index, chunk) in digest.as_chunks::<4>().0.iter().enumerate() {
+        let word = u32::from_be_bytes(*chunk) as usize;
+        positions[index] = word % EVICTED_FILTER_BITS;
+    }
+    positions
+}
+
+fn evicted_filter_has(filter_key: &[u8], filter: &[u8], value: &str) -> bool {
+    evicted_positions(filter_key, value)
+        .iter()
+        .all(|bit| filter[bit / 8] & (1 << (bit % 8)) != 0)
+}
+
+fn evicted_filter_add(filter_key: &[u8], filter: &mut [u8], value: &str) {
+    for bit in evicted_positions(filter_key, value) {
+        filter[bit / 8] |= 1 << (bit % 8);
+    }
+}
+
+fn evicted_filter_saturated(filter: &[u8]) -> bool {
+    filter.iter().map(|byte| byte.count_ones() as usize).sum::<usize>() > EVICTED_FILTER_FILL_LIMIT
+}
+
+fn evicted_filter_state(conn: &Connection, account_id: &str) -> rusqlite::Result<(Option<Vec<u8>>, Option<Vec<u8>>)> {
+    let filter = conn
+        .query_row("SELECT bits FROM opening_record_evicted WHERE account_id = ?1", [account_id], |r| r.get(0))
+        .optional()?;
+    let filter_key = conn
+        .query_row("SELECT secret FROM opening_record_filter_key WHERE account_id = ?1", [account_id], |r| r.get(0))
+        .optional()?;
+    Ok((filter, filter_key))
+}
+
+fn usable_filter_state(filter: Option<Vec<u8>>, filter_key: Option<Vec<u8>>) -> Option<(Vec<u8>, Vec<u8>)> {
+    let filter = filter.filter(|bits| bits.len() == EVICTED_FILTER_BYTES)?;
+    let filter_key = filter_key.filter(|secret| secret.len() == EVICTED_FILTER_KEY_LEN)?;
+    Some((filter, filter_key))
+}
+
+fn evicted_pair(record_key: &str, aster_id: &str) -> String {
+    format!("{}\n{}", record_key, aster_id)
+}
+
+fn opening_history_unknown(
+    conn: &Connection,
+    account_id: &str,
+    record_key: &str,
+    aster_id: &str,
+) -> rusqlite::Result<bool> {
+    let settled: Option<i64> = conn
+        .query_row("SELECT settled_at FROM opening_record_settled WHERE account_id = ?1", [account_id], |r| r.get(0))
+        .optional()?;
+    if settled.is_none() {
+        return Ok(true);
+    }
+    let (filter, filter_key) = evicted_filter_state(conn, account_id)?;
+    if filter.is_none() && filter_key.is_none() {
+        return Ok(false);
+    }
+    let Some((filter, filter_key)) = usable_filter_state(filter, filter_key) else {
+        return Ok(true);
+    };
+    if !evicted_filter_has(&filter_key, &filter, record_key) {
+        return Ok(false);
+    }
+    Ok(evicted_filter_saturated(&filter)
+        || !evicted_filter_has(&filter_key, &filter, &evicted_pair(record_key, aster_id)))
+}
+
 pub struct Database {
     conn: Mutex<Connection>,
     path: PathBuf,
@@ -1356,6 +1456,25 @@ impl Database {
             [],
         );
 
+        let opening_columns: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM pragma_table_info('opened_bootstrap') WHERE name IN ('account_id', 'unrecorded')",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        let opening_table: i64 = conn
+            .query_row(
+                "SELECT count(*) FROM sqlite_master WHERE type = 'table' AND name = 'opened_bootstrap'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if opening_table > 0 && opening_columns < 2 {
+            conn.execute_batch("DROP TABLE opened_bootstrap;").map_err(|e| e.to_string())?;
+        }
+        conn.execute_batch("DROP TABLE IF EXISTS opening_record_reset;").map_err(|e| e.to_string())?;
+
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS system_message (
                 aster_id TEXT PRIMARY KEY
@@ -1372,6 +1491,26 @@ impl Database {
                 aster_id TEXT NOT NULL,
                 received_at INTEGER NOT NULL,
                 PRIMARY KEY (pin_id, address, aster_id)
+             );
+             CREATE TABLE IF NOT EXISTS opened_bootstrap (
+                account_id TEXT NOT NULL,
+                record_key TEXT NOT NULL,
+                aster_id TEXT NOT NULL,
+                unrecorded INTEGER NOT NULL DEFAULT 0,
+                first_seen INTEGER NOT NULL,
+                PRIMARY KEY (account_id, record_key)
+             );
+             CREATE TABLE IF NOT EXISTS opening_record_settled (
+                account_id TEXT PRIMARY KEY,
+                settled_at INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS opening_record_evicted (
+                account_id TEXT PRIMARY KEY,
+                bits BLOB NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS opening_record_filter_key (
+                account_id TEXT PRIMARY KEY,
+                secret BLOB NOT NULL
              );",
         ).map_err(|e| e.to_string())?;
 
@@ -3306,6 +3445,142 @@ impl Database {
                 rusqlite::params![pin_id, address, floor_at],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn opening_owner(&self, account_id: &str, record_key: &str, aster_id: &str) -> Result<OpeningLookup, String> {
+        self.with_conn(|conn| {
+            let owner = conn
+                .query_row(
+                    "SELECT aster_id, unrecorded FROM opened_bootstrap WHERE account_id = ?1 AND record_key = ?2",
+                    rusqlite::params![account_id, record_key],
+                    |r| {
+                        Ok(OpeningOwner {
+                            aster_id: r.get(0)?,
+                            unrecorded: r.get::<_, i64>(1)? != 0,
+                        })
+                    },
+                )
+                .optional()?;
+            let unknown_history = owner.is_none() && opening_history_unknown(conn, account_id, record_key, aster_id)?;
+            Ok(OpeningLookup { owner, unknown_history })
+        })
+    }
+
+    pub fn claim_opening(
+        &self,
+        account_id: &str,
+        record_key: &str,
+        aster_id: &str,
+        vouched: bool,
+    ) -> Result<OpeningOwner, String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let unrecorded = !vouched && opening_history_unknown(&tx, account_id, record_key, aster_id)?;
+            tx.execute(
+                "INSERT INTO opened_bootstrap (account_id, record_key, aster_id, unrecorded, first_seen) \
+                 VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(account_id, record_key) DO NOTHING",
+                rusqlite::params![account_id, record_key, aster_id, unrecorded as i64, now],
+            )?;
+            let owner = tx.query_row(
+                "SELECT aster_id, unrecorded FROM opened_bootstrap WHERE account_id = ?1 AND record_key = ?2",
+                rusqlite::params![account_id, record_key],
+                |r| {
+                    Ok(OpeningOwner {
+                        aster_id: r.get(0)?,
+                        unrecorded: r.get::<_, i64>(1)? != 0,
+                    })
+                },
+            )?;
+            tx.commit()?;
+            Ok(owner)
+        })
+    }
+
+    pub fn settle_openings(&self, account_id: &str) -> Result<(), String> {
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO opening_record_settled (account_id, settled_at) VALUES (?1, ?2) \
+                 ON CONFLICT(account_id) DO NOTHING",
+                rusqlite::params![account_id, now],
+            )
+            .map(|_| ())
+        })
+    }
+
+    pub fn prune_openings(&self, account_id: &str, kept: usize) -> Result<usize, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM opened_bootstrap WHERE account_id = ?1",
+                [account_id],
+                |r| r.get(0),
+            )?;
+            let excess = (count as usize).saturating_sub(kept);
+            if excess == 0 {
+                return Ok(0);
+            }
+            let evicted: Vec<(String, String, bool)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT record_key, aster_id, unrecorded FROM opened_bootstrap WHERE account_id = ?1 \
+                     ORDER BY first_seen ASC, rowid ASC LIMIT ?2",
+                )?;
+                let rows = stmt.query_map(rusqlite::params![account_id, excess as i64], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? != 0))
+                })?;
+                rows.collect::<Result<_, _>>()?
+            };
+            let (stored_filter, stored_key) = evicted_filter_state(&tx, account_id)?;
+            let fresh = stored_filter.is_none() && stored_key.is_none();
+            let (mut filter, filter_key) = match usable_filter_state(stored_filter, stored_key) {
+                Some(state) => state,
+                None => {
+                    let mut secret = vec![0u8; EVICTED_FILTER_KEY_LEN];
+                    OsRng.fill_bytes(&mut secret);
+                    let fill = if fresh { 0u8 } else { 0xffu8 };
+                    (vec![fill; EVICTED_FILTER_BYTES], secret)
+                }
+            };
+            for (record_key, aster_id, unrecorded) in &evicted {
+                evicted_filter_add(&filter_key, &mut filter, record_key);
+                if !unrecorded {
+                    evicted_filter_add(&filter_key, &mut filter, &evicted_pair(record_key, aster_id));
+                }
+                tx.execute(
+                    "DELETE FROM opened_bootstrap WHERE account_id = ?1 AND record_key = ?2",
+                    rusqlite::params![account_id, record_key],
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO opening_record_evicted (account_id, bits) VALUES (?1, ?2) \
+                 ON CONFLICT(account_id) DO UPDATE SET bits = excluded.bits",
+                rusqlite::params![account_id, filter],
+            )?;
+            tx.execute(
+                "INSERT INTO opening_record_filter_key (account_id, secret) VALUES (?1, ?2) \
+                 ON CONFLICT(account_id) DO UPDATE SET secret = excluded.secret",
+                rusqlite::params![account_id, filter_key],
+            )?;
+            tx.commit()?;
+            Ok(evicted.len())
+        })
+    }
+
+    pub fn forget_openings(&self) -> Result<(), String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            for table in OPENING_RECORD_TABLES {
+                tx.execute_batch(&format!("DELETE FROM {};", table))?;
+            }
+            tx.commit()
         })
     }
 
@@ -6994,6 +7269,203 @@ mod db_tests {
         assert!(db.get_sync_state("k").unwrap().is_none());
     }
 
+    fn owner(aster_id: &str, unrecorded: bool) -> OpeningOwner {
+        OpeningOwner { aster_id: aster_id.to_string(), unrecorded }
+    }
+
+    fn lookup(owner: Option<OpeningOwner>, unknown_history: bool) -> OpeningLookup {
+        OpeningLookup { owner, unknown_history }
+    }
+
+    #[test]
+    fn an_opening_is_claimed_by_its_first_item_for_good() {
+        let (_d, db) = open_db();
+        db.settle_openings("acct").unwrap();
+        assert_eq!(db.opening_owner("acct", "k", "a").unwrap(), lookup(None, false));
+        assert_eq!(db.claim_opening("acct", "k", "a", false).unwrap(), owner("a", false));
+        assert_eq!(db.claim_opening("acct", "k", "b", true).unwrap(), owner("a", false));
+        db.repair_cache().unwrap();
+        assert_eq!(db.opening_owner("acct", "k", "b").unwrap(), lookup(Some(owner("a", false)), false));
+        assert_eq!(db.claim_opening("acct", "other", "b", true).unwrap(), owner("b", false));
+    }
+
+    #[test]
+    fn openings_outlive_sign_out_and_stay_with_their_account() {
+        let (dir, db) = open_db();
+        db.settle_openings("acct").unwrap();
+        db.claim_opening("acct", "k", "a", false).unwrap();
+        db.clear_all_user_data().unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(db.clear_user_data_or_defer(dir.path())).unwrap();
+        assert_eq!(db.opening_owner("acct", "k", "a").unwrap(), lookup(Some(owner("a", false)), false));
+        assert_eq!(db.opening_owner("other-acct", "k", "b").unwrap(), lookup(None, true));
+        assert_eq!(db.claim_opening("other-acct", "k", "b", false).unwrap(), owner("b", true));
+    }
+
+    #[test]
+    fn an_unsettled_account_marks_new_openings_unrecorded() {
+        let (_d, db) = open_db();
+        assert_eq!(db.opening_owner("acct", "k", "a").unwrap(), lookup(None, true));
+        assert_eq!(db.claim_opening("acct", "k", "a", false).unwrap(), owner("a", true));
+        assert_eq!(db.claim_opening("acct", "vouched", "b", true).unwrap(), owner("b", false));
+        db.settle_openings("acct").unwrap();
+        assert_eq!(db.claim_opening("acct", "later", "c", false).unwrap(), owner("c", false));
+        assert_eq!(db.opening_owner("acct", "k", "a").unwrap(), lookup(Some(owner("a", true)), false));
+    }
+
+    #[test]
+    fn removing_the_account_forgets_its_openings_and_settling() {
+        let (_d, db) = open_db();
+        db.settle_openings("acct").unwrap();
+        db.claim_opening("acct", "k", "a", false).unwrap();
+        db.forget_openings().unwrap();
+        assert_eq!(db.opening_owner("acct", "k", "b").unwrap(), lookup(None, true));
+        assert_eq!(db.claim_opening("acct", "k", "b", false).unwrap(), owner("b", true));
+    }
+
+    #[test]
+    fn a_replaced_cache_file_forgets_settling() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            db.settle_openings("acct").unwrap();
+            db.claim_opening("acct", "k", "a", false).unwrap();
+        }
+        destroy_cache_files(dir.path()).unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        assert_eq!(db.opening_owner("acct", "k", "b").unwrap(), lookup(None, true));
+        assert_eq!(db.claim_opening("acct", "k", "b", false).unwrap(), owner("b", true));
+    }
+
+    #[test]
+    fn openings_past_the_cap_are_evicted_but_still_known() {
+        let (_d, db) = open_db();
+        db.settle_openings("acct").unwrap();
+        db.claim_opening("acct", "k1", "a1", false).unwrap();
+        db.claim_opening("acct", "k2", "a2", true).unwrap();
+        db.with_conn(|conn| {
+            conn.execute("UPDATE opened_bootstrap SET first_seen = 1 WHERE record_key IN ('k1', 'k2')", [])
+                .map(|_| ())
+        })
+        .unwrap();
+        db.claim_opening("acct", "k3", "a3", false).unwrap();
+        db.claim_opening("acct", "k4", "a4", false).unwrap();
+        assert_eq!(db.prune_openings("acct", 2).unwrap(), 2);
+        assert_eq!(db.prune_openings("acct", 2).unwrap(), 0);
+        let count: i64 = db
+            .with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM opened_bootstrap", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(count, 2);
+        let filter_bytes: i64 = db
+            .with_conn(|conn| conn.query_row("SELECT SUM(LENGTH(bits)) FROM opening_record_evicted", [], |r| r.get(0)))
+            .unwrap();
+        assert_eq!(filter_bytes, EVICTED_FILTER_BYTES as i64);
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, false));
+        assert_eq!(db.opening_owner("acct", "k1", "other").unwrap(), lookup(None, true));
+        assert_eq!(db.claim_opening("acct", "k1", "other", false).unwrap(), owner("other", true));
+        assert_eq!(db.claim_opening("acct", "k2", "a2", false).unwrap(), owner("a2", false));
+        assert_eq!(db.claim_opening("acct", "k5", "a5", false).unwrap(), owner("a5", false));
+    }
+
+    fn evict_two_openings(db: &Database) {
+        db.settle_openings("acct").unwrap();
+        db.claim_opening("acct", "k1", "a1", false).unwrap();
+        db.with_conn(|conn| {
+            conn.execute("UPDATE opened_bootstrap SET first_seen = 1 WHERE record_key = 'k1'", []).map(|_| ())
+        })
+        .unwrap();
+        db.claim_opening("acct", "k2", "a2", false).unwrap();
+        assert_eq!(db.prune_openings("acct", 1).unwrap(), 1);
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, false));
+    }
+
+    #[test]
+    fn the_evicted_filter_is_keyed_by_a_device_secret() {
+        use sha2::Digest;
+
+        let (_d, db) = open_db();
+        evict_two_openings(&db);
+        let (bits, secret): (Vec<u8>, Vec<u8>) = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT e.bits, k.secret FROM opening_record_evicted e \
+                     JOIN opening_record_filter_key k ON k.account_id = e.account_id",
+                    [],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+            })
+            .unwrap();
+        assert_eq!(secret.len(), EVICTED_FILTER_KEY_LEN);
+        assert!(secret.iter().any(|byte| *byte != 0));
+        let digest = sha2::Sha256::digest(b"k1");
+        let mut unkeyed = digest
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|chunk| u32::from_be_bytes(*chunk) as usize % EVICTED_FILTER_BITS);
+        assert!(
+            !unkeyed.all(|bit| bits[bit / 8] & (1 << (bit % 8)) != 0),
+            "the filter positions can be computed without the device secret"
+        );
+    }
+
+    #[test]
+    fn a_lost_filter_secret_keeps_evicted_openings_unknown() {
+        let (_d, db) = open_db();
+        evict_two_openings(&db);
+        db.with_conn(|conn| conn.execute("DELETE FROM opening_record_filter_key", []).map(|_| ())).unwrap();
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, true));
+        assert_eq!(db.opening_owner("acct", "k9", "a9").unwrap(), lookup(None, true));
+        db.claim_opening("acct", "k3", "a3", false).unwrap();
+        db.prune_openings("acct", 1).unwrap();
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, true));
+    }
+
+    #[test]
+    fn a_damaged_evicted_filter_keeps_evicted_openings_unknown() {
+        let (_d, db) = open_db();
+        evict_two_openings(&db);
+        db.with_conn(|conn| conn.execute("UPDATE opening_record_evicted SET bits = x'00'", []).map(|_| ()))
+            .unwrap();
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, true));
+        db.claim_opening("acct", "k3", "a3", false).unwrap();
+        db.prune_openings("acct", 1).unwrap();
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, true));
+    }
+
+    #[test]
+    fn a_saturated_evicted_filter_never_vouches_for_a_pair() {
+        let (_d, db) = open_db();
+        evict_two_openings(&db);
+        db.with_conn(|conn| {
+            conn.execute("UPDATE opening_record_evicted SET bits = ?1", [vec![0xffu8; EVICTED_FILTER_BYTES]])
+                .map(|_| ())
+        })
+        .unwrap();
+        assert_eq!(db.opening_owner("acct", "k1", "a1").unwrap(), lookup(None, true));
+        assert_eq!(db.opening_owner("acct", "k8", "a8").unwrap(), lookup(None, true));
+        assert_eq!(db.claim_opening("acct", "k8", "a8", false).unwrap(), owner("a8", true));
+    }
+
+    #[test]
+    fn an_older_opening_table_is_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            db.with_conn(|conn| {
+                conn.execute_batch(
+                    "DROP TABLE opened_bootstrap;
+                     CREATE TABLE opened_bootstrap (record_key TEXT PRIMARY KEY, aster_id TEXT NOT NULL, first_seen INTEGER NOT NULL);
+                     INSERT INTO opened_bootstrap VALUES ('k', 'a', 1);",
+                )
+            })
+            .unwrap();
+        }
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        db.settle_openings("acct").unwrap();
+        assert_eq!(db.claim_opening("acct", "k", "b", false).unwrap(), owner("b", false));
+    }
+
     #[test]
     fn account_bound_floors_outlive_a_cache_repair() {
         let (_d, db) = open_db();
@@ -7369,6 +7841,7 @@ mod db_tests {
         let missed: Vec<String> = schema_tables(&db)
             .into_iter()
             .filter(|t| !USER_DATA_TABLES.contains(&t.as_str()))
+            .filter(|t| !OPENING_RECORD_TABLES.contains(&t.as_str()))
             .filter(|t| !history.contains(&t.as_str()))
             .filter(|t| !FTS_SHADOW_TABLES.contains(&t.as_str()))
             .collect();
@@ -7402,7 +7875,7 @@ mod db_tests {
         .unwrap();
         db.clear_all_user_data().unwrap();
         for table in schema_tables(&db) {
-            if table == "message_fts_config" || table == "message_fts_data" {
+            if table == "message_fts_config" || table == "message_fts_data" || OPENING_RECORD_TABLES.contains(&table.as_str()) {
                 continue;
             }
             let count: i64 = db

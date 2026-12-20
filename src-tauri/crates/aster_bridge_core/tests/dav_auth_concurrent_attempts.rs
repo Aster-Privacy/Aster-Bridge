@@ -44,6 +44,7 @@ fn test_session() -> Session {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         },
         external_pgp_key: None,
     }

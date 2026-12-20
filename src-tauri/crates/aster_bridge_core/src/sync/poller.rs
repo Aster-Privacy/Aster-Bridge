@@ -2529,6 +2529,7 @@ async fn try_bootstrap(
     entry: &serde_json::Value,
     address: &str,
     sender_email: &str,
+    consume_one_time: bool,
 ) -> BootstrapOutcome {
     if ctx.ratchet_keys.is_empty() {
         return BootstrapOutcome::Sealed;
@@ -2537,7 +2538,7 @@ async fn try_bootstrap(
         return BootstrapOutcome::Sealed;
     };
     if msg.x3dh_version != Some(crate::crypto::ratchet::X3DH_VERSION_ACCOUNT_BOUND) {
-        return try_bootstrap_unbound(ctx, msg, address)
+        return try_bootstrap_unbound(ctx, msg, address, consume_one_time)
             .await
             .map_or(BootstrapOutcome::Sealed, BootstrapOutcome::Opened);
     }
@@ -2561,7 +2562,7 @@ async fn try_bootstrap(
     if let Some(mut s) = msg.opk_secret.take() {
         s.zeroize();
     }
-    if matches!(outcome, BootstrapOutcome::Opened(_)) {
+    if consume_one_time && matches!(outcome, BootstrapOutcome::Opened(_)) {
         crate::crypto::one_time_prekeys::consume_one_time_secret(
             ctx.client,
             ctx.access_token,
@@ -2577,6 +2578,7 @@ async fn try_bootstrap_unbound(
     ctx: &InternalDecryptContext<'_>,
     mut msg: crate::crypto::ratchet::RatchetMessage,
     address: &str,
+    consume_one_time: bool,
 ) -> Option<OpenedBootstrap> {
     if msg.x3dh_version != Some(crate::crypto::ratchet::X3DH_VERSION_ONE_TIME_BOUND) {
         return open_bootstrap(ctx, &mut msg, address).await;
@@ -2596,7 +2598,7 @@ async fn try_bootstrap_unbound(
     if let Some(mut s) = msg.opk_secret.take() {
         s.zeroize();
     }
-    if opened.is_some() {
+    if consume_one_time && opened.is_some() {
         crate::crypto::one_time_prekeys::consume_one_time_secret(
             ctx.client,
             ctx.access_token,
@@ -2735,6 +2737,92 @@ fn unsealed_bundle(plaintext: &str, sender_unverified: bool) -> crate::crypto::r
     let mut bundle = crate::crypto::ratchet_recovery::extract_subject_bundle(plaintext);
     bundle.sender_unverified = sender_unverified;
     bundle
+}
+
+const OPENINGS_KEPT: usize = 50_000;
+
+fn opening_record_key(ratchet_obj: &serde_json::Value, entry: &serde_json::Value) -> Option<String> {
+    use sha2::Digest;
+
+    let message = crate::crypto::ratchet::parse_recipient_entry(ratchet_obj, entry)
+        .filter(crate::crypto::ratchet::has_canonical_opening_keys)?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(b"aster-bridge-opening-v3");
+    for part in [
+        &message.sender_identity_public,
+        &message.ephemeral_public,
+        &message.header_dh_public,
+        &message.nonce,
+        &message.ciphertext,
+    ] {
+        hasher.update((part.len() as u64).to_be_bytes());
+        hasher.update(part);
+    }
+    Some(hasher.finalize().iter().map(|b| format!("{:02x}", b)).collect())
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OpeningStanding {
+    Trusted,
+    DisplayOnly,
+    Reused,
+}
+
+fn judge_opening(
+    device: Option<&crate::db::OpeningOwner>,
+    shared: crate::crypto::opening_records::RecordedOwner,
+    aster_id: &str,
+    unknown_history: bool,
+) -> OpeningStanding {
+    use crate::crypto::opening_records::RecordedOwner;
+
+    let device_owner = device.map(|owner| owner.aster_id == aster_id);
+    match (shared, device_owner) {
+        (RecordedOwner::Conflicting, _) | (RecordedOwner::Unknown, Some(false)) => OpeningStanding::Reused,
+        (RecordedOwner::Unknown, _) => OpeningStanding::DisplayOnly,
+        (RecordedOwner::Other, Some(false)) | (RecordedOwner::Absent, Some(false)) => OpeningStanding::Reused,
+        (RecordedOwner::Other, _) | (RecordedOwner::Same, Some(false)) => OpeningStanding::DisplayOnly,
+        (RecordedOwner::Same, _) => OpeningStanding::Trusted,
+        (RecordedOwner::Absent, Some(true)) if device.is_some_and(|owner| owner.unrecorded) => {
+            OpeningStanding::DisplayOnly
+        }
+        (RecordedOwner::Absent, Some(true)) => OpeningStanding::Trusted,
+        (RecordedOwner::Absent, None) if unknown_history => OpeningStanding::DisplayOnly,
+        (RecordedOwner::Absent, None) => OpeningStanding::Trusted,
+    }
+}
+
+fn opening_standing(
+    ctx: &InternalDecryptContext<'_>,
+    ratchet_obj: &serde_json::Value,
+    entry: &serde_json::Value,
+    sender_email: &str,
+    aster_id: &str,
+    claim: bool,
+) -> OpeningStanding {
+    use crate::crypto::opening_records::RecordedOwner;
+
+    let Some(record_key) = opening_record_key(ratchet_obj, entry) else {
+        return OpeningStanding::DisplayOnly;
+    };
+    let shared = crate::crypto::opening_records::opening_keys(ratchet_obj, entry)
+        .map_or(RecordedOwner::Absent, |keys| ctx.recovery.opening_records.owner(sender_email, &keys, aster_id));
+    let device = if claim {
+        ctx.db
+            .claim_opening(ctx.account_id, &record_key, aster_id, shared == RecordedOwner::Same)
+            .map(|owner| (Some(owner), false))
+    } else {
+        ctx.db
+            .opening_owner(ctx.account_id, &record_key, aster_id)
+            .map(|lookup| (lookup.owner, lookup.unknown_history))
+    };
+    match device {
+        Ok((device, unknown_history)) => judge_opening(device.as_ref(), shared, aster_id, unknown_history),
+        Err(e) => {
+            tracing::warn!("opening could not be recorded: {}", e);
+            OpeningStanding::DisplayOnly
+        }
+    }
 }
 
 fn replay_marker(item: &MailItem) -> String {
@@ -3073,6 +3161,9 @@ async fn try_decrypt_internal_mail(
     let received_at_us = item_received_at_us(item);
     let mut failed_steps: Vec<&str> = Vec::new();
     let mut bound_owner_unknown = false;
+    let mut opening_reused = false;
+    let remaining =
+        crate::crypto::ratchet_recovery::remaining_recipient_attempts(&ratchet_obj, &attempts, &sender_email);
     for attempt in &attempts {
         if !claims_account_bound(attempt.data) {
             continue;
@@ -3089,22 +3180,47 @@ async fn try_decrypt_internal_mail(
             }
         }
     }
-    for attempt in &attempts {
+    for (index, attempt) in attempts.iter().chain(remaining.iter()).enumerate() {
+        let further_address = index >= attempts.len();
+        if further_address || opening_reused {
+            if !opening_reused || !is_bootstrap_entry(attempt.data) {
+                continue;
+            }
+            if claims_account_bound(attempt.data)
+                && account_bound_sender_owner(ctx, attempt.data, &sender_email).await != Some(true)
+            {
+                continue;
+            }
+        }
         let account_bound = claims_account_bound(attempt.data);
         if attempt.data.get("ephemeral_key").and_then(|v| v.as_str()).is_some() {
-            match try_bootstrap(ctx, &ratchet_obj, attempt.data, &attempt.address, &sender_email).await {
+            let ahead = opening_standing(ctx, &ratchet_obj, attempt.data, &sender_email, &item.id, false);
+            let consume_one_time = ahead == OpeningStanding::Trusted;
+            match try_bootstrap(ctx, &ratchet_obj, attempt.data, &attempt.address, &sender_email, consume_one_time).await {
                 BootstrapOutcome::Opened(bootstrap) => {
+                    let opening =
+                        opening_standing(ctx, &ratchet_obj, attempt.data, &sender_email, &item.id, true);
+                    if opening == OpeningStanding::Reused {
+                        tracing::warn!(
+                            "ratchet message {} carries an opening already read under another message",
+                            item.id
+                        );
+                        opening_reused = true;
+                        failed_steps.push("opening_reused");
+                        continue;
+                    }
                     opened_with_account_keys = bootstrap.account_keys || derived_for_primary(ctx, &attempt.address);
                     let standing = sender_key_standing(ctx, &sender_email, sender_identity, received_at_us).await;
                     let retired_sender_key = standing.is_retired();
                     let published = standing.confirms();
-                    sender_unverified = match sender_pin(ctx, &sender_email) {
+                    let pin_unverified = match sender_pin(ctx, &sender_email) {
                         Ok(pin) => !bootstrap_sender_verified(pin.as_ref(), sender_identity, published),
                         Err(()) => true,
                     };
-                    if sender_unverified && published && !retired_sender_key {
+                    if pin_unverified && published && !retired_sender_key {
                         note_changed_sender_identity(ctx, &sender_email, sender_identity);
                     }
+                    sender_unverified = opening != OpeningStanding::Trusted || pin_unverified;
                     opened_account_bound = bootstrap.account_bound && account_bound;
                     trusted_bound_opening = opened_account_bound && !retired_sender_key && !sender_unverified;
                     opened = Some(bootstrap.plaintext);
@@ -3119,6 +3235,9 @@ async fn try_decrypt_internal_mail(
                 }
                 BootstrapOutcome::Sealed => failed_steps.push("bootstrap"),
             }
+        }
+        if opening_reused {
+            continue;
         }
         if !sender_identity.is_empty() && attempt.data.get("recovery").is_some() {
             let conversation =
@@ -4504,6 +4623,14 @@ async fn run_sync_pass(
         updated_ids.extend(unsealed);
     }
     sweep_account_unbound_openings(db);
+    if last_err.is_none() && capped_only && !rate_limited {
+        if let Err(e) = db.settle_openings(&account_id) {
+            tracing::warn!("openings could not be settled: {}", e);
+        }
+    }
+    if let Err(e) = db.prune_openings(&account_id, OPENINGS_KEPT) {
+        tracing::warn!("openings could not be pruned: {}", e);
+    }
 
     let account_keys = session.read().await.account_keys.clone();
     let mut unlisted_web_drafts: Vec<String> = Vec::new();
@@ -4924,6 +5051,7 @@ mod tests {
     fn temp_db() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        db.settle_openings("account-1").unwrap();
         (dir, db)
     }
 
@@ -6415,6 +6543,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
@@ -6515,6 +6644,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
@@ -6574,6 +6704,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
@@ -6683,6 +6814,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
@@ -6935,7 +7067,7 @@ mod tests {
             account_id: "account-1",
         };
         let entry = ratchet_obj["recipients"][account].clone();
-        match try_bootstrap(&ctx, &ratchet_obj, &entry, account, "sender@astermail.org").await {
+        match try_bootstrap(&ctx, &ratchet_obj, &entry, account, "sender@astermail.org", true).await {
             BootstrapOutcome::Opened(opened) => Some(opened.plaintext),
             _ => None,
         }
@@ -7148,6 +7280,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys,
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         if case.pinned_owner.is_some() || trust != SenderTrust::Untrusted {
             let (owner_fingerprint, flagged) = case.pinned_owner.unwrap_or_default();
@@ -7471,6 +7604,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys,
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -7496,6 +7630,471 @@ mod tests {
         let bundle = try_decrypt_internal_mail(&item, &ctx).await.unwrap();
         assert_eq!(bundle.body, "hello bob");
         bundle
+    }
+
+    type EntryEdit = fn(&mut serde_json::Value);
+    type DbStep = fn(&Database);
+
+    async fn open_opening_items(
+        db: &Database,
+        with_alias: bool,
+        items: &[(&str, EntryEdit)],
+    ) -> Vec<Option<crate::crypto::ratchet_recovery::SubjectBundle>> {
+        open_opening_items_with(db, with_alias, None, &[], items).await
+    }
+
+    async fn open_opening_items_with(
+        db: &Database,
+        with_alias: bool,
+        shared_owner: Option<&str>,
+        steps: &[(usize, DbStep)],
+        items: &[(&str, EntryEdit)],
+    ) -> Vec<Option<crate::crypto::ratchet_recovery::SubjectBundle>> {
+        open_opening_items_at(db, with_alias, shared_owner, steps, items, "2026-06-14T00:00:00Z").await
+    }
+
+    async fn open_opening_items_at(
+        db: &Database,
+        with_alias: bool,
+        shared_owner: Option<&str>,
+        steps: &[(usize, DbStep)],
+        items: &[(&str, EntryEdit)],
+        created_at: &str,
+    ) -> Vec<Option<crate::crypto::ratchet_recovery::SubjectBundle>> {
+        open_opening_items_vault(db, with_alias, shared_owner, steps, items, created_at, |_| {}).await
+    }
+
+    async fn open_opening_items_vault(
+        db: &Database,
+        with_alias: bool,
+        shared_owner: Option<&str>,
+        steps: &[(usize, DbStep)],
+        items: &[(&str, EntryEdit)],
+        created_at: &str,
+        vault: fn(&mut serde_json::Value),
+    ) -> Vec<Option<crate::crypto::ratchet_recovery::SubjectBundle>> {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+
+        let public = |key: &p256::SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
+        let identity = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let prekey = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let ratchet_keys = vec![crate::crypto::ratchet::RatchetReceiverKeys {
+            identity_secret_d: identity.to_bytes().to_vec(),
+            signed_prekey_secret_d: prekey.to_bytes().to_vec(),
+            signed_prekey_public: public(&prekey),
+        }];
+        let address_keys = crate::crypto::address_identity::tests::fixed_keyring();
+        let sender = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let sender_b64 = STANDARD.encode(public(&sender));
+        let seal = |target_identity: &[u8], target_prekey: &[u8]| {
+            let message = crate::crypto::ratchet::encrypt_bootstrap(
+                sender.to_bytes().as_slice(),
+                target_identity,
+                target_prekey,
+                None,
+                None,
+                "hello bob",
+            )
+            .unwrap();
+            crate::crypto::internal_send::recipient_entry(&message)
+        };
+        let mut entries = vec![("me@astermail.org".to_string(), seal(&public(&identity), &public(&prekey)))];
+        if with_alias {
+            let set = address_keys.receiver_key_sets("alias@astermail.org").remove(0);
+            let alias_identity = p256::SecretKey::from_slice(&set.identity_secret_d).unwrap();
+            entries.push(("alias@astermail.org".to_string(), seal(&public(&alias_identity), &set.signed_prekey_public)));
+        }
+        let sealed: serde_json::Value =
+            serde_json::from_str(&crate::crypto::internal_send::build_envelope(&sender_b64, entries)).unwrap();
+        let inbound = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let inbound_keys = [inbound_candidate(&inbound)];
+        let mut shared = shared_owner.map(|owner| {
+            crate::crypto::opening_records::record_value(
+                "bob@astermail.org",
+                &sealed,
+                &sealed["recipients"]["me@astermail.org"],
+                owner,
+            )
+        });
+        let mut edited = shared.clone().unwrap_or_else(|| serde_json::json!({}));
+        vault(&mut edited);
+        if edited.as_object().is_some_and(|map| !map.is_empty()) {
+            shared = Some(edited);
+        }
+        let recovery = crate::crypto::ratchet_recovery::RecoveryMaterial {
+            storage_keys: Vec::new(),
+            lane_candidates: Vec::new(),
+            address_keys,
+            prekey_seal: Default::default(),
+            opening_records: crate::crypto::opening_records::OpeningRecords::from_value(shared.as_ref()),
+        };
+        db.recipient_pin_put(
+            &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
+            &confirmed_pin(&sender_b64),
+        )
+        .unwrap();
+        let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
+        let ctx = InternalDecryptContext {
+            our_email: "me@astermail.org",
+            passphrase: b"pass",
+            identity_key: IK,
+            previous_keys: &[],
+            ratchet_keys: &ratchet_keys,
+            inbound_keys: &inbound_keys,
+            recovery: &recovery,
+            sync_keys: &[],
+            escrow_keys: &[],
+            client: &client,
+            access_token: "tok",
+            db,
+            account_id: "account-1",
+        };
+        let mut results = Vec::new();
+        for (index, (id, edit)) in items.iter().enumerate() {
+            for (_, step) in steps.iter().filter(|(at, _)| *at == index) {
+                step(db);
+            }
+            let mut body = sealed.clone();
+            edit(&mut body["recipients"]["me@astermail.org"]);
+            let envelope =
+                serde_json::json!({"from": "bob@astermail.org", "subject": "s", "body_text": body.to_string()});
+            let mut item = inbound_item(id, &envelope, &inbound);
+            item.created_at = created_at.to_string();
+            results.push(try_decrypt_internal_mail(&item, &ctx).await);
+        }
+        results
+    }
+
+    fn unchanged(_: &mut serde_json::Value) {}
+
+    async fn respelled_opening_is_refused(edit: EntryEdit) {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items(&db, false, &[("first-item", unchanged), ("second-item", edit)]).await;
+        assert_eq!(results[0].as_ref().map(|bundle| bundle.body.as_str()), Some("hello bob"));
+        assert!(results[1].is_none(), "a respelled copy of a used opening was opened");
+    }
+
+    #[tokio::test]
+    async fn an_opening_with_padded_key_text_is_still_the_same_opening() {
+        respelled_opening_is_refused(|entry| {
+            let key = entry["ephemeral_key"].as_str().unwrap().to_string();
+            entry["ephemeral_key"] = serde_json::json!(format!(" {}\n", key));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_opening_with_a_compressed_ephemeral_key_is_still_the_same_opening() {
+        respelled_opening_is_refused(|entry| {
+            use p256::elliptic_curve::sec1::ToSec1Point;
+
+            let raw = STANDARD.decode(entry["ephemeral_key"].as_str().unwrap()).unwrap();
+            let point = p256::PublicKey::from_sec1_bytes(&raw).unwrap().to_sec1_point(true);
+            entry["ephemeral_key"] = serde_json::json!(STANDARD.encode(point.as_bytes()));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_opening_with_a_wrapped_message_number_is_still_the_same_opening() {
+        respelled_opening_is_refused(|entry| {
+            let number = entry["header"]["message_number"].as_u64().unwrap();
+            entry["header"]["message_number"] = serde_json::json!(number + (1u64 << 32));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn an_opening_with_unused_extra_fields_is_still_the_same_opening() {
+        respelled_opening_is_refused(|entry| {
+            entry["pq_ciphertext"] = serde_json::json!("!");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    async fn one_message_to_two_own_addresses_opens_once_per_address() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items(
+            &db,
+            true,
+            &[("copy-one", unchanged), ("copy-two", unchanged), ("copy-three", unchanged), ("copy-one", unchanged)],
+        )
+        .await;
+        assert_eq!(results[0].as_ref().map(|bundle| bundle.body.as_str()), Some("hello bob"));
+        assert_eq!(results[1].as_ref().map(|bundle| bundle.body.as_str()), Some("hello bob"));
+        assert!(results[2].is_none(), "a third item opened a message sent to two addresses");
+        assert_eq!(results[3].as_ref().map(|bundle| bundle.body.as_str()), Some("hello bob"));
+    }
+
+    fn shown(result: &Option<crate::crypto::ratchet_recovery::SubjectBundle>) -> Option<bool> {
+        result.as_ref().map(|bundle| {
+            assert_eq!(bundle.body, "hello bob");
+            bundle.sender_unverified
+        })
+    }
+
+    fn sign_out(db: &Database) {
+        db.clear_all_user_data().unwrap();
+    }
+
+    fn remove_account(db: &Database) {
+        db.forget_openings().unwrap();
+    }
+
+    fn settle(db: &Database) {
+        db.settle_openings("account-1").unwrap();
+    }
+
+    fn unversioned_number(number: u64) -> impl Fn(&mut serde_json::Value) {
+        move |entry: &mut serde_json::Value| {
+            let header = entry["header"].as_object_mut().unwrap();
+            header.remove("v");
+            header.insert("message_number".to_string(), serde_json::json!(number));
+        }
+    }
+
+    #[test]
+    fn an_unversioned_opening_keeps_one_record_whatever_its_number() {
+        let (sealed, mut first) = crate::crypto::opening_records::tests::entry();
+        let mut second = first.clone();
+        unversioned_number(0)(&mut first);
+        unversioned_number(7)(&mut second);
+        let key = opening_record_key(&sealed, &first);
+        assert!(key.is_some());
+        assert_eq!(key, opening_record_key(&sealed, &second));
+    }
+
+    #[tokio::test]
+    async fn after_a_reset_a_later_server_time_does_not_vouch_for_an_opening() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_at(
+            &db,
+            false,
+            None,
+            &[(0, remove_account)],
+            &[("first-item", unchanged), ("first-item", unchanged)],
+            "2099-01-01T00:00:00Z",
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(true));
+        assert_eq!(shown(&results[1]), Some(true));
+    }
+
+    #[tokio::test]
+    async fn a_fresh_cache_shows_openings_unverified_until_settled() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let results = open_opening_items_with(
+            &db,
+            false,
+            None,
+            &[(1, settle)],
+            &[("first-item", unchanged), ("first-item", unchanged), ("second-item", unchanged)],
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(true));
+        assert_eq!(shown(&results[1]), Some(true));
+        assert_eq!(shown(&results[2]), None);
+    }
+
+    fn evicted_floor(vault: &mut serde_json::Value) {
+        vault["*"] = serde_json::json!({ "f": 5, "e": [] });
+    }
+
+    #[tokio::test]
+    async fn an_opening_under_an_evicted_floor_is_never_trusted() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_vault(
+            &db,
+            false,
+            None,
+            &[(0, settle)],
+            &[("first-item", unchanged), ("first-item", unchanged), ("second-item", unchanged)],
+            "2026-06-14T00:00:00Z",
+            evicted_floor,
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(true));
+        assert_eq!(shown(&results[1]), Some(true));
+        assert_eq!(shown(&results[2]), None);
+    }
+
+    #[test]
+    fn an_unknown_shared_record_is_never_trusted() {
+        use crate::crypto::opening_records::RecordedOwner;
+
+        let mine = crate::db::OpeningOwner { aster_id: "item-1".to_string(), unrecorded: false };
+        let theirs = crate::db::OpeningOwner { aster_id: "item-2".to_string(), unrecorded: false };
+        assert_eq!(judge_opening(Some(&mine), RecordedOwner::Unknown, "item-1", false), OpeningStanding::DisplayOnly);
+        assert_eq!(judge_opening(None, RecordedOwner::Unknown, "item-1", false), OpeningStanding::DisplayOnly);
+        assert_eq!(judge_opening(Some(&theirs), RecordedOwner::Unknown, "item-1", false), OpeningStanding::Reused);
+    }
+
+    #[tokio::test]
+    async fn an_opening_stays_used_after_sign_out() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_with(
+            &db,
+            false,
+            None,
+            &[(1, sign_out)],
+            &[("first-item", unchanged), ("second-item", unchanged), ("first-item", unchanged)],
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(false));
+        assert_eq!(shown(&results[1]), None, "an opening used before sign-out opened under another item");
+        assert!(shown(&results[2]).is_some());
+    }
+
+    #[tokio::test]
+    async fn after_a_reset_an_unrecorded_opening_is_shown_unverified_only() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_with(
+            &db,
+            false,
+            None,
+            &[(0, remove_account)],
+            &[("first-item", unchanged), ("first-item", unchanged), ("second-item", unchanged)],
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(true));
+        assert_eq!(shown(&results[1]), Some(true));
+        assert_eq!(shown(&results[2]), None);
+        let held: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT (SELECT COUNT(*) FROM account_unbound_opening) + (SELECT COUNT(*) FROM account_bound_floor)",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(held, 0);
+    }
+
+    #[tokio::test]
+    async fn after_a_reset_the_shared_record_vouches_for_its_owner() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_with(
+            &db,
+            false,
+            Some("first-item"),
+            &[(0, remove_account)],
+            &[("second-item", unchanged), ("first-item", unchanged)],
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(true));
+        assert_eq!(shown(&results[1]), Some(true));
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_with(
+            &db,
+            false,
+            Some("first-item"),
+            &[(0, remove_account)],
+            &[("first-item", unchanged), ("second-item", unchanged)],
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(false));
+        assert_eq!(shown(&results[1]), None);
+    }
+
+    #[tokio::test]
+    async fn when_the_shared_record_names_another_owner_both_show_unverified() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items_with(
+            &db,
+            false,
+            Some("second-item"),
+            &[],
+            &[("first-item", unchanged), ("second-item", unchanged), ("third-item", unchanged)],
+        )
+        .await;
+        assert_eq!(shown(&results[0]), Some(true));
+        assert_eq!(shown(&results[1]), Some(true));
+        assert_eq!(shown(&results[2]), None);
+    }
+
+    #[tokio::test]
+    async fn an_opening_that_cannot_be_recorded_still_shows_as_unverified() {
+        let (_dir, db) = temp_db();
+        db.with_conn(|conn| conn.execute("DROP TABLE opened_bootstrap", [])).unwrap();
+        let results = open_opening_items(&db, false, &[("first-item", unchanged)]).await;
+        let bundle = results[0].as_ref().expect("the mail was lost");
+        assert_eq!(bundle.body, "hello bob");
+        assert!(bundle.sender_unverified);
+    }
+
+    #[tokio::test]
+    async fn an_opening_message_opens_under_one_item_only() {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+
+        let (_dir, db) = temp_db();
+        let public = |key: &p256::SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
+        let identity = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let prekey = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let ratchet_keys = vec![crate::crypto::ratchet::RatchetReceiverKeys {
+            identity_secret_d: identity.to_bytes().to_vec(),
+            signed_prekey_secret_d: prekey.to_bytes().to_vec(),
+            signed_prekey_public: public(&prekey),
+        }];
+        let sender = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let sender_b64 = STANDARD.encode(public(&sender));
+        let message = crate::crypto::ratchet::encrypt_bootstrap(
+            sender.to_bytes().as_slice(),
+            &public(&identity),
+            &public(&prekey),
+            None,
+            None,
+            "hello bob",
+        )
+        .unwrap();
+        let sealed = crate::crypto::internal_send::build_envelope(
+            &sender_b64,
+            vec![("me@astermail.org".to_string(), crate::crypto::internal_send::recipient_entry(&message))],
+        );
+        let envelope = serde_json::json!({"from": "bob@astermail.org", "subject": "s", "body_text": sealed});
+        let inbound = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let inbound_keys = [inbound_candidate(&inbound)];
+        let recovery = crate::crypto::ratchet_recovery::RecoveryMaterial {
+            storage_keys: Vec::new(),
+            lane_candidates: Vec::new(),
+            address_keys: Default::default(),
+            prekey_seal: Default::default(),
+            opening_records: Default::default(),
+        };
+        db.recipient_pin_put(
+            &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
+            &confirmed_pin(&sender_b64),
+        )
+        .unwrap();
+        let client = sender_directory(Some(sender_b64.clone()), vec![], false).await;
+        let ctx = InternalDecryptContext {
+            our_email: "me@astermail.org",
+            passphrase: b"pass",
+            identity_key: IK,
+            previous_keys: &[],
+            ratchet_keys: &ratchet_keys,
+            inbound_keys: &inbound_keys,
+            recovery: &recovery,
+            sync_keys: &[],
+            escrow_keys: &[],
+            client: &client,
+            access_token: "tok",
+            db: &db,
+            account_id: "account-1",
+        };
+        let mut original = inbound_item("first-item", &envelope, &inbound);
+        original.created_at = "2026-06-14T00:00:00Z".to_string();
+        let opened = try_decrypt_internal_mail(&original, &ctx).await.unwrap();
+        assert_eq!(opened.body, "hello bob");
+        assert!(!opened.sender_unverified);
+        let again = try_decrypt_internal_mail(&original, &ctx).await.unwrap();
+        assert_eq!(again.body, "hello bob");
+        let mut copy = inbound_item("second-item", &envelope, &inbound);
+        copy.created_at = "2026-07-01T00:00:00Z".to_string();
+        assert!(try_decrypt_internal_mail(&copy, &ctx).await.is_none(), "a second item reusing one opening was opened");
+        assert_eq!(try_decrypt_internal_mail(&original, &ctx).await.map(|bundle| bundle.body).as_deref(), Some("hello bob"));
     }
 
     #[tokio::test]
@@ -7793,6 +8392,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
         let ctx = |our_email: &'static str| InternalDecryptContext {
             our_email,
@@ -8969,6 +9569,7 @@ mod tests {
             lane_candidates: Vec::new(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
+            opening_records: Default::default(),
         };
 
         let other_since = |first: &str| history_entry(&other_b64, Some(first), Some("2026-06-20T00:00:00+00:00"));
@@ -12230,6 +12831,7 @@ mod sealed_retry_tests {
     fn temp_db() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        db.settle_openings("account-1").unwrap();
         (dir, db)
     }
 
