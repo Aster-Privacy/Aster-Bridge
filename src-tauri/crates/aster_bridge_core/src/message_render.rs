@@ -18,6 +18,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::collections::HashSet;
+
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use sha2::{Digest, Sha256};
@@ -238,6 +240,64 @@ pub(crate) fn clean_content_id(cid: &str) -> String {
         .to_string()
 }
 
+pub(crate) fn has_inline_candidate(attachments: &[CachedAttachment]) -> bool {
+    attachments.iter().any(|a| a.is_inline && a.content_id.is_some())
+}
+
+pub(crate) fn inline_parts(
+    attachments: &[CachedAttachment],
+    is_html: bool,
+    body: Option<&str>,
+) -> HashSet<i64> {
+    let mut inline = HashSet::new();
+    if !is_html || !has_inline_candidate(attachments) {
+        return inline;
+    }
+    let mut candidates = std::collections::HashMap::new();
+    for part in attachments.iter().filter(|a| a.is_inline) {
+        let Some(id) = part.content_id.as_deref().map(clean_content_id).filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        if body.is_none() {
+            inline.insert(part.seq);
+        } else {
+            candidates.entry(id.to_ascii_lowercase()).or_insert(part.seq);
+        }
+    }
+    if candidates.is_empty() {
+        return inline;
+    }
+    let html = body.unwrap_or_default().to_ascii_lowercase();
+    let mut rest = html.as_str();
+    while !rest.is_empty() {
+        let (visible, tail) = rest.split_once("<!--").unwrap_or((rest, ""));
+        for (at, _) in visible.match_indices("cid:") {
+            let before = visible[..at].trim_end().trim_end_matches(['\'', '"']).trim_end();
+            if !before.ends_with("url(") {
+                let Some(attr) = before.strip_suffix('=') else { continue };
+                let name = attr.split_ascii_whitespace().next_back().unwrap_or("");
+                if !matches!(name, "src" | "srcset" | "href" | "xlink:href" | "background" | "poster" | "data") {
+                    continue;
+                }
+            }
+            let value = &visible[at + 4..];
+            let end = value.find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ')' | '<' | '>'))
+                .unwrap_or(value.len());
+            let Ok(id) = percent_encoding::percent_decode_str(&value[..end]).decode_utf8() else {
+                continue;
+            };
+            if let Some(seq) = candidates.remove(&id.to_ascii_lowercase()) {
+                inline.insert(seq);
+                if candidates.is_empty() {
+                    return inline;
+                }
+            }
+        }
+        rest = tail.split_once("-->").map_or("", |(_, remaining)| remaining);
+    }
+    inline
+}
+
 fn split_content_type(ct: &str) -> (String, String) {
     let cleaned = sanitize_header(ct);
     let main = cleaned.split(';').next().unwrap_or("").trim();
@@ -437,7 +497,7 @@ pub fn strip_legacy_note(body: &str) -> Option<String> {
     Some(trimmed)
 }
 
-fn detect_html(meta: &serde_json::Value, body: &str) -> bool {
+pub(crate) fn detect_html(meta: &serde_json::Value, body: &str) -> bool {
     meta.get("is_html")
         .and_then(|v| v.as_bool())
         .unwrap_or_else(|| {
@@ -806,14 +866,9 @@ fn render_with(
     );
     let mut inline: Vec<&CachedAttachment> = Vec::new();
     let mut regular: Vec<&CachedAttachment> = Vec::new();
+    let referenced = inline_parts(attachments, is_html, body_present);
     for a in attachments {
-        if is_html
-            && a.is_inline
-            && a.content_id
-                .as_deref()
-                .map(|c| !c.trim().is_empty())
-                .unwrap_or(false)
-        {
+        if referenced.contains(&a.seq) {
             inline.push(a);
         } else {
             regular.push(a);
@@ -1326,7 +1381,7 @@ X-Evil"
         logo.is_inline = true;
         logo.content_id = Some("<logo@x>".to_string());
         let pdf = att(1, "doc.pdf", "application/pdf", b"pdf");
-        let both = render(&msg(Some("<p>b</p>"), Some("{\"is_html\":true}"), ATTACHMENTS_STORED), &[logo, pdf], true);
+        let both = render(&html_msg("<p>b</p><img src=\"cid:logo@x\">"), &[logo, pdf], true);
         assert_eq!(outer_boundary_of(&both), format!("=_aster_{}_0", hex));
         assert!(both.part_header("1").unwrap().contains(&format!("=_aster_{}_1", hex)));
     }
@@ -1360,7 +1415,7 @@ X-Evil"
         logo.content_id = Some("<logo@x>".to_string());
         let pdf = att(1, "doc.pdf", "application/pdf", b"pdf");
         let inner = boundary_for("msg-1", 1, 0);
-        let body = format!("<p>--{}</p>", inner);
+        let body = format!("<p>--{}</p><img src=\"cid:logo@x\">", inner);
         let text = TextPart {
             body: Some(&body),
             body_len_hint: 0,
@@ -1375,5 +1430,104 @@ X-Evil"
         let r = render(&m, &[logo, pdf], true);
         assert!(r.part_header("1").unwrap().contains(&inner_used));
         assert_eq!(r.size, r.text.len());
+    }
+
+    fn photo(seq: i64, name: &str, cid: &str) -> CachedAttachment {
+        let mut a = att(seq, name, "image/jpeg", &[7u8; 20]);
+        a.is_inline = true;
+        a.content_id = Some(cid.to_string());
+        a
+    }
+
+    fn html_msg(body: &str) -> CachedMessage {
+        msg(Some(body), Some("{\"is_html\":true}"), ATTACHMENTS_STORED)
+    }
+
+    #[test]
+    fn photos_with_a_content_id_that_the_body_never_mentions_are_ordinary_attachments() {
+        let atts = vec![photo(0, "IMG_1.jpeg", "<photo-a@example.test>"), photo(1, "IMG_2.jpeg", "<photo-b@example.test>")];
+        let r = render(&html_msg("<div dir=\"ltr\">On Fri, someone wrote:</div>"), &atts, true);
+        assert!(r.header().contains("multipart/mixed"), "{}", r.header());
+        assert!(!r.text.contains("multipart/related"));
+        for section in ["2", "3"] {
+            let header = r.part_header(section).unwrap();
+            assert!(header.contains("Content-Disposition: attachment"), "{}", header);
+        }
+        assert!(!r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn a_photo_the_body_points_at_stays_inline() {
+        let atts = vec![photo(0, "IMG_1.jpeg", "<pic1@x>")];
+        let r = render(&html_msg("<p>look</p><img src=\"cid:pic1@x\">"), &atts, true);
+        assert!(r.header().contains("multipart/related"), "{}", r.header());
+        assert!(r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn only_the_photos_the_body_points_at_are_inline_when_there_are_both() {
+        let atts = vec![photo(0, "inline.jpeg", "<in@x>"), photo(1, "attached.jpeg", "<other@x>")];
+        let r = render(&html_msg("<img src=\"cid:in@x\">"), &atts, true);
+        assert!(r.header().contains("multipart/mixed"));
+        assert!(r.text.contains("multipart/related"));
+        assert_eq!(r.text.matches("Content-Disposition: inline").count(), 1);
+        assert_eq!(r.text.matches("Content-Disposition: attachment").count(), 1);
+    }
+
+    #[test]
+    fn a_reference_is_found_whatever_its_case_quoting_or_encoding() {
+        for body in [
+            "<img src=\"CID:Pic1@X\">",
+            "<img src='cid:pic1@x'>",
+            "<img src=cid:pic1@x>",
+            "<img src=\"cid:pic1%40x\">",
+            "<div style=\"background:url(cid:pic1@x)\">",
+        ] {
+            let r = render(&html_msg(body), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+            assert!(r.text.contains("Content-Disposition: inline"), "{}", body);
+        }
+    }
+
+    #[test]
+    fn a_reference_to_a_longer_content_id_is_not_a_reference_to_a_shorter_one() {
+        let r = render(&html_msg("<img src=\"cid:pic10@x\">"), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+        assert!(!r.text.contains("Content-Disposition: inline"));
+        let r = render(&html_msg("<img src=\"cid:pic1@x.example\">"), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+        assert!(!r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn a_plain_text_message_never_has_inline_parts() {
+        let r = render(&msg(Some("see attached"), None, ATTACHMENTS_STORED), &[photo(0, "p.jpeg", "<pic1@x>")], true);
+        assert!(!r.text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn only_actual_content_links_select_inline_parts() {
+        for body in [
+            "<p>cid:pic@x</p>",
+            "<img src=\"acid:pic@x\">",
+            "<img src=\"cid:pic@x/other\">",
+            "<!-- <img src=\"cid:pic@x\"> -->",
+        ] {
+            let parts = [photo(0, "p.jpeg", "<pic@x>")];
+            let rendered = render(&html_msg(body), &parts, true);
+            assert!(rendered.text.contains("Content-Disposition: attachment"), "{body}");
+            assert_eq!(rendered_size(&html_msg(body), &parts), rendered.size);
+        }
+        let body = html_msg("<img src='cid:pic%2Btag@x'>");
+        let mut part = photo(0, "p.jpeg", "<pic+tag@x>");
+        assert!(render(&body, &[part.clone()], true).text.contains("Content-Disposition: inline"));
+        part.is_inline = false;
+        assert!(!render(&body, &[part], true).text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn missing_body_keeps_the_original_disposition() {
+        let mut absent = html_msg("");
+        absent.body_text = None;
+        let parts = [photo(0, "p.jpeg", "<pic@x>")];
+        assert!(render(&absent, &parts, true).text.contains("Content-Disposition: inline"));
+        assert!(render(&html_msg(""), &parts, true).text.contains("Content-Disposition: attachment"));
     }
 }

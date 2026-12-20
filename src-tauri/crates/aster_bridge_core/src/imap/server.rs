@@ -4924,7 +4924,11 @@ async fn handle_fetch(
         let Some((seq_num, meta)) = found else {
             continue;
         };
-        let with_body = if needs_body {
+        let size_needs_body = wants_size
+            && folder_attachment_meta
+                .get(&meta.aster_id)
+                .is_some_and(|parts| crate::message_render::has_inline_candidate(parts));
+        let with_body = if needs_body || size_needs_body {
             let Ok(Some(stored)) = db.get_cached_message(&meta.aster_id) else {
                 continue;
             };
@@ -10988,6 +10992,29 @@ mod tests {
         expected.extend(literal("BODY[2]", r.part_body("2").unwrap()));
         expected.extend_from_slice(b")\r\nf2 OK FETCH completed\r\n");
         assert_eq!(String::from_utf8_lossy(&resp), String::from_utf8_lossy(&expected));
+    }
+
+    #[tokio::test]
+    async fn size_only_fetch_matches_rendered_unreferenced_photo() {
+        let (addr, db, _tx, _dir) = start_test_server().await;
+        let photo = crate::db::CachedAttachment {
+            seq: 0,
+            name: "image.jpeg".to_string(),
+            content_type: "image/jpeg".to_string(),
+            content_id: Some("<picture@x>".to_string()),
+            is_inline: true,
+            size: 3,
+            data: vec![1, 2, 3],
+        };
+        seed_copy_source(&db, "photo", "photo", &[photo]);
+        db.update_cached_body("photo", "<p>See attachment</p>", Some(r#"{"is_html":true}"#)).unwrap();
+        let message = db.get_cached_message("photo").unwrap().unwrap();
+        let attachments = db.get_message_attachments("photo").unwrap();
+        let rendered = crate::message_render::render(&message, &attachments, true);
+        assert!(rendered.text.contains("Content-Disposition: attachment"));
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        let result = imap_cmd_lines(&mut reader, &mut writer, "p1", "FETCH 1 (RFC822.SIZE)").await;
+        assert!(result.contains(&format!("RFC822.SIZE {})", rendered.size)), "{result}");
     }
 
     #[tokio::test]
