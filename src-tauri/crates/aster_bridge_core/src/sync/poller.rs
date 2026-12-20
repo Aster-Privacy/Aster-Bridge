@@ -2727,6 +2727,21 @@ fn unsealed_bundle(plaintext: &str, sender_unverified: bool) -> crate::crypto::r
 
 const OPENINGS_KEPT: usize = 50_000;
 
+fn recovery_copy_key(entry: &serde_json::Value) -> Option<[u8; 32]> {
+    use crate::crypto::ratchet::b64_decode;
+    use sha2::Digest;
+
+    let nonce = b64_decode(entry.get("nonce")?.as_str()?).ok()?;
+    if nonce.len() != 12 {
+        return None;
+    }
+    let ciphertext = b64_decode(entry.get("ciphertext")?.as_str()?).ok()?;
+    let mut hasher = sha2::Sha256::new();
+    hasher.update(nonce);
+    hasher.update(ciphertext);
+    Some(hasher.finalize().into())
+}
+
 fn opening_record_key(ratchet_obj: &serde_json::Value, entry: &serde_json::Value) -> Option<String> {
     use sha2::Digest;
 
@@ -3249,6 +3264,13 @@ async fn try_decrypt_internal_mail(
                 result.map(|plaintext| (plaintext, false))
             });
             if let Some((plaintext, account_keys)) = lane {
+                let accepted = recovery_copy_key(attempt.data)
+                    .is_some_and(|key| matches!(ctx.db.claim_recovery_copy(ctx.account_id, &key, &item.id), Ok(true)));
+                if !accepted {
+                    opening_reused = true;
+                    failed_steps.push("recovery_copy_history");
+                    continue;
+                }
                 opened = Some(plaintext);
                 sender_unverified = true;
                 opened_with_account_keys = account_keys || derived_for_primary(ctx, &attempt.address);
@@ -7330,6 +7352,7 @@ mod tests {
 
     enum BoundFallback {
         RecoveryLane,
+        RepeatedLane,
         Escrow,
     }
 
@@ -7384,7 +7407,7 @@ mod tests {
         let lane_public = STANDARD.encode(lane_identity.public_key().to_sec1_point(false).as_bytes());
         let conversation = crate::crypto::ratchet_recovery::conversation_id(options.address, "bob@astermail.org");
         let mut entry = match fallback {
-            BoundFallback::RecoveryLane => crate::crypto::ratchet_recovery::seal_lane_recipient_for_tests(
+            BoundFallback::RecoveryLane | BoundFallback::RepeatedLane => crate::crypto::ratchet_recovery::seal_lane_recipient_for_tests(
                 &lane_public,
                 &conversation,
                 "bob-identity",
@@ -7436,7 +7459,7 @@ mod tests {
             BoundFallback::Escrow => {
                 std::collections::HashMap::from([(format!("v3:{}", dedupe), STANDARD.encode(sealed))])
             }
-            BoundFallback::RecoveryLane => std::collections::HashMap::new(),
+            BoundFallback::RecoveryLane | BoundFallback::RepeatedLane => std::collections::HashMap::new(),
         };
         let client = escrow_entries_client(entries, STANDARD.encode(nonce)).await;
         let mut recovery = crate::crypto::ratchet_recovery::RecoveryMaterial::default();
@@ -7463,7 +7486,23 @@ mod tests {
             db,
             account_id: "account-1",
         };
+        if matches!(fallback, BoundFallback::RepeatedLane) {
+            for _ in 0..2 {
+                let original = try_decrypt_internal_mail(&item, &ctx).await.unwrap();
+                assert_eq!(original.body, "lane body");
+            }
+            item.id = "another-item".to_string();
+        }
         try_decrypt_internal_mail(&item, &ctx).await
+    }
+
+    #[tokio::test]
+    async fn a_recovery_copy_reopens_only_under_its_original_item() {
+        let keys = account_bound_keys();
+        let (_dir, db) = temp_db();
+        let repeated =
+            open_through_fallback(&keys, &keys.bob.fingerprint(), BoundFallback::RepeatedLane, None, &db).await;
+        assert!(repeated.is_none());
     }
 
     #[tokio::test]
