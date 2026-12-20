@@ -3156,7 +3156,6 @@ async fn try_decrypt_internal_mail(
         &attempts,
         &sender_email,
     );
-    // A message may be addressed only to a previously confirmed alias.
     if attempts.is_empty() {
         std::mem::swap(&mut attempts, &mut remaining);
     }
