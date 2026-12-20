@@ -117,6 +117,12 @@ pub fn is_p256_public(public: &[u8]) -> bool {
     public.len() == P256_PUBLIC_LEN && public[0] == 0x04 && PublicKey::from_sec1_bytes(public).is_ok()
 }
 
+pub fn has_canonical_opening_keys(msg: &RatchetMessage) -> bool {
+    is_p256_public(&msg.sender_identity_public)
+        && is_p256_public(&msg.ephemeral_public)
+        && is_p256_public(&msg.header_dh_public)
+}
+
 pub fn signed_prekey_id(signed_prekey_public: &[u8]) -> String {
     use sha2::Digest;
     Sha256::digest(signed_prekey_public)
@@ -536,6 +542,9 @@ pub(crate) fn derive_x3dh_shared_secret(
 }
 
 pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Result<String, String> {
+    if !has_canonical_opening_keys(msg) {
+        return Err("ratchet opening keys must be uncompressed P-256 points".to_string());
+    }
     if msg.nonce.len() != 12 {
         return Err("ratchet nonce must be 12 bytes".to_string());
     }
@@ -2169,6 +2178,25 @@ mod tests {
         let last = b.msg.ciphertext.len() - 1;
         b.msg.ciphertext[last] ^= 0xff;
         assert!(decrypt_bootstrap(&b.keys, &b.msg).is_err());
+    }
+
+    fn compressed(public: &[u8]) -> Vec<u8> {
+        PublicKey::from_sec1_bytes(public).unwrap().to_sec1_point(true).as_bytes().to_vec()
+    }
+
+    #[test]
+    fn an_opening_with_a_compressed_key_does_not_open() {
+        let edits: [fn(&mut RatchetMessage); 3] = [
+            |msg| msg.ephemeral_public = compressed(&msg.ephemeral_public),
+            |msg| msg.header_dh_public = compressed(&msg.header_dh_public),
+            |msg| msg.sender_identity_public = compressed(&msg.sender_identity_public),
+        ];
+        for (index, edit) in edits.iter().enumerate() {
+            let mut b = build_message("plain", false, None);
+            assert_eq!(decrypt_bootstrap(&b.keys, &b.msg).unwrap(), "plain");
+            edit(&mut b.msg);
+            assert!(decrypt_bootstrap(&b.keys, &b.msg).is_err(), "compressed key {index} opened");
+        }
     }
 
     #[test]
