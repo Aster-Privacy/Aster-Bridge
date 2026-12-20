@@ -1036,6 +1036,14 @@ fn enforce_private_body(has_external: bool, required: bool) -> Result<()> {
     Ok(())
 }
 
+// SMTP and JMAP prepare the owner's copy before sealing the delivery body.
+// Only built-in addresses have a known route at that point. Hosted domains
+// need a directory lookup, so leave their evidence unset.
+pub(crate) fn requires_internal_seal(payload: &Value) -> bool {
+    let split = split_recipients(payload);
+    !split.internal.is_empty() && !split.has_external
+}
+
 pub async fn seal_internal_body(
     payload: &mut Value,
     session: &Arc<RwLock<Session>>,
@@ -1044,6 +1052,7 @@ pub async fn seal_internal_body(
     access_token: &str,
 ) -> Result<()> {
     let require_post_quantum = crate::config::require_post_quantum();
+    let internal_only = requires_internal_seal(payload);
     seal_internal_body_with(
         payload,
         session,
@@ -1053,7 +1062,11 @@ pub async fn seal_internal_body(
         require_post_quantum,
         &ADDRESS_ENTRIES,
     )
-    .await
+    .await?;
+    if internal_only && payload["is_e2e_encrypted"] != true {
+        return Err(no_account_key(NO_ACCOUNT_KEY_FOR_MESSAGES));
+    }
+    Ok(())
 }
 
 async fn seal_internal_body_with(
@@ -3031,7 +3044,7 @@ secret body
                     .map(|_| payload)
             }
         };
-        let sent_copy_subject = |payload: &Value| {
+        let sent_copy = |payload: &Value| {
             let opened = crate::crypto::envelope::decrypt_envelope(
                 payload["encrypted_envelope"].as_str().unwrap(),
                 payload["envelope_nonce"].as_str(),
@@ -3040,14 +3053,20 @@ secret body
                 &[],
             )
             .unwrap();
-            serde_json::from_str::<Value>(&opened).unwrap()["subject"].clone()
+            serde_json::from_str::<Value>(&opened).unwrap()
         };
 
         let internal = seal(build(&["amy@astermail.org"])).await.unwrap();
         assert_eq!(internal["is_e2e_encrypted"], json!(true));
         assert_eq!(internal["subject"], json!(SEALED_SERVER_SUBJECT));
         assert!(!internal.to_string().contains("Quarterly plan"));
-        assert_eq!(sent_copy_subject(&internal), json!("Quarterly plan"));
+        let copy = sent_copy(&internal);
+        assert_eq!(copy["subject"], json!("Quarterly plan"));
+        assert_eq!(
+            copy["sent_encryption"],
+            json!({"outside": 0, "outside_pgp": 0, "internal_readable": 0})
+        );
+        assert!(internal.get("sent_encryption").is_none());
 
         let parsed: Value = serde_json::from_str(internal["body"].as_str().unwrap()).unwrap();
         let mut message = parse_recipient_message(&parsed, "amy@astermail.org").expect("parsed");
@@ -3066,9 +3085,12 @@ secret body
         assert_eq!(mixed["is_e2e_encrypted"], json!(false));
         assert_eq!(mixed["subject"], json!("Quarterly plan"));
         assert!(mixed["internal_encrypted_body"].as_str().is_some_and(|b| !b.is_empty()));
-        assert_eq!(sent_copy_subject(&mixed), json!("Quarterly plan"));
+        let copy = sent_copy(&mixed);
+        assert_eq!(copy["subject"], json!("Quarterly plan"));
+        assert!(copy.get("sent_encryption").is_none());
 
         let outside = seal(build(&["carol@example.com"])).await.unwrap();
+        assert!(sent_copy(&outside).get("sent_encryption").is_none());
         assert_eq!(outside["subject"], json!("Quarterly plan"));
         assert_ne!(outside["is_e2e_encrypted"], json!(true));
     }

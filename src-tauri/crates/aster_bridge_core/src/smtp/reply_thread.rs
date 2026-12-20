@@ -460,6 +460,13 @@ fn attach_sent_copy_with_storage_key(
         .unwrap_or(from_email)
         .to_string();
     let mut envelope = sent_envelope(payload, &sender, plain_text);
+    if crate::crypto::internal_send::requires_internal_seal(payload) {
+        envelope["sent_encryption"] = json!({
+            "outside": 0,
+            "outside_pgp": 0,
+            "internal_readable": 0,
+        });
+    }
     if let Some(message_id) = message_id.map(str::trim).filter(|s| !s.is_empty()) {
         envelope["message_id"] = json!(message_id);
     }
@@ -669,6 +676,19 @@ mod tests {
     fn sent_folder_token_matches_web_derivation() {
         let expected = STANDARD.encode(Sha256::digest(b"ik-materialfolder:sent"));
         assert_eq!(sent_folder_token("ik-material"), expected);
+    }
+
+    #[test]
+    fn sent_evidence_requires_only_internal_recipients_including_cc_and_bcc() {
+        use crate::crypto::internal_send::requires_internal_seal;
+        let mut payload = json!({"to": ["a@astermail.org"], "bcc": ["b@aster.cx"]});
+        assert!(requires_internal_seal(&payload));
+        for field in ["cc", "bcc"] {
+            payload[field] = json!(["c@example.com"]);
+            assert!(!requires_internal_seal(&payload));
+            payload[field] = json!([]);
+        }
+        assert!(!requires_internal_seal(&json!({"to": []})));
     }
 
     #[test]
