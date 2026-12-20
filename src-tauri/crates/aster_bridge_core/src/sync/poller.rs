@@ -7043,6 +7043,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn previous_and_current_prekey_records_open_in_their_own_format() {
+        let sync = prekey_seal_recovery(None, false);
+        let current = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), true);
+        let pq = vec![0x20u8; 2400];
+        for (index, (reader, sealed)) in [(&sync, false), (&current, false), (&current, true)].into_iter().enumerate() {
+            let wrap = |kind: &str, id: u32, bytes: &[u8]| {
+                if sealed {
+                    seal_under_vault_key(kind, id, bytes)
+                } else {
+                    wrap_under_sync_key(&sync, kind, id, bytes)
+                }
+            };
+            let client = prekey_secret_server(4163, wrap("pq", 4163, &pq)).await;
+            let opened = fetch_pq_secret_with(reader, &client, 4163).await;
+            assert_eq!(opened.len(), 1);
+            assert_eq!(opened[0].as_slice(), pq.as_slice());
+            let account = format!("record-{index}@astermail.org");
+            let message = open_one_time_bound_with(reader, &account, |bytes| wrap("ec", 41, bytes)).await;
+            assert_eq!(message.as_deref(), Some("hello one time"));
+        }
+    }
+
+    #[tokio::test]
+    async fn prekey_records_without_a_label_do_not_open_during_a_format_change() {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+        for migrated in [false, true] {
+            let reader = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), migrated);
+            let key = reader.sync_keys().into_iter().next().unwrap();
+            let cipher = Aes256Gcm::new_from_slice(key.as_slice()).unwrap();
+            let wrap = |bytes: &[u8]| {
+                let nonce: [u8; 12] = rand::random();
+                let encrypted = cipher.encrypt(Nonce::from_slice(&nonce), bytes).unwrap();
+                (STANDARD.encode(encrypted), STANDARD.encode(nonce))
+            };
+            let client = prekey_secret_server(4164, wrap(&[0x22; 2400])).await;
+            assert!(fetch_pq_secret_with(&reader, &client, 4164).await.is_empty());
+            let account = format!("format-{migrated}@astermail.org");
+            assert!(open_one_time_bound_with(&reader, &account, wrap).await.is_none());
+        }
+    }
+
+    #[tokio::test]
     async fn a_pq_prekey_secret_for_another_key_id_is_not_used() {
         let recovery = prekey_seal_recovery(None, false);
         let secret = vec![0x21u8; 2400];

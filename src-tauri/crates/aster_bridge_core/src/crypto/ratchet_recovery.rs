@@ -1192,6 +1192,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_copies_keep_their_format_across_storage_key_changes() {
+        let keys = [Zeroizing::new([11u8; 32]), Zeroizing::new([12u8; 32])];
+        let id = "message-one:BAaa==:3";
+        let older_iv: [u8; 12] = rand::random();
+        let plain_iv: [u8; 12] = rand::random();
+        let current_iv: [u8; 12] = rand::random();
+        let old = b64(&seal_gcm(&keys[1][..], &older_iv, b"older body", &escrow_aad_v2(id)));
+        let plain = b64(&seal_gcm(&keys[1][..], &plain_iv, b"older body", &[]));
+        let sender = "alice@astermail.org";
+        let conversation = conversation_id("bob@astermail.org", sender);
+        let body = format!("{}\ncurrent body", json!({"s": sender, "c": conversation}));
+        let current = b64(&seal_gcm(&keys[0][..], &current_iv, body.as_bytes(), &escrow_aad_v3(id)));
+
+        assert_eq!(decrypt_escrow_entry(&keys, id, &old, &b64(&older_iv)).as_deref(), Some("older body"));
+        assert!(decrypt_escrow_entry(&keys, id, &plain, &b64(&plain_iv)).is_none());
+        assert!(open_bound_escrow_entry(&keys, id, &old, &b64(&older_iv)).is_none());
+        let entry = open_bound_escrow_entry(&keys, id, &current, &b64(&current_iv)).unwrap();
+        assert!(entry.matches(sender, &[conversation]));
+        assert_eq!(entry.plaintext, "current body");
+        assert!(decrypt_escrow_entry(&keys, id, &current, &b64(&current_iv)).is_none());
+    }
+
+    #[test]
     fn escrow_requires_the_row_binding() {
         let v: Value = serde_json::from_str(STORAGE_VECTORS).unwrap();
         let pass = v["passphrase"].as_str().unwrap().as_bytes();
