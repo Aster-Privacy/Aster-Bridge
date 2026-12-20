@@ -12920,7 +12920,7 @@ mod sealed_retry_tests {
         assert!(store_unsealed_message(&db, "no-manifest", &unlisted));
         let meta = meta_of("no-manifest");
         assert_eq!(meta["attachments_unverified"], true);
-        assert!(crate::message_render::trust_note_suffix(&meta, false)
+        assert!(crate::message_render::trust_notice(&meta)
             .contains(crate::message_render::ATTACHMENTS_UNVERIFIED_NOTE));
         assert_eq!(meta["attachments"][0]["key"], "c2VydmVy");
 
