@@ -514,6 +514,33 @@ async fn stop_bridge_inner(state: &State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+async fn clear_signed_out_storage(db: &db::Database, data_dir: &std::path::Path) -> Result<(), String> {
+    let cleared = db.clear_user_data_or_defer(data_dir).await;
+    aster_bridge_core::guard::pending::clear(data_dir);
+    cleared
+}
+
+#[tokio::test]
+async fn desktop_sign_out_preserves_account_history_and_clears_session_data() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+    db.set_sync_state("cursor", "last").unwrap();
+    let first = db.claim_opening("one", "record", "item", true).unwrap();
+    let pending = dir.path().join("guard_pending.json");
+    std::fs::write(&pending, b"{}").unwrap();
+    let floors = dir.path().join("vault_floor");
+    std::fs::create_dir_all(&floors).unwrap();
+    let record = floors.join("one");
+    std::fs::write(&record, b"saved").unwrap();
+
+    clear_signed_out_storage(&db, dir.path()).await.unwrap();
+
+    assert!(!pending.exists());
+    assert!(db.get_sync_state("cursor").unwrap().is_none());
+    assert_eq!(std::fs::read(record).unwrap(), b"saved");
+    assert_eq!(db.claim_opening("one", "record", "other", true).unwrap(), first);
+}
+
 #[tauri::command]
 async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> Result<(), String> {
     let mut guard = state.0.lock().await;
@@ -536,9 +563,7 @@ async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> R
     guard.pending_expires_in = None;
 
     let data_dir = guard.config.data_dir.clone();
-    let cleared = guard.db.clear_user_data_or_defer(&data_dir).await;
-
-    aster_bridge_core::guard::pending::clear(&data_dir);
+    let cleared = clear_signed_out_storage(&guard.db, &data_dir).await;
     aster_bridge_core::account_state::clear_guard_state();
     auth::device_identity::clear_identity(&data_dir);
     auth::device_identity::clear_passphrase(&data_dir);
