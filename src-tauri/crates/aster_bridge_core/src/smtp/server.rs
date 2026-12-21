@@ -48,6 +48,22 @@ pub fn is_transient_send_error(err: &BridgeError) -> bool {
 }
 
 const SEND_IN_PROGRESS_TEXT: &str = "still being sent";
+const PGP_MIME_UNSUPPORTED: &str = "Aster Bridge can't send OpenPGP/MIME messages.";
+
+fn is_openpgp_submission(message: &mail_parser::Message<'_>) -> bool {
+    let Some(raw) = message.header_raw("Content-Type") else {
+        return false;
+    };
+    mail_parser::parsers::MessageStream::new(raw.trim_ascii_start().as_bytes())
+        .parse_content_type()
+        .into_content_type()
+        .is_some_and(|ct| {
+            ct.ctype().eq_ignore_ascii_case("multipart")
+                && ct.subtype().is_some_and(|s| s.eq_ignore_ascii_case("encrypted"))
+                && ct.attribute("protocol")
+                    .is_some_and(|s| s.eq_ignore_ascii_case("application/pgp-encrypted"))
+        })
+}
 
 pub fn sending_disabled_reply() -> String {
     format!("550 5.7.1 {}\r\n", crate::error::SENDING_DISABLED_TEXT)
@@ -425,20 +441,15 @@ where
             if ends_data(&line_bytes, crlf_client) {
                 let raw_message = std::mem::take(&mut smtp.data_buffer);
 
-                let header_section = {
-                    let end = raw_message
-                        .windows(4)
-                        .position(|w| w == b"\r\n\r\n")
-                        .unwrap_or(raw_message.len());
-                    std::str::from_utf8(&raw_message[..end]).unwrap_or("").to_ascii_lowercase()
-                };
-                let is_pgp_mime = header_section.contains("content-type: multipart/encrypted")
-                    && header_section.contains("application/pgp-encrypted");
-                if is_pgp_mime {
+                if mail_parser::MessageParser::default()
+                    .parse_headers(&raw_message)
+                    .as_ref()
+                    .is_some_and(is_openpgp_submission)
+                {
                     smtp.state = SmtpState::Authenticated;
                     smtp.mail_from = None;
                     smtp.rcpt_to.clear();
-                    writer.write_all(b"550 5.7.0 OpenPGP/MIME messages are not supported; Aster uses built-in end-to-end encryption\r\n").await?;
+                    writer.write_all(format!("550 5.7.0 {PGP_MIME_UNSUPPORTED}\r\n").as_bytes()).await?;
                     continue;
                 }
 
@@ -1007,6 +1018,9 @@ pub fn build_send_payload_with_own_key(
     };
 
     let pgp_mime_body = pgp_mime_armor(&parsed);
+    if pgp_mime_body.is_none() && is_openpgp_submission(&parsed) {
+        return Err(BridgeError::Smtp(PGP_MIME_UNSUPPORTED.into()));
+    }
     let body_html = if has_html_body(&parsed) {
         parsed.body_html(0).map(|s| s.to_string())
     } else {
@@ -2427,6 +2441,46 @@ hQEMA1234567890ABCDEF
         let body = payload["body"].as_str().unwrap();
         assert!(body.contains("-----BEGIN PGP MESSAGE-----<br><br>hQEMA1234567890ABCDEF<br>=AbCd<br>-----END PGP MESSAGE-----"));
         assert!(payload.get("attachments").is_none());
+    }
+
+    #[test]
+    fn mixed_submission_keeps_encrypted_parts_out_of_regular_attachments() {
+        let recipients = ["local@aster.test".to_string(), "outside@example.com".to_string()];
+        let submit = |content_type: &str| {
+            let raw = format!(
+                "From: sender@aster.test\r\nTo: local@aster.test, outside@example.com\r\n\
+                 MIME-Version: 1.0\r\nContent-Type:\t{content_type};\r\n boundary=\"e1\"\r\n\r\n\
+                 --e1\r\nContent-Type: application/pgp-encrypted\r\n\r\nVersion: 1\r\n\r\n\
+                 --e1\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=encrypted.pgp\r\n\
+                 Content-Transfer-Encoding: base64\r\n\r\nAP+A\r\n--e1--\r\n"
+            );
+            build_send_payload(raw.as_bytes(), None, &recipients, "sender@aster.test", None, b"pass")
+        };
+        let ordinary = submit("multipart/mixed").unwrap();
+        let parts = ordinary["attachments"].as_array().unwrap();
+        let (bytes, meta) = parts
+            .iter()
+            .enumerate()
+            .map(|(i, part)| open_send_attachment(i, part))
+            .find(|(_, meta)| meta["filename"] == "encrypted.pgp")
+            .unwrap();
+        assert_eq!(bytes, [0, 255, 128]);
+        assert_eq!(meta["content_type"], "application/octet-stream");
+        let encrypted = submit("multipart/encrypted; protocol=\"application/pgp-encrypted\"");
+        assert!(matches!(encrypted, Err(BridgeError::Smtp(msg)) if msg == PGP_MIME_UNSUPPORTED));
+    }
+
+    #[test]
+    fn smtp_checks_the_outer_content_type_across_header_folds() {
+        let blocked = |headers: &[u8]| {
+            let message = mail_parser::MessageParser::default().parse_headers(headers).unwrap();
+            is_openpgp_submission(&message)
+        };
+        assert!(blocked(b"Content-Type:\r\n multipart/encrypted; protocol=\"application/pgp-encrypted\"\r\n\r\n"));
+        assert!(blocked(b"Content-Type:\tMultipart/Encrypted;\r\n protocol=\"APPLICATION/PGP-ENCRYPTED\"\r\n\r\n"));
+        assert!(!blocked(b"Content-Type: multipart/encrypted; boundary=\"application/pgp-encrypted\"\r\n\r\n"));
+        assert!(!blocked(b"Subject: Content-Type: multipart/encrypted; application/pgp-encrypted\r\nContent-Type: text/plain\r\n\r\n"));
     }
 
     #[test]
