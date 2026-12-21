@@ -159,15 +159,13 @@ pub fn storage_key_candidates(
     candidates
 }
 
-// Mirrors decrypt_alias (aliases.ts): random aliases store the local part as
-// plain base64; non-random aliases store AES-GCM(derived_key, nonce, local_part).
 pub fn decrypt_alias_local_part(
     derived_keys: &[Zeroizing<[u8; 32]>],
     encrypted_local_part: &str,
     local_part_nonce: &str,
     is_random: bool,
 ) -> Result<String> {
-    if is_random {
+    if is_random && local_part_nonce.is_empty() {
         let raw = STANDARD
             .decode(encrypted_local_part)
             .map_err(|e| BridgeError::Crypto(format!("random alias decode: {}", e)))?;
@@ -322,6 +320,27 @@ mod tests {
         let enc = STANDARD.encode(b"rand123");
         let out = decrypt_alias_local_part(&[Zeroizing::new(key)], &enc, "", true).unwrap();
         assert_eq!(out, "rand123");
+    }
+
+    #[test]
+    fn random_alias_with_a_nonce_opens_the_stored_field() {
+        let key = derived();
+        let (data, nonce) = seal_field(&key, b"rand123");
+        let keys = [Zeroizing::new(key)];
+        assert_eq!(
+            decrypt_alias_local_part(&keys, &data, &nonce, true).unwrap(),
+            "rand123"
+        );
+    }
+
+    #[test]
+    fn random_alias_with_a_nonce_requires_an_encrypted_value() {
+        let keys = [Zeroizing::new(derived())];
+        let data = STANDARD.encode(b"rand123");
+        for nonce in [STANDARD.encode([0u8; 12]), "invalid".to_string()] {
+            assert!(decrypt_alias_local_part(&keys, &data, &nonce, true).is_err());
+        }
+        assert!(decrypt_alias_local_part(&keys, &data, "", false).is_err());
     }
 
     #[test]
