@@ -87,6 +87,10 @@ fn send_failure_reply(err: &BridgeError) -> String {
             crate::protocol_text::response_text(msg)
         ),
         BridgeError::SendingDisabled(_) => sending_disabled_reply(),
+        BridgeError::SendingLimited(msg) => format!(
+            "550 5.7.1 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
         _ => "550 Send rejected\r\n".to_string(),
     }
 }
@@ -1614,6 +1618,21 @@ mod tests {
         let (out, _) = mail_from_with_cached_block(None).await;
         assert!(!out.contains("\r\n550 "), "{:?}", out);
         assert!(out.contains("\r\n250 OK\r\n"), "{:?}", out);
+    }
+
+    #[test]
+    fn a_limited_send_is_a_permanent_reply() {
+        for (text, reply) in [
+            (
+                crate::error::SENDING_LIMITED_VERIFY_TEXT,
+                "550 5.7.1 Sending is limited. Upgrade to a paid plan to verify your account.\r\n",
+            ),
+            (crate::error::SENDING_LIMITED_TEXT, "550 5.7.1 Sending is limited.\r\n"),
+        ] {
+            let err = BridgeError::SendingLimited(text.to_string());
+            assert!(!is_transient_send_error(&err));
+            assert_eq!(send_failure_reply(&err), reply);
+        }
     }
 
     #[test]

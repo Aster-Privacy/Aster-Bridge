@@ -83,6 +83,9 @@ pub enum BridgeError {
     #[error("{0}")]
     SendingDisabled(String),
 
+    #[error("{0}")]
+    SendingLimited(String),
+
     #[error("keystore_unavailable: {0}")]
     KeystoreUnavailable(String),
 }
@@ -92,6 +95,12 @@ pub const SENDING_DISABLED_TEXT: &str = "Sending from this alias is disabled. Fi
 pub const RECIPIENT_KEY_CHANGED_TEXT: &str = "A recipient's saved encryption key changed while the message was being prepared, so the message was not sent. Send the message again.";
 
 pub const SENDING_DISABLED_CODE: &str = "ALIAS_SENDING_DISABLED";
+
+pub const SENDING_LIMITED_TEXT: &str = "Sending is limited.";
+
+pub const SENDING_LIMITED_VERIFY_TEXT: &str = "Sending is limited. Upgrade to a paid plan to verify your account.";
+
+pub const SENDING_LIMITED_CODE: &str = "SENDING_LIMITED";
 
 pub type Result<T> = std::result::Result<T, BridgeError>;
 
