@@ -1213,7 +1213,13 @@ async fn send(
             })
         }
         Err(error) if is_transient_send_error(&error) => {
-            ctx.db.outbox_insert(&raw, &letter.from, &recipients.join(","))?;
+            if let Err(error) = ctx.db.outbox_insert(&raw, &letter.from, &recipients.join(",")) {
+                tracing::warn!(error, "an AI app's email could not be kept in the outbox");
+                return explain(
+                    "Aster Bridge couldn't confirm that the email was sent, and it isn't in the outbox. Check Sent \
+                     before you try again, so that it isn't sent twice.",
+                );
+            }
             if smtp::session_stores_sent_copy(&ctx.session).await {
                 crate::imap::append::note_outgoing_message(&raw);
             }

@@ -1157,6 +1157,22 @@ async fn a_send_without_a_connection_waits_in_the_outbox() {
 }
 
 #[tokio::test]
+async fn a_send_that_cannot_be_confirmed_or_kept_says_to_check_sent() {
+    let office = office_at("http://127.0.0.1:1", Arc::new(Backend::default()));
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office
+        .db
+        .with_conn(|conn| {
+            conn.execute_batch(
+                "CREATE TRIGGER full BEFORE INSERT ON outbox BEGIN SELECT RAISE(ABORT, 'full'); END;",
+            )
+        })
+        .unwrap();
+    let text = office.refused("send_mail", hello()).await;
+    assert!(text.contains("Check Sent"), "{text}");
+}
+
+#[tokio::test]
 async fn bad_arguments_explain_what_to_fix() {
     let office = office().await;
     office.put(LETTER);
