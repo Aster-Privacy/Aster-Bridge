@@ -136,6 +136,7 @@ impl Request {
 struct Sent {
     app_id: String,
     key: Key,
+    left: Option<String>,
     at: Instant,
 }
 
@@ -413,18 +414,21 @@ impl Requests {
         }
     }
 
-    pub fn note_sent(&self, app_id: &str, key: Key) {
+    pub fn note_sent(&self, app_id: &str, key: Key, left: Option<String>) {
         self.state().sent.push(Sent {
             app_id: app_id.to_string(),
             key,
+            left,
             at: Instant::now(),
         });
     }
 
-    pub fn sent_lately(&self, app_id: &str, key: Key) -> bool {
+    pub fn sent_lately(&self, app_id: &str, key: Key) -> Option<Option<String>> {
         self.state()
             .sent
             .iter()
-            .any(|one| one.app_id == app_id && one.key == key)
+            .rev()
+            .find(|one| one.app_id == app_id && one.key == key)
+            .map(|one| one.left.clone())
     }
 }

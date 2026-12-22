@@ -966,6 +966,7 @@ pub(super) async fn carry_out_within(
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
     longest: Duration,
 ) -> Result<Answer, Stop> {
+    still_allowed(may_go_on)?;
     match &plan.job {
         Job::Draft(letter) => save(ctx, letter).await,
         Job::Send { app_id, letter } => {

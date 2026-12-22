@@ -163,7 +163,7 @@ impl Entry {
             last_attempt_at: None,
             last_error: None,
             status: self.state.code().to_string(),
-            app_id: None,
+            app_id: Some(self.app_id.clone()),
         }
     }
 

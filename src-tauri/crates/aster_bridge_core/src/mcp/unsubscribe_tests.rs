@@ -255,3 +255,18 @@ async fn unsubscribing_needs_the_ability_to_send() {
     assert!(text.contains("ability is off"), "{text}");
     assert!(nothing_left(&office));
 }
+
+#[tokio::test]
+async fn unsubscribing_again_right_away_sends_nothing() {
+    let office = office_with_news(&format!("<{LINK}>"), Some(ONE_CLICK)).await;
+    let call = office.start("unsubscribe", news());
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    let again = office.start("unsubscribe", news());
+    let reply = tokio::time::timeout(std::time::Duration::from_secs(5), again)
+        .await
+        .expect("it asked again")
+        .unwrap();
+    assert!(reply.failed && reply.text.contains("already unsubscribed"), "{}", reply.text);
+    assert_eq!(office.asked_the_server(PROXY).len(), 1);
+}

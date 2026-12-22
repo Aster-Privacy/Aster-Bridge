@@ -655,3 +655,44 @@ async fn an_invitation_that_passed_its_checks_or_has_none_saved_does_not_ask() {
         assert_eq!((diary.stored().len(), diary.sent().len()), (1, 1));
     }
 }
+
+#[tokio::test]
+async fn an_answer_can_be_changed_back() {
+    let diary = invited_diary().await;
+    trust(&diary, &[ROSA]);
+    for (count, response) in ["accepted", "declined", "accepted"].into_iter().enumerate() {
+        diary.ok("respond_to_invitation", answer(response)).await;
+        assert_eq!(files_in(&diary).len(), count + 1);
+    }
+    let text = diary.refused("respond_to_invitation", answer("accepted")).await;
+    assert!(text.contains("already sent"), "{text}");
+}
+
+#[tokio::test]
+async fn a_guest_taken_off_can_be_invited_again() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", json!({}));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA]);
+    let guest = json!({"event_id": id, "people": [ROSA]});
+    diary.ok("send_invitation", guest.clone()).await;
+    let text = diary.refused("send_invitation", guest.clone()).await;
+    assert!(text.contains("already sent"), "{text}");
+    diary.ok("cancel_invitation", guest.clone()).await;
+    diary.ok("send_invitation", guest).await;
+    assert_eq!(files_in(&diary).len(), 3);
+}
+
+#[tokio::test]
+async fn guests_hear_about_a_second_change() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted")]));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA]);
+    diary.ok("send_invitation", json!({"event_id": id})).await;
+    diary.ok("save_event", json!({"event_id": id, "place": "Garden"})).await;
+    diary.ok("send_invitation", json!({"event_id": id})).await;
+    let files = files_in(&diary);
+    assert_eq!(files.len(), 2);
+    assert!(files[1].2.contains("Garden"), "{files:?}");
+}

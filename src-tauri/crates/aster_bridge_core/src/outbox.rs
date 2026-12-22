@@ -27,10 +27,12 @@ use crate::auth::session::Session;
 use crate::db::{Database, OutboxRow};
 use crate::error::BridgeError;
 use crate::mcp::apps;
+use crate::mcp::policy::{decide, Action, Decision, MailContent, Pace, Recipients};
 use crate::smtp::server::{build_threaded_send_payload, is_transient_send_error, log_send_failure};
 
 const TICK_SECS: u64 = 30;
 const MAX_ATTEMPTS: i64 = 7;
+const LONGEST_OUTAGE_SECS: i64 = 5 * 24 * 60 * 60;
 const STALE_SENDING_SECS: i64 = 600;
 
 const BACKOFF_SECS: [i64; 7] = [30, 60, 120, 300, 900, 1800, 3600];
@@ -49,7 +51,8 @@ fn ready_to_retry(row: &OutboxRow) -> bool {
     let idx = (row.attempts - 1).min((BACKOFF_SECS.len() as i64) - 1) as usize;
     let wait = BACKOFF_SECS[idx];
     let last = row.last_attempt_at.unwrap_or(row.queued_at);
-    now_secs() >= last + wait
+    let now = now_secs();
+    now < last || now >= last + wait
 }
 
 pub(crate) fn due_for_automatic_send(row: &OutboxRow) -> bool {
@@ -59,6 +62,8 @@ pub(crate) fn due_for_automatic_send(row: &OutboxRow) -> bool {
 const APP_IS_GONE: &str =
     "The AI app that wrote this email isn't connected anymore, so Aster Bridge stopped trying to send it.";
 const APPS_ARE_OFF: &str = "AI apps are turned off, so Aster Bridge stopped trying to send it.";
+const APP_MAY_NOT_SEND: &str =
+    "The AI app that wrote this email isn't allowed to send anymore, so Aster Bridge stopped trying to send it.";
 
 enum Attempt {
     Sent,
@@ -72,13 +77,32 @@ fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, S
     if !apps::turned_on(db)? {
         return Ok(Some(APPS_ARE_OFF));
     }
-    let is_connected = apps::list(db)?.iter().any(|app| app.id == *app_id);
-    Ok((!is_connected).then_some(APP_IS_GONE))
+    let Some(app) = apps::list(db)?.into_iter().find(|app| app.id == *app_id) else {
+        return Ok(Some(APP_IS_GONE));
+    };
+    let sending = Action::SendMail(Recipients::AllKnown, MailContent::Written);
+    let is_refused = matches!(decide(&app.access, sending, Pace::Usual), Decision::Refuse(_));
+    Ok(is_refused.then_some(APP_MAY_NOT_SEND))
 }
 
 fn may_retry(error: &BridgeError) -> bool {
     let is_signed_out = matches!(error, BridgeError::Api(reason) if reason.starts_with("401"));
     is_signed_out || is_transient_send_error(error)
+}
+
+fn attempts_after(row: &OutboxRow, error: &BridgeError) -> Option<i64> {
+    let next = row.attempts + 1;
+    let never_arrived = matches!(error, BridgeError::Network(reason) if reason.is_connect());
+    let is_outage = match error {
+        BridgeError::Network(_) => true,
+        BridgeError::Api(reason) => ["502", "503", "504"].iter().any(|code| reason.starts_with(code)),
+        _ => false,
+    };
+    if is_outage {
+        let attempts = if never_arrived { row.attempts.max(1) } else { next.min(MAX_ATTEMPTS - 1) };
+        return (now_secs() - row.queued_at < LONGEST_OUTAGE_SECS).then_some(attempts);
+    }
+    (may_retry(error) && next < MAX_ATTEMPTS).then_some(next)
 }
 
 async fn try_send_row(
@@ -267,6 +291,18 @@ async fn give_up(
     }
 }
 
+fn people_on(copy: &crate::db::CachedMessage) -> Vec<String> {
+    let meta: serde_json::Value =
+        copy.raw_headers.as_deref().and_then(|text| serde_json::from_str(text).ok()).unwrap_or_default();
+    [copy.recipients.as_deref(), meta["cc"].as_str(), meta["bcc"].as_str()]
+        .into_iter()
+        .flatten()
+        .flat_map(|list| list.split(|c: char| c.is_whitespace() || "<>[]()\",;".contains(c)))
+        .filter(|word| word.contains('@'))
+        .map(str::to_lowercase)
+        .collect()
+}
+
 pub fn sent_copy_exists(db: &Database, row: &OutboxRow) -> bool {
     use mail_parser::MessageParser;
     let Some(parsed) = MessageParser::default().parse(&row.raw_mime) else {
@@ -281,6 +317,16 @@ pub fn sent_copy_exists(db: &Database, row: &OutboxRow) -> bool {
     let Ok(sent) = db.list_cached_message_meta("sent") else {
         return false;
     };
+    let named: Vec<String> = [mail_parser::HeaderName::To, mail_parser::HeaderName::Cc]
+        .into_iter()
+        .flat_map(|name| crate::imap::append::header_address_list(&parsed, name))
+        .map(|address| address.to_lowercase())
+        .collect();
+    let went_to_the_same_people = |copy: &crate::db::CachedMessage| {
+        let listed = people_on(copy);
+        envelope_addrs.iter().any(|address| listed.contains(address))
+            && envelope_addrs.iter().all(|address| listed.contains(address) || !named.contains(address))
+    };
     let message_id = parsed
         .message_id()
         .map(crate::imap::server::normalize_message_id)
@@ -289,6 +335,7 @@ pub fn sent_copy_exists(db: &Database, row: &OutboxRow) -> bool {
         return sent.iter().any(|m| {
             crate::imap::server::stored_message_id(m)
                 .is_some_and(|stored| stored.eq_ignore_ascii_case(&message_id))
+                && (row.app_id.is_some() || went_to_the_same_people(m))
         });
     }
     let Some(subject) = parsed.subject().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
@@ -309,16 +356,7 @@ pub fn sent_copy_exists(db: &Database, row: &OutboxRow) -> bool {
             .and_then(crate::imap::server::parse_datetime_lenient)
             .map(|d| d.timestamp() >= row.queued_at - 60)
             .unwrap_or(false);
-        if !recent_enough {
-            return false;
-        }
-        match m.recipients.as_deref() {
-            Some(r) => {
-                let r_lower = r.to_lowercase();
-                envelope_addrs.iter().any(|a| r_lower.contains(a.as_str()))
-            }
-            None => false,
-        }
+        recent_enough && went_to_the_same_people(m)
     })
 }
 
@@ -363,8 +401,8 @@ pub(crate) async fn process_one(
         }
         Err(e) => {
             let err_msg = format!("{}", e);
-            if may_retry(&e) && row.attempts + 1 < MAX_ATTEMPTS {
-                let _ = db.outbox_bump_attempt(row.id, &err_msg);
+            if let Some(attempts) = attempts_after(row, &e) {
+                let _ = db.outbox_try_later(row.id, attempts, &err_msg);
                 return;
             }
             tracing::warn!("outbox id={} gave up after {} attempts: {}", row.id, row.attempts + 1, err_msg);
@@ -584,10 +622,10 @@ mod tests {
     }
 
     #[test]
-    fn bump_attempt_increments_and_records_error() {
+    fn try_later_records_the_attempt_and_the_error() {
         let (_dir, db) = test_db();
         let id = db.outbox_insert(b"m", "a@x", "b@x").unwrap();
-        db.outbox_bump_attempt(id, "transient 503").unwrap();
+        db.outbox_try_later(id, 1, "transient 503").unwrap();
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.attempts, 1);
         assert_eq!(row.last_error.as_deref(), Some("transient 503"));
@@ -607,7 +645,7 @@ mod tests {
     fn failed_row_is_reclaimable_for_retry() {
         let (_dir, db) = test_db();
         let id = db.outbox_insert(b"m", "a@x", "b@x").unwrap();
-        db.outbox_bump_attempt(id, "503").unwrap();
+        db.outbox_try_later(id, 1, "503").unwrap();
         let claimed = db.outbox_mark_sending(id).unwrap();
         assert_eq!(claimed, 1);
     }
@@ -771,6 +809,82 @@ mod tests {
         .unwrap();
         let row = outbox_row_for("status report", "bob@example.com", queued);
         assert!(!sent_copy_exists(&db, &row));
+    }
+
+    #[test]
+    fn a_sent_copy_to_someone_else_does_not_count() {
+        let (_dir, db) = test_db();
+        let mut row = outbox_row_for("Plans", "bob@example.com,amy@example.com", now_secs());
+        row.raw_mime = b"Message-ID: <same@client.example>\r\nFrom: me@aster.test\r\nTo: bob@example.com, amy@example.com\r\nSubject: Plans\r\n\r\nbody".to_vec();
+        let keep_copy = |recipients: &str| {
+            db.upsert_cached_message(
+                "sc-7",
+                "sent",
+                Some("Plans"),
+                Some("me@aster.test"),
+                Some(recipients),
+                Some(&chrono::Utc::now().to_rfc3339()),
+                10,
+                Some("body"),
+                Some(r#"{"message_id":"<same@client.example>"}"#),
+            )
+            .unwrap();
+        };
+        keep_copy("bob@example.com");
+        assert!(!sent_copy_exists(&db, &row), "amy never got it");
+        keep_copy("Bob <bob@example.com>, Amy <AMY@example.com>");
+        assert!(sent_copy_exists(&db, &row));
+    }
+
+    #[test]
+    fn a_sent_copy_counts_with_people_in_cc_and_bcc() {
+        let (_dir, db) = test_db();
+        let mut row = outbox_row_for("Plans", "bob@example.com,amy@example.com,kim@example.com", now_secs());
+        row.raw_mime = b"Message-ID: <same@client.example>\r\nFrom: me@aster.test\r\nTo: bob@example.com\r\nCc: Amy <amy@example.com>\r\nSubject: Plans\r\n\r\nbody".to_vec();
+        let keep_copy = |meta: serde_json::Value| {
+            db.upsert_cached_message(
+                "sc-8",
+                "sent",
+                Some("Plans"),
+                Some("me@aster.test"),
+                Some("bob@example.com"),
+                Some(&chrono::Utc::now().to_rfc3339()),
+                10,
+                Some("body"),
+                Some(&meta.to_string()),
+            )
+            .unwrap();
+        };
+        let id = "<same@client.example>";
+        keep_copy(serde_json::json!({"message_id": id}));
+        assert!(!sent_copy_exists(&db, &row), "amy never got it");
+        keep_copy(serde_json::json!({"message_id": id, "cc": "Amy <amy@example.com>", "bcc": "kim@example.com"}));
+        assert!(sent_copy_exists(&db, &row));
+        keep_copy(serde_json::json!({"message_id": id, "cc": "Amy <amy@example.com>"}));
+        assert!(sent_copy_exists(&db, &row), "a copy without its bcc is still a copy");
+    }
+
+    #[test]
+    fn waiting_mail_is_tried_again_after_the_clock_moves_back() {
+        assert!(ready_to_retry(&row_with(3, Some(now_secs() + 86400), now_secs())));
+    }
+
+    #[tokio::test]
+    async fn mail_written_offline_waits_for_days() {
+        let (_dir, db) = test_db();
+        let raw = b"From: me@aster.test\r\nTo: bob@example.com\r\nSubject: invoice\r\n\r\nbody";
+        let id = db.outbox_insert(raw, "me@aster.test", "bob@example.com").unwrap();
+        let client = Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1"));
+        for _ in 0..MAX_ATTEMPTS + 3 {
+            let row = db.outbox_get(id).unwrap().unwrap();
+            process_one(&row, &stub_session(), &client, &db).await;
+            let row = db.outbox_get(id).unwrap().unwrap();
+            assert_eq!((row.status.as_str(), row.attempts), ("pending", 1));
+        }
+        let mut row = db.outbox_get(id).unwrap().unwrap();
+        row.queued_at = now_secs() - 6 * 86400;
+        process_one(&row, &stub_session(), &client, &db).await;
+        assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "failed");
     }
 
     fn stub_session() -> Arc<RwLock<Session>> {

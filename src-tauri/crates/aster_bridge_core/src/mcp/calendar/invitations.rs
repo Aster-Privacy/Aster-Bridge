@@ -61,6 +61,30 @@ pub(in crate::mcp) struct Mailing {
     trouble: String,
 }
 
+impl Mailing {
+    fn saved(&self) -> Option<&SavedEvent> {
+        match &self.after {
+            After::Save(event) => Some(event),
+            _ => self.first.as_ref(),
+        }
+    }
+
+    pub(in crate::mcp) fn version_before(&self) -> Option<String> {
+        match &self.after {
+            After::Trash(event) => Some(event.etag.clone()),
+            _ => self.saved().and_then(|event| event.etag.clone()),
+        }
+    }
+
+    pub(in crate::mcp) async fn version_after(&self, store: &CalendarStore) -> Option<String> {
+        let (calendar, name) = match &self.after {
+            After::Trash(event) => (event.calendar, &event.name),
+            _ => self.saved().map(|event| (event.calendar, &event.name))?,
+        };
+        store.etag(calendar, name).await
+    }
+}
+
 fn time_line(event: &Event, zone: Tz) -> String {
     let Some(when) = When::of_event(event) else {
         return String::new();

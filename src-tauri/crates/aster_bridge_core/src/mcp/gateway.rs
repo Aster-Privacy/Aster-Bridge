@@ -601,14 +601,17 @@ impl Gateway {
             if let Some((reply, outcome)) = refusal(&app, change.action).or(calendar) {
                 return Err(refuse(reply, 0, outcome));
             }
-            if sent_lately {
+            let already_sent = || {
                 let reply = Reply::failure(match change.action {
                     Action::Unsubscribe => {
                         "The user already unsubscribed from this email a moment ago, so nothing was sent again."
                     }
                     _ => "This exact email was already sent a moment ago, so it wasn't sent again.",
                 });
-                return Err(refuse(reply, 0, Outcome::Failed));
+                refuse(reply, 0, Outcome::Failed)
+            };
+            if sent_lately.is_some() && !change.with_calendar {
+                return Err(already_sent());
             }
             let prepared = Args::new(change.args.clone())
                 .map_err(Stop::Explain)
@@ -632,6 +635,13 @@ impl Gateway {
                     };
                     (change.prepare)(&desk, args)
                 });
+            let has_changed = |plan: &Plan| match (&plan.job, &sent_lately) {
+                (Job::Invite(mailing), Some(left)) => mailing.version_before() != *left,
+                _ => false,
+            };
+            if sent_lately.is_some() && !prepared.as_ref().is_ok_and(has_changed) {
+                return Err(already_sent());
+            }
             let plan = match prepared {
                 Ok(mut plan) => {
                     if !plan.action.can_be_always_allowed() {
@@ -805,8 +815,12 @@ impl Gateway {
         let done = changes::carry_out(&self.ctx, &self.contacts, &self.calendar, &plan, &may_go_on).await;
         let (reply, items, outcome) = match done {
             Ok(answer) => {
-                if matches!(plan.action, Action::SendMail(..)) {
-                    self.requests.note_sent(&app.id, change.key);
+                if matches!(plan.action, Action::SendMail(..) | Action::Unsubscribe) {
+                    let left = match &plan.job {
+                        Job::Invite(mailing) => mailing.version_after(&self.calendar).await,
+                        _ => None,
+                    };
+                    self.requests.note_sent(&app.id, change.key, left);
                 }
                 if let Some((shown, true)) = &approved {
                     self.allow_always(&app, shown, change.clock.now()).await;

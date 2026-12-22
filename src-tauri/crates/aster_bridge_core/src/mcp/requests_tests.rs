@@ -212,13 +212,14 @@ async fn waiting_for_a_result_ends_when_it_arrives() {
 #[tokio::test(start_paused = true)]
 async fn a_repeated_send_is_noticed_for_a_while() {
     let requests = Requests::default();
-    assert!(!requests.sent_lately("claude", KEY));
-    requests.note_sent("claude", KEY);
-    assert!(requests.sent_lately("claude", KEY));
-    assert!(!requests.sent_lately("cursor", KEY));
-    assert!(!requests.sent_lately("claude", OTHER_KEY));
+    assert_eq!(requests.sent_lately("claude", KEY), None);
+    requests.note_sent("claude", KEY, None);
+    requests.note_sent("claude", KEY, Some("v2".to_string()));
+    assert_eq!(requests.sent_lately("claude", KEY), Some(Some("v2".to_string())));
+    assert_eq!(requests.sent_lately("cursor", KEY), None);
+    assert_eq!(requests.sent_lately("claude", OTHER_KEY), None);
     tokio::time::sleep(KEEP_RESULTS + Duration::from_secs(1)).await;
-    assert!(!requests.sent_lately("claude", KEY));
+    assert_eq!(requests.sent_lately("claude", KEY), None);
 }
 
 #[tokio::test(start_paused = true)]

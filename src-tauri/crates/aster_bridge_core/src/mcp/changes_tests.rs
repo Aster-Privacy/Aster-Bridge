@@ -2034,7 +2034,11 @@ fn queued_by_a_mail_program(office: &Office) -> i64 {
 #[tokio::test]
 async fn mail_an_app_left_waiting_stops_when_the_app_loses_access() {
     type Change = fn(&Office);
-    let changes: [(&str, Change); 2] = [
+    let changes: [(&str, Change); 4] = [
+        ("isn't allowed to send", |office| {
+            apps::set_access(&office.db, &office.app_id, &Access::new(Mode::ReadOnly)).unwrap();
+        }),
+        ("isn't allowed to send", |office| office.without_ability(Ability::WriteMail)),
         ("isn't connected", |office| {
             apps::disconnect(&office.db, &office.app_id).unwrap();
         }),
@@ -2098,4 +2102,33 @@ async fn queued_mail_stops_waiting_for_a_sign_in_that_never_comes() {
         assert_eq!(try_queued(&office, id).await.status, "pending");
     }
     assert_eq!(try_queued(&office, id).await.status, "failed");
+}
+
+#[tokio::test]
+async fn queued_mail_outlasts_a_long_outage() {
+    let office = office().await;
+    let id = queued_by_a_mail_program(&office);
+    office.fail_sends(503);
+    for _ in 0..10 {
+        assert_eq!(try_queued(&office, id).await.status, "pending");
+    }
+    let row = office.db.outbox_get(id).unwrap().unwrap();
+    assert!(row.attempts < 7, "{}", row.attempts);
+    office.fail_sends(0);
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+}
+
+#[tokio::test]
+async fn nothing_is_changed_once_access_has_ended() {
+    let office = office().await;
+    let jobs = [
+        changes::Job::DeleteAlias { id: "a1".to_string(), address: "shop@aster.test".to_string() },
+        changes::Job::DeleteRule { id: "r1".to_string(), name: "Receipts".to_string() },
+        changes::Job::StopVacation,
+    ];
+    for job in jobs {
+        let shown = format!("{job:?}");
+        let refusal = carried_out(&office, job, false).await.expect_err(&shown);
+        assert!(refusal.contains("access ended"), "{shown}: {refusal}");
+    }
 }
