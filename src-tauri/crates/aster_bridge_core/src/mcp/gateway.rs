@@ -234,12 +234,23 @@ impl Gateway {
     }
 
     pub async fn tools(&self, app_id: &str, token: &str, now: i64) -> Result<Vec<Tool>, Reply> {
+        self.tools_for(app_id, token, Some(now)).await
+    }
+
+    pub async fn peek(&self, app_id: &str, token: &str) -> Result<Vec<Tool>, Reply> {
+        self.tools_for(app_id, token, None).await
+    }
+
+    async fn tools_for(&self, app_id: &str, token: &str, used_at: Option<i64>) -> Result<Vec<Tool>, Reply> {
         let (app_id, token) = (
             app_id.to_string(),
             zeroize::Zeroizing::new(token.to_string()),
         );
         self.with_db(move |db| {
-            let app = admit(db, &app_id, &token, now)?;
+            let app = admitted(match used_at {
+                Some(now) => apps::authenticate(db, &app_id, &token, now),
+                None => apps::recognize(db, &app_id, &token),
+            })?;
             let offered: Vec<Offer> = offers()
                 .into_iter()
                 .filter(|offer| refusal(&app, offer.action).is_none())
@@ -808,7 +819,11 @@ fn stopped_by(stop: Stop) -> (Reply, usize, Outcome) {
 }
 
 fn admit(db: &Database, app_id: &str, token: &str, now: i64) -> Result<App, Reply> {
-    match apps::authenticate(db, app_id, token, now) {
+    admitted(apps::authenticate(db, app_id, token, now))
+}
+
+fn admitted(entry: Result<Entry, String>) -> Result<App, Reply> {
+    match entry {
         Ok(Entry::Ready(app)) => Ok(app),
         Ok(Entry::TurnedOff) => {
             Err(Reply::failure("AI apps are turned off in Aster Bridge. You can turn them on again there."))

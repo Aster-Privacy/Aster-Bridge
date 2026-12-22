@@ -170,6 +170,23 @@ pub(super) fn renew(
 }
 
 pub fn authenticate(db: &Database, id: &str, token: &str, now: i64) -> Result<Entry, String> {
+    let app = match recognize(db, id, token)? {
+        Entry::Ready(app) => app,
+        other => return Ok(other),
+    };
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE mcp_app SET last_used_at = ?2 WHERE id = ?1",
+            params![id, now],
+        )
+    })?;
+    Ok(Entry::Ready(App {
+        last_used_at: Some(now),
+        ..app
+    }))
+}
+
+pub fn recognize(db: &Database, id: &str, token: &str) -> Result<Entry, String> {
     let offered = hash_of(token);
     db.with_conn(|conn| {
         let found = conn
@@ -189,14 +206,7 @@ pub fn authenticate(db: &Database, id: &str, token: &str, now: i64) -> Result<En
         if !is_on(conn)? {
             return Ok(Entry::TurnedOff);
         }
-        conn.execute(
-            "UPDATE mcp_app SET last_used_at = ?2 WHERE id = ?1",
-            params![id, now],
-        )?;
-        Ok(Entry::Ready(App {
-            last_used_at: Some(now),
-            ..row.app
-        }))
+        Ok(Entry::Ready(row.app))
     })
 }
 
