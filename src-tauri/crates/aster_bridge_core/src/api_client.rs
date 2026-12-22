@@ -393,6 +393,7 @@ pub struct ReportEnvelopeCapability<'a> {
     pub pgp_external_version: i16,
     pub bound_envelope_version: i16,
     pub address_identity_version: i16,
+    pub stored_field_version: i16,
 }
 
 #[derive(Debug, Deserialize)]
