@@ -91,13 +91,16 @@ Aster Bridge sets up Claude Desktop, Claude Code, ChatGPT and Codex, Cursor, VS 
 | Ask first | The app also drafts and organizes on its own. It asks before it sends mail or makes a change that's hard to undo. This is the default. |
 | Automatic | The app also emails people you know on its own. It still asks before it writes to someone new, sends your files, forwards mail outside your account, deletes or erases anything forever, or turns off an alias. |
 
-When an app needs a yes, Aster Bridge shows you exactly what it wants to do. In a terminal, run `aster-bridge mcp approve`.
+When an app needs a yes, you see exactly what it wants to do. The question appears in the AI app if the app can show it, and otherwise in Aster Bridge. In a terminal, run `aster-bridge mcp approve`.
+
+If you set an AI app to answer questions for you, it can also answer these. Leave that off for Aster Mail to keep the decision yours.
 
 ### Stay in control
 
 | To do this | Run this |
 |---|---|
 | See your AI apps | `aster-bridge mcp` |
+| Check that everything is ready | `aster-bridge mcp check` |
 | Change what an app can do | `aster-bridge mcp access claude --mode read-only` |
 | Hide mail from AI apps | `aster-bridge mcp block sender bank@example.com` |
 | Watch what they do | `aster-bridge mcp watch` |
