@@ -1272,7 +1272,7 @@ fn offers() -> Vec<Offer> {
             "send_draft",
             "Send a draft",
             "Sends an email that is saved in Drafts, and then removes the draft.",
-            fields(json!({"message_id": message_id}), &["message_id"]),
+            fields(json!({"message_id": message_id, "from": from}), &["message_id"]),
         ),
         changes(
             send,

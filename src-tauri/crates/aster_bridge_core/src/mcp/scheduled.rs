@@ -51,6 +51,7 @@ const MOST_WAITING: usize = 50;
 const DAYS_KEPT: i64 = 7;
 const MOST_FINISHED_SHOWN: usize = 20;
 const LATEST: i64 = 10 * 60;
+const TOO_LATE: &str = "Aster Bridge wasn't running or couldn't reach Aster when it was due.";
 const NOTICE_RETRY: i64 = 5 * 60;
 const NOTICE_LIMIT: Duration = Duration::from_secs(60);
 const CHECK_EVERY: Duration = Duration::from_secs(15);
@@ -97,7 +98,7 @@ pub(super) struct Booking {
     letter: Letter,
     due_at: i64,
     zone: Tz,
-    named_hidden: bool,
+    accepted_blocks: Option<String>,
 }
 
 struct Entry {
@@ -109,7 +110,7 @@ struct Entry {
     due_at: i64,
     zone: Tz,
     approved: bool,
-    named_hidden: bool,
+    accepted_blocks: Option<String>,
     state: State,
     reason: String,
     finished_at: Option<i64>,
@@ -140,7 +141,7 @@ impl Entry {
             due_at: row.get(5)?,
             zone,
             approved: row.get(7)?,
-            named_hidden: row.get(8)?,
+            accepted_blocks: row.get(8)?,
             state,
             reason: row.get(10)?,
             finished_at: row.get(11)?,
@@ -162,6 +163,7 @@ impl Entry {
             last_attempt_at: None,
             last_error: None,
             status: self.state.code().to_string(),
+            app_id: None,
         }
     }
 
@@ -182,7 +184,7 @@ impl Entry {
 fn entries(db: &Database, filter: &str, values: &[&dyn rusqlite::ToSql]) -> Result<Vec<Entry>, String> {
     db.with_conn(|conn| {
         let mut found = conn.prepare(&format!(
-            "SELECT rowid, id, app_id, letter, raw, due_at, zone, approved, named_hidden, state, reason, finished_at
+            "SELECT rowid, id, app_id, letter, raw, due_at, zone, approved, accepted_blocks, state, reason, finished_at
              FROM mcp_scheduled WHERE {filter}"
         ))?;
         let rows = found.query_map(values, Entry::read)?;
@@ -256,7 +258,8 @@ fn names_hidden(blocks: &BlockSet, letter: &Letter) -> bool {
 }
 
 fn is_hidden(db: &Database, blocks: &BlockSet, entry: &Entry) -> Result<bool, String> {
-    if !entry.named_hidden && names_hidden(blocks, &entry.letter) {
+    let is_accepted = entry.accepted_blocks.as_deref() == Some(blocks.sender_fingerprint().as_str());
+    if !is_accepted && names_hidden(blocks, &entry.letter) {
         return Ok(true);
     }
     let Some(answered) = &entry.letter.answers else {
@@ -298,7 +301,7 @@ pub(super) fn schedule_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Sto
             "{MOST_WAITING} emails are waiting already, which is the most an app can schedule. Cancel one first."
         ));
     }
-    let named_hidden = names_hidden(desk.blocks, &letter);
+    let accepted_blocks = names_hidden(desk.blocks, &letter).then(|| desk.blocks.sender_fingerprint());
     let booking = Booking {
         approved: false,
         app_id: desk.app_id.to_string(),
@@ -306,7 +309,7 @@ pub(super) fn schedule_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Sto
         letter,
         due_at,
         zone,
-        named_hidden,
+        accepted_blocks,
     };
     planned(desk, "Schedule an email", booking)
 }
@@ -346,7 +349,7 @@ pub(super) fn change_scheduled_time(desk: &Desk<'_>, mut args: Args) -> Result<P
         letter: entry.letter,
         due_at,
         zone,
-        named_hidden: entry.named_hidden,
+        accepted_blocks: entry.accepted_blocks,
     };
     planned(desk, "Change when an email is sent", booking)
 }
@@ -430,9 +433,19 @@ pub(super) fn book(
             params![id, booking.app_id, raw, booking.due_at, zone, booking.approved],
         ),
         None => conn.execute(
-            "INSERT INTO mcp_scheduled (id, app_id, letter, raw, due_at, zone, approved, named_hidden, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 'waiting')",
-            params![id, booking.app_id, letter, raw, booking.due_at, zone, booking.approved, booking.named_hidden],
+            "INSERT INTO mcp_scheduled (id, app_id, letter, raw, due_at, zone, approved, named_hidden, accepted_blocks, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting')",
+            params![
+                id,
+                booking.app_id,
+                letter,
+                raw,
+                booking.due_at,
+                zone,
+                booking.approved,
+                booking.accepted_blocks.is_some(),
+                booking.accepted_blocks
+            ],
         ),
     })?;
     if saved == 0 {
@@ -476,24 +489,29 @@ pub(crate) async fn keep_sending(ctx: Arc<JmapContext>, mut stopped: watch::Rece
         if is_over {
             return;
         }
-        send_due(&ctx, Utc::now().timestamp(), &is_running).await;
+        send_due(&ctx, &|| Utc::now().timestamp(), &is_running).await;
     }
 }
 
-pub(crate) async fn send_due(ctx: &Arc<JmapContext>, now: i64, is_running: &(dyn Fn() -> bool + Send + Sync)) {
-    if let Err(error) = send_each(ctx, now, is_running).await {
+pub(crate) async fn send_due(
+    ctx: &Arc<JmapContext>,
+    clock: &(dyn Fn() -> i64 + Send + Sync),
+    is_running: &(dyn Fn() -> bool + Send + Sync),
+) {
+    if let Err(error) = send_each(ctx, clock, is_running).await {
         tracing::warn!(error, "scheduled emails could not be checked");
     }
-    if let Err(error) = send_notices(ctx, now, is_running).await {
+    if let Err(error) = send_notices(ctx, clock(), is_running).await {
         tracing::warn!(error, "a notice about a scheduled email could not be saved");
     }
 }
 
 async fn send_each(
     ctx: &Arc<JmapContext>,
-    now: i64,
+    clock: &(dyn Fn() -> i64 + Send + Sync),
     is_running: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<(), String> {
+    let now = clock();
     let oldest = now - DAYS_KEPT * DAY;
     ctx.db
         .with_conn(|conn| conn.execute("DELETE FROM mcp_scheduled WHERE finished_at <= ?1", [oldest]))?;
@@ -510,8 +528,8 @@ async fn send_each(
         if !is_running() {
             return Ok(());
         }
-        let ended = match settle(ctx, &entry, now, has_plan, is_running).await {
-            Ok(Some(end)) => finish(&ctx.db, &entry, end, now),
+        let ended = match settle(ctx, &entry, clock, has_plan, is_running).await {
+            Ok(Some(end)) => finish(&ctx.db, &entry, end, clock()),
             Ok(None) => Ok(()),
             Err(error) => Err(error),
         };
@@ -534,7 +552,7 @@ async fn has_plan(ctx: &JmapContext) -> Option<bool> {
 async fn settle(
     ctx: &Arc<JmapContext>,
     entry: &Entry,
-    now: i64,
+    clock: &(dyn Fn() -> i64 + Send + Sync),
     has_plan: Option<bool>,
     is_running: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Option<End>, String> {
@@ -543,11 +561,12 @@ async fn settle(
         true => Ok(Some(End::Unsure)),
         false => Ok(Some(End::NotSent(reason.to_string()))),
     };
+    let is_late = || clock() - entry.due_at > LATEST;
     if was_tried && outbox::sent_copy_exists(&ctx.db, &entry.as_queued()) {
         return Ok(Some(End::Sent));
     }
-    if now - entry.due_at > LATEST {
-        return stopped("Aster Bridge wasn't running or couldn't reach Aster when it was due.");
+    if is_late() {
+        return stopped(TOO_LATE);
     }
     match has_plan {
         Some(true) => {}
@@ -561,6 +580,9 @@ async fn settle(
     let own = gateway::own_of(ctx).await;
     if let Some(reason) = why_not(&ctx.db, entry, &own)? {
         return stopped(&reason);
+    }
+    if is_late() {
+        return stopped(TOO_LATE);
     }
     if !is_running() || !(was_tried || claim(&ctx.db, entry)?) {
         return Ok(None);

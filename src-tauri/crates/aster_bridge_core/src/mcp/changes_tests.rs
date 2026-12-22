@@ -53,6 +53,7 @@ use crate::runtime::StopReason;
 pub(super) struct Backend {
     calls: Mutex<Vec<(String, Value)>>,
     send_status: AtomicU16,
+    draft_status: AtomicU16,
     after_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     contacts: Mutex<Vec<Value>>,
     contacts_fail: AtomicBool,
@@ -240,6 +241,10 @@ async fn answer(
         return (StatusCode::from_u16(status).unwrap(), Json(body));
     }
     if path.ends_with("/mail/v1/drafts") {
+        let status = backend.draft_status.load(Ordering::SeqCst);
+        if status != 0 {
+            return (StatusCode::from_u16(status).unwrap(), Json(json!({"error": "no"})));
+        }
         return (
             StatusCode::OK,
             Json(json!({"id": "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11", "version": 1, "success": true})),
@@ -1751,7 +1756,7 @@ async fn files_stay_put_when_their_message_is_blocked_during_the_download() {
 #[tokio::test]
 async fn new_mail_is_not_sent_once_the_app_loses_access() {
     let office = office().await;
-    let refusal = carried_out(&office, changes::Job::Send(note_to_rosa()), false).await.unwrap_err();
+    let refusal = carried_out(&office, changes::Job::Send { app_id: office.app_id.clone(), letter: note_to_rosa() }, false).await.unwrap_err();
     assert!(refusal.contains("access ended"), "{refusal}");
     assert!(office.backend.sent().is_empty());
 }
@@ -1822,4 +1827,208 @@ async fn always_allow_covers_only_the_people_the_question_named() {
     assert!(!Office::finish(call).await.failed);
     let allowed = people::always_allowed(&office.db, &office.app_id).unwrap();
     assert_eq!(allowed, ["lee@else.test"]);
+}
+
+#[tokio::test]
+async fn an_empty_file_is_named_as_not_sent_before_a_forward() {
+    let office = office().await;
+    office.put(LETTER);
+    let file = |seq, name: &str, data: &[u8]| CachedAttachment {
+        seq,
+        name: name.to_string(),
+        content_type: "text/plain".to_string(),
+        content_id: None,
+        is_inline: false,
+        size: data.len() as i64,
+        data: data.to_vec(),
+    };
+    let files = [file(0, "notes.txt", b""), file(1, "menu.txt", b"Soup")];
+    office.db.replace_message_attachments("m1", &files).unwrap();
+    let args = json!({"message_id": "m1", "to": ["rosa@friends.test"]});
+    let call = office.start("forward_message", args);
+    let question = office.reply_to_question(true, false).await.to_string();
+    assert!(question.contains("notes.txt (empty, not sent)"), "{question}");
+    assert!(question.contains("menu.txt") && !question.contains("menu.txt (empty"), "{question}");
+    let reply = Office::finish(call).await;
+    assert!(!reply.failed, "{}", reply.text);
+    assert!(reply.text.contains("notes.txt (empty, not sent)"), "{}", reply.text);
+    assert_eq!(office.sent()[0]["attachments"].as_array().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_file_that_turns_out_empty_after_approval_is_not_sent() {
+    let office = office().await;
+    office.put(LETTER);
+    let file = CachedAttachment {
+        seq: 0,
+        name: "notes.txt".to_string(),
+        content_type: "text/plain".to_string(),
+        content_id: None,
+        is_inline: false,
+        size: 4,
+        data: Vec::new(),
+    };
+    office.db.replace_message_attachments("m1", &[file]).unwrap();
+    let args = json!({"message_id": "m1", "to": ["rosa@friends.test"]});
+    let call = office.start("forward_message", args);
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert!(reply.failed && reply.text.contains("notes.txt"), "{}", reply.text);
+    assert!(office.sent().is_empty());
+}
+
+fn from_shop(mut args: Value) -> Value {
+    args["from"] = json!("shop@aster.test");
+    args
+}
+
+#[tokio::test]
+async fn saving_a_draft_says_when_its_sender_is_not_kept() {
+    let office = office().await;
+    let text = office.ok("save_draft", from_shop(hello())).await;
+    assert!(text.contains("shop@aster.test") && text.contains("send_draft"), "{text}");
+    let text = office.ok("save_draft", hello()).await;
+    assert!(!text.contains("maya@aster.test"), "{text}");
+}
+
+#[tokio::test]
+async fn a_draft_goes_out_from_the_address_the_app_named() {
+    let office = office().await;
+    office.ok("save_draft", from_shop(hello())).await;
+    let stranger = json!({"message_id": DRAFT, "from": "eve@evil.test"});
+    office.refused("send_draft", stranger).await;
+    let call = office.start("send_draft", from_shop(json!({"message_id": DRAFT})));
+    let question = office.reply_to_question(true, false).await;
+    assert_eq!(question["fields"][0], json!(["From", "shop@aster.test"]));
+    let reply = Office::finish(call).await;
+    assert!(!reply.failed, "{}", reply.text);
+    assert!(reply.text.contains("From: shop@aster.test"), "{}", reply.text);
+    let sent = office.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["sender_email"], "shop@aster.test");
+}
+
+#[tokio::test]
+async fn an_unconfirmed_draft_sent_again_from_another_address_is_the_same_email() {
+    let office = office().await;
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office.ok("save_draft", hello()).await;
+    office.fail_sends(502);
+    office.refused("send_draft", json!({"message_id": DRAFT})).await;
+    office.fail_sends(0);
+    office.ok("send_draft", from_shop(json!({"message_id": DRAFT}))).await;
+    let ids: Vec<Value> = office.sent().iter().map(|sent| sent["client_send_id"].clone()).collect();
+    assert!(ids.len() >= 2 && ids[0].is_string(), "{ids:?}");
+    assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+}
+
+#[tokio::test]
+async fn a_draft_that_may_have_been_saved_says_to_check_drafts() {
+    let office = office().await;
+    office.backend.draft_status.store(500, Ordering::SeqCst);
+    let text = office.refused("save_draft", hello()).await;
+    assert!(text.contains("couldn't confirm") && text.contains("Check Drafts"), "{text}");
+    office.backend.draft_status.store(400, Ordering::SeqCst);
+    let text = office.refused("save_draft", hello()).await;
+    assert!(text.contains("couldn't save the draft"), "{text}");
+    let offline = office_at("http://127.0.0.1:1", Arc::new(Backend::default()));
+    let text = offline.refused("save_draft", hello()).await;
+    assert!(text.contains("Check Drafts"), "{text}");
+}
+
+#[tokio::test]
+async fn a_refusal_after_an_unconfirmed_draft_still_says_to_check_sent() {
+    let office = office().await;
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office.ok("save_draft", hello()).await;
+    office.fail_sends(400);
+    let text = office.refused("send_draft", json!({"message_id": DRAFT})).await;
+    assert!(text.contains("wasn't sent"), "{text}");
+    office.fail_sends(502);
+    office.refused("send_draft", json!({"message_id": DRAFT})).await;
+    office.fail_sends(400);
+    let text = office.refused("send_draft", json!({"message_id": DRAFT})).await;
+    assert!(text.contains("couldn't confirm") && text.contains("Check Sent"), "{text}");
+    assert!(!text.contains("wasn't sent"), "{text}");
+}
+
+async fn try_queued(office: &Office, id: i64) -> crate::db::OutboxRow {
+    let row = office.db.outbox_get(id).unwrap().unwrap();
+    let ctx = &office.ctx;
+    crate::outbox::process_one(&row, &ctx.session, &ctx.client, &ctx.db).await;
+    office.db.outbox_get(id).unwrap().unwrap()
+}
+
+fn queued_by_a_mail_program(office: &Office) -> i64 {
+    let raw = b"Message-ID: <own@client.test>\r\nFrom: maya@aster.test\r\nTo: rosa@friends.test\r\nSubject: Own\r\n\r\nHi";
+    office.db.outbox_insert(raw, "maya@aster.test", "rosa@friends.test").unwrap()
+}
+
+#[tokio::test]
+async fn mail_an_app_left_waiting_stops_when_the_app_loses_access() {
+    type Change = fn(&Office);
+    let changes: [(&str, Change); 2] = [
+        ("isn't connected", |office| {
+            apps::disconnect(&office.db, &office.app_id).unwrap();
+        }),
+        ("turned off", |office| apps::set_turned_on(&office.db, false).unwrap()),
+    ];
+    for (reason, change) in changes {
+        let office = office().await;
+        people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+        office.fail_sends(503);
+        office.ok("send_mail", hello()).await;
+        let id = office.db.outbox_list_pending().unwrap()[0].id;
+        office.fail_sends(0);
+        let before = office.sent().len();
+        change(&office);
+        let row = try_queued(&office, id).await;
+        assert_eq!(office.sent().len(), before, "{reason}");
+        assert_eq!(row.status, "failed");
+        assert!(row.last_error.unwrap().contains(reason), "{reason}");
+        assert_eq!(notices_from_bridge(&office), 1, "{reason}");
+        let own = queued_by_a_mail_program(&office);
+        assert_eq!(try_queued(&office, own).await.status, "sent");
+        assert_eq!(office.sent().len(), before + 1);
+    }
+}
+
+fn notices_from_bridge(office: &Office) -> usize {
+    office.asked_the_server("/emails").len()
+}
+
+#[tokio::test]
+async fn mail_an_app_left_waiting_goes_out_while_the_app_is_connected() {
+    let office = office().await;
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
+    office.fail_sends(0);
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+}
+
+#[tokio::test]
+async fn queued_mail_waits_for_a_new_sign_in() {
+    let office = office().await;
+    let id = queued_by_a_mail_program(&office);
+    office.fail_sends(401);
+    let row = try_queued(&office, id).await;
+    assert_eq!((row.status.as_str(), row.attempts), ("pending", 1));
+    assert!(!crate::outbox::due_for_automatic_send(&row));
+    office.fail_sends(0);
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+    let ids: Vec<Value> = office.sent().iter().map(|sent| sent["client_send_id"].clone()).collect();
+    assert!(ids[0].is_string() && ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+}
+
+#[tokio::test]
+async fn queued_mail_stops_waiting_for_a_sign_in_that_never_comes() {
+    let office = office().await;
+    let id = queued_by_a_mail_program(&office);
+    office.fail_sends(401);
+    for _ in 0..6 {
+        assert_eq!(try_queued(&office, id).await.status, "pending");
+    }
+    assert_eq!(try_queued(&office, id).await.status, "failed");
 }

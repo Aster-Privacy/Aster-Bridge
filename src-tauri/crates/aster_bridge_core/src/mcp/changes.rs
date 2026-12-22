@@ -50,9 +50,11 @@ use crate::address::{meta_address_text, split_address_list};
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
 use crate::db::{
-    CachedAttachment, CachedMessage, CustomTag, Database, ATTACHMENTS_FAILED, ATTACHMENTS_PENDING,
+    CachedAttachment, CachedMessage, CustomTag, Database, ATTACHMENTS_FAILED, ATTACHMENTS_ON_DEMAND,
+    ATTACHMENTS_PENDING,
 };
 use crate::error::{BridgeError, SENDING_DISABLED_TEXT};
+use crate::imap::server::{save_new_draft, SaveDraftError};
 use crate::jmap::methods::{email, identity, submission};
 use crate::jmap::state::{JmapContext, StateChange};
 use crate::smtp::server::{self as smtp, is_transient_send_error};
@@ -65,13 +67,16 @@ pub(super) const MOST_LABELS: usize = 10;
 const SAVE_FOLDER: &str = "Aster Mail";
 const UPDATES_AT_ONCE: usize = 5;
 const ACCESS_ENDED: &str = "Nothing was done, because this app's access ended or changed.";
+const UNCONFIRMED_DRAFT: &str = "Aster Bridge couldn't confirm that the draft was sent, and it's still in Drafts. \
+    Check Sent first. If the email isn't there, use send_draft on this same draft again instead of writing a new \
+    email, so that it can't be sent twice.";
 const SEEN: &str = "$seen";
 const STARRED: &str = "$flagged";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Job {
     Draft(Letter),
-    Send(Letter),
+    Send { app_id: String, letter: Letter },
     SendDraft { app_id: String, id: String, from: String, version: String, files: Vec<FileRef> },
     Forward { app_id: String, letter: Letter, files: Vec<FileRef> },
     Update { ids: Vec<String>, patch: Value },
@@ -105,6 +110,7 @@ pub(super) struct FileRef {
     message: String,
     seq: i64,
     name: String,
+    is_empty: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -420,12 +426,13 @@ pub(super) fn send_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
         action: Action::SendMail(standing(desk, &recipients)?, MailContent::Written),
         items: 1,
         preview: letter_preview(desk, "Send an email", &letter, None)?,
-        job: Job::Send(letter),
+        job: Job::Send { app_id: desk.app_id.to_string(), letter },
     })
 }
 
 pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let id = args.required("message_id").map_err(Stop::Explain)?;
+    let chosen = chosen_sender(desk.own, &mut args)?;
     finished(args)?;
     let draft = desk.mailbox.message(&id)?;
     if draft.folder != "drafts" {
@@ -452,7 +459,9 @@ pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
     }
     within_limit(&everyone)?;
     let sender = addresses_of(draft.sender.as_deref().unwrap_or_default());
-    let from = first_own(desk.own, &sender).unwrap_or_else(|| desk.own.default.clone());
+    let from = chosen
+        .or_else(|| first_own(desk.own, &sender))
+        .unwrap_or_else(|| desk.own.default.clone());
     let body = mail::body_of(&draft, usize::MAX).or_else(explain)?;
     let files = files_on(desk.db, &id, true)?;
     let content = if files.is_empty() { MailContent::Written } else { MailContent::WithFiles };
@@ -520,7 +529,8 @@ fn digest_of(files: &[CachedAttachment]) -> String {
 }
 
 pub(super) fn files_on(db: &Database, id: &str, with_inline: bool) -> Result<Vec<FileRef>, Stop> {
-    match db.attachments_state(id)? {
+    let state = db.attachments_state(id)?;
+    match state {
         ATTACHMENTS_PENDING => {
             return explain("The attachments on this message are still downloading. Try again in a few minutes.")
         }
@@ -536,12 +546,23 @@ pub(super) fn files_on(db: &Database, id: &str, with_inline: bool) -> Result<Vec
         .get_message_attachment_meta(id)?
         .into_iter()
         .filter(|file| with_inline || !file.is_inline)
-        .map(|file| FileRef { message: id.to_string(), seq: file.seq, name: file.name })
+        .map(|file| FileRef {
+            message: id.to_string(),
+            seq: file.seq,
+            name: file.name,
+            is_empty: state != ATTACHMENTS_ON_DEMAND && file.size == 0,
+        })
         .collect())
 }
 
 fn names_of(files: &[FileRef]) -> Option<String> {
-    let names: Vec<String> = files.iter().map(|file| text::line(&file.name, 100)).collect();
+    let names: Vec<String> = files
+        .iter()
+        .map(|file| {
+            let name = text::line(&file.name, 100);
+            if file.is_empty { format!("{name} (empty, not sent)") } else { name }
+        })
+        .collect();
     (!names.is_empty()).then(|| names.join(", "))
 }
 
@@ -850,7 +871,7 @@ fn chosen_files(desk: &Desk<'_>, args: &mut Args) -> Result<Vec<FileRef>, Stop> 
         .get_message_attachment_meta(&id)?
         .into_iter()
         .filter(|file| !file.is_inline)
-        .map(|file| FileRef { message: id.clone(), seq: file.seq, name: file.name })
+        .map(|file| FileRef { message: id.clone(), seq: file.seq, name: file.name, is_empty: false })
         .collect();
     if files.is_empty() {
         return explain("This message has no attachments.");
@@ -947,13 +968,13 @@ pub(super) async fn carry_out_within(
 ) -> Result<Answer, Stop> {
     match &plan.job {
         Job::Draft(letter) => save(ctx, letter).await,
-        Job::Send(letter) => {
-            let sent = send(ctx, letter, &[], may_go_on).await?;
+        Job::Send { app_id, letter } => {
+            let sent = send(ctx, app_id, letter, &[], may_go_on).await?;
             Ok(sent.described(&plan.preview, Some(letter)))
         }
         Job::Forward { app_id, letter, files } => {
             let files = files_to_send(ctx, app_id, files, may_go_on, longest).await?;
-            let sent = send(ctx, letter, &files, may_go_on).await?;
+            let sent = send(ctx, app_id, letter, &files, may_go_on).await?;
             Ok(sent.described(&plan.preview, Some(letter)))
         }
         Job::SendDraft { app_id, id, from, version, files } => {
@@ -1003,15 +1024,29 @@ fn now() -> i64 {
 
 async fn save(ctx: &Arc<JmapContext>, letter: &Letter) -> Result<Answer, Stop> {
     let raw = letter.to_draft(&seed(), now());
-    let saved = crate::imap::server::append_draft(&ctx.db, &ctx.client, &ctx.session, &raw).await;
-    let Ok((_, id)) = saved else {
-        return explain("Aster couldn't save the draft. Try again in a moment.");
+    let (_, id) = match save_new_draft(&ctx.db, &ctx.client, &ctx.session, &raw).await {
+        Ok(saved) => saved,
+        Err(SaveDraftError::NotSaved(_)) => {
+            return explain("Aster couldn't save the draft. Try again in a moment.")
+        }
+        Err(SaveDraftError::Unconfirmed(_)) => {
+            return explain(
+                "Aster Bridge couldn't confirm that the draft was saved. Check Drafts before you try again, so that \
+                 it isn't saved twice.",
+            )
+        }
     };
     announce(ctx, &id);
-    Ok(Answer {
-        text: format!("Saved in Drafts [{id}]. To send it, use send_draft."),
-        items: 1,
-    })
+    let usual = super::gateway::own_of(ctx).await.default;
+    let from = &letter.from;
+    let text = match from.eq_ignore_ascii_case(&usual) {
+        true => format!("Saved in Drafts [{id}]. To send it, use send_draft."),
+        false => format!(
+            "Saved in Drafts [{id}]. Drafts doesn't keep {from} as the sender. To send it from that address, use \
+             send_draft with \"from\" set to \"{from}\". Otherwise, it goes out from {usual}."
+        ),
+    };
+    Ok(Answer { text, items: 1 })
 }
 
 fn announce(ctx: &JmapContext, id: &str) {
@@ -1302,10 +1337,19 @@ async fn files_to_send(
         return Ok(Vec::new());
     }
     let (found, blocks) = allowed_files(ctx, app_id, wanted, may_go_on).await?;
+    let left_out: Vec<i64> = wanted.iter().filter(|file| file.is_empty).map(|file| file.seq).collect();
     working(move || {
         check_files(&found, &blocks, longest, "sent", "")?;
+        let surprise = found.iter().find(|file| file.data.is_empty() && !left_out.contains(&file.seq));
+        if let Some(file) = surprise {
+            return explain(format!(
+                "Nothing was sent, because {} is empty and empty files can't be sent.",
+                text::line(&file.name, 100)
+            ));
+        }
         Ok(found
             .into_iter()
+            .filter(|file| !file.data.is_empty())
             .map(|file| Attached {
                 name: file.name,
                 content_type: file.content_type,
@@ -1357,6 +1401,7 @@ impl Sent {
 
 async fn send(
     ctx: &Arc<JmapContext>,
+    app_id: &str,
     letter: &Letter,
     files: &[Attached],
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
@@ -1382,7 +1427,7 @@ async fn send(
             })
         }
         Err(error) if is_transient_send_error(&error) => {
-            if let Err(error) = ctx.db.outbox_insert(&raw, &letter.from, &recipients.join(",")) {
+            if let Err(error) = ctx.db.outbox_insert_for(&raw, &letter.from, &recipients.join(","), Some(app_id)) {
                 tracing::warn!(error, "an AI app's email could not be kept in the outbox");
                 return explain(
                     "Aster Bridge couldn't confirm that the email was sent, and it isn't in the outbox. Check Sent \
@@ -1403,11 +1448,12 @@ async fn send(
 
 pub(super) async fn send_file(
     ctx: &Arc<JmapContext>,
+    app_id: &str,
     letter: &Letter,
     file: Attached,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<String, Stop> {
-    send(ctx, letter, &[file], may_go_on).await.map(|sent| sent.text)
+    send(ctx, app_id, letter, &[file], may_go_on).await.map(|sent| sent.text)
 }
 
 pub(super) fn send_problem(error: &BridgeError) -> String {
@@ -1420,6 +1466,23 @@ pub(super) fn send_problem(error: &BridgeError) -> String {
         BridgeError::SendingDisabled(_) => SENDING_DISABLED_TEXT.to_string(),
         _ => "Aster didn't accept the email, so it wasn't sent.".into(),
     }
+}
+
+fn unconfirmed_key(id: &str) -> String {
+    format!("unconfirmed_send {id}")
+}
+
+fn note_unconfirmed(db: &Database, id: &str) -> Result<(), String> {
+    db.with_conn(|conn| super::save_setting(conn, &unconfirmed_key(id), "1"))
+}
+
+fn is_unconfirmed(db: &Database, id: &str) -> Result<bool, String> {
+    db.with_conn(|conn| super::setting(conn, &unconfirmed_key(id))).map(|found| found.is_some())
+}
+
+fn forget_unconfirmed(db: &Database, id: &str) -> Result<(), String> {
+    db.with_conn(|conn| conn.execute("DELETE FROM mcp_setting WHERE key = ?1", [unconfirmed_key(id)]))
+        .map(|_| ())
 }
 
 async fn send_saved(
@@ -1454,7 +1517,7 @@ async fn send_saved(
         .get_cached_message(id)?
         .ok_or_else(|| Stop::Explain("The draft is no longer in Drafts.".into()))?;
     let ready = version_of(&ctx.db, &draft)?;
-    let send_id = smtp::send_idempotency_key(ready.as_bytes(), Some(from), &[id.to_string()]);
+    let send_id = smtp::send_idempotency_key(ready.as_bytes(), None, &[id.to_string()]);
     let result = submission::set_if(ctx, args, &mut HashMap::new(), Some(&send_id), &|draft| {
         may_go_on()
             && is_version(&ctx.db, draft, version)
@@ -1464,15 +1527,20 @@ async fn send_saved(
         .map_err(|_| Stop::Explain("Aster couldn't send the draft. It's still in Drafts.".into()))?;
     if let Some(problem) = result["notCreated"].get("s") {
         if problem["mayHaveBeenSent"] == true {
-            return explain(
-                "Aster Bridge couldn't confirm that the draft was sent, and it's still in Drafts. Check Sent first. \
-                 If the email isn't there, use send_draft on this same draft again instead of writing a new email, so \
-                 that it can't be sent twice.",
-            );
+            if let Err(error) = note_unconfirmed(&ctx.db, id) {
+                tracing::warn!(error, "an unconfirmed send could not be noted");
+            }
+            return explain(UNCONFIRMED_DRAFT);
+        }
+        if is_unconfirmed(&ctx.db, id).unwrap_or(true) {
+            return explain(UNCONFIRMED_DRAFT);
         }
         still_allowed(may_go_on)?;
         let reason = text::line(problem["description"].as_str().unwrap_or_default(), 300);
         return explain(format!("The draft wasn't sent and is still in Drafts. {reason}").trim_end());
+    }
+    if let Err(error) = forget_unconfirmed(&ctx.db, id) {
+        tracing::warn!(error, "a finished send could not be cleared");
     }
     let removed = email::set(
         ctx,

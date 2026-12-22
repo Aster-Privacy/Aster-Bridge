@@ -213,3 +213,24 @@ fn hidden_joiners_are_left_out_of_what_is_sent() {
     assert_eq!(super::compose::subject_text(written), written);
     assert_eq!(super::compose::body_text(written), written);
 }
+
+#[test]
+fn text_files_that_are_not_utf_8_keep_their_bytes() {
+    for (data, expected) in [
+        (b"name\ncaf\xe9\n".to_vec(), "application/octet-stream"),
+        ("name\ncaf\u{e9}\n".as_bytes().to_vec(), "text/csv"),
+    ] {
+        let file = Attached {
+            name: "names.csv".to_string(),
+            content_type: "text/csv".to_string(),
+            data: data.clone(),
+        };
+        let raw = letter().to_send("id-1", NOW, &[file]);
+        let parsed = MessageParser::default().parse(&raw).unwrap();
+        let sent = crate::crypto::attachment::mime_attachments(&parsed, 1000);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].data, data);
+        assert_eq!(sent[0].name, "names.csv");
+        assert_eq!(sent[0].mime_type, expected);
+    }
+}

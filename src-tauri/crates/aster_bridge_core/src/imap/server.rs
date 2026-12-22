@@ -28,7 +28,7 @@ use crate::api_client::ApiClient;
 use crate::auth::app_passwords::{AppPasswords, VerifyOutcome};
 use crate::auth::session::Session;
 use crate::db::{CachedMessage, Database};
-use crate::error::Result;
+use crate::error::{BridgeError, Result};
 use crate::folder_ops::FolderOpError;
 use crate::jmap::state::StateChange;
 use crate::protocol_text::response_text;
@@ -3278,12 +3278,50 @@ fn draft_reply_parent(db: &Database, raw_message: &[u8]) -> Option<String> {
         .filter(|id| matches!(db.get_cached_message(id), Ok(Some(_))))
 }
 
+pub(crate) enum SaveDraftError {
+    NotSaved(String),
+    Unconfirmed(String),
+}
+
+impl From<BridgeError> for SaveDraftError {
+    fn from(error: BridgeError) -> Self {
+        let is_refusal = match &error {
+            BridgeError::Api(reason) => reason.starts_with('4') && !reason.starts_with("408"),
+            BridgeError::PlanLimit(_)
+            | BridgeError::PlanUpgradeRequired(_)
+            | BridgeError::ClientUpgradeRequired(_)
+            | BridgeError::GuardRequired(_)
+            | BridgeError::GuardPending { .. }
+            | BridgeError::MessageTooLarge(_)
+            | BridgeError::SendingDisabled(_) => true,
+            _ => false,
+        };
+        match is_refusal {
+            true => Self::NotSaved(error.to_string()),
+            false => Self::Unconfirmed(error.to_string()),
+        }
+    }
+}
+
 pub(crate) async fn append_draft(
     db: &Arc<Database>,
     client: &Arc<ApiClient>,
     session: &Arc<RwLock<Session>>,
     raw_message: &[u8],
 ) -> std::result::Result<(u32, String), String> {
+    save_new_draft(db, client, session, raw_message)
+        .await
+        .map_err(|error| match error {
+            SaveDraftError::NotSaved(reason) | SaveDraftError::Unconfirmed(reason) => reason,
+        })
+}
+
+pub(crate) async fn save_new_draft(
+    db: &Arc<Database>,
+    client: &Arc<ApiClient>,
+    session: &Arc<RwLock<Session>>,
+    raw_message: &[u8],
+) -> std::result::Result<(u32, String), SaveDraftError> {
     let (token, identity_key, our_email) = {
         let s = session.read().await;
         (
@@ -3292,15 +3330,16 @@ pub(crate) async fn append_draft(
             s.email.clone(),
         )
     };
+    let not_saved = |reason: &str| SaveDraftError::NotSaved(reason.to_string());
     let identity_key =
-        identity_key.ok_or_else(|| "session has no identity key for draft encryption".to_string())?;
+        identity_key.ok_or_else(|| not_saved("session has no identity key for draft encryption"))?;
 
     let content = draft_content_from_mime(raw_message)
-        .ok_or_else(|| "failed to parse draft message".to_string())?;
+        .ok_or_else(|| not_saved("failed to parse draft message"))?;
 
     let (encrypted_content, content_nonce) =
         crate::crypto::draft::encrypt_draft_content(&content, &identity_key)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| not_saved(&e.to_string()))?;
     let content_hash = crate::crypto::draft::draft_content_hash(&encrypted_content);
     let attachment_count = content
         .attachments
@@ -3318,15 +3357,14 @@ pub(crate) async fn append_draft(
         has_attachments: attachment_count > 0,
         attachment_count,
     };
-    let created = client
-        .create_draft(&token, &body)
-        .await
-        .map_err(|e| e.to_string())?;
+    let created = client.create_draft(&token, &body).await?;
 
     db.pin_appended(&created.id, "drafts");
     let now = chrono::Utc::now().to_rfc3339();
     crate::sync::poller::cache_web_draft(db, &created.id, &content, &our_email, &now, created.version, reply_to_id.as_deref());
-    let uid = db.assign_uid_if_missing("drafts", &created.id)?;
+    let uid = db
+        .assign_uid_if_missing("drafts", &created.id)
+        .map_err(SaveDraftError::Unconfirmed)?;
     Ok((uid, created.id))
 }
 

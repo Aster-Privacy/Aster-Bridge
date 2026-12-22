@@ -157,7 +157,8 @@ pub const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_app (
     state TEXT NOT NULL,
     reason TEXT NOT NULL DEFAULT '',
     finished_at INTEGER,
-    notice_at INTEGER
+    notice_at INTEGER,
+    accepted_blocks TEXT
  );";
 
 pub(crate) fn setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {
