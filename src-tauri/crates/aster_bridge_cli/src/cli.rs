@@ -127,6 +127,8 @@ pub enum Command {
     Stop,
     #[command(subcommand, about = "Manage passwords for email apps")]
     AppPassword(AppPasswordCommand),
+    #[command(about = "Connect AI apps to your mail and choose what they can do")]
+    Mcp(McpArgs),
     #[command(subcommand, about = "Inspect and retry outgoing mail")]
     Outbox(OutboxCommand),
     #[command(subcommand, about = "Sync mail")]
@@ -152,6 +154,123 @@ pub enum Command {
     },
     #[command(about = "Show version and platform")]
     Version,
+}
+
+#[derive(Args, Debug)]
+pub struct McpArgs {
+    #[command(subcommand)]
+    pub command: Option<McpCommand>,
+}
+
+#[derive(Subcommand, Debug)]
+pub enum McpCommand {
+    #[command(about = "Connect an AI app")]
+    Connect {
+        #[arg(value_name = "APP", help = "Such as claude, chatgpt, cursor, grok, or any other name")]
+        app: Option<String>,
+        #[arg(long, value_enum, help = "How much the app does on its own")]
+        mode: Option<ModeChoice>,
+    },
+    #[command(about = "Show what an AI app can do")]
+    Show {
+        #[arg(value_name = "APP")]
+        app: String,
+    },
+    #[command(about = "Change what an AI app can do")]
+    Access {
+        #[arg(value_name = "APP")]
+        app: String,
+        #[arg(long, value_enum, help = "How much the app does on its own")]
+        mode: Option<ModeChoice>,
+        #[arg(long, value_enum, value_delimiter = ',', help = "Abilities to turn on")]
+        on: Vec<AbilityChoice>,
+        #[arg(long, value_enum, value_delimiter = ',', help = "Abilities to turn off")]
+        off: Vec<AbilityChoice>,
+    },
+    #[command(about = "Disconnect an AI app")]
+    Disconnect {
+        #[arg(value_name = "APP")]
+        app: String,
+    },
+    #[command(about = "Hide mail from AI apps, or list what's hidden")]
+    Block {
+        #[arg(value_enum, value_name = "TYPE")]
+        kind: Option<BlockKind>,
+        #[arg(value_name = "NAME", help = "The address, folder, or label")]
+        value: Option<String>,
+        #[arg(long, value_name = "APP", help = "Hide it from one app only")]
+        app: Option<String>,
+    },
+    #[command(about = "Let AI apps see hidden mail again")]
+    Unblock {
+        #[arg(value_enum, value_name = "TYPE")]
+        kind: BlockKind,
+        #[arg(value_name = "NAME", help = "The address, folder, or label")]
+        value: Option<String>,
+        #[arg(long, value_name = "APP", help = "The app that it's hidden from")]
+        app: Option<String>,
+    },
+    #[command(about = "Answer AI apps that are waiting for you")]
+    Approve,
+    #[command(about = "Stop always letting an app send mail to someone")]
+    Forget {
+        #[arg(value_name = "APP")]
+        app: String,
+        #[arg(value_name = "ADDRESS")]
+        address: String,
+    },
+    #[command(about = "Watch what AI apps do as it happens")]
+    Watch,
+    #[command(about = "Show what AI apps did")]
+    Log {
+        #[arg(long, help = "Show today only")]
+        today: bool,
+    },
+    #[command(about = "Turn off every AI app at once")]
+    Stop,
+    #[command(about = "Turn AI apps on again")]
+    Start,
+    #[command(about = "Run the connection that an AI app starts by itself", hide = true)]
+    Serve {
+        #[arg(long, value_name = "ID")]
+        app: String,
+    },
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ModeChoice {
+    ReadOnly,
+    Ask,
+    Automatic,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AbilityChoice {
+    Read,
+    Write,
+    Organize,
+    Attachments,
+    People,
+    Rules,
+}
+
+#[derive(ValueEnum, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BlockKind {
+    Sender,
+    Folder,
+    Label,
+    Codes,
+}
+
+impl BlockKind {
+    pub fn code(self) -> &'static str {
+        match self {
+            BlockKind::Sender => "sender",
+            BlockKind::Folder => "folder",
+            BlockKind::Label => "label",
+            BlockKind::Codes => "codes",
+        }
+    }
 }
 
 #[derive(Subcommand, Debug)]

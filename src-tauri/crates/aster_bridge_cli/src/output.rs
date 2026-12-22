@@ -173,6 +173,11 @@ impl Output {
         self.palette.depth != ColorDepth::None
     }
 
+    #[cfg(test)]
+    pub(crate) fn ascii() -> Self {
+        Self { unicode: false, rich_unicode: false, ..Self::build(false, ColorChoice::Never, ThemeChoice::Dark, false, false) }
+    }
+
     pub fn animates(&self) -> bool {
         self.animate
     }
@@ -201,6 +206,11 @@ impl Output {
         } else {
             out_line!("  {}", text);
         }
+    }
+
+    pub fn line_as_written(&self, text: &str) {
+        let indent = if text.is_empty() { "" } else { "  " };
+        write_stdout_raw(&format!("{indent}{text}\n"));
     }
 
     pub fn blank(&self) {
@@ -339,6 +349,10 @@ impl Output {
     }
 
     pub fn banner(&self, tone: Tone, title: &str) {
+        self.line(self.titled(tone, title));
+    }
+
+    pub fn titled(&self, tone: Tone, title: &str) -> String {
         let lively = tone == Tone::Good || tone == Tone::Accent;
         let glyph = if lively {
             self.dot(tone)
@@ -350,18 +364,24 @@ impl Output {
         } else {
             self.bold(title)
         };
-        out_line!("  {} {}", glyph, title);
+        format!("{glyph} {title}")
     }
 
     pub fn fields(&self, rows: &[(&str, String)]) {
+        for line in self.field_lines(rows) {
+            out_line!("{}", line);
+        }
+    }
+
+    pub fn field_lines(&self, rows: &[(&str, String)]) -> Vec<String> {
         let width = rows
             .iter()
             .map(|(label, _)| visible_len(label))
             .max()
             .unwrap_or(0);
-        for (label, value) in rows {
-            out_line!("  {}  {}", self.dim(&pad(label, width)), value);
-        }
+        rows.iter()
+            .map(|(label, value)| format!("  {}  {}", self.dim(&pad(label, width)), value))
+            .collect()
     }
 
     pub fn steps(&self, rows: &[(String, String)]) {
@@ -874,6 +894,22 @@ mod tests {
         assert!(!out.animates());
         assert_eq!(out.accent("hi"), "hi");
         assert_eq!(out.bold("hi"), "hi");
+    }
+
+    #[test]
+    fn titles_have_no_symbol_in_front() {
+        for tone in [Tone::Good, Tone::Accent, Tone::Warn, Tone::Bad, Tone::Muted] {
+            assert_eq!(Output::ascii().titled(tone, "AI apps"), "AI apps");
+            assert!(!Output::true_color().titled(tone, "AI apps").contains(['\u{2726}', '\u{25cf}', '\u{2022}', '\u{2713}']));
+        }
+    }
+
+    #[test]
+    fn the_classic_console_gets_marks_that_its_font_has() {
+        let classic = Output { rich_unicode: false, ..Output::true_color() };
+        assert_eq!(classic.mark(Tone::Good), "\u{221a}");
+        assert_eq!(classic.mark(Tone::Bad), "\u{d7}");
+        assert_eq!(Output::true_color().mark(Tone::Good), "\u{2713}");
     }
 
     #[test]

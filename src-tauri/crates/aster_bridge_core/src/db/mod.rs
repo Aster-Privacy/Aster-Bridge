@@ -883,6 +883,11 @@ const USER_DATA_TABLES: &[&str] = &[
     "account_unbound_opening",
     "outbox",
     "pending_flag_push",
+    "mcp_app",
+    "mcp_block",
+    "mcp_allowed",
+    "mcp_activity",
+    "mcp_setting",
     "sqlite_sequence",
 ];
 
@@ -1591,6 +1596,7 @@ impl Database {
                 PRIMARY KEY (aster_id, bit)
              );",
         ).map_err(|e| e.to_string())?;
+        conn.execute_batch(crate::mcp::SCHEMA_SQL).map_err(|e| e.to_string())?;
 
         conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
@@ -4417,7 +4423,12 @@ impl Database {
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM outbox;
-                 DELETE FROM pending_flag_push;",
+                 DELETE FROM pending_flag_push;
+                 DELETE FROM mcp_app;
+                 DELETE FROM mcp_block;
+                 DELETE FROM mcp_allowed;
+                 DELETE FROM mcp_activity;
+                 DELETE FROM mcp_setting;",
             )?;
             conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
             Ok(())

@@ -853,6 +853,10 @@ pub struct AliasResponse {
     pub domain: String,
     pub is_enabled: bool,
     pub is_random: bool,
+    #[serde(default)]
+    pub encrypted_note: Option<String>,
+    #[serde(default)]
+    pub note_nonce: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2274,6 +2278,86 @@ impl ApiClient {
             return Err(map_response_error(resp).await);
         }
         Ok(())
+    }
+
+    async fn settle(resp: reqwest::Response) -> Result<reqwest::Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if is_plan_limit_error(status, &text) {
+            return Err(BridgeError::PlanLimit("plan limit reached".to_string()));
+        }
+        Err(map_error_body(status, &text))
+    }
+
+    fn mail_rule_url(&self, rule_id: &str) -> String {
+        format!("{}/mail/v1/mail-rules/{}", self.base_url, urlencoding_path(rule_id))
+    }
+
+    pub async fn list_mail_rules(&self, access_token: &str) -> Result<Vec<serde_json::Value>> {
+        #[derive(Deserialize)]
+        struct Listed {
+            rules: Vec<serde_json::Value>,
+        }
+        let url = format!("{}/mail/v1/mail-rules", self.base_url);
+        let resp = self.client.get(url).bearer_auth(access_token).send().await?;
+        Ok(Self::settle(resp).await?.json::<Listed>().await?.rules)
+    }
+
+    pub async fn create_mail_rule(&self, access_token: &str, rule: &serde_json::Value) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let url = format!("{}/mail/v1/mail-rules", self.base_url);
+        let resp = self.client.post(url).bearer_auth(access_token).json(rule).send().await?;
+        Ok(Self::settle(resp).await?.json::<Created>().await?.id)
+    }
+
+    pub async fn update_mail_rule(
+        &self,
+        access_token: &str,
+        rule_id: &str,
+        change: &serde_json::Value,
+    ) -> Result<()> {
+        let url = self.mail_rule_url(rule_id);
+        let resp = self.client.patch(url).bearer_auth(access_token).json(change).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn run_mail_rule(&self, access_token: &str, rule_id: &str) -> Result<()> {
+        let url = format!("{}/run-on-existing", self.mail_rule_url(rule_id));
+        let resp = self.client.post(url).bearer_auth(access_token).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn delete_mail_rule(&self, access_token: &str, rule_id: &str) -> Result<()> {
+        let url = self.mail_rule_url(rule_id);
+        let resp = self.client.delete(url).bearer_auth(access_token).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    fn alias_url(&self, alias_id: &str) -> String {
+        format!("{}/addresses/v1/aliases/{}", self.base_url, urlencoding_path(alias_id))
+    }
+
+    pub async fn update_alias(
+        &self,
+        access_token: &str,
+        alias_id: &str,
+        change: &serde_json::Value,
+    ) -> Result<()> {
+        let url = self.alias_url(alias_id);
+        let resp = self.client.patch(url).bearer_auth(access_token).json(change).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn delete_alias(&self, access_token: &str, alias_id: &str) -> Result<()> {
+        let url = self.alias_url(alias_id);
+        let resp = self.client.delete(url).bearer_auth(access_token).send().await?;
+        Self::settle(resp).await.map(drop)
     }
 
     pub async fn add_tag(&self, access_token: &str, item_ids: &[String], tag_token: &str) -> Result<()> {

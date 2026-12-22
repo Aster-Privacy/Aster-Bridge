@@ -1,0 +1,166 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use serde_json::json;
+
+use super::changes_tests::{office, Office};
+use super::policy::Mode;
+
+async fn office_with_aliases() -> Office {
+    let office = office().await;
+    office.alias("a1", "shop", true, Some("Online orders"));
+    office.alias("a2", "news", false, None);
+    office
+}
+
+#[tokio::test]
+async fn aliases_are_listed_with_their_notes() {
+    let office = office_with_aliases().await;
+    let text = office.ok("find_aliases", json!({})).await;
+    assert!(text.contains("shop@aster.test (on)") && text.contains("Note: Online orders"), "{text}");
+    assert!(text.contains("news@aster.test (off)"), "{text}");
+    let text = office.ok("find_aliases", json!({"query": "orders"})).await;
+    assert!(text.contains("shop@") && !text.contains("news@"), "{text}");
+    let text = office.ok("find_aliases", json!({"query": "zebra"})).await;
+    assert!(text.contains("No aliases match"), "{text}");
+}
+
+#[tokio::test]
+async fn a_long_list_continues() {
+    let office = office().await;
+    for number in 0..5 {
+        office.alias(&format!("a{number}"), &format!("box{number}"), true, None);
+    }
+    let first = office.ok("find_aliases", json!({"limit": 3})).await;
+    assert!(first.contains("box2@") && !first.contains("box3@"), "{first}");
+    assert!(first.contains("\"start\": 3"), "{first}");
+    let rest = office.ok("find_aliases", json!({"start": 3})).await;
+    assert!(rest.contains("box3@") && rest.contains("box4@") && !rest.contains("box2@"), "{rest}");
+}
+
+#[tokio::test]
+async fn turning_an_alias_off_always_asks() {
+    let office = office_with_aliases().await;
+    office.mode(Mode::Automatic);
+    let call = office.start("save_alias", json!({"alias": "Shop@aster.test", "on": false}));
+    let shown = office.reply_to_question(true, false).await.to_string();
+    assert!(shown.contains("shop@aster.test") && shown.contains("stops arriving"), "{shown}");
+    let reply = Office::finish(call).await;
+    assert!(reply.text.contains("Turned off shop@aster.test"), "{}", reply.text);
+    let sent = office.asked_the_server("PATCH /addresses/v1/aliases/a1");
+    assert_eq!(sent, [json!({"is_enabled": false})]);
+}
+
+#[tokio::test]
+async fn a_note_is_encrypted_before_it_leaves() {
+    let office = office_with_aliases().await;
+    office
+        .ok("save_alias", json!({"alias": "news@aster.test", "note": "Weekly reading"}))
+        .await;
+    let sent = office.asked_the_server("PATCH /addresses/v1/aliases/a2");
+    assert!(!sent[0].to_string().contains("Weekly"), "{}", sent[0]);
+    let saved = &office.aliases()[1];
+    assert_eq!(office.opened(&saved["encrypted_note"], &saved["note_nonce"]), "Weekly reading");
+    let call = office.start("save_alias", json!({"alias": "news@aster.test", "note": ""}));
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    let sent = office.asked_the_server("PATCH /addresses/v1/aliases/a2");
+    assert_eq!(sent[1], json!({"encrypted_note": null, "note_nonce": null}));
+}
+
+#[tokio::test]
+async fn unclear_alias_changes_are_explained() {
+    let office = office_with_aliases().await;
+    for (args, part) in [
+        (json!({"on": true}), "\"alias\" is missing"),
+        (json!({"alias": "shop@aster.test"}), "\"on\" or \"note\""),
+        (json!({"alias": "new@aster.test", "on": true}), "create it in Aster Mail"),
+        (json!({"alias": "shop@aster.test", "note": "x".repeat(501)}), "500"),
+    ] {
+        let text = office.refused("save_alias", args.clone()).await;
+        assert!(text.contains(part), "{args}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn deleting_an_alias_always_asks() {
+    let office = office_with_aliases().await;
+    office.mode(Mode::Automatic);
+    let call = office.start("delete_alias", json!({"alias": "shop@aster.test"}));
+    let shown = office.reply_to_question(true, false).await.to_string();
+    assert!(shown.contains("Delete an alias") && shown.contains("shop@aster.test"), "{shown}");
+    assert!(shown.contains("stops arriving"), "{shown}");
+    let reply = Office::finish(call).await;
+    assert!(!reply.failed, "{}", reply.text);
+    assert_eq!(office.aliases().len(), 1);
+    assert_eq!(office.outcomes()[0].0, "delete_alias");
+}
+
+#[tokio::test]
+async fn a_refusal_to_delete_is_passed_on() {
+    let office = office_with_aliases().await;
+    office.server_refuses(403, json!({"error": "Wait 30 days"}));
+    let call = office.start("delete_alias", json!({"alias": "a1"}));
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert!(reply.failed && reply.text.contains("30 days"), "{}", reply.text);
+}
+
+#[tokio::test]
+async fn a_read_only_app_can_only_look_at_aliases() {
+    let office = office_with_aliases().await;
+    office.mode(Mode::ReadOnly);
+    office.ok("find_aliases", json!({})).await;
+    office.refused("save_alias", json!({"alias": "a1", "on": false})).await;
+    office.refused("delete_alias", json!({"alias": "a1"})).await;
+    assert_eq!(office.aliases()[0]["is_enabled"], json!(true));
+}
+
+#[tokio::test]
+async fn turning_an_alias_on_or_changing_its_note_does_not_ask() {
+    let office = office_with_aliases().await;
+    let text = office.ok("save_alias", json!({"alias": "a2", "on": true, "note": "Letters"})).await;
+    assert!(text.contains("Turned on news@aster.test"), "{text}");
+    assert!(office.waiting().await.is_empty());
+}
+
+#[tokio::test]
+async fn replacing_a_note_asks_and_shows_the_old_one() {
+    let office = office_with_aliases().await;
+    let change = json!({"alias": "a1", "note": "Letters"});
+    let call = office.start("save_alias", change.clone());
+    let shown = office.reply_to_question(false, false).await["fields"].to_string();
+    assert!(shown.contains("Letters") && shown.contains("Online orders"), "{shown}");
+    assert!(Office::finish(call).await.failed);
+    office.mode(Mode::Automatic);
+    office.ok("save_alias", change).await;
+}
+
+#[tokio::test]
+async fn a_note_bridge_cannot_read_is_not_replaced_quietly() {
+    let office = office_with_aliases().await;
+    office.alias("a3", "bank", true, Some("Statements"));
+    office.spoil_the_last_note();
+    let list = office.ok("find_aliases", json!({"query": "bank"})).await;
+    assert!(list.contains("can't be read"), "{list}");
+    let call = office.start("save_alias", json!({"alias": "a3", "note": "Money"}));
+    let shown = office.reply_to_question(false, false).await["fields"].to_string();
+    assert!(shown.contains("Money") && shown.contains("can't be read"), "{shown}");
+    assert!(Office::finish(call).await.failed);
+}

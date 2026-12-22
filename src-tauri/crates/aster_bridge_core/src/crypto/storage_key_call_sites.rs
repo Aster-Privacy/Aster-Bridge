@@ -38,7 +38,7 @@ const TEST_ONLY_FILES: &[&str] = &["protocol_harness.rs"];
 const ALLOWED: &[(&str, &str, usize)] = &[
     ("auth/session.rs", "storage_key_candidates(", 1),
     ("crypto/alias.rs", "derive_storage_key(", 2),
-    ("crypto/alias.rs", "storage_key_candidates(", 1),
+    ("crypto/alias.rs", "storage_key_candidates(", 2),
     ("crypto/attachment.rs", "encrypt_pbkdf2_envelope(", 1),
     ("crypto/envelope.rs", "encrypt_pbkdf2_envelope(", 1),
     ("crypto/envelope.rs", "pbkdf2_hmac", 2),

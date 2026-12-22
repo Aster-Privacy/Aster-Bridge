@@ -118,3 +118,77 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
     }
     false
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Occurrence {
+    pub member: usize,
+    pub starts_ms: i64,
+    pub ends_ms: i64,
+    pub all_day: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Occurrences {
+    pub found: Vec<Occurrence>,
+    pub partial: bool,
+}
+
+pub(crate) fn occurrences(members: &[&Map<String, Value>], range_start: i64, range_end: i64) -> Occurrences {
+    let mut out = Occurrences::default();
+    if range_end <= range_start {
+        return out;
+    }
+    let override_ids: Vec<i64> = members
+        .iter()
+        .filter_map(|m| normalize_identifier(m.get("recurrence_id")))
+        .filter_map(|id| iso_to_ms(&id))
+        .collect();
+    let mut budget = Budget::new();
+    for (member, blob) in members.iter().enumerate() {
+        let Some(span) = span_of(blob) else {
+            continue;
+        };
+        let length = span.ends_ms.saturating_sub(span.starts_ms).max(0);
+        let mut add = |starts_ms: i64| {
+            let ends_ms = starts_ms.saturating_add(length);
+            if instance_overlaps(starts_ms, ends_ms, span.all_day, range_start, range_end) {
+                out.found.push(Occurrence {
+                    member,
+                    starts_ms,
+                    ends_ms,
+                    all_day: span.all_day,
+                });
+            }
+        };
+        let is_override = normalize_identifier(blob.get("recurrence_id")).is_some();
+        let rule = if is_override { None } else { blob_rule(blob) };
+        let Some(rule) = rule else {
+            add(span.starts_ms);
+            continue;
+        };
+        let zone = series_zone(&rule, span.starts_ms, span.all_day);
+        let extra_keys: BTreeSet<String> = override_ids
+            .iter()
+            .map(|ms| exception_key(*ms, span.all_day, &zone))
+            .collect();
+        let exceptions = normalize_iso_list(blob.get("recurrence_exceptions"), MAX_BLOB_EXDATES);
+        let series = Series {
+            start_ms: span.starts_ms,
+            end_ms: span.ends_ms,
+            all_day: span.all_day,
+            rule: &rule,
+            exceptions: &exceptions,
+        };
+        let expansion = occurrence_starts(
+            &series,
+            &extra_keys,
+            range_start,
+            range_end,
+            &mut budget,
+            MAX_WINDOW_RESULTS,
+        );
+        expansion.starts.iter().for_each(|start| add(*start));
+        out.partial |= expansion.capped || has_period_dates(blob);
+    }
+    out
+}

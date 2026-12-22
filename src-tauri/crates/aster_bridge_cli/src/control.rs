@@ -266,7 +266,7 @@ fn outdated_service() -> CliError {
     )
 }
 
-fn unknown_operation(err: &CliError) -> bool {
+pub(crate) fn unknown_operation(err: &CliError) -> bool {
     err.code == CODE_USAGE && err.message.starts_with("Unknown operation")
 }
 

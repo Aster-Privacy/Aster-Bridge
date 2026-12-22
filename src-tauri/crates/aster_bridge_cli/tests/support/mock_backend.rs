@@ -82,6 +82,7 @@ struct Inner {
     plan_calls: AtomicUsize,
     sync_calls: AtomicUsize,
     code_requests: Mutex<Vec<CodeRequest>>,
+    sent: Mutex<Vec<Value>>,
     user_id: Uuid,
     device_id: Uuid,
 }
@@ -106,6 +107,7 @@ impl Mock {
             plan_calls: AtomicUsize::new(0),
             sync_calls: AtomicUsize::new(0),
             code_requests: Mutex::new(Vec::new()),
+            sent: Mutex::new(Vec::new()),
             user_id: Uuid::new_v4(),
             device_id: Uuid::new_v4(),
         });
@@ -129,6 +131,10 @@ impl Mock {
 
     pub fn set_code_status(&self, status: CodeStatus) {
         *self.inner.code_status.lock().unwrap() = status;
+    }
+
+    pub fn sent(&self) -> Vec<Value> {
+        self.inner.sent.lock().unwrap().clone()
     }
 
     pub fn set_plan(&self, plan: Plan) {
@@ -188,6 +194,7 @@ fn router(inner: Arc<Inner>) -> Router {
         .route("/core/v1/billing/plan", get(plan))
         .route("/bridge/v1/messages/sync", get(sync))
         .route("/bridge/v1/messages", get(list_mail))
+        .route("/bridge/v1/send", post(send_mail))
         .route("/mail/v1/drafts", get(list_drafts))
         .route("/addresses/v1/aliases", get(list_aliases))
         .route("/addresses/v1/domains", get(list_domains))
@@ -385,6 +392,11 @@ async fn list_aliases() -> Json<Value> {
 
 async fn list_domains() -> Json<Value> {
     Json(json!({ "domains": [], "total": 0, "max_domains": 0 }))
+}
+
+async fn send_mail(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Json<Value> {
+    inner.sent.lock().unwrap().push(body);
+    Json(json!({ "success": true }))
 }
 
 async fn list_labels() -> Json<Value> {

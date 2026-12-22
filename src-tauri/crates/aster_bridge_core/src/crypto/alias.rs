@@ -194,6 +194,49 @@ pub fn decrypt_display_name(
     aes_gcm_decrypt_with_candidates(derived_keys, encrypted_display_name, display_name_nonce)
 }
 
+pub(crate) struct OpenedAlias {
+    pub local_part: Option<String>,
+    pub note: Option<String>,
+}
+
+pub(crate) fn open_aliases(
+    passphrase: &[u8],
+    vault_storage_keys: &[Zeroizing<[u8; 32]>],
+    owner: &uuid::Uuid,
+    aliases: &[crate::api_client::AliasResponse],
+) -> Vec<OpenedAlias> {
+    let keys = storage_key_candidates(passphrase, vault_storage_keys);
+    let open = |alias: &crate::api_client::AliasResponse| OpenedAlias {
+        local_part: decrypt_alias_local_part(
+            &keys,
+            &alias.encrypted_local_part,
+            &alias.local_part_nonce,
+            alias.is_random,
+        )
+        .ok()
+        .or_else(|| migrated_alias_field(&keys, owner, alias, false))
+        .filter(|local_part| !local_part.is_empty()),
+        note: alias
+            .encrypted_note
+            .as_deref()
+            .zip(alias.note_nonce.as_deref())
+            .and_then(|(note, nonce)| decrypt_display_name(&keys, note, nonce).ok()),
+    };
+    aliases.iter().map(open).collect()
+}
+
+pub(crate) fn encrypt_alias_note(key: &[u8; 32], note: &str) -> Result<(String, String)> {
+    use rand_core::RngCore;
+    let failed = || BridgeError::Crypto("couldn't encrypt the note".to_string());
+    let cipher = Aes256Gcm::new_from_slice(key).map_err(|_| failed())?;
+    let mut nonce = [0u8; 12];
+    rand_core::OsRng.fill_bytes(&mut nonce);
+    let sealed = cipher
+        .encrypt(Nonce::from_slice(&nonce), note.as_bytes())
+        .map_err(|_| failed())?;
+    Ok((STANDARD.encode(sealed), STANDARD.encode(nonce)))
+}
+
 // Mirrors compute_alias_hash (aliases.ts):
 //   HMAC-SHA256(key = SHA-256(derived_key || "astermail-alias-hmac-v1"),
 //               data = normalize(local) + "@" + domain)

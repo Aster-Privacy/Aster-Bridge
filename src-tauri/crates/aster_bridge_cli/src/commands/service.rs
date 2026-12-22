@@ -102,7 +102,7 @@ fn current_exe() -> CliResult<PathBuf> {
     })
 }
 
-fn service_exe(launch_command: Option<&OsStr>) -> CliResult<PathBuf> {
+pub(super) fn service_exe(launch_command: Option<&OsStr>) -> CliResult<PathBuf> {
     let Some(value) = launch_command.filter(|v| !v.is_empty()) else {
         return current_exe();
     };
@@ -117,7 +117,7 @@ fn service_exe(launch_command: Option<&OsStr>) -> CliResult<PathBuf> {
     Ok(path)
 }
 
-fn launch_command_from_env() -> Option<std::ffi::OsString> {
+pub(super) fn launch_command_from_env() -> Option<std::ffi::OsString> {
     if cfg!(target_os = "linux") {
         std::env::var_os(LAUNCH_COMMAND_ENV)
     } else {

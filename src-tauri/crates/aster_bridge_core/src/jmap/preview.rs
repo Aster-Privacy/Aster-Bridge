@@ -113,7 +113,7 @@ fn is_invisible(c: char) -> bool {
     )
 }
 
-fn entity_len(s: &str) -> Option<usize> {
+pub(crate) fn entity_len(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let end = bytes.iter().take(33).position(|&b| b == b';')?;
     if end < 2 {
@@ -125,7 +125,7 @@ fn entity_len(s: &str) -> Option<usize> {
         .then_some(end + 1)
 }
 
-fn tag_end(s: &str) -> Option<usize> {
+pub(crate) fn tag_end(s: &str) -> Option<usize> {
     let mut quote = 0u8;
     let mut value_next = false;
     for (i, &b) in s.as_bytes().iter().enumerate() {
@@ -146,10 +146,10 @@ fn tag_end(s: &str) -> Option<usize> {
             _ => value_next = false,
         }
     }
-    s.find('>')
+    None
 }
 
-fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
+pub(crate) fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let needle = name.as_bytes();
     let mut from = 0;
@@ -167,7 +167,7 @@ fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
     None
 }
 
-fn tag_name(s: &str) -> &str {
+pub(crate) fn tag_name(s: &str) -> &str {
     let end = s
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .unwrap_or(s.len());
@@ -349,6 +349,13 @@ mod tests {
     #[test]
     fn images_and_links_make_no_text_and_are_never_fetched() {
         assert_eq!(from_html("<img src=\"https://tracker.example/p.gif\" alt=\"pixel\"><a href=\"https://example.com\"><img src=\"cid:logo\"></a>"), "");
+    }
+
+    #[test]
+    fn many_unfinished_quotes_are_read_quickly() {
+        let started = std::time::Instant::now();
+        assert_eq!(from_html(&"<a =\">\"".repeat(20_000)), "");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

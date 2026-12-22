@@ -739,6 +739,16 @@ impl CalendarCache {
         self.rows.get(id)
     }
 
+    pub fn has_unreadable_events(&self, calendar_id: &Uuid) -> bool {
+        self.index
+            .get(calendar_id)
+            .is_some_and(|index| !index.unrendered_uids.is_empty())
+            || self
+                .rows
+                .values()
+                .any(|row| row.calendar_id == *calendar_id && row.entry().is_none())
+    }
+
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }

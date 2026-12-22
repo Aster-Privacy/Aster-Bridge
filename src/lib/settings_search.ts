@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Aster Communications Inc.
 
-export type SettingsSearchTab = "status" | "passwords" | "settings";
+export type SettingsSearchTab = "status" | "passwords" | "ai_apps" | "settings";
 
 export type SettingsSearchGroup =
   | "connection"
@@ -13,6 +13,9 @@ export type SettingsSearchGroup =
   | "tls"
   | "new_password"
   | "saved_passwords"
+  | "ai_apps"
+  | "ai_activity"
+  | "ai_blocked"
   | "general"
   | "send_addresses"
   | "builtin_tags"
@@ -47,6 +50,9 @@ export const SETTINGS_SEARCH_GROUP_KEYS: Record<SettingsSearchGroup, string> = {
   tls: "section_tls",
   new_password: "passwords_new_section",
   saved_passwords: "passwords_saved_section",
+  ai_apps: "ai_tab_apps",
+  ai_activity: "ai_tab_activity",
+  ai_blocked: "ai_tab_blocked",
   general: "section_general",
   send_addresses: "section_send_addresses",
   builtin_tags: "section_builtin_tags",
@@ -62,15 +68,18 @@ export const SETTINGS_SEARCH_GROUP_KEYS: Record<SettingsSearchGroup, string> = {
 export const SETTINGS_SEARCH_TAB_KEYS: Record<SettingsSearchTab, string> = {
   status: "nav_configuration",
   passwords: "nav_app_passwords",
+  ai_apps: "nav_ai_apps",
   settings: "nav_settings",
 };
 
 const STATUS_GROUPS: ReadonlySet<SettingsSearchGroup> = new Set(["connection", "incoming", "outgoing", "jmap", "carddav", "pop3", "tls"]);
 const PASSWORD_GROUPS: ReadonlySet<SettingsSearchGroup> = new Set(["new_password", "saved_passwords"]);
+const AI_GROUPS: ReadonlySet<SettingsSearchGroup> = new Set(["ai_apps", "ai_activity", "ai_blocked"]);
 
 export function settings_search_tab(group: SettingsSearchGroup): SettingsSearchTab {
   if (STATUS_GROUPS.has(group)) return "status";
   if (PASSWORD_GROUPS.has(group)) return "passwords";
+  if (AI_GROUPS.has(group)) return "ai_apps";
   return "settings";
 }
 
@@ -136,6 +145,10 @@ export const SETTINGS_SEARCH_REGISTRY: SettingsSearchEntry[] = [
   { id: "tls_cert_path", group: "tls", label_key: "tls_cert_path", keywords_key: "search_kw_tls", requires: "tls" },
   { id: "new_password", group: "new_password", label_key: "passwords_new_section", description_key: "passwords_subtitle", keywords_key: "search_kw_new_password", requires: "bridge_access" },
   { id: "saved_passwords", group: "saved_passwords", label_key: "passwords_saved_section", keywords_key: "search_kw_saved_passwords", requires: "bridge_access" },
+  { id: "ai_connect", group: "ai_apps", label_key: "nav_ai_apps", keywords_key: "search_kw_ai_apps", requires: "bridge_access" },
+  { id: "ai_activity", group: "ai_activity", label_key: "ai_tab_activity", keywords_key: "search_kw_ai_apps", requires: "bridge_access" },
+  { id: "ai_block", group: "ai_blocked", label_key: "ai_block_section", description_key: "ai_block_hint", keywords_key: "search_kw_ai_blocked", requires: "bridge_access" },
+  { id: "ai_codes", group: "ai_blocked", label_key: "ai_codes_title", description_key: "ai_codes_body", keywords_key: "search_kw_ai_blocked", requires: "bridge_access" },
   { id: "launch_on_startup", group: "general", label_key: "launch_on_startup", description_key: "launch_on_startup_hint", keywords_key: "search_kw_launch_on_startup" },
   { id: "close_to_tray", group: "general", label_key: "close_to_tray", description_key: "close_to_tray_hint", keywords_key: "search_kw_close_to_tray" },
   { id: "run_in_background", group: "general", label_key: "run_in_background", description_key: "run_in_background_hint", keywords_key: "search_kw_run_in_background" },

@@ -23,6 +23,9 @@ mod tz;
 mod windows_zones;
 mod write;
 
+pub(crate) use timerange::occurrences;
+pub(crate) use tz::{host_tz, valid_time_zone};
+
 #[cfg(test)]
 mod tests;
 
@@ -162,6 +165,11 @@ pub fn parse_component(body: &str) -> Result<Component, IcsError> {
 
 pub fn merge_component(existing: Option<&Map<String, Value>>, component: &Component) -> Result<Map<String, Value>, IcsError> {
     merge::merge_component(existing, component)
+}
+
+pub(crate) fn all_day_range(starts_ms: i64, ends_ms: i64) -> (String, String) {
+    let first = civil::format_basic_date(&tz::all_day_date(starts_ms, None));
+    (first, write::all_day_last_key(starts_ms, ends_ms))
 }
 
 pub fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, end_ms: Option<i64>) -> bool {

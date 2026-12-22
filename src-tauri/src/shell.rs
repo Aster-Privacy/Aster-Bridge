@@ -62,7 +62,7 @@ pub fn hide_main_window(app: &AppHandle) {
 }
 
 fn emit_action(app: &AppHandle, action: &str) {
-    if matches!(action, "settings" | "status" | "passwords" | "check_updates") {
+    if matches!(action, "settings" | "status" | "passwords" | "ai_apps" | "check_updates") {
         show_main_window(app);
     }
     let _ = app.emit("menu_action", action);
@@ -127,7 +127,8 @@ pub fn install_app_menu(app: &tauri::App) -> tauri::Result<()> {
         &[
             &MenuItem::with_id(app, "status", "Status", true, Some("CmdOrCtrl+1"))?,
             &MenuItem::with_id(app, "passwords", "App Passwords", true, Some("CmdOrCtrl+2"))?,
-            &MenuItem::with_id(app, "settings", "Settings", true, Some("CmdOrCtrl+3"))?,
+            &MenuItem::with_id(app, "ai_apps", "AI Apps", true, Some("CmdOrCtrl+3"))?,
+            &MenuItem::with_id(app, "settings", "Settings", true, Some("CmdOrCtrl+4"))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "sync_now", "Sync Now", true, Some("CmdOrCtrl+R"))?,
             &MenuItem::with_id(app, "toggle_bridge", "Start or Stop Bridge", true, None::<&str>)?,
@@ -181,7 +182,8 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
                 let _ = open::that(dir);
             });
         }
-        "settings" | "status" | "passwords" | "check_updates" | "sync_now" | "toggle_bridge" => {
+        "settings" | "status" | "passwords" | "ai_apps" | "check_updates" | "sync_now"
+        | "toggle_bridge" => {
             emit_action(app, id)
         }
         _ => {}

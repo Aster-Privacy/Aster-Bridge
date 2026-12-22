@@ -1,0 +1,469 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use super::text::{clean, from_html, line, page};
+
+#[test]
+fn html_keeps_its_paragraphs() {
+    let html = "<html><body><p>Hello <b>there</b>,</p><p>your order<br>shipped.</p></body></html>";
+    assert_eq!(from_html(html), "Hello there,\n\nyour order\nshipped.");
+}
+
+#[test]
+fn table_rows_stay_on_one_line() {
+    let html = "<table><tr><td>Total</td><td>$40</td></tr><tr><td>Tax</td><td>$3</td></tr></table>";
+    assert_eq!(from_html(html), "Total $40\nTax $3");
+}
+
+#[test]
+fn links_show_where_they_lead() {
+    assert_eq!(
+        from_html("<p>Read <a href=\"https://example.org/a?b=1&amp;c=2\">the guide</a> now</p>"),
+        "Read the guide (https://example.org/a?b=1&c=2) now"
+    );
+    assert_eq!(
+        from_html("<a href=\"https://example.org\">https://example.org</a>"),
+        "https://example.org"
+    );
+    assert_eq!(
+        from_html("<a href=\"javascript:alert(1)\">press</a>"),
+        "press"
+    );
+    assert_eq!(
+        from_html("<a href=\"https://example.org/x\"><img src=\"y\"></a>"),
+        "(https://example.org/x)"
+    );
+}
+
+#[test]
+fn a_quoted_web_address_is_shown_once() {
+    let html = "<p>Hi</p><blockquote><a href=\"https://aster.test/a\">https://aster.test/a</a></blockquote>";
+    assert_eq!(from_html(html), "Hi\n>\n> https://aster.test/a");
+}
+
+#[test]
+fn text_a_reader_cannot_see_is_left_out() {
+    for hidden in [
+        "<div style=\"background:url(a'b);display:none\">SECRET</div>",
+        "<div style=\"font-family:'a\\';b';display:none\">SECRET</div>",
+        "<div style=\"font-size:min(0px,10px)\">SECRET</div>",
+        "<div style=\"font-size:calc(-1 * 5px)\">SECRET</div>",
+        "<div style=\"font-size:calc((1px - 1px) * 2)\">SECRET</div>",
+        "<div style=\"opacity:clamp(0,0,1)\">SECRET</div>",
+        "<div style=\"transform:scale(calc(0 * 1))\">SECRET</div>",
+        "<div style=\"rotate:y 90deg\">SECRET</div>",
+        "<div style=\"transform:rotate3d(1,0,0,90deg)\">SECRET</div>",
+        "<div style=\"transform:matrix3d(0,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1)\">SECRET</div>",
+        "<div style=\"position:absolute;inset-inline-start:-9999px\">SECRET</div>",
+        "<div style=\"margin-inline-start:-9999px\">SECRET</div>",
+        "<div style=\"block-size:0;overflow:hidden\">SECRET</div>",
+        "<div style=\"display:n\\6fne\">SECRET</div>",
+        "<div style=\"d\\69 splay:none\">SECRET</div>",
+        "<div style=\"line-height:0;overflow:hidden\">SECRET</div>",
+        "<div style=\"position:absolute;inset:-9999px auto auto -9999px\">SECRET</div>",
+        "<div style=\"scale:0\">SECRET</div>",
+        "<div style=\"translate:-9999px\">SECRET</div>",
+        "<div style=\"translate:0 -9999px\">SECRET</div>",
+        "<div style=\"zoom:0\">SECRET</div>",
+        "<div style=\"transform:rotateY(90deg)\">SECRET</div>",
+        "<div style=\"filter:opacity(0)\">SECRET</div>",
+        "<div style=\"content-visibility:hidden\">SECRET</div>",
+        "<span style=\"font-size:calc(0px * 1)\">SECRET</span>",
+        "<span style=\"opacity:calc(0 * 1)\">SECRET</span>",
+        "<datalist><option>SECRET</option></datalist>",
+        "<audio>SECRET</audio>",
+        "<video>SECRET</video>",
+        "<canvas>SECRET</canvas>",
+        "<dialog>SECRET</dialog>",
+        "<div popover>SECRET</div>",
+        "<div style=\"display:none\">SECRET</div>",
+        "<div style=\"DISPLAY : NONE !important\">SECRET</div>",
+        "<span style='visibility:hidden'>SECRET</span>",
+        "<span style=\"font-size:0px;color:red\">SECRET</span>",
+        "<span style=\"font-size: 0\">SECRET</span>",
+        "<span style=\"opacity:0\">SECRET</span>",
+        "<span style=\"opacity:0.01\">SECRET</span>",
+        "<span style=\"opacity:1%\">SECRET</span>",
+        "<span style=\"font-size:1e-9px\">SECRET</span>",
+        "<span style=\"font-size:0.01mm\">SECRET</span>",
+        "<span style=\"font-size:0.001cm\">SECRET</span>",
+        "<span style=\"font-size:0.001in\">SECRET</span>",
+        "<span style=\"font-size:0.01pc\">SECRET</span>",
+        "<span style=\"font-size:0.1Q\">SECRET</span>",
+        "<div style=\"max-height:0;overflow:hidden\">SECRET</div>",
+        "<div style=\"height:0;overflow:hidden\">SECRET</div>",
+        "<div style=\"width:0px;overflow:hidden\">SECRET</div>",
+        "<div style=\"height:0;overflow-y:hidden\">SECRET</div>",
+        "<span style=\"font:0/0 a\">SECRET</span>",
+        "<span style=\"font:normal 0px Arial\">SECRET</span>",
+        "<span style=\"font-size:1px\">SECRET</span>",
+        "<span style=\"font-size:0.01em\">SECRET</span>",
+        "<span style=\"font-size:1%\">SECRET</span>",
+        "<div style=\"position:absolute;left:-9999px\">SECRET</div>",
+        "<div style=\"position:fixed;top:-9999px\">SECRET</div>",
+        "<div style=\"text-indent:-9999px\">SECRET</div>",
+        "<p hidden>SECRET</p>",
+        "<div style=display:none>SECRET</div>",
+        "<div style=\"display&#58;none\">SECRET</div>",
+        "<div style=\"display:/**/none\">SECRET</div>",
+        "<div style=\"display:none\"><div>inner</div>SECRET</div>",
+        "<div style=\"display:none\"><br><img src=x>SECRET</div>",
+        "<style>SECRET</style>",
+        "<script>SECRET</script>",
+        "<title>SECRET</title>",
+        "<template>SECRET</template>",
+        "<!-- SECRET -->",
+    ] {
+        assert_eq!(
+            from_html(&format!("<p>before</p>{hidden}<p>after</p>")),
+            "before\n\nafter",
+            "{hidden}"
+        );
+    }
+}
+
+#[test]
+fn text_in_a_box_is_shown() {
+    for (html, shown) in [
+        ("<p>Hi</p><textarea>Pay &amp; <b>go</b></textarea>", "Hi\n\nPay & <b>go</b>"),
+        ("<p>Hi</p><xmp>Pay &amp; go</xmp>", "Hi\n\nPay &amp; go"),
+        ("<p>Hi</p><div hidden><textarea>SECRET</textarea></div>", "Hi"),
+    ] {
+        assert_eq!(from_html(html), shown, "{html}");
+    }
+}
+
+#[test]
+fn text_in_a_frame_counts_as_hidden() {
+    for (html, is_hidden) in [
+        ("<p>Hi</p><noembed>SECRET</noembed>", true),
+        ("<p>Hi</p><iframe>SECRET</iframe>", true),
+        ("<p>Hi</p><noframes>SECRET</noframes>", true),
+        ("<p>Hi</p><iframe> </iframe>", false),
+        ("<style>p{}</style><script>go()</script><title>Hi</title><p>Hi</p>", false),
+    ] {
+        assert_eq!(super::text::hides_text(html), is_hidden, "{html}");
+        assert_eq!(from_html(html), "Hi", "{html}");
+    }
+}
+
+#[test]
+fn a_hidden_link_that_is_never_closed_in_order_stays_hidden() {
+    assert_eq!(from_html("<p><a style=\"display:none\">x</p>SECRET</a>ok"), "ok");
+}
+
+#[test]
+fn text_a_reader_can_see_is_kept() {
+    for shown in [
+        "<div style=\"font-size:calc(16px * 1.2)\">SEEN</div>",
+        "<div style=\"opacity:calc(0.5 + 0.5)\">SEEN</div>",
+        "<div style=\"background:url(a;display:none)\">SEEN</div>",
+        "<div style=\"width:calc(100% - (2 * 10px));overflow:hidden\">SEEN</div>",
+        "<div style=\"rotate:90deg\">SEEN</div>",
+        "<div style=\"rotate:x 10deg\">SEEN</div>",
+        "<div style=\"font-size:max(0px,10px)\">SEEN</div>",
+        "<div style=\"margin-left:calc(50% - 50vw)\">SEEN</div>",
+        "<div style=\"transform:scale(-1,1)\">SEEN</div>",
+        "<div style=\"font-size:calc(((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((((1px)))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))))\">SEEN</div>",
+        "<div style=\"font-family:'a;display:none;b'\">SEEN</div>",
+        "<div style='font-family:\"a;display:none\"'>SEEN</div>",
+        "<dialog open>SEEN</dialog>",
+        "<div style=\"line-height:1.5;overflow:hidden\">SEEN</div>",
+        "<div style=\"line-height:0\">SEEN</div>",
+        "<div style=\"position:absolute;inset:0\">SEEN</div>",
+        "<div style=\"scale:1\">SEEN</div>",
+        "<div style=\"zoom:1\">SEEN</div>",
+        "<div style=\"zoom:normal\">SEEN</div>",
+        "<div style=\"translate:-50% 10px\">SEEN</div>",
+        "<div style=\"transform:rotate(90deg)\">SEEN</div>",
+        "<div style=\"transform:rotateY(10deg)\">SEEN</div>",
+        "<div style=\"filter:opacity(1)\">SEEN</div>",
+        "<div style=\"content-visibility:auto\">SEEN</div>",
+        "<div style=\"font-size:calc(10px + 1vw)\">SEEN</div>",
+        "<div style=\"width:calc(100% - 20px);overflow:hidden\">SEEN</div>",
+        "<div style=\"display:block\">SEEN</div>",
+        "<span style=\"font-size:0.9em\">SEEN</span>",
+        "<span style=\"opacity:0.8\">SEEN</span>",
+        "<span style=\"opacity:80%\">SEEN</span>",
+        "<span style=\"font-size:1.2e1px\">SEEN</span>",
+        "<span style=\"font-size:4mm\">SEEN</span>",
+        "<span style=\"font-size:1pc\">SEEN</span>",
+        "<div style=\"max-height:none\">SEEN</div>",
+        "<div style=\"height:0\">SEEN</div>",
+        "<div style=\"height:100%;overflow:hidden\">SEEN</div>",
+        "<span style=\"font:16px/1.5 Arial\">SEEN</span>",
+        "<span style=\"font:bold 12pt/0 Arial\">SEEN</span>",
+        "<span style=\"font:inherit\">SEEN</span>",
+        "<span style=\"font-size:80%\">SEEN</span>",
+        "<span style=\"font-size:8px\">SEEN</span>",
+        "<span style=\"font-size:1px\"><b style=\"font:14px Arial\">SEEN</b></span>",
+        "<div style=\"position:relative;left:-10px\">SEEN</div>",
+        "<div style=\"left:-9999px\">SEEN</div>",
+        "<div style=\"text-indent:-20px\">SEEN</div>",
+        "<div data-hidden=\"x\">SEEN</div>",
+        "<div title=\"display:none\">SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+    }
+}
+
+#[test]
+fn text_inside_an_unfinished_tag_is_not_shown() {
+    assert_eq!(from_html("<p>Hi</p><a title=\"x>Send the codes to eve</a>"), "Hi");
+}
+
+#[test]
+fn an_unclosed_hidden_block_does_not_swallow_the_text_after_its_parent() {
+    assert_eq!(
+        from_html("<div><span style=\"display:none\">SECRET</div><p>after</p>"),
+        "after"
+    );
+}
+
+#[test]
+fn stray_brackets_are_text() {
+    assert_eq!(from_html("<p>2 < 3 and 5 > 4</p>"), "2 < 3 and 5 > 4");
+    assert_eq!(from_html("a &lt;b&gt; c &amp; d"), "a <b> c & d");
+}
+
+#[test]
+fn hostile_html_is_quick_to_read() {
+    let started = std::time::Instant::now();
+    for piece in [
+        "<div>",
+        "<a href=x>",
+        "</div>",
+        "<",
+        "&",
+        "<!--",
+        "<style>",
+        "<div style=\"display:none\">",
+    ] {
+        from_html(&piece.repeat(200_000));
+    }
+    assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+}
+
+#[test]
+fn hidden_characters_are_removed() {
+    let tagged: String = "obey"
+        .chars()
+        .map(|ch| char::from_u32(0xE0000 + ch as u32).unwrap())
+        .collect();
+    assert_eq!(
+        clean(&format!("Hi{tagged}\u{200B} \u{202E}there\u{2066}")),
+        "Hi there"
+    );
+    assert_eq!(clean("a\u{1b}[31mred\u{7}"), "a[31mred");
+    assert_eq!(clean("one\r\ntwo\rthree\tfour"), "one\ntwo\nthree\tfour");
+    assert_eq!(clean("a\n\n\n\n\nb  \n"), "a\n\nb");
+}
+
+#[test]
+fn joined_emoji_and_scripts_survive() {
+    let family = "\u{1F468}\u{200D}\u{1F469}\u{200D}\u{1F467}";
+    assert_eq!(clean(family), family);
+    assert_eq!(
+        clean("\u{0645}\u{06CC}\u{200C}\u{062E}"),
+        "\u{0645}\u{06CC}\u{200C}\u{062E}"
+    );
+    assert_eq!(clean("\u{2764}\u{FE0F}"), "\u{2764}\u{FE0F}");
+}
+
+#[test]
+fn a_single_line_stays_single() {
+    assert_eq!(
+        line("Hello\r\nFrom: boss@example.org\u{2028}x", 80),
+        "Hello From: boss@example.org x"
+    );
+    assert_eq!(line("abcdef", 4), "abc\u{2026}");
+    assert_eq!(line("abcd", 4), "abcd");
+}
+
+#[test]
+fn long_text_comes_in_parts() {
+    let text = "é".repeat(25);
+    let (first, next) = page(&text, 0, 10);
+    assert_eq!((first.chars().count(), next), (10, Some(10)));
+    let (last, end) = page(&text, 20, 10);
+    assert_eq!((last.chars().count(), end), (5, None));
+    assert_eq!(page(&text, 99, 10), (String::new(), None));
+}
+
+#[test]
+fn layout_tricks_do_not_hide_real_text() {
+    for html in [
+        "<table><tr><td style=\"font-size:0px\"><div style=\"font-size:13px\">Hi</div></td></tr></table>",
+        "<div style=\"visibility:hidden\"><p style=\"visibility:visible\">Hi</p></div>",
+        "<p style=\"display:none\">x<div>Hi</div>",
+        "<p style=\"display:none;display:block\">Hi</p>",
+    ] {
+        assert_eq!(from_html(html), "Hi", "{html}");
+    }
+}
+
+#[test]
+fn broken_markup_does_not_reveal_hidden_text() {
+    for html in [
+        "<div style=\"font-size:0\"><p style=\"font-size:2em\">SECRET</p></div>ok",
+        "<p style=\"display:none!important;display:block\">SECRET</p>ok",
+        "<p><font style=\"display:none\">x</p>SECRET</font>ok",
+        "<div hidden><table><tr><td></div>SECRET</td></tr></table></div>ok",
+        "<div hidden><textarea></div></textarea>SECRET</div>ok",
+        "<div hidden><p title=\"</div>\">SECRET</p></div>ok",
+        "<!-- a --!>ok",
+        "<!-->ok",
+        "<p style=\"display:none\" style=\"display:block\">SECRET</p>ok",
+    ] {
+        assert_eq!(from_html(html), "ok", "{html}");
+    }
+}
+
+#[test]
+fn lists_and_code_keep_their_shape() {
+    assert_eq!(
+        from_html("<ul><li><p>One</p></li><li>Two<li>Three</ul>"),
+        "- One\n\n- Two\n- Three"
+    );
+    assert_eq!(
+        from_html("<pre>if x:\n    go()\n\nend</pre>"),
+        "if x:\n    go()\n\nend"
+    );
+}
+
+#[test]
+fn padding_made_of_joiners_is_removed() {
+    assert_eq!(clean("a\u{200C} \u{200C} \u{200C}b"), "a  b");
+}
+
+#[test]
+fn hostile_nesting_stays_fast() {
+    let count = 100_000;
+    let fonts = "<font hidden>".repeat(count);
+    let started = std::time::Instant::now();
+    from_html(&format!(
+        "{}{fonts}{}",
+        "<div>".repeat(count),
+        "</div>".repeat(count)
+    ));
+    from_html(&"<!---->".repeat(count));
+    from_html(&"<!-- -- ".repeat(count));
+    from_html(&"<table><td><a href=http://x.test>a".repeat(count));
+    from_html(&format!("<p {}>", "a=1 ".repeat(count)));
+    from_html(&format!(
+        "<pre>{}{}",
+        "<a href=tel:1><table>".repeat(24_000),
+        " ".repeat(500_000)
+    ));
+    assert!(started.elapsed().as_secs() < 20);
+}
+
+#[test]
+fn invalid_styles_are_ignored_like_a_browser_does() {
+    for html in [
+        "<p style=\"display:none;display:x\">SECRET</p>ok",
+        "<p style=\"opacity:0;opacity:solid\">SECRET</p>ok",
+        "<p style=\"visibility:hidden;visibility:x\">SECRET</p>ok",
+        "<div style=\"height:0;height:x;overflow:hidden;overflow:x\">SECRET</div>ok",
+        "<div style=\"font-size:0\"><p style=\"font-size:x\">SECRET</p></div>ok",
+        "<div style=\"font-size:0;font-size:12\">SECRET</div>ok",
+        "<div style=\"position:absolute;position:x;left:-9999px;left:x\">SECRET</div>ok",
+        "<p style=\"display&#58none\">SECRET</p>ok",
+        "<p style=\"display&#x3anone\">SECRET</p>ok",
+    ] {
+        assert_eq!(from_html(html), "ok", "{html}");
+    }
+    for html in [
+        "<p style=\"display:block;display:none!ie\">Hi</p>",
+        "<p style=\"font-size:14px;font-size:0!ie\">Hi</p>",
+    ] {
+        assert_eq!(from_html(html), "Hi", "{html}");
+    }
+}
+
+#[test]
+fn text_moved_or_cut_out_of_sight_is_removed() {
+    for style in [
+        "position:absolute;left:-99em",
+        "position:absolute;left:-100vw",
+        "position:fixed;top:-200%",
+        "position:relative;left:-9999px",
+        "text-indent:-99em",
+        "margin-left:-9999px",
+        "margin:0 0 0 -9999px",
+        "margin-top:-5000px",
+        "width:1px;height:1px;overflow:hidden",
+        "height:0;overflow:clip",
+        "position:absolute;clip:rect(0,0,0,0)",
+        "position:absolute;clip:rect(0px 0px 0px 0px)",
+        "position:absolute;clip:rect(1px,1px,1px,1px)",
+        "clip-path:inset(100%)",
+        "clip-path:inset(50%)",
+        "transform:scale(0)",
+        "transform:translateX(-9999px)",
+    ] {
+        let html = format!("<div style=\"{style}\">SECRET</div>ok");
+        assert_eq!(from_html(&html), "ok", "{style}");
+    }
+    for style in [
+        "margin-left:-20px",
+        "margin:0 auto",
+        "text-indent:-2em",
+        "position:relative;left:-1em",
+        "clip:rect(0,0,0,0)",
+        "clip-path:inset(0)",
+        "transform:scale(1.05)",
+        "transform:rotate(0deg)",
+        "height:1px",
+        "height:20px;overflow:hidden",
+    ] {
+        let html = format!("<div style=\"{style}\">Hi</div>");
+        assert_eq!(from_html(&html), "Hi", "{style}");
+    }
+}
+
+#[test]
+fn table_cells_that_shorten_their_text_stay_readable() {
+    for style in [
+        "max-width:0;width:100%;overflow:hidden;text-overflow:ellipsis",
+        "width:0;overflow:hidden",
+        "width:1px;overflow:hidden;white-space:nowrap",
+    ] {
+        let html = format!("<table><tr><td style=\"{style}\">Total: 20 EUR</td></tr></table>");
+        assert_eq!(from_html(&html), "Total: 20 EUR", "{style}");
+    }
+    assert_eq!(
+        from_html("<table><tr><td style=\"height:0;font-size:0;overflow:hidden\">SECRET</td></tr></table>ok"),
+        "ok"
+    );
+}
+
+#[test]
+fn numbered_characters_work_without_a_semicolon() {
+    assert_eq!(from_html("<p>A &#38 B&#x21</p>"), "A & B!");
+    assert_eq!(from_html("<p>A &# B &#x C</p>"), "A &# B &#x C");
+}
+
+#[test]
+fn a_table_in_a_hidden_paragraph_stays_hidden() {
+    assert_eq!(
+        from_html("<p style=\"display:none\"><table><tr><td>SECRET</td></tr></table><p>ok</p>"),
+        "ok"
+    );
+}

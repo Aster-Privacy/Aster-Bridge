@@ -14,4 +14,4 @@ pub mod vcard_links;
 pub mod xml;
 
 #[cfg(test)]
-mod caldav_flows_tests;
+pub(crate) mod caldav_flows_tests;

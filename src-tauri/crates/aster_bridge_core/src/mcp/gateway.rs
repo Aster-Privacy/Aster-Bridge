@@ -1,0 +1,1269 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::borrow::Cow;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use tokio::sync::{watch, Mutex};
+use tokio::time::Instant;
+
+use super::activity::{self, Outcome};
+use super::apps::{self, App, Entry};
+use super::aliases::{self, Alias};
+use super::args::Args;
+use super::blocks::{self, Block, BlockSet};
+use super::calendar::{self, Diary};
+use super::changes::{self, Desk, Plan, Prepare};
+use super::contacts;
+use super::mail::{self, Answer, Mailbox, Stop};
+use super::manage;
+use super::people::{self, Own};
+use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
+use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
+use super::rules;
+use super::text;
+use crate::calendar::codec_ics::IcsCodec;
+use crate::calendar::store::CalendarStore;
+use crate::dav::store::{ContactEntry, ContactsStore};
+use crate::db::Database;
+use crate::jmap::state::JmapContext;
+use crate::runtime::StopReason;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Reply {
+    pub text: String,
+    pub failed: bool,
+}
+
+impl Reply {
+    pub(crate) fn failure(text: impl Into<String>) -> Self {
+        Reply {
+            text: text.into(),
+            failed: true,
+        }
+    }
+
+    pub(crate) fn not_connected() -> Self {
+        Self::failure(
+            "This app isn't connected to Aster Bridge. To connect it, run: aster-bridge mcp connect",
+        )
+    }
+
+    pub(crate) fn not_running() -> Self {
+        Self::failure(
+            "Aster Bridge isn't running. Ask the user to open Aster Bridge, and then try again.",
+        )
+    }
+
+    pub(crate) fn trouble(error: &str) -> Self {
+        tracing::warn!(error, "an AI app call could not be completed");
+        Self::failure("Aster Bridge couldn't finish this. Try again in a moment.")
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Tool {
+    pub name: Cow<'static, str>,
+    pub title: Cow<'static, str>,
+    pub description: Cow<'static, str>,
+    pub input: Value,
+    pub read_only: bool,
+    pub destructive: bool,
+    pub open_world: bool,
+}
+
+type Read = fn(&Mailbox<'_>, Args) -> Result<Answer, Stop>;
+
+#[derive(Clone, Copy)]
+enum Run {
+    Read(Read),
+    Change(Prepare),
+}
+
+struct Offer {
+    action: Action,
+    run: Run,
+    tool: Tool,
+}
+
+const CHECK_REQUEST: &str = "check_request";
+const REPLY_WITHIN: Duration = Duration::from_secs(40);
+
+pub struct Gateway {
+    ctx: Arc<JmapContext>,
+    contacts: ContactsStore,
+    calendar: CalendarStore,
+    stopped: watch::Receiver<Option<StopReason>>,
+    requests: Requests,
+    turns: Mutex<()>,
+    downloads: Option<PathBuf>,
+}
+
+#[derive(Clone, Copy)]
+struct Clock {
+    at: i64,
+    since: Instant,
+}
+
+impl Clock {
+    fn now(self) -> i64 {
+        self.at + self.since.elapsed().as_secs() as i64
+    }
+}
+
+enum Step {
+    Done(Reply),
+    Change(Change),
+    Check { app_id: String, id: String },
+}
+
+struct Change {
+    app: App,
+    action: Action,
+    prepare: Prepare,
+    args: Value,
+    key: Key,
+    clock: Clock,
+}
+
+enum Considered {
+    Ready(App, Plan),
+    Ask(App, Plan),
+}
+
+pub fn catalog() -> Vec<Tool> {
+    offers()
+        .into_iter()
+        .map(|offer| offer.tool)
+        .chain([check_request()])
+        .collect()
+}
+
+pub fn not_waiting() -> Value {
+    json!({"problem": {"code": "not_found", "text": "This request isn't waiting anymore."}})
+}
+
+impl Gateway {
+    pub fn new(ctx: Arc<JmapContext>, stopped: watch::Receiver<Option<StopReason>>) -> Self {
+        Gateway {
+            contacts: ContactsStore::new(ctx.client.clone(), ctx.session.clone()),
+            calendar: CalendarStore::new(ctx.client.clone(), ctx.session.clone(), Arc::new(IcsCodec)),
+            ctx,
+            stopped,
+            requests: Requests::default(),
+            turns: Mutex::new(()),
+            downloads: dirs::download_dir(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn saving_in(self, downloads: PathBuf) -> Self {
+        Self { downloads: Some(downloads), ..self }
+    }
+
+    #[cfg(test)]
+    pub(super) fn with_calendar(self, calendar: CalendarStore) -> Self {
+        Self { calendar, ..self }
+    }
+
+    pub fn waiting(&self) -> Vec<Waiting> {
+        self.requests.waiting()
+    }
+
+    pub fn request_changes(&self) -> watch::Receiver<()> {
+        self.requests.changes()
+    }
+
+    pub async fn owner(&self, data_dir: &Path, request: Value, now: i64) -> Result<Value, String> {
+        match request["do"].as_str() {
+            Some("waiting") => return Ok(json!({"waiting": self.requests.waiting()})),
+            Some("answer") => return Ok(self.answer(&request)),
+            _ => {}
+        }
+        let overview = request["do"] == "overview";
+        let (db, data_dir) = (self.ctx.db.clone(), data_dir.to_path_buf());
+        let (mut reply, connected) = tokio::task::spawn_blocking(move || {
+            let reply = manage::handle(&db, &data_dir, request, now)?;
+            let apps = if apps::turned_on(&db)? { apps::list(&db)? } else { Vec::new() };
+            let connected: HashSet<String> = apps.into_iter().map(|app| app.id).collect();
+            Ok::<_, String>((reply, connected))
+        })
+        .await
+        .map_err(|error| error.to_string())??;
+        self.requests.cancel(|app_id| !connected.contains(app_id));
+        if overview {
+            reply["waiting"] = json!(self.requests.waiting().len());
+        }
+        Ok(reply)
+    }
+
+    fn answer(&self, request: &Value) -> Value {
+        let choice = match (request["yes"].as_bool(), request["always"].as_bool()) {
+            (Some(true), Some(true)) => Choice::Always,
+            (Some(true), _) => Choice::Approve,
+            _ => Choice::Decline,
+        };
+        let id = request["id"].as_str().unwrap_or_default();
+        if self.requests.answer(id, choice) {
+            return json!({"answered": true});
+        }
+        not_waiting()
+    }
+
+    pub async fn tools(&self, app_id: &str, token: &str, now: i64) -> Result<Vec<Tool>, Reply> {
+        let (app_id, token) = (
+            app_id.to_string(),
+            zeroize::Zeroizing::new(token.to_string()),
+        );
+        self.with_db(move |db| {
+            let app = admit(db, &app_id, &token, now)?;
+            let offered: Vec<Offer> = offers()
+                .into_iter()
+                .filter(|offer| refusal(&app, offer.action).is_none())
+                .collect();
+            let changes = offered.iter().any(|offer| matches!(offer.run, Run::Change(_)));
+            Ok(offered
+                .into_iter()
+                .map(|offer| offer.tool)
+                .chain(changes.then(check_request))
+                .collect())
+        })
+        .await
+    }
+
+    pub async fn call(
+        self: &Arc<Self>,
+        app_id: &str,
+        token: &str,
+        tool: &str,
+        args: Value,
+        now: i64,
+    ) -> Reply {
+        let clock = Clock {
+            at: now,
+            since: Instant::now(),
+        };
+        let (app_id, token) = (
+            app_id.to_string(),
+            zeroize::Zeroizing::new(token.to_string()),
+        );
+        let tool = tool.to_string();
+        let step = self
+            .with_db(move |db| {
+                let app = admit(db, &app_id, &token, now)?;
+                if tool == CHECK_REQUEST {
+                    let id = request_id(args).map_err(Reply::failure)?;
+                    return Ok(Step::Check { app_id: app.id, id });
+                }
+                let offer = offers()
+                    .into_iter()
+                    .find(|offer| offer.tool.name == tool)
+                    .ok_or_else(|| {
+                        Reply::failure(format!("There is no tool named \"{}\".", text::line(&tool, 60)))
+                    })?;
+                let action = offer.action;
+                match offer.run {
+                    Run::Read(run) => {
+                        let (reply, items, outcome) = read(db, &app, action, run, args);
+                        note(db, &app, action, items, outcome, now)?;
+                        Ok(Step::Done(reply))
+                    }
+                    Run::Change(prepare) => Ok(Step::Change(Change {
+                        key: key_of(&tool, &args),
+                        app,
+                        action,
+                        prepare,
+                        args,
+                        clock,
+                    })),
+                }
+            })
+            .await;
+        match step {
+            Ok(Step::Done(reply)) | Err(reply) => reply,
+            Ok(Step::Check { app_id, id }) => self.wait_for(&app_id, &id).await,
+            Ok(Step::Change(change)) => self.start(change).await,
+        }
+    }
+
+    async fn start(self: &Arc<Self>, change: Change) -> Reply {
+        let app_id = change.app.id.clone();
+        let id = match self.requests.open(&app_id, &change.app.name, change.key) {
+            Opened::TooMany => {
+                return Reply::failure(
+                    "Too many requests from this app are still open. Wait for the user to answer them in Aster Bridge.",
+                )
+            }
+            Opened::Joined(id) => id,
+            Opened::New(id) => {
+                let (gateway, request) = (self.clone(), id.clone());
+                tokio::spawn(async move {
+                    let work = tokio::spawn(gateway.clone().work(request.clone(), change));
+                    let reply = work
+                        .await
+                        .unwrap_or_else(|_| Reply::trouble("the change stopped early"));
+                    gateway.requests.finish(&request, reply);
+                });
+                id
+            }
+        };
+        self.wait_for(&app_id, &id).await
+    }
+
+    async fn wait_for(&self, app_id: &str, id: &str) -> Reply {
+        match self.requests.result(app_id, id, REPLY_WITHIN).await {
+            Some(Some(reply)) => reply,
+            Some(None) => {
+                let asks = self.requests.waiting().iter().any(|one| one.id == id);
+                let state = match asks {
+                    true => "This is still waiting for the user's approval in Aster Bridge.",
+                    false => "Aster Bridge is still working on this.",
+                };
+                Reply {
+                    text: format!(
+                        "{state} The request ID is {id}. To get the result, call {CHECK_REQUEST} with it. Don't \
+                         start the same request again."
+                    ),
+                    failed: false,
+                }
+            }
+            None => Reply::failure(format!("There is no request with the ID \"{}\".", text::line(id, 60))),
+        }
+    }
+
+    async fn work(self: Arc<Self>, id: String, change: Change) -> Reply {
+        let change = Arc::new(change);
+        let mut approved: Option<(Arc<Plan>, bool)> = None;
+        loop {
+            let turn = match change.action.takes_turns() {
+                true => Some(self.turns.lock().await),
+                false => None,
+            };
+            let before = approved.as_ref().map(|(plan, _)| plan.clone());
+            let (app, plan) = match self.consider(&change, before).await {
+                Ok(Considered::Ready(app, plan)) => {
+                    return self.perform(&change, app, plan, approved).await;
+                }
+                Ok(Considered::Ask(app, plan)) => (app, plan),
+                Err(reply) => return reply,
+            };
+            drop(turn);
+            let mut stopped = self.stopped.clone();
+            let verdict = tokio::select! {
+                verdict = self.requests.ask(&id, plan.preview.clone()) => verdict,
+                _ = async { stopped.wait_for(Option::is_some).await.map(|_| ()) } => Verdict::Cancelled,
+            };
+            let (reply, outcome) = match verdict {
+                Verdict::Approved | Verdict::AlwaysApproved => {
+                    approved = Some((Arc::new(plan), verdict == Verdict::AlwaysApproved));
+                    continue;
+                }
+                Verdict::Declined => (
+                    Reply::failure("The user said no, so nothing was done."),
+                    Outcome::Declined,
+                ),
+                Verdict::Expired => (
+                    Reply::failure(
+                        "Nobody answered within 5 minutes, so nothing was done. Ask the user before you try again.",
+                    ),
+                    Outcome::Expired,
+                ),
+                Verdict::Cancelled => (
+                    self.ensure_running().err().unwrap_or_else(canceled),
+                    Outcome::Stopped,
+                ),
+            };
+            self.note_after(app, plan.action, plan.items, outcome, change.clock).await;
+            return reply;
+        }
+    }
+
+    async fn consider(
+        &self,
+        change: &Arc<Change>,
+        approved: Option<Arc<Plan>>,
+    ) -> Result<Considered, Reply> {
+        let own = self.own().await;
+        let contacts = self.contacts_for(change, approved.is_some()).await;
+        let diary = self.calendar_for(change, approved.is_some()).await;
+        let rules = self.rules_for(change).await;
+        let aliases = self.aliases_for(change).await;
+        let sent_lately = self.requests.sent_lately(&change.app.id, change.key);
+        let change = change.clone();
+        let downloads = self.downloads.clone();
+        self.with_db(move |db| {
+            let trouble = |error: String| Reply::trouble(&error);
+            let now = change.clock.now();
+            let app = match apps::turned_on(db).map_err(trouble)? {
+                true => apps::list(db).map_err(trouble)?,
+                false => Vec::new(),
+            }
+            .into_iter()
+            .find(|app| app.id == change.app.id)
+            .ok_or_else(canceled)?;
+            let refuse = |reply: Reply, items: usize, outcome: Outcome| {
+                match note(db, &app, change.action, items, outcome, now) {
+                    Ok(()) => reply,
+                    Err(trouble) => trouble,
+                }
+            };
+            if let Some((reply, outcome)) = refusal(&app, change.action) {
+                return Err(refuse(reply, 0, outcome));
+            }
+            if sent_lately {
+                let reply = Reply::failure(
+                    "This exact email was already sent a moment ago, so it wasn't sent again.",
+                );
+                return Err(refuse(reply, 0, Outcome::Failed));
+            }
+            let prepared = Args::new(change.args.clone())
+                .map_err(Stop::Explain)
+                .and_then(|args| {
+                    let blocks = BlockSet::load(db, &app.id)?;
+                    let desk = Desk {
+                        mailbox: Mailbox::open(db, &blocks),
+                        blocks: &blocks,
+                        contacts: &contacts.map_err(Stop::Explain)?,
+                        calendar: &diary.map_err(Stop::Explain)?,
+                        rules: &rules.map_err(Stop::Explain)?,
+                        aliases: &aliases.map_err(Stop::Explain)?,
+                        now,
+                        db,
+                        app_id: &app.id,
+                        own: &own,
+                        downloads: downloads.as_deref(),
+                    };
+                    (change.prepare)(&desk, args)
+                });
+            let plan = match prepared {
+                Ok(plan) => plan,
+                Err(stop) => {
+                    let (reply, items, outcome) = stopped_by(stop);
+                    return Err(refuse(reply, items, outcome));
+                }
+            };
+            if let Some(approved) = approved {
+                if plan.is_same_as(&approved) {
+                    return Ok(Considered::Ready(app, plan));
+                }
+                let reply = Reply::failure(
+                    "This changed while the user was deciding, so nothing was done. Try again to ask about \
+                     the new version.",
+                );
+                return Err(refuse(reply, plan.items, Outcome::Failed));
+            }
+            let pace = activity::pace(db, &app.id, plan.action, now).map_err(trouble)?;
+            match decide(&app.access, plan.action, pace) {
+                Decision::Allow => Ok(Considered::Ready(app, plan)),
+                Decision::Ask(_) => Ok(Considered::Ask(app, plan)),
+                Decision::Refuse(reason) => {
+                    let (reply, outcome) = refused(reason);
+                    Err(refuse(reply, 0, outcome))
+                }
+            }
+        })
+        .await
+    }
+
+    async fn contacts_for(
+        &self,
+        change: &Change,
+        decided: bool,
+    ) -> Result<Vec<ContactEntry>, String> {
+        let needed = matches!(
+            change.action,
+            Action::ReadContacts | Action::ChangeContact(_) | Action::DeleteContact
+        );
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(Vec::new());
+        }
+        if decided {
+            self.contacts.invalidate().await;
+        }
+        self.contacts.list().await.map_err(|error| {
+            tracing::warn!("loading the contacts for an AI app failed: {error}");
+            "Aster couldn't load the contacts. Try again in a moment.".to_string()
+        })
+    }
+
+    async fn rules_for(&self, change: &Change) -> Result<Vec<Value>, String> {
+        let needed = matches!(
+            change.action,
+            Action::ReadRules | Action::ChangeRule(_) | Action::DeleteRule
+        );
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(Vec::new());
+        }
+        rules::load(&self.ctx).await.map_err(|error| {
+            tracing::warn!("loading the mail rules for an AI app failed: {error}");
+            "Aster couldn't load the mail rules. Try again in a moment.".to_string()
+        })
+    }
+
+    async fn aliases_for(&self, change: &Change) -> Result<Vec<Alias>, String> {
+        let needed = matches!(
+            change.action,
+            Action::ReadAliases | Action::ChangeAlias(_) | Action::DeleteAlias
+        );
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(Vec::new());
+        }
+        aliases::load(&self.ctx).await.map_err(|error| {
+            tracing::warn!("loading the aliases for an AI app failed: {error}");
+            "Aster couldn't load the aliases. Try again in a moment.".to_string()
+        })
+    }
+
+    async fn calendar_for(&self, change: &Change, decided: bool) -> Result<Diary, String> {
+        let needed = matches!(
+            change.action,
+            Action::ReadCalendar | Action::ChangeEvent(_) | Action::TrashEvent
+        );
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(Diary::default());
+        }
+        if decided {
+            self.calendar.mark_stale().await;
+        }
+        Diary::load(&self.calendar).await
+    }
+
+    async fn perform(
+        &self,
+        change: &Change,
+        app: App,
+        plan: Plan,
+        approved: Option<(Arc<Plan>, bool)>,
+    ) -> Reply {
+        if let Err(reply) = self.ensure_running() {
+            return reply;
+        }
+        let blocks = in_force(&self.ctx.db);
+        let may_go_on = || {
+            self.ensure_running().is_ok()
+                && still_allows(&self.ctx.db, &app.id, plan.action)
+                && blocks.is_some()
+                && in_force(&self.ctx.db) == blocks
+        };
+        let done = changes::carry_out(&self.ctx, &self.contacts, &self.calendar, &plan, &may_go_on).await;
+        let (reply, items, outcome) = match done {
+            Ok(answer) => {
+                if plan.action.sends_to().is_some() {
+                    self.requests.note_sent(&app.id, change.key);
+                }
+                if let Some((shown, true)) = &approved {
+                    self.allow_always(&app, shown, change.clock.now()).await;
+                }
+                let outcome = if approved.is_some() { Outcome::Approved } else { Outcome::Done };
+                let reply = Reply {
+                    text: answer.text,
+                    failed: false,
+                };
+                (reply, answer.items, outcome)
+            }
+            Err(stop) => {
+                let (reply, _, outcome) = stopped_by(stop);
+                (reply, plan.items, outcome)
+            }
+        };
+        self.note_after(app, plan.action, items, outcome, change.clock).await;
+        reply
+    }
+
+    async fn allow_always(&self, app: &App, plan: &Plan, now: i64) {
+        let (app_id, people) = (app.id.clone(), plan.preview.people.clone());
+        if people.is_empty() {
+            return;
+        }
+        let saved = self
+            .with_db(move |db| {
+                people::allow_always(db, &app_id, &people, now).map_err(|error| Reply::trouble(&error))
+            })
+            .await;
+        if saved.is_err() {
+            tracing::warn!("couldn't save the people an AI app may always email");
+        }
+    }
+
+    async fn own(&self) -> Own {
+        let session = self.ctx.session.read().await;
+        let mut addresses = vec![session.email.to_string()];
+        for identity in &session.send_identities {
+            let known = addresses
+                .iter()
+                .any(|one| one.eq_ignore_ascii_case(&identity.address));
+            if identity.enabled && !identity.sending_disabled && !known {
+                addresses.push(identity.address.to_string());
+            }
+        }
+        Own {
+            default: session.default_sender_address(),
+            addresses,
+        }
+    }
+
+    async fn note_after(&self, app: App, action: Action, items: usize, outcome: Outcome, clock: Clock) {
+        let db = self.ctx.db.clone();
+        let noted = tokio::task::spawn_blocking(move || {
+            activity::record(&db, &app, action, items, outcome, clock.now())
+        })
+        .await
+        .unwrap_or_else(|error| Err(error.to_string()));
+        if let Err(error) = noted {
+            tracing::warn!(error, "an AI app change could not be added to the activity log");
+        }
+    }
+
+    async fn with_db<T: Send + 'static>(
+        &self,
+        work: impl FnOnce(&Database) -> Result<T, Reply> + Send + 'static,
+    ) -> Result<T, Reply> {
+        self.ensure_running()?;
+        let db = self.ctx.db.clone();
+        let result = tokio::task::spawn_blocking(move || work(&db))
+            .await
+            .unwrap_or_else(|_| Err(Reply::trouble("the call stopped early")));
+        self.ensure_running()?;
+        result
+    }
+
+    fn ensure_running(&self) -> Result<(), Reply> {
+        match *self.stopped.borrow() {
+            None => Ok(()),
+            Some(_) => Err(Reply::not_running()),
+        }
+    }
+}
+
+fn canceled() -> Reply {
+    Reply::failure("This request was canceled in Aster Bridge, so nothing was done.")
+}
+
+fn key_of(tool: &str, args: &Value) -> Key {
+    Sha256::digest(json!([tool, args]).to_string()).into()
+}
+
+fn request_id(args: Value) -> Result<String, String> {
+    let mut args = Args::new(args)?;
+    let id = args.required("request_id")?;
+    args.finish()?;
+    Ok(id)
+}
+
+fn note(
+    db: &Database,
+    app: &App,
+    action: Action,
+    items: usize,
+    outcome: Outcome,
+    now: i64,
+) -> Result<(), Reply> {
+    activity::record(db, app, action, items, outcome, now).map_err(|error| Reply::trouble(&error))
+}
+
+fn refused(reason: RefuseReason) -> (Reply, Outcome) {
+    match reason {
+        RefuseReason::ReadOnly => (
+            Reply::failure("This app can only read. You can change that in Aster Bridge."),
+            Outcome::ReadOnly,
+        ),
+        RefuseReason::AbilityOff => (
+            Reply::failure("This ability is off for this app. You can turn it on in Aster Bridge."),
+            Outcome::AbilityOff,
+        ),
+    }
+}
+
+fn refusal(app: &App, action: Action) -> Option<(Reply, Outcome)> {
+    match decide(&app.access, action, Pace::Usual) {
+        Decision::Refuse(reason) => Some(refused(reason)),
+        Decision::Allow | Decision::Ask(_) => None,
+    }
+}
+
+fn stopped_by(stop: Stop) -> (Reply, usize, Outcome) {
+    match stop {
+        Stop::Explain(text) => (Reply::failure(text), 0, Outcome::Failed),
+        Stop::Blocked(text) => (Reply::failure(text), 1, Outcome::Blocked),
+        Stop::Broken(error) => (Reply::trouble(&error), 0, Outcome::Failed),
+    }
+}
+
+fn admit(db: &Database, app_id: &str, token: &str, now: i64) -> Result<App, Reply> {
+    match apps::authenticate(db, app_id, token, now) {
+        Ok(Entry::Ready(app)) => Ok(app),
+        Ok(Entry::TurnedOff) => {
+            Err(Reply::failure("AI apps are turned off in Aster Bridge. You can turn them on again there."))
+        }
+        Ok(Entry::Unknown) => Err(Reply::not_connected()),
+        Err(error) => Err(Reply::trouble(&error)),
+    }
+}
+
+fn in_force(db: &Database) -> Option<(Vec<Block>, bool)> {
+    Some((blocks::list(db).ok()?, blocks::hides_codes(db).ok()?))
+}
+
+fn still_allows(db: &Database, app_id: &str, action: Action) -> bool {
+    apps::turned_on(db).unwrap_or(false)
+        && apps::list(db).is_ok_and(|apps| {
+            apps.iter()
+                .any(|app| app.id == app_id && refusal(app, action).is_none())
+        })
+}
+
+fn read(db: &Database, app: &App, action: Action, run: Read, args: Value) -> (Reply, usize, Outcome) {
+    if let Some((reply, outcome)) = refusal(app, action) {
+        return (reply, 0, outcome);
+    }
+    let answer = Args::new(args).map_err(Stop::Explain).and_then(|args| {
+        let blocks = BlockSet::load(db, &app.id)?;
+        run(&Mailbox::open(db, &blocks), args)
+    });
+    match answer {
+        Ok(answer) => {
+            let reply = Reply {
+                text: answer.text,
+                failed: false,
+            };
+            (reply, answer.items, Outcome::Done)
+        }
+        Err(stop) => stopped_by(stop),
+    }
+}
+
+fn fields(properties: Value, required: &[&str]) -> Value {
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+        "additionalProperties": false,
+    })
+}
+
+fn reads(
+    action: Action,
+    run: Read,
+    title: &'static str,
+    description: &'static str,
+    input: Value,
+) -> Offer {
+    let tool = Tool {
+        name: action.code().into(),
+        title: title.into(),
+        description: description.into(),
+        input,
+        read_only: true,
+        destructive: false,
+        open_world: false,
+    };
+    Offer {
+        action,
+        run: Run::Read(run),
+        tool,
+    }
+}
+
+fn changes(
+    action: Action,
+    run: Prepare,
+    name: &'static str,
+    title: &'static str,
+    description: &'static str,
+    input: Value,
+) -> Offer {
+    let tool = Tool {
+        name: name.into(),
+        title: title.into(),
+        description: description.into(),
+        input,
+        read_only: !action.is_change(),
+        destructive: matches!(
+            action,
+            Action::DeleteForever | Action::DeleteContact | Action::DeleteRule | Action::DeleteAlias
+        ),
+        open_world: matches!(action, Action::SendMail(..)),
+    };
+    Offer {
+        action,
+        run: Run::Change(run),
+        tool,
+    }
+}
+
+fn check_request() -> Tool {
+    Tool {
+        name: CHECK_REQUEST.into(),
+        title: "Check a request".into(),
+        description: "Gets the result of an earlier request that was still waiting for the user's approval or \
+                      still being worked on."
+            .into(),
+        input: fields(
+            json!({"request_id": {"type": "string", "description": "The request ID from the earlier reply."}}),
+            &["request_id"],
+        ),
+        read_only: true,
+        destructive: false,
+        open_world: false,
+    }
+}
+
+fn offers() -> Vec<Offer> {
+    let message_id =
+        json!({"type": "string", "description": "The ID in square brackets from search_mail."});
+    let message_ids = json!({
+        "type": "array",
+        "items": {"type": "string"},
+        "minItems": 1,
+        "maxItems": 50,
+        "description": "The IDs in square brackets from search_mail.",
+    });
+    let people = |description: &str| {
+        json!({"type": "array", "items": {"type": "string"}, "description": format!("{description} Email addresses.")})
+    };
+    let subject = json!({"type": "string", "description": "The subject. A reply uses the original subject when this is left out."});
+    let body = json!({"type": "string", "description": "The text of the email, as plain text."});
+    let from = json!({"type": "string", "description": "Which of the user's own addresses to send from. Without it, Aster Bridge picks the right one."});
+    let reply_to = json!({"type": "string", "description": "The ID of the message this answers, from search_mail."});
+    let reply_all = json!({"type": "boolean", "description": "true to answer everyone on the original message."});
+    let send = Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written);
+    vec![
+        reads(
+            Action::ListFolders,
+            mail::list_folders,
+            "List folders",
+            "Lists the mail folders with how many messages each one holds and how many are unread.",
+            fields(json!({}), &[]),
+        ),
+        reads(
+            Action::SearchMail,
+            mail::search,
+            "Search mail",
+            "Finds messages, newest first. Combine any of the filters, or leave them all out to list the latest \
+             mail. Each result starts with the message ID in square brackets, which read_message and \
+             read_conversation use.",
+            fields(
+                json!({
+                    "text": {"type": "string", "description": "Words that all appear in the message: subject, sender, recipients, or body."},
+                    "from": {"type": "string", "description": "Name or address of the sender."},
+                    "subject": {"type": "string", "description": "Words in the subject."},
+                    "folder": {"type": "string", "description": "Folder name from list_folders. Without it, every folder is searched."},
+                    "after": {"type": "string", "description": "On or after this day, as YYYY-MM-DD."},
+                    "before": {"type": "string", "description": "Before this day, as YYYY-MM-DD."},
+                    "unread": {"type": "boolean", "description": "true for unread mail only, false for read mail only."},
+                    "has_attachment": {"type": "boolean", "description": "true for mail with attachments only, false for mail without."},
+                    "limit": {"type": "integer", "minimum": 1, "description": "How many results to return. The default is 20 and the most is 50."},
+                    "cursor": {"type": "string", "description": "The cursor from the previous results, to continue the same search."},
+                }),
+                &[],
+            ),
+        ),
+        reads(
+            Action::ReadMessage,
+            mail::read_message,
+            "Read a message",
+            "Opens one message with its sender, recipients, date, attachment names, and text. Long messages come \
+             in parts.",
+            fields(
+                json!({
+                    "message_id": message_id,
+                    "start": {"type": "integer", "minimum": 0, "description": "Where to continue in a long message, as given at the end of the previous part."},
+                }),
+                &["message_id"],
+            ),
+        ),
+        reads(
+            Action::ReadConversation,
+            mail::read_conversation,
+            "Read a conversation",
+            "Opens the latest messages of the conversation that a message belongs to, from oldest to newest.",
+            fields(json!({"message_id": message_id}), &["message_id"]),
+        ),
+        changes(
+            Action::SaveDraft,
+            changes::save_draft,
+            "save_draft",
+            "Save a draft",
+            "Saves an email in Drafts without sending it, so the user can check it first.",
+            fields(
+                json!({
+                    "to": people("Who the email is for."),
+                    "cc": people("Who gets a copy."),
+                    "bcc": people("Who gets a hidden copy."),
+                    "subject": subject,
+                    "body": body,
+                    "from": from,
+                    "reply_to": reply_to,
+                    "reply_all": reply_all,
+                }),
+                &["body"],
+            ),
+        ),
+        changes(
+            send,
+            changes::send_mail,
+            "send_mail",
+            "Send an email",
+            "Sends an email or a reply. Aster Bridge can ask the user to approve it first, so there's no need to \
+             ask in the chat too.",
+            fields(
+                json!({
+                    "to": people("Who the email is for. A reply goes to the sender of the original when this is left out."),
+                    "cc": people("Who gets a copy."),
+                    "bcc": people("Who gets a hidden copy."),
+                    "subject": subject,
+                    "body": body,
+                    "from": from,
+                    "reply_to": reply_to,
+                    "reply_all": reply_all,
+                }),
+                &["body"],
+            ),
+        ),
+        changes(
+            send,
+            changes::send_draft,
+            "send_draft",
+            "Send a draft",
+            "Sends an email that is saved in Drafts, and then removes the draft.",
+            fields(json!({"message_id": message_id}), &["message_id"]),
+        ),
+        changes(
+            send,
+            changes::forward_message,
+            "forward_message",
+            "Forward an email",
+            "Forwards a message with its attachments. Images inside the text are left out.",
+            fields(
+                json!({
+                    "message_id": message_id,
+                    "to": people("Who to forward the message to."),
+                    "cc": people("Who gets a copy."),
+                    "bcc": people("Who gets a hidden copy."),
+                    "note": {"type": "string", "description": "Text to add above the forwarded message."},
+                    "from": from,
+                }),
+                &["message_id", "to"],
+            ),
+        ),
+        changes(
+            Action::MoveMail,
+            changes::move_mail,
+            "move_mail",
+            "Move mail",
+            "Moves messages to another folder.",
+            fields(
+                json!({
+                    "message_ids": message_ids,
+                    "folder": {"type": "string", "description": "Folder name from list_folders."},
+                }),
+                &["message_ids", "folder"],
+            ),
+        ),
+        changes(
+            Action::LabelMail,
+            changes::label_mail,
+            "label_mail",
+            "Label mail",
+            "Adds labels to messages or removes them. A label that doesn't exist yet is created.",
+            fields(
+                json!({
+                    "message_ids": message_ids,
+                    "add": {"type": "array", "items": {"type": "string"}, "description": "Names of the labels to add."},
+                    "remove": {"type": "array", "items": {"type": "string"}, "description": "Names of the labels to remove."},
+                }),
+                &["message_ids"],
+            ),
+        ),
+        changes(
+            Action::MarkMail,
+            changes::mark_mail,
+            "mark_mail",
+            "Mark mail",
+            "Marks messages as read or unread, and adds or removes their star.",
+            fields(
+                json!({
+                    "message_ids": message_ids,
+                    "read": {"type": "boolean", "description": "true for read, false for unread."},
+                    "starred": {"type": "boolean", "description": "true to add the star, false to remove it."},
+                }),
+                &["message_ids"],
+            ),
+        ),
+        changes(
+            Action::TrashMail,
+            changes::trash_mail,
+            "trash_mail",
+            "Move mail to Trash",
+            "Moves messages to Trash. The user can still get them back from there.",
+            fields(json!({"message_ids": message_ids}), &["message_ids"]),
+        ),
+        changes(
+            Action::DeleteForever,
+            changes::delete_forever,
+            "delete_forever",
+            "Delete mail forever",
+            "Deletes messages for good. They can't be restored, so use trash_mail unless the user asked for \
+             this. Put all the messages in one call.",
+            fields(json!({"message_ids": message_ids}), &["message_ids"]),
+        ),
+        changes(
+            Action::ReadAttachment,
+            changes::read_attachment,
+            "read_attachment",
+            "Read an attachment",
+            "Reads the text in an attached text, CSV, HTML, calendar, or email file. For other kinds of files, \
+             use save_attachment.",
+            fields(
+                json!({
+                    "message_id": {"type": "string", "description": "From search_mail"},
+                    "file": {"type": "string", "description": "Name or number. Needed when there are several"},
+                    "start": {"type": "integer", "minimum": 0, "description": "Where to continue a long file"},
+                }),
+                &["message_id"],
+            ),
+        ),
+        changes(
+            Action::SaveAttachment,
+            changes::save_attachment,
+            "save_attachment",
+            "Save attachments",
+            "Saves attachments to the Aster Mail folder in the user's Downloads folder and returns where they \
+             are. Without \"file\", it saves all of them.",
+            fields(
+                json!({
+                    "message_id": {"type": "string", "description": "From search_mail"},
+                    "file": {"type": "string", "description": "Name or number of one attachment"},
+                }),
+                &["message_id"],
+            ),
+        ),
+        changes(
+            Action::ReadContacts,
+            contacts::find_contacts,
+            "find_contacts",
+            "Find contacts",
+            "Finds people in the user's contacts by any part of a name, email address, phone number, company, or \
+             note. Without \"query\", it lists everyone.",
+            fields(
+                json!({
+                    "query": {"type": "string", "description": "What to look for, or a contact ID"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "20 by default"},
+                    "start": {"type": "integer", "minimum": 0, "description": "Where to continue a long list"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::ChangeContact(Edit::Adds),
+            contacts::save_contact,
+            "save_contact",
+            "Save a contact",
+            "Adds a contact, or changes one when you give its \"contact_id\". Only the fields you give change. To \
+             clear a field, give an empty value.",
+            fields(
+                json!({
+                    "contact_id": {"type": "string", "description": "From find_contacts"},
+                    "first_name": {"type": "string", "description": "First name"},
+                    "last_name": {"type": "string", "description": "Last name"},
+                    "emails": {"type": "array", "items": {"type": "string"}, "description": "The full list"},
+                    "phones": {"type": "array", "items": {"type": "string"}, "description": "The full list"},
+                    "company": {"type": "string", "description": "Company"},
+                    "job_title": {"type": "string", "description": "Job title"},
+                    "birthday": {"type": "string", "description": "YYYY-MM-DD"},
+                    "notes": {"type": "string", "description": "Notes"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::DeleteContact,
+            contacts::delete_contacts,
+            "delete_contacts",
+            "Delete contacts forever",
+            "Deletes contacts forever. The user is always asked first.",
+            fields(
+                json!({
+                    "contact_ids": {
+                        "type": "array",
+                        "items": {"type": "string"},
+                        "description": "IDs from find_contacts, up to 50"
+                    },
+                }),
+                &["contact_ids"],
+            ),
+        ),
+        changes(
+            Action::ReadCalendar,
+            calendar::find_events,
+            "find_events",
+            "Find events",
+            "Lists events by date, or finds them by words in the title, place, notes, or people. Without dates, \
+             shows the next 30 days, or the next year for a search. To see one event in full, give its \"event_id\".",
+            fields(
+                json!({
+                    "from": {"type": "string", "description": "First day, YYYY-MM-DD"},
+                    "to": {"type": "string", "description": "Last day, YYYY-MM-DD"},
+                    "query": {"type": "string", "description": "Words to look for"},
+                    "event_id": {"type": "string", "description": "Shows one event in full"},
+                    "calendar": {"type": "string", "description": "Calendar name"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "25 by default"},
+                    "start": {"type": "integer", "minimum": 0, "description": "Where to continue a long list"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::ChangeEvent(Edit::Adds),
+            calendar::save_event,
+            "save_event",
+            "Save an event",
+            "Adds an event, or changes one when you give its \"event_id\". Only the fields you give change. It \
+             never invites or notifies anyone.",
+            fields(
+                json!({
+                    "event_id": {"type": "string", "description": "From find_events"},
+                    "title": {"type": "string", "description": "Title"},
+                    "start": {"type": "string", "description": "YYYY-MM-DDTHH:MM, or YYYY-MM-DD for all day"},
+                    "end": {"type": "string", "description": "Same form as start. All day: the last day"},
+                    "time_zone": {"type": "string", "description": "Such as Europe/Berlin. This computer's by default"},
+                    "place": {"type": "string", "description": "Place"},
+                    "notes": {"type": "string", "description": "Notes"},
+                    "calendar": {"type": "string", "description": "Calendar name, for a new event"},
+                    "repeat": {
+                        "type": "string",
+                        "enum": ["daily", "weekly", "monthly", "yearly"],
+                        "description": "For a new event"
+                    },
+                    "repeat_until": {"type": "string", "description": "Last day, YYYY-MM-DD"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::TrashEvent,
+            calendar::trash_event,
+            "trash_event",
+            "Move an event to the trash",
+            "Moves an event to the trash in Aster Calendar. For a repeating event, this includes every date.",
+            fields(json!({"event_id": {"type": "string", "description": "From find_events"}}), &["event_id"]),
+        ),
+        changes(
+            Action::ReadRules,
+            rules::find_rules,
+            "find_rules",
+            "Find mail rules",
+            "Lists the user's mail rules and what they do. With rule_id, also gives the conditions and actions \
+             in the form that save_rule takes.",
+            fields(
+                json!({
+                    "rule_id": {"type": "string", "description": "Show one rule in full"},
+                    "start": {"type": "integer", "minimum": 0, "description": "Skip this many"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::ChangeRule(RuleEffect::SortsMail),
+            rules::save_rule,
+            "save_rule",
+            "Add or change a mail rule",
+            "Adds a rule that sorts new mail, or changes one if you give rule_id. When changing a rule, give only \
+             what changes. A new list of conditions or actions replaces the old list. Rules can't forward mail or \
+             reply to it.",
+            fields(
+                json!({
+                    "rule_id": {"type": "string", "description": "From find_rules. Leave out to add a rule"},
+                    "name": {"type": "string", "description": "Needed for a new rule"},
+                    "match": {"type": "string", "enum": ["all", "any"], "description": "Default: all"},
+                    "conditions": {
+                        "type": "array",
+                        "items": rules::condition_shape(),
+                        "description": "Such as {\"field\": \"from\", \"op\": \"matches_domain\", \"value\": \
+                            \"shop.com\"}"
+                    },
+                    "actions": {
+                        "type": "array",
+                        "items": rules::action_shape(),
+                        "description": "Such as {\"type\": \"move_to\", \"folder\": \"Receipts\"}"
+                    },
+                    "on": {"type": "boolean", "description": "Turn the rule on or off"},
+                    "run_on_existing": {"type": "boolean", "description": "Also sort mail that already arrived"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::DeleteRule,
+            rules::delete_rule,
+            "delete_rule",
+            "Delete a mail rule",
+            "Deletes a mail rule for good. The user is asked first. To pause a rule, use save_rule with on: false.",
+            fields(json!({"rule_id": {"type": "string", "description": "From find_rules"}}), &["rule_id"]),
+        ),
+        changes(
+            Action::ReadAliases,
+            aliases::find_aliases,
+            "find_aliases",
+            "Find aliases",
+            "Lists the user's email aliases, whether they are on, and their notes.",
+            fields(
+                json!({
+                    "query": {"type": "string", "description": "Part of an address or note"},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 200, "description": "Default: 50"},
+                    "start": {"type": "integer", "minimum": 0, "description": "Skip this many"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::ChangeAlias(AliasEffect::Adjusts),
+            aliases::save_alias,
+            "save_alias",
+            "Change an alias",
+            "Turns an alias on or off, or changes its note. New aliases can only be created in Aster Mail.",
+            fields(
+                json!({
+                    "alias": {"type": "string", "description": "The alias address or its ID"},
+                    "on": {"type": "boolean", "description": "Whether mail to it arrives"},
+                    "note": {"type": "string", "description": "Up to 500 characters. Empty removes it"},
+                }),
+                &["alias"],
+            ),
+        ),
+        changes(
+            Action::DeleteAlias,
+            aliases::delete_alias,
+            "delete_alias",
+            "Delete an alias",
+            "Deletes an alias for good, so mail to it stops arriving. The user is asked first. To pause an alias, \
+             use save_alias with on: false.",
+            fields(
+                json!({"alias": {"type": "string", "description": "The alias address or its ID"}}),
+                &["alias"],
+            ),
+        ),
+    ]
+}

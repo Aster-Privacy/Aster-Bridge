@@ -91,7 +91,7 @@ fn send_failure_reply(err: &BridgeError) -> String {
     }
 }
 
-async fn sender_is_blocked(
+pub(crate) async fn sender_is_blocked(
     session: &Arc<RwLock<Session>>,
     client: &ApiClient,
     address: &str,
@@ -1283,7 +1283,7 @@ pub async fn build_threaded_send_payload(
     Ok((payload, access_token))
 }
 
-async fn send_via_api(
+pub(crate) async fn send_via_api(
     session: &Arc<RwLock<Session>>,
     client: &Arc<ApiClient>,
     db: &Database,
@@ -1339,7 +1339,7 @@ pub(crate) fn log_send_failure(message: &str) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, log_line.as_bytes()));
 }
 
-async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> bool {
+pub(crate) async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> bool {
     let s = session.read().await;
     s.identity_key.as_deref().is_some_and(|k| !k.is_empty()) && !s.vault_passphrase.is_empty()
 }

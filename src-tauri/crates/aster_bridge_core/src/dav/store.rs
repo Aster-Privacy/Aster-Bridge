@@ -45,6 +45,7 @@ pub struct ContactEntry {
     pub contact_id: String,
     pub etag: String,
     pub vcard: String,
+    pub(crate) payload: Value,
 }
 
 struct CachedListing {
@@ -179,6 +180,7 @@ fn decode_record_for(
         contact_id: record.id.clone(),
         etag: entry_etag(&vcard),
         vcard,
+        payload,
     })
 }
 
@@ -383,16 +385,55 @@ impl ContactsStore {
             return Err(BridgeError::Api("unsupported contact name".to_string()));
         }
 
+        self.store(uid, super::vcard::vcard_to_contact(vcard), preconditions, None).await
+    }
+
+    pub(crate) async fn put_contact(
+        &self,
+        uid: &str,
+        payload: Map<String, Value>,
+        replaces: Option<(&str, &Value)>,
+    ) -> Result<PutOutcome> {
+        if serde_json::to_string(&payload).map_or(usize::MAX, |text| text.len()) > MAX_VCARD_BYTES {
+            return Err(BridgeError::Api("contact too large".to_string()));
+        }
+        if !is_safe_uid(uid) {
+            return Err(BridgeError::Api("unsupported contact name".to_string()));
+        }
+        let preconditions = match replaces {
+            Some((etag, _)) => Preconditions {
+                if_match: Some(vec![etag.to_string()]),
+                ..Default::default()
+            },
+            None => Preconditions {
+                if_none_match: Some(vec!["*".to_string()]),
+                ..Default::default()
+            },
+        };
+        self.store(uid, payload, &preconditions, replaces.map(|(_, expected)| expected))
+            .await
+    }
+
+    async fn store(
+        &self,
+        uid: &str,
+        mut payload: Map<String, Value>,
+        preconditions: &Preconditions,
+        replaces: Option<&Value>,
+    ) -> Result<PutOutcome> {
         let _guard = self.write_lock.lock().await;
 
         self.vault.ensure_fresh(&self.client, &self.session).await;
 
         let existing = self.current(uid, preconditions).await?;
-        if !preconditions.hold_for(existing.as_ref()) {
+        if !preconditions.hold_for(existing.as_ref())
+            || replaces.is_some_and(|expected| {
+                existing.as_ref().map(|entry| &entry.payload) != Some(expected)
+            })
+        {
             return Ok(PutOutcome::PreconditionFailed);
         }
 
-        let mut payload = super::vcard::vcard_to_contact(vcard);
         payload.insert(DAV_UID_FIELD.to_string(), Value::from(uid));
 
         let keys = self.keys().await?;
@@ -544,6 +585,7 @@ mod tests {
             contact_id: uid.to_string(),
             etag: entry_etag(vcard),
             vcard: vcard.to_string(),
+            payload: Value::Null,
         }
     }
 

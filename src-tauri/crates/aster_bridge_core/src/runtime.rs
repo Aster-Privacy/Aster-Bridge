@@ -430,11 +430,22 @@ pub struct RunningBridge {
     ports: BoundPorts,
     outbox_trigger: mpsc::Sender<i64>,
     stop_rx: watch::Receiver<Option<StopReason>>,
+    broadcaster: tokio::sync::broadcast::Sender<crate::jmap::state::StateChange>,
 }
 
 impl RunningBridge {
     pub fn bound_ports(&self) -> BoundPorts {
         self.ports
+    }
+
+    pub fn ai_apps(
+        &self,
+        session: Arc<RwLock<Session>>,
+        db: Arc<Database>,
+        client: Arc<ApiClient>,
+    ) -> Arc<crate::mcp::gateway::Gateway> {
+        let ctx = crate::jmap::state::JmapContext::new(session, db, client, self.broadcaster.clone());
+        Arc::new(crate::mcp::gateway::Gateway::new(ctx, self.stop_rx.clone()))
     }
 
     pub fn is_running(&self) -> bool {
@@ -1046,6 +1057,7 @@ impl BridgeRuntime {
             ports,
             outbox_trigger: outbox_tx,
             stop_rx,
+            broadcaster,
         })
     }
 }
@@ -1342,6 +1354,7 @@ mod tests {
                 ports: BoundPorts::default(),
                 outbox_trigger: outbox_tx,
                 stop_rx,
+                broadcaster: crate::jmap::state::broadcaster(),
             },
             conn_shutdown,
         )

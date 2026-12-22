@@ -526,6 +526,16 @@ pub async fn set(
     args: Value,
     created_ids_out: &mut HashMap<String, String>,
 ) -> Result<Value, MethodError> {
+    set_if(ctx, args, created_ids_out, None, &|_| true).await
+}
+
+pub(crate) async fn set_if(
+    ctx: &Arc<JmapContext>,
+    args: Value,
+    created_ids_out: &mut HashMap<String, String>,
+    send_id: Option<&str>,
+    may_send: &(dyn Fn(&crate::db::CachedMessage) -> bool + Send + Sync),
+) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
     if let Some(error) = on_success_arguments_error(&args) {
         return Err(error);
@@ -561,6 +571,14 @@ pub async fn set(
                 continue;
             }
         };
+
+        if !may_send(&msg) {
+            not_created.insert(
+                creation_id.clone(),
+                json!({"type": "forbiddenToSend", "description": "It changed before it was sent."}),
+            );
+            continue;
+        }
 
         let expected_primary = format!("identity-{}", account_id);
         let requested_identity_id = sub
@@ -663,6 +681,9 @@ pub async fn set(
                     not_created.insert(creation_id, json!({"type": "serverFail"}));
                     continue;
                 }
+                if let Some(send_id) = send_id {
+                    b["client_send_id"] = json!(send_id);
+                }
                 let unsealed = b.clone();
                 if let Err(e) = crate::crypto::internal_send::seal_internal_body(
                     &mut b,
@@ -725,10 +746,11 @@ pub async fn set(
                 let _ = ctx.db.jmap_state_bump("EmailSubmission");
             }
             Err(e) => {
-                not_created.insert(
-                    creation_id,
-                    json!({"type": "forbiddenToSend", "description": e.to_string()}),
-                );
+                let mut problem = json!({"type": "forbiddenToSend", "description": e.to_string()});
+                if send_id.is_some() && crate::smtp::server::is_transient_send_error(&e) {
+                    problem["mayHaveBeenSent"] = json!(true);
+                }
+                not_created.insert(creation_id, problem);
             }
         }
     }

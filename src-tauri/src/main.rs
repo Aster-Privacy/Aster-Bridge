@@ -22,6 +22,7 @@
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod a11y_bus;
+mod ai_apps;
 mod autostart;
 #[cfg(target_os = "macos")]
 mod dock_icon;
@@ -31,6 +32,9 @@ mod shell;
 mod webkit_sandbox;
 
 use aster_bridge_core::{api_client, auth, cert_trust, config, crypto, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
+
+use aster_bridge_core::mcp::requests::Waiting;
+use aster_bridge_core::mcp::setup::{known_apps, KnownApp, Places};
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State, WindowEvent};
@@ -46,6 +50,7 @@ struct BridgeState {
     passwords: Option<Arc<auth::app_passwords::AppPasswords>>,
     runtime: Option<runtime::RunningBridge>,
     stopped_runtimes: Vec<runtime::RunningBridge>,
+    ai_apps: Option<ai_apps::Session>,
     tls_server_config: Option<Arc<rustls::ServerConfig>>,
     identity: auth::device_identity::DeviceIdentity,
     pending_code: Option<String>,
@@ -87,6 +92,7 @@ impl BridgeState {
     }
 
     fn stop_runtime(&mut self, reason: runtime::StopReason) {
+        self.ai_apps = None;
         self.stopped_runtimes.retain(|r| !r.is_drained());
         if let Some(running) = self.runtime.take() {
             running.stop(reason);
@@ -95,6 +101,7 @@ impl BridgeState {
     }
 
     async fn stop_runtime_and_wait(&mut self, reason: runtime::StopReason) {
+        self.ai_apps = None;
         let stopped = std::mem::take(&mut self.stopped_runtimes);
         for running in self.runtime.take().into_iter().chain(stopped) {
             running.stop_and_wait(reason.clone()).await;
@@ -304,6 +311,83 @@ async fn retry_restore(app_handle: tauri::AppHandle, state: State<'_, AppState>)
     Ok(true)
 }
 
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn show_requests() -> impl Fn(Vec<Waiting>) + Send + 'static {
+    let shown = std::sync::Mutex::new(std::collections::HashSet::new());
+    move |waiting| {
+        let Some(app) = APP.get() else {
+            return;
+        };
+        let _ = app.emit("ai_requests", &waiting);
+        let mut shown = shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newest = waiting.iter().rev().find(|request| !shown.contains(&request.id));
+        if let Some(request) = newest {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app
+                .notification()
+                .builder()
+                .title(format!("{} is asking first", request.app))
+                .body(request.preview.title.clone())
+                .show();
+            shell::show_main_window(app);
+        }
+        *shown = waiting.iter().map(|request| request.id.clone()).collect();
+    }
+}
+
+async fn ai_apps_owner(state: &State<'_, AppState>) -> ai_apps::Owner {
+    let guard = state.0.lock().await;
+    ai_apps::Owner {
+        gateway: guard.ai_apps.as_ref().map(|session| session.gateway.clone()),
+        db: guard.db.clone(),
+        data_dir: guard.config.data_dir.clone(),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn known_ai_apps() -> Vec<KnownApp> {
+    Places::here().map(|places| known_apps(&places)).unwrap_or_default()
+}
+
+#[tauri::command]
+async fn ai_apps_request(state: State<'_, AppState>, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    ai_apps_owner(&state).await.send(request, unix_now()).await
+}
+
+#[tauri::command]
+fn ai_apps_known() -> Vec<serde_json::Value> {
+    known_ai_apps()
+        .iter()
+        .map(|app| serde_json::json!({ "id": app.id, "name": app.name, "also": app.also(), "found": app.found }))
+        .collect()
+}
+
+#[tauri::command]
+async fn ai_apps_connect(state: State<'_, AppState>, name: String, mode: Option<String>) -> Result<serde_json::Value, String> {
+    if !state.0.lock().await.has_bridge_access {
+        return Err("bridge_access_required".to_string());
+    }
+    let program = match ai_apps::this_program() {
+        Ok(program) => program,
+        Err(problem) => return Ok(serde_json::json!({ "problem": { "code": "setup", "text": problem } })),
+    };
+    ai_apps_owner(&state)
+        .await
+        .connect(known_ai_apps(), &name, mode, program, unix_now())
+        .await
+}
+
+#[tauri::command]
+async fn ai_apps_disconnect(state: State<'_, AppState>, id: String) -> Result<serde_json::Value, String> {
+    ai_apps_owner(&state).await.disconnect(known_ai_apps(), &id, unix_now()).await
+}
+
 fn notify_link_problem(app_handle: &tauri::AppHandle, keystore_problem: bool) {
     use tauri_plugin_notification::NotificationExt;
     let body = if keystore_problem {
@@ -475,9 +559,9 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
     };
 
     let deps = runtime::RuntimeDeps {
-        session,
+        session: session.clone(),
         db: guard.db.clone(),
-        client,
+        client: client.clone(),
         passwords,
     };
     let opts = runtime::StartOptions {
@@ -493,7 +577,9 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
     if running.bound_ports().apply_to_config(&mut guard.config) {
         let _ = config::save_config(&guard.config);
     }
+    let gateway = running.ai_apps(session, guard.db.clone(), client);
     guard.runtime = Some(running);
+    guard.ai_apps = Some(ai_apps::Session::open(&guard.config.data_dir, gateway, show_requests()).await);
     Ok(())
 }
 
@@ -2342,6 +2428,21 @@ impl aster_bridge_core::events::BridgeEvents for TauriEvents {
 }
 
 fn main() {
+    match ai_apps::relay_from(std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned())) {
+        ai_apps::Relayed::No => {}
+        ai_apps::Relayed::Yes(connection) => {
+            let ended = ai_apps::relay(connection);
+            if let Err(problem) = &ended {
+                eprintln!("{}", problem);
+            }
+            std::process::exit(i32::from(ended.is_err()));
+        }
+        ai_apps::Relayed::Broken => {
+            eprintln!("This command connects an AI app. Copy it again from AI apps in Aster Bridge.");
+            std::process::exit(2);
+        }
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
@@ -2488,6 +2589,10 @@ fn main() {
             set_tls_enabled,
             get_tls_trust_status,
             trust_tls_cert,
+            ai_apps_request,
+            ai_apps_known,
+            ai_apps_connect,
+            ai_apps_disconnect,
         ])
         .setup(move |app| {
         let cfg = match preliminary_cfg {
@@ -2582,6 +2687,7 @@ fn main() {
             client,
             passwords: None,
             runtime: None,
+            ai_apps: None,
             stopped_runtimes: Vec::new(),
             tls_server_config,
             identity,
@@ -2596,7 +2702,8 @@ fn main() {
             plan_info_loaded: false,
             port_conflict: None,
         }));
-            app.manage(AppState(bridge_state));
+            let _ = APP.set(app.handle().clone());
+        app.manage(AppState(bridge_state));
 
             aster_bridge_core::events::set_event_sink(Some(Arc::new(TauriEvents(app.handle().clone()))));
 

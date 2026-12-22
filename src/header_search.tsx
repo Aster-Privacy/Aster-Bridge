@@ -14,6 +14,7 @@ import {
   rank_settings,
   search_result_context,
   type SettingsSearchEntry,
+  type SettingsSearchGroup,
   type SettingsSearchHit,
   type SettingsSearchRequirement,
   type SettingsSearchTab,
@@ -70,7 +71,7 @@ export function HeaderSearch({
 }: {
   available: Record<SettingsSearchRequirement, boolean>;
   extra_entries: SettingsSearchEntry[];
-  on_navigate: (tab: SettingsSearchTab) => void;
+  on_navigate: (tab: SettingsSearchTab, group: SettingsSearchGroup) => void;
 }) {
   const { t, i18n } = useTranslation();
   const [query, set_query] = useState("");
@@ -115,7 +116,7 @@ export function HeaderSearch({
     set_query("");
     set_open(false);
     input_ref.current?.blur();
-    on_navigate(hit.tab);
+    on_navigate(hit.tab, hit.entry.group);
     window.requestAnimationFrame(() => reveal_when_ready(hit, FIND_FRAMES));
   }, [on_navigate]);
 

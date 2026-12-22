@@ -105,6 +105,9 @@ describe("settings search registry", () => {
     expect(settings_search_tab("tls")).toBe("status");
     expect(settings_search_tab("saved_passwords")).toBe("passwords");
     expect(settings_search_tab("new_password")).toBe("passwords");
+    expect(settings_search_tab("ai_apps")).toBe("ai_apps");
+    expect(settings_search_tab("ai_activity")).toBe("ai_apps");
+    expect(settings_search_tab("ai_blocked")).toBe("ai_apps");
     expect(settings_search_tab("ports")).toBe("settings");
     expect(settings_search_tab("advanced")).toBe("settings");
   });
@@ -197,6 +200,12 @@ describe("rank_settings", () => {
     const [hit] = rank_settings(everything, "incoming server");
     expect(hit.entry.id).toBe("incoming_server");
     expect(search_result_context(hit, translate)).toBe(strings.nav_configuration);
+  });
+
+  it("finds AI apps by the name of an app and by what they hide", () => {
+    expect(rank_settings(everything, "claude")[0].entry.id).toBe("ai_connect");
+    expect(rank_settings(everything, "sign-in codes")[0].entry.id).toBe("ai_codes");
+    expect(rank_settings(everything, "blocked mail")[0].tab).toBe("ai_apps");
   });
 
   it("caps the result count", () => {

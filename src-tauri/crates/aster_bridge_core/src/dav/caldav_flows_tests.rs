@@ -33,11 +33,11 @@ use crate::calendar::store::{CalendarStore, MATCH_CHUNK_GROUPS};
 use crate::crypto::account_key::{AccountKey, AccountKeyring};
 use crate::dav::server::build_app_with_calendar;
 
-const KEY: [u8; 32] = [7u8; 32];
+pub(crate) const KEY: [u8; 32] = [7u8; 32];
 const OTHER_KEY: [u8; 32] = [3u8; 32];
 const PASSWORD: &str = "abcd-efgh-ijkl-mnop";
 
-fn ring_with(current: [u8; 32]) -> CalendarKeyring {
+pub(crate) fn ring_with(current: [u8; 32]) -> CalendarKeyring {
     let key: AccountKey = Zeroizing::new(current);
     CalendarKeyring::from_parts(
         &AccountKeyring {
@@ -48,34 +48,34 @@ fn ring_with(current: [u8; 32]) -> CalendarKeyring {
     )
 }
 
-fn as_map(value: Value) -> BlobMap {
+pub(crate) fn as_map(value: Value) -> BlobMap {
     match value {
         Value::Object(map) => map,
         _ => panic!("object expected"),
     }
 }
 
-struct StoredEvent {
-    row: EventRow,
-    changed_at: i64,
+pub(crate) struct StoredEvent {
+    pub(crate) row: EventRow,
+    pub(crate) changed_at: i64,
 }
 
-struct Backend {
-    base: DateTime<Utc>,
-    clock: i64,
-    calendars: Vec<CalendarRow>,
-    events: HashMap<Uuid, StoredEvent>,
-    ops: Vec<(String, String)>,
-    calls: Vec<String>,
-    conflict_once: bool,
-    expire_delta: bool,
-    batch_fault: Option<(StatusCode, Option<u64>, Value)>,
+pub(crate) struct Backend {
+    pub(crate) base: DateTime<Utc>,
+    pub(crate) clock: i64,
+    pub(crate) calendars: Vec<CalendarRow>,
+    pub(crate) events: HashMap<Uuid, StoredEvent>,
+    pub(crate) ops: Vec<(String, String)>,
+    pub(crate) calls: Vec<String>,
+    pub(crate) conflict_once: bool,
+    pub(crate) expire_delta: bool,
+    pub(crate) batch_fault: Option<(StatusCode, Option<u64>, Value)>,
 }
 
-type Shared = Arc<StdMutex<Backend>>;
+pub(crate) type Shared = Arc<StdMutex<Backend>>;
 
 impl Backend {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             base: Utc::now() - chrono::Duration::hours(1),
             clock: 0,
@@ -97,7 +97,7 @@ impl Backend {
         self.time_at(self.clock)
     }
 
-    fn tick(&mut self) -> String {
+    pub(crate) fn tick(&mut self) -> String {
         self.clock += 1;
         self.now()
     }
@@ -297,8 +297,12 @@ async fn update_calendar(State(shared): State<Shared>, Path(id): Path<Uuid>, Jso
     Json(json!({"id": id, "success": true, "updated_at": at, "version": row.version})).into_response()
 }
 
-fn sealed_calendar(ring: &CalendarKeyring, id: Uuid, at: &str) -> CalendarRow {
-    let blob = as_map(json!({"name": "Work", "color": "#3366FF"}));
+pub(crate) fn sealed_calendar(ring: &CalendarKeyring, id: Uuid, at: &str) -> CalendarRow {
+    named_calendar(ring, id, "Work", at)
+}
+
+pub(crate) fn named_calendar(ring: &CalendarKeyring, id: Uuid, name: &str, at: &str) -> CalendarRow {
+    let blob = as_map(json!({"name": name, "color": "#3366FF"}));
     let sealed = encrypt_blob(ring, &encode_payload(&blob), &Binding::calendar(id), None).unwrap();
     CalendarRow {
         id,
@@ -313,7 +317,7 @@ fn sealed_calendar(ring: &CalendarKeyring, id: Uuid, at: &str) -> CalendarRow {
     }
 }
 
-fn web_event(uid: &str, title: &str, starts_at: &str, ends_at: &str) -> BlobMap {
+pub(crate) fn web_event(uid: &str, title: &str, starts_at: &str, ends_at: &str) -> BlobMap {
     as_map(json!({
         "uid": uid,
         "title": title,
@@ -336,7 +340,7 @@ fn web_event(uid: &str, title: &str, starts_at: &str, ends_at: &str) -> BlobMap 
     }))
 }
 
-fn sealed_event(ring: &CalendarKeyring, calendar_id: Uuid, id: Uuid, blob: &BlobMap, at: &str) -> EventRow {
+pub(crate) fn sealed_event(ring: &CalendarKeyring, calendar_id: Uuid, id: Uuid, blob: &BlobMap, at: &str) -> EventRow {
     let sealed = encrypt_blob(ring, &encode_payload(blob), &Binding::event(calendar_id, id), None).unwrap();
     EventRow {
         id,
@@ -402,6 +406,15 @@ impl Reply {
     }
 }
 
+pub(crate) fn calendar_api(shared: Shared) -> Router {
+    Router::new()
+        .route("/calendar/v1/calendars", get(list_calendars))
+        .route("/calendar/v1/calendars/:id", put(update_calendar))
+        .route("/calendar/v1/events", get(list_events))
+        .route("/calendar/v1/events/batch", post(batch_events))
+        .with_state(shared)
+}
+
 struct Harness {
     base: String,
     auth: String,
@@ -445,12 +458,7 @@ impl Harness {
         }
         let backend: Shared = Arc::new(StdMutex::new(backend));
 
-        let api = Router::new()
-            .route("/calendar/v1/calendars", get(list_calendars))
-            .route("/calendar/v1/calendars/:id", put(update_calendar))
-            .route("/calendar/v1/events", get(list_events))
-            .route("/calendar/v1/events/batch", post(batch_events))
-            .with_state(backend.clone());
+        let api = calendar_api(backend.clone());
         let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_port = api_listener.local_addr().unwrap().port();
         tokio::spawn(async move {

@@ -51,7 +51,11 @@ time = "0.3"
 tower-http = { version = "0.6", features = ["cors", "trace"] }
 tokio-stream = { version = "0.1", features = ["sync"] }
 futures-util = "0.3"
+rmcp = { version = "=3.16.0", default-features = false, features = ["server", "transport-io"] }
 async-stream = "0.3"
+idna = "1"
+jsonc-parser = { version = "=0.34.2", default-features = false, features = ["cst"] }
+toml_edit = "0.20.2"
 percent-encoding = "2"
 ipnet = "2"
 
@@ -72,7 +76,7 @@ rand = "0.8"
 rand_core = "0.6"
 
 keyring = { version = "3", features = ["apple-native", "windows-native", "sync-secret-service"] }
-zeroize = { workspace = true }
+zeroize = { workspace = true, features = ["serde"] }
 serde = { workspace = true }
 serde_json = { workspace = true }
 toml = "0.8"

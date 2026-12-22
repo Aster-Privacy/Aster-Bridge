@@ -32,6 +32,8 @@ use aster_bridge_core::auth::session::{self, Session};
 use aster_bridge_core::config::{self, BridgeConfig};
 use aster_bridge_core::crypto::recipient_trust::RECIPIENT_TRUST_PROTOCOL;
 use aster_bridge_core::db::Database;
+use aster_bridge_core::mcp::door::Door;
+use aster_bridge_core::mcp::gateway::Gateway;
 use aster_bridge_core::network::{self, NetworkPolicy};
 use aster_bridge_core::runtime::{
     self, BridgeRuntime, ClientProfile, RunningBridge, RuntimeDeps, Service, StartError,
@@ -600,7 +602,9 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
     common::save_state(&dir, |s| s.ports = Some(ports.into()));
 
     let stop = Arc::new(Notify::new());
+    let ai_apps = running.ai_apps(session.clone(), db.clone(), client.clone());
     let shared = Arc::new(Shared {
+        ai_apps: ai_apps.clone(),
         data_dir: dir.clone(),
         running: running.clone(),
         db: db.clone(),
@@ -625,6 +629,10 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
                 "Another copy might be using this data folder. Stop it, then run: aster-bridge serve",
             )
         })?;
+    let ai_door = Door::open(&dir, ai_apps)
+        .await
+        .inspect_err(|e| tracing::warn!("AI apps can't connect: {}", e))
+        .ok();
 
     let services = shared.services();
     if ndjson {
@@ -645,6 +653,7 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
 
     let reason = wait_for_stop(ctx, &running, &db, &stop, ndjson).await;
     running.stop_and_wait(reason.clone()).await;
+    drop(ai_door);
     drop(control_server);
 
     common::save_state(&dir, |s| {
@@ -870,6 +879,7 @@ async fn shutdown(ctx: &Context, running: &RunningBridge, db: &Database, ndjson:
 }
 
 struct Shared {
+    ai_apps: Arc<Gateway>,
     data_dir: PathBuf,
     running: RunningBridge,
     db: Arc<Database>,
@@ -906,6 +916,11 @@ impl Shared {
                     .map_err(|e| CliError::coded(CODE_SYNC, format!("Sync didn't finish: {}", e)))?;
                 Ok(json!({ "synced": true }))
             }
+            "mcp" => self
+                .ai_apps
+                .owner(&self.data_dir, args, state::now())
+                .await
+                .map_err(super::mcp::broken),
             "outbox_list" => common::outbox_list(&self.db),
             "outbox_retry" => self.outbox_retry(args.get("id").and_then(Value::as_i64)).await,
             "refresh_plan" => self.refresh_plan().await,

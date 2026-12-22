@@ -1,0 +1,176 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+use rusqlite::params;
+
+use super::apps::App;
+use super::policy::{Action, Pace};
+use crate::db::Database;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Outcome {
+    Done,
+    Approved,
+    Declined,
+    Expired,
+    ReadOnly,
+    AbilityOff,
+    Blocked,
+    Stopped,
+    Failed,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Event {
+    pub seq: i64,
+    pub at: i64,
+    pub app_id: String,
+    pub app_name: String,
+    pub action: String,
+    pub items: i64,
+    pub outcome: Outcome,
+}
+
+const KEEP_SECONDS: i64 = 90 * 86_400;
+const KEEP_ROWS: i64 = 20_000;
+const BURST_SECONDS: i64 = 600;
+pub(super) const BURST_SENDS: i64 = 25;
+
+impl Outcome {
+    const ALL: [Outcome; 9] = [
+        Outcome::Done,
+        Outcome::Approved,
+        Outcome::Declined,
+        Outcome::Expired,
+        Outcome::ReadOnly,
+        Outcome::AbilityOff,
+        Outcome::Blocked,
+        Outcome::Stopped,
+        Outcome::Failed,
+    ];
+
+    pub fn code(self) -> &'static str {
+        match self {
+            Outcome::Done => "done",
+            Outcome::Approved => "approved",
+            Outcome::Declined => "declined",
+            Outcome::Expired => "expired",
+            Outcome::ReadOnly => "read_only",
+            Outcome::AbilityOff => "ability_off",
+            Outcome::Blocked => "blocked",
+            Outcome::Stopped => "stopped",
+            Outcome::Failed => "failed",
+        }
+    }
+
+    fn from_code(code: &str) -> Self {
+        Self::ALL
+            .into_iter()
+            .find(|outcome| outcome.code() == code)
+            .unwrap_or(Outcome::Failed)
+    }
+}
+
+fn count_of(items: usize) -> i64 {
+    i64::try_from(items).unwrap_or(i64::MAX)
+}
+
+pub fn record(
+    db: &Database,
+    app: &App,
+    action: Action,
+    items: usize,
+    outcome: Outcome,
+    now: i64,
+) -> Result<(), String> {
+    db.with_conn(|conn| {
+        let tx = conn.unchecked_transaction()?;
+        tx.execute(
+            "INSERT INTO mcp_activity (at, app_id, app_name, action, is_change, items, outcome)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                now,
+                app.id,
+                app.name,
+                action.code(),
+                action.is_change(),
+                count_of(items),
+                outcome.code()
+            ],
+        )?;
+        tx.execute(
+            "DELETE FROM mcp_activity WHERE at < ?1",
+            [now.saturating_sub(KEEP_SECONDS)],
+        )?;
+        tx.execute(
+            "DELETE FROM mcp_activity
+             WHERE NOT (is_change = 1 AND outcome IN ('done', 'approved'))
+               AND seq <= (SELECT seq FROM mcp_activity
+                           WHERE NOT (is_change = 1 AND outcome IN ('done', 'approved'))
+                           ORDER BY seq DESC LIMIT 1 OFFSET ?1)",
+            [KEEP_ROWS],
+        )?;
+        tx.commit()
+    })
+}
+
+pub fn since(db: &Database, at: i64, after_seq: i64, limit: usize) -> Result<Vec<Event>, String> {
+    db.with_conn(|conn| {
+        conn.prepare(
+            "SELECT seq, at, app_id, app_name, action, items, outcome FROM (
+                 SELECT * FROM mcp_activity WHERE at >= ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3
+             ) ORDER BY seq",
+        )?
+        .query_map(params![at, after_seq, count_of(limit)], |row| {
+            Ok(Event {
+                seq: row.get(0)?,
+                at: row.get(1)?,
+                app_id: row.get(2)?,
+                app_name: row.get(3)?,
+                action: row.get(4)?,
+                items: row.get(5)?,
+                outcome: Outcome::from_code(&row.get::<_, String>(6)?),
+            })
+        })?
+        .collect()
+    })
+}
+
+pub fn pace(db: &Database, app_id: &str, action: Action, now: i64) -> Result<Pace, String> {
+    if action.sends_to().is_none() {
+        return Ok(Pace::Usual);
+    }
+    let sends: i64 = db.with_conn(|conn| {
+        conn.query_row(
+            "SELECT COUNT(*) FROM mcp_activity
+             WHERE at > ?1 AND app_id = ?2 AND outcome = 'done' AND action = 'send_mail'
+               AND seq > COALESCE((SELECT MAX(seq) FROM mcp_activity
+                                   WHERE app_id = ?2 AND outcome = 'approved'
+                                     AND action = 'send_mail'), 0)",
+            params![now.saturating_sub(BURST_SECONDS), app_id],
+            |row| row.get(0),
+        )
+    })?;
+    Ok(if sends >= BURST_SENDS {
+        Pace::Unusual
+    } else {
+        Pace::Usual
+    })
+}

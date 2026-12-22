@@ -351,6 +351,126 @@ button.press_scale:active,
   -webkit-backdrop-filter: blur(6px) !important;
 }
 
+.ai_dialog {
+  gap: 20px !important;
+}
+
+.aster_modal_overlay:has(> .ai_dialog) {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+.aster_modal_open > .ai_dialog {
+  animation: ai_dialog_in 0.18s var(--aster-island-ease) both;
+}
+
+@keyframes ai_dialog_in {
+  from {
+    opacity: 0;
+    transform: scale(0.98);
+  }
+}
+
+.ai_option {
+  display: flex;
+  width: 100%;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 12px 14px;
+  text-align: start;
+  border-radius: var(--aster-radius-item);
+  background: var(--aster-field-bg);
+  box-shadow: inset 0 0 0 1px transparent;
+  transition: background-color 0.14s var(--aster-island-ease), box-shadow 0.14s var(--aster-island-ease);
+}
+
+.ai_option:hover {
+  background: var(--aster-field-hover);
+}
+
+.ai_option[aria-checked="true"] {
+  box-shadow: inset 0 0 0 1.5px var(--accent-color);
+}
+
+.ai_option:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+}
+
+.ai_option_dot {
+  flex-shrink: 0;
+  width: 18px;
+  height: 18px;
+  margin-top: 1px;
+  border-radius: 50%;
+  box-shadow: inset 0 0 0 1.5px var(--text-muted);
+  transition: box-shadow 0.14s var(--aster-island-ease);
+}
+
+.ai_option[aria-checked="true"] .ai_option_dot {
+  box-shadow: inset 0 0 0 5.5px var(--accent-color);
+}
+
+.ai_details > div {
+  display: grid;
+  grid-template-columns: 76px minmax(0, 1fr);
+  gap: 16px;
+  padding: 9px 0;
+  font-size: 14px;
+  line-height: 20px;
+  border-bottom: 1px solid var(--border-secondary);
+}
+
+.ai_details dt {
+  color: var(--text-muted);
+}
+
+.ai_details dd {
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.ai_message {
+  max-height: 38vh;
+  margin-top: 16px;
+  overflow-y: auto;
+  font-size: 15px;
+  line-height: 1.55;
+  color: var(--text-primary);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.ai_message:focus-visible {
+  outline: 2px solid var(--accent-color);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .aster_modal_open > .ai_dialog {
+    animation: none;
+  }
+}
+
+@media (forced-colors: active) {
+  .ai_option {
+    border: 1px solid ButtonText;
+  }
+
+  .ai_option[aria-checked="true"] {
+    border: 2px solid Highlight;
+  }
+
+  .ai_option_dot {
+    border: 1px solid ButtonText;
+  }
+
+  .ai_option[aria-checked="true"] .ai_option_dot {
+    background: Highlight;
+  }
+}
+
 .theme-purple {
   --bg-primary: #1b1526;
   --bg-secondary: #120e1a;

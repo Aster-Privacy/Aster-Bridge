@@ -244,6 +244,36 @@ where
         .collect()
 }
 
+pub struct OpenedResource {
+    pub href: String,
+    pub etag: String,
+    pub members: Vec<SecretBlob>,
+    pub stamps: Vec<(i64, i64)>,
+}
+
+fn open_chunk(
+    ring: &CalendarKeyring,
+    chunk: Vec<(String, String, Vec<CachedRow>)>,
+) -> (Vec<OpenedResource>, bool) {
+    let mut lost_some = false;
+    let opened = chunk
+        .into_iter()
+        .filter_map(|(href, etag, rows)| {
+            let Ok(members) = rows.iter().map(|row| row.open(ring)).collect::<Result<Vec<SecretBlob>, _>>() else {
+                lost_some = true;
+                return None;
+            };
+            let stamps = rows
+                .iter()
+                .map(|row| row.stamps())
+                .map(|stamps| (stamps.created_ms, stamps.updated_ms))
+                .collect();
+            (!members.is_empty()).then_some(OpenedResource { href, etag, members, stamps })
+        })
+        .collect();
+    (opened, lost_some)
+}
+
 fn claim_lock(locks: &mut HashMap<Uuid, Arc<Mutex<()>>>, calendar_id: Uuid) -> Arc<Mutex<()>> {
     locks.retain(|id, lock| *id == calendar_id || Arc::strong_count(lock) > 1);
     locks.entry(calendar_id).or_default().clone()
@@ -642,6 +672,48 @@ impl CalendarStore {
             out.extend(hits);
         }
         Ok(out)
+    }
+
+    pub async fn open_all(
+        &self,
+        ring: &Arc<CalendarKeyring>,
+        calendar_id: Uuid,
+    ) -> Result<(Vec<OpenedResource>, bool), StoreError> {
+        let (mut rest, mut lost_some) = {
+            let cache = self.sync.cache.read().await;
+            let lost_some = cache.has_unreadable_events(&calendar_id);
+            let Some(index) = cache.index(&calendar_id) else {
+                return Ok((Vec::new(), lost_some));
+            };
+            let groups: Vec<(String, String, Vec<CachedRow>)> = index
+                .groups
+                .values()
+                .map(|group| {
+                    let rows = group.members.iter().filter_map(|id| cache.row(id).cloned()).collect();
+                    (group.href.clone(), group.etag.clone(), rows)
+                })
+                .collect();
+            (groups, lost_some)
+        };
+        let busy = || StoreError::Retry {
+            retry_after: Some(UNREADABLE_RETRY_SECS),
+        };
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let tail = rest.split_off(rest.len().min(MATCH_CHUNK_GROUPS));
+            let chunk = std::mem::replace(&mut rest, tail);
+            let ring = ring.clone();
+            let lane = match_lanes().clone().acquire_owned().await.map_err(|_| busy())?;
+            let (opened, failed) = tokio::task::spawn_blocking(move || {
+                let _lane = lane;
+                open_chunk(&ring, chunk)
+            })
+            .await
+            .map_err(|_| busy())?;
+            out.extend(opened);
+            lost_some |= failed;
+        }
+        Ok((out, lost_some))
     }
 
     pub async fn changes(&self, calendar_id: Uuid, token: Option<&str>, limit: Option<usize>) -> Result<SyncChanges, StoreError> {
