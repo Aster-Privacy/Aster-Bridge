@@ -1597,6 +1597,7 @@ impl Database {
              );",
         ).map_err(|e| e.to_string())?;
         conn.execute_batch(crate::mcp::SCHEMA_SQL).map_err(|e| e.to_string())?;
+        let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN answered_in TEXT", []);
 
         conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(

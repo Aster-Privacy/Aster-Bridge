@@ -46,6 +46,8 @@ export function use_ai_requests(): AiRequests {
   const [received, set_received] = useState<{ waiting: AiRequest[]; at: number }>({ waiting: [], at: 0 });
   const [later, set_later] = useState<ReadonlySet<string>>(new Set());
 
+  const [opened, set_opened] = useState<ReadonlySet<string>>(new Set());
+
   const [inbox] = useState(() => request_inbox());
 
   const receive = useCallback((waiting: AiRequest[]) => set_received({ waiting, at: Date.now() }), []);
@@ -71,9 +73,12 @@ export function use_ai_requests(): AiRequests {
   const { waiting, at } = received;
   return {
     waiting,
-    current: next_request(waiting, later),
+    current: next_request(waiting, later, opened),
     received_at: at,
-    review: () => set_later(new Set()),
+    review: () => {
+      set_opened(new Set(waiting.map((request) => request.id)));
+      set_later(new Set());
+    },
     put_off: () => set_later(new Set(waiting.map((request) => request.id))),
     drop,
     refresh,

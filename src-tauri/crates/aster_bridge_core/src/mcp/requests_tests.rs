@@ -21,8 +21,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use super::asking::{Asked, Taken};
 use super::gateway::Reply;
-use super::requests::{Choice, Key, Opened, Preview, Requests, Verdict, ANSWER_WITHIN, KEEP_RESULTS, MOST_KEPT};
+use super::requests::{Choice, Key, Opened, Preview, Progress, Requests, Verdict, ANSWER_WITHIN, KEEP_RESULTS, MOST_KEPT};
 
 const KEY: Key = [1; 32];
 const OTHER_KEY: Key = [2; 32];
@@ -277,4 +278,73 @@ async fn hidden_text_never_reaches_the_person_who_answers() {
     assert_eq!(shown.fields[0].1, "rosa@aster.test Bcc: x");
     assert_eq!(shown.body.as_deref(), Some("Hi Rosa\nBye"));
     assert_eq!(shown.people, ["rosa@aster.test"]);
+}
+
+async fn asked_in_app(requests: &Arc<Requests>, key: Key) -> (Asked, tokio::task::JoinHandle<Verdict>) {
+    let id = open(requests, "claude", key);
+    requests.ask_in_app(&id);
+    let verdict = asked(requests, &id);
+    match requests.progress("claude", &id, Duration::from_secs(1)).await {
+        Some(Progress::Asked(asked)) => (asked, verdict),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_from_the_app_counts_once_and_only_for_its_own_request() {
+    let requests = Arc::new(Requests::default());
+    let (first, mut verdict) = asked_in_app(&requests, KEY).await;
+    let (second, _second) = asked_in_app(&requests, OTHER_KEY).await;
+    let yes = |app: &str, id: &str, key, code: &str| requests.answer_in_app(app, id, key, code, Choice::Approve);
+    assert_eq!(yes("cursor", &first.id, KEY, &first.code), Taken::Refused);
+    assert_eq!(yes("claude", &first.id, OTHER_KEY, &first.code), Taken::Refused);
+    assert_eq!(yes("claude", &first.id, KEY, &second.code), Taken::Refused);
+    assert_eq!(yes("claude", "00000000", KEY, &first.code), Taken::Refused);
+    assert!(!verdict.is_finished());
+    assert_eq!(yes("claude", &first.id, KEY, &first.code), Taken::Now);
+    assert_eq!(yes("claude", &first.id, KEY, &first.code), Taken::TooLate);
+    assert_eq!((&mut verdict).await.unwrap(), Verdict::Approved);
+    assert_eq!(requests.waiting().len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_answer_from_the_app_after_the_time_is_up_changes_nothing() {
+    let requests = Arc::new(Requests::default());
+    let (question, verdict) = asked_in_app(&requests, KEY).await;
+    tokio::time::sleep(ANSWER_WITHIN).await;
+    let taken = requests.answer_in_app("claude", &question.id, KEY, &question.code, Choice::Approve);
+    assert_eq!(taken, Taken::TooLate);
+    assert_eq!(verdict.await.unwrap(), Verdict::Expired);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_question_handed_back_can_be_answered_only_in_bridge() {
+    let requests = Arc::new(Requests::default());
+    let (question, verdict) = asked_in_app(&requests, KEY).await;
+    assert_eq!(requests.hand_back("cursor", &question.id, &question.code), Taken::Refused);
+    assert!(requests.waiting()[0].in_app);
+    assert_eq!(requests.hand_back("claude", &question.id, &question.code), Taken::Now);
+    assert!(!requests.waiting()[0].in_app);
+    let taken = requests.answer_in_app("claude", &question.id, KEY, &question.code, Choice::Approve);
+    assert_eq!(taken, Taken::Refused);
+    assert!(requests.answer(&question.id, Choice::Decline));
+    assert_eq!(verdict.await.unwrap(), Verdict::Declined);
+}
+
+#[tokio::test(start_paused = true)]
+async fn always_from_the_app_means_no_when_it_was_not_offered() {
+    let requests = Arc::new(Requests::default());
+    let id = open(&requests, "claude", KEY);
+    requests.ask_in_app(&id);
+    let waiting = requests.clone();
+    let mut nobody = preview("Delete 1 message forever");
+    nobody.people.clear();
+    let asking = id.clone();
+    let verdict = tokio::spawn(async move { waiting.ask(&asking, nobody).await });
+    let Some(Progress::Asked(question)) = requests.progress("claude", &id, Duration::from_secs(1)).await else {
+        panic!("nothing was asked");
+    };
+    assert!(!question.always);
+    assert_eq!(requests.answer_in_app("claude", &id, KEY, &question.code, Choice::Always), Taken::Now);
+    assert_eq!(verdict.await.unwrap(), Verdict::Declined);
 }

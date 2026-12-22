@@ -21,10 +21,12 @@
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tokio::sync::{oneshot, watch, Notify};
 use tokio::time::{timeout_at, Instant};
 
+use super::activity::AnsweredIn;
+use super::asking::{self, Asked, Taken};
 use super::gateway::Reply;
 use super::text;
 
@@ -55,11 +57,19 @@ impl Preview {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum Choice {
     Approve,
     Always,
     Decline,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Progress {
+    Finished(Reply),
+    Asked(Asked),
+    Open,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -86,10 +96,12 @@ pub struct Waiting {
     #[serde(flatten)]
     pub preview: Preview,
     pub seconds_left: u64,
+    pub in_app: bool,
 }
 
 struct Question {
     preview: Preview,
+    asked: Option<Asked>,
     until: Instant,
     verdict: oneshot::Sender<Verdict>,
 }
@@ -99,8 +111,26 @@ struct Request {
     app_id: String,
     app: String,
     key: Key,
+    in_app: bool,
+    answered_in: Option<AnsweredIn>,
     question: Option<Question>,
     finished: Option<(Reply, Instant)>,
+}
+
+impl Request {
+    fn reply(&self) -> Option<Reply> {
+        self.finished.as_ref().map(|(reply, _)| reply.clone())
+    }
+
+    fn question_for(&self, preview: &Preview) -> Option<Asked> {
+        let always = !preview.people.is_empty();
+        Some(Asked {
+            id: self.id.clone(),
+            code: asking::new_code(),
+            message: asking::message(&self.app, &preview.readable())?,
+            always,
+        })
+    }
 }
 
 struct Sent {
@@ -187,10 +217,25 @@ impl Requests {
             app_id: app_id.to_string(),
             app: app.to_string(),
             key,
+            in_app: false,
+            answered_in: None,
             question: None,
             finished: None,
         });
         Opened::New(id)
+    }
+
+    pub fn ask_in_app(&self, id: &str) {
+        if let Some(request) = self.state().find(id) {
+            request.in_app = true;
+        }
+    }
+
+    pub fn ask_in_bridge(&self, id: &str) {
+        if let Some(request) = self.state().find(id) {
+            request.in_app = false;
+        }
+        self.changes.send_replace(());
     }
 
     pub async fn ask(&self, id: &str, preview: Preview) -> Verdict {
@@ -204,8 +249,11 @@ impl Requests {
         let until = Instant::now() + ANSWER_WITHIN;
         match self.state().find(id) {
             Some(request) => {
+                let asked = request.in_app.then(|| request.question_for(&preview)).flatten();
+                request.in_app = asked.is_some();
                 request.question = Some(Question {
                     preview,
+                    asked,
                     until,
                     verdict,
                 })
@@ -213,6 +261,7 @@ impl Requests {
             None => return Verdict::Cancelled,
         }
         self.changes.send_replace(());
+        self.finished.notify_waiters();
         if let Ok(answered) = timeout_at(until, &mut answer).await {
             return answered.unwrap_or(Verdict::Cancelled);
         }
@@ -236,6 +285,7 @@ impl Requests {
                     app: one.app.clone(),
                     preview: question.preview.readable(),
                     seconds_left: (question.until - now).as_secs(),
+                    in_app: one.in_app,
                 })
             })
             .collect()
@@ -243,9 +293,10 @@ impl Requests {
 
     pub fn answer(&self, id: &str, choice: Choice) -> bool {
         let mut state = self.state();
-        let Some(request) = state.find(id) else {
-            return false;
-        };
+        state.find(id).is_some_and(|request| self.settle(request, choice, AnsweredIn::Bridge))
+    }
+
+    fn settle(&self, request: &mut Request, choice: Choice, place: AnsweredIn) -> bool {
         let is_open = |question: &mut Question| question.until > Instant::now();
         let Some(question) = request.question.take_if(is_open) else {
             return false;
@@ -255,9 +306,47 @@ impl Requests {
             Choice::Always => Verdict::AlwaysApproved,
             Choice::Decline => Verdict::Declined,
         };
+        request.answered_in = Some(place);
         let answered = question.verdict.send(verdict).is_ok();
         self.changes.send_replace(());
         answered
+    }
+
+    pub fn answer_in_app(&self, app_id: &str, id: &str, key: Key, code: &str, choice: Choice) -> Taken {
+        let mut state = self.state();
+        let Some(request) = state.find(id).filter(|one| one.app_id == app_id && one.key == key && one.in_app) else {
+            return Taken::Refused;
+        };
+        let Some(question) = request.question.as_ref() else {
+            return Taken::TooLate;
+        };
+        let Some(asked) = question.asked.as_ref().filter(|asked| asked.code == code) else {
+            return Taken::Refused;
+        };
+        let choice = match choice {
+            Choice::Always if !asked.always => Choice::Decline,
+            choice => choice,
+        };
+        match self.settle(request, choice, AnsweredIn::AiApp) {
+            true => Taken::Now,
+            false => Taken::TooLate,
+        }
+    }
+
+    pub fn answered_in(&self, id: &str) -> Option<AnsweredIn> {
+        self.state().find(id)?.answered_in
+    }
+
+    pub fn hand_back(&self, app_id: &str, id: &str, code: &str) -> Taken {
+        let is_asked = self.state().find(id).filter(|one| one.app_id == app_id && one.in_app).is_some_and(|one| {
+            let asked = one.question.as_ref().and_then(|question| question.asked.as_ref());
+            asked.is_some_and(|asked| asked.code == code)
+        });
+        if !is_asked {
+            return Taken::Refused;
+        }
+        self.ask_in_bridge(id);
+        Taken::Now
     }
 
     pub fn cancel(&self, is_cancelled: impl Fn(&str) -> bool) {
@@ -286,18 +375,40 @@ impl Requests {
     }
 
     pub async fn result(&self, app_id: &str, id: &str, wait: Duration) -> Option<Option<Reply>> {
+        self.watch(app_id, id, wait, Request::reply).await
+    }
+
+    pub async fn progress(&self, app_id: &str, id: &str, wait: Duration) -> Option<Progress> {
+        let news = |one: &Request| {
+            let asked = || {
+                let question = one.question.as_ref().filter(|question| question.until > Instant::now())?;
+                question.asked.clone().filter(|_| one.in_app).map(Progress::Asked)
+            };
+            one.reply().map(Progress::Finished).or_else(asked)
+        };
+        let news = self.watch(app_id, id, wait, news).await?;
+        Some(news.unwrap_or(Progress::Open))
+    }
+
+    async fn watch<T>(
+        &self,
+        app_id: &str,
+        id: &str,
+        wait: Duration,
+        look: impl Fn(&Request) -> Option<T>,
+    ) -> Option<Option<T>> {
         let until = Instant::now() + wait;
         loop {
             let finished = self.finished.notified();
             tokio::pin!(finished);
             finished.as_mut().enable();
-            let reply = self
+            let found = self
                 .state()
                 .find(id)
                 .filter(|one| one.app_id == app_id)
-                .map(|one| one.finished.as_ref().map(|(reply, _)| reply.clone()))?;
-            if reply.is_some() || timeout_at(until, finished).await.is_err() {
-                return Some(reply);
+                .map(|one| look(one))?;
+            if found.is_some() || timeout_at(until, finished).await.is_err() {
+                return Some(found);
             }
         }
     }

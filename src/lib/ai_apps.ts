@@ -37,6 +37,11 @@ export function outcome_key(outcome: string): string | null {
   return `ai_outcome_${OUTCOMES.has(outcome) ? outcome : "failed"}`;
 }
 
+export function answered_key(event: AiEvent): string | null {
+  if (event.answered_in === "ai_app") return "ai_answered_in_app";
+  return event.answered_in === "bridge" ? "ai_answered_in_bridge" : null;
+}
+
 export function apps_to_connect(known: KnownAiApp[], overview: AiAppsOverview): KnownAiApp[] {
   const connected = new Set(overview.apps.map((app) => app.name.toLowerCase()));
   const open = known.filter((app) => !connected.has(app.name.toLowerCase()));
@@ -111,8 +116,13 @@ export function sentence_part(title: string): string {
   return `${title.charAt(0).toLowerCase()}${title.slice(1)}`;
 }
 
-export function next_request(waiting: AiRequest[], later: ReadonlySet<string>): AiRequest | null {
-  return waiting.find((request) => !later.has(request.id)) ?? null;
+export function next_request(
+  waiting: AiRequest[],
+  later: ReadonlySet<string>,
+  opened: ReadonlySet<string> = new Set(),
+): AiRequest | null {
+  const asks_here = (request: AiRequest) => !request.in_app || opened.has(request.id);
+  return waiting.find((request) => asks_here(request) && !later.has(request.id)) ?? null;
 }
 
 export function seconds_left(request: AiRequest, received_at: number, now: number): number {

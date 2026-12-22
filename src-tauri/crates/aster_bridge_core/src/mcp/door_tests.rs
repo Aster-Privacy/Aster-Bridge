@@ -23,7 +23,9 @@ use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 
-use super::door::{call, tools, AskError, Door, Pass};
+use super::asking::Said;
+use super::door::{self, tools, AskError, Door, Pass};
+use super::gateway::Reply;
 use super::reading_tests::{desk, Desk, LETTER};
 
 const FILE: &str = "ai_apps.json";
@@ -32,6 +34,13 @@ fn pass(desk: &Desk) -> Pass<'_> {
     Pass {
         app_id: &desk.app_id,
         token: &desk.token,
+    }
+}
+
+async fn call(dir: &std::path::Path, pass: &Pass<'_>, tool: &str, args: Value) -> Result<Reply, AskError> {
+    match door::call(dir, pass, tool, args, false).await? {
+        Said::Done(reply) => Ok(reply),
+        other => panic!("{other:?}"),
     }
 }
 

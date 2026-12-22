@@ -661,6 +661,8 @@ const en = {
   ai_attempt_change_alias: "Change an alias",
   ai_attempt_delete_alias: "Delete an alias forever",
   ai_attempt_other: "Use your mail",
+  ai_answered_in_app: "Answered in the AI app",
+  ai_answered_in_bridge: "Answered in Aster Bridge",
   ai_outcome_approved: "Approved",
   ai_outcome_declined: "Declined",
   ai_outcome_expired: "No answer in time",

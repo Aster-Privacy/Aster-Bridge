@@ -32,14 +32,14 @@ use super::reading_tests::{desk, Desk, LETTER};
 use super::relay::{unanswered, Relay};
 use super::{apps, keys};
 
-struct Client {
+pub(super) struct Client {
     write: WriteHalf<DuplexStream>,
     lines: Lines<BufReader<ReadHalf<DuplexStream>>>,
     next: u64,
 }
 
 impl Client {
-    fn attach(dir: &Path, app_id: &str) -> Self {
+    pub(super) fn attach(dir: &Path, app_id: &str) -> Self {
         let (near, far) = tokio::io::duplex(4 * 1024 * 1024);
         let (read, write) = tokio::io::split(far);
         tokio::spawn(Relay::new(dir.to_path_buf(), app_id.to_string()).run(read, write));
@@ -51,18 +51,18 @@ impl Client {
         }
     }
 
-    async fn send(&mut self, message: &str) {
+    pub(super) async fn send(&mut self, message: &str) {
         self.write.write_all(message.as_bytes()).await.unwrap();
         self.write.write_all(b"\n").await.unwrap();
     }
 
-    async fn receive(&mut self) -> Value {
+    pub(super) async fn receive(&mut self) -> Value {
         let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line());
         let line = line.await.expect("no answer").unwrap().expect("closed");
         serde_json::from_str(&line).unwrap()
     }
 
-    async fn ask(&mut self, method: &str, params: Value) -> Value {
+    pub(super) async fn ask(&mut self, method: &str, params: Value) -> Value {
         self.next += 1;
         let id = self.next;
         let message = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
@@ -72,10 +72,27 @@ impl Client {
         answer
     }
 
-    async fn start(&mut self, version: &str) -> Value {
+    pub(super) async fn start(&mut self, version: &str) -> Value {
+        self.start_with(version, json!({})).await
+    }
+
+    pub(super) async fn begin(&mut self, tool: &str, arguments: Value) -> u64 {
+        self.next += 1;
+        let params = json!({"name": tool, "arguments": arguments});
+        let message = json!({"jsonrpc": "2.0", "id": self.next, "method": "tools/call", "params": params});
+        self.send(&message.to_string()).await;
+        self.next
+    }
+
+    pub(super) async fn reply(&mut self, question: &Value, result: Value) {
+        let message = json!({"jsonrpc": "2.0", "id": question["id"], "result": result});
+        self.send(&message.to_string()).await;
+    }
+
+    pub(super) async fn start_with(&mut self, version: &str, capabilities: Value) -> Value {
         let hello = json!({
             "protocolVersion": version,
-            "capabilities": {},
+            "capabilities": capabilities,
             "clientInfo": {"name": "test", "version": "1"},
         });
         let answer = self.ask("initialize", hello).await;
@@ -84,7 +101,7 @@ impl Client {
         answer["result"].clone()
     }
 
-    async fn call(&mut self, tool: &str, arguments: Value) -> (String, bool) {
+    pub(super) async fn call(&mut self, tool: &str, arguments: Value) -> (String, bool) {
         let answer = self
             .ask("tools/call", json!({"name": tool, "arguments": arguments}))
             .await;

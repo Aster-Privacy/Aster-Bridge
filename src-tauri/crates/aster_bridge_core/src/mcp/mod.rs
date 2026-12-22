@@ -21,6 +21,7 @@
 pub mod activity;
 mod aliases;
 pub mod apps;
+pub mod asking;
 mod args;
 pub mod blocks;
 mod calendar;
@@ -56,6 +57,8 @@ mod contacts_tests;
 mod door_tests;
 #[cfg(test)]
 mod files_tests;
+#[cfg(test)]
+mod asking_tests;
 #[cfg(test)]
 mod hostile_tests;
 #[cfg(test)]
@@ -106,7 +109,8 @@ pub const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_app (
     action TEXT NOT NULL,
     is_change INTEGER NOT NULL,
     items INTEGER NOT NULL,
-    outcome TEXT NOT NULL
+    outcome TEXT NOT NULL,
+    answered_in TEXT
  );
  CREATE INDEX IF NOT EXISTS idx_mcp_activity_at ON mcp_activity(at);
  CREATE TABLE IF NOT EXISTS mcp_allowed (

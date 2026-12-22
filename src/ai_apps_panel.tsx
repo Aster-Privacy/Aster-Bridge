@@ -50,6 +50,7 @@ import {
   action_key,
   activity_answer,
   allowed_people_key,
+  answered_key,
   apps_to_connect,
   is_looser,
   is_problem,
@@ -420,9 +421,11 @@ function ActivityPage({ tools }: { tools: AiAppsTools }) {
       {events.map((event) => {
         const outcome = outcome_key(event.outcome);
         const items = items_label(event);
+        const answered = answered_key(event);
+        const line = t("ai_activity_line", { app: event.app, time: tools.relative_time(event.at) });
         return (
           <IslandRow
-            description={t("ai_activity_line", { app: event.app, time: tools.relative_time(event.at) })}
+            description={answered ? `${line}. ${t(answered)}` : line}
             key={event.seq}
             label={t(action_key(event.action, event.outcome))}
             value={outcome ? t(outcome) : items ? t(items.key, items.params) : undefined}

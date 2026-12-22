@@ -33,6 +33,7 @@ use super::activity::{self, Outcome};
 use super::apps::{self, App, Entry};
 use super::aliases::{self, Alias};
 use super::args::Args;
+use super::asking::{Answered, Said, Taken};
 use super::blocks::{self, Block, BlockSet};
 use super::calendar::{self, Diary};
 use super::changes::{self, Desk, Plan, Prepare};
@@ -41,7 +42,7 @@ use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
 use super::people::{self, Own};
 use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
-use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
+use super::requests::{Choice, Key, Opened, Progress, Requests, Verdict, Waiting};
 use super::rules;
 use super::text;
 use crate::calendar::codec_ics::IcsCodec;
@@ -109,7 +110,7 @@ struct Offer {
 }
 
 const CHECK_REQUEST: &str = "check_request";
-const REPLY_WITHIN: Duration = Duration::from_secs(40);
+pub(super) const REPLY_WITHIN: Duration = Duration::from_secs(40);
 
 pub struct Gateway {
     ctx: Arc<JmapContext>,
@@ -261,6 +262,21 @@ impl Gateway {
         args: Value,
         now: i64,
     ) -> Reply {
+        match self.talk(app_id, token, tool, args, false, now).await {
+            Said::Done(reply) | Said::Waiting(reply) => reply,
+            Said::Asks(asked) => self.wait_for(app_id, &asked.id).await,
+        }
+    }
+
+    pub async fn talk(
+        self: &Arc<Self>,
+        app_id: &str,
+        token: &str,
+        tool: &str,
+        args: Value,
+        in_app: bool,
+        now: i64,
+    ) -> Said {
         let clock = Clock {
             at: now,
             since: Instant::now(),
@@ -302,22 +318,69 @@ impl Gateway {
             })
             .await;
         match step {
-            Ok(Step::Done(reply)) | Err(reply) => reply,
-            Ok(Step::Check { app_id, id }) => self.wait_for(&app_id, &id).await,
-            Ok(Step::Change(change)) => self.start(change).await,
+            Ok(Step::Done(reply)) | Err(reply) => Said::Done(reply),
+            Ok(Step::Check { app_id, id }) => Said::Done(self.wait_for(&app_id, &id).await),
+            Ok(Step::Change(change)) => self.start(change, in_app).await,
         }
     }
 
-    async fn start(self: &Arc<Self>, change: Change) -> Reply {
+    pub async fn follow(&self, app_id: &str, token: &str, id: &str, wait: Duration, now: i64) -> Said {
+        if let Err(reply) = self.check_pass(app_id, token, now).await {
+            return Said::Done(reply);
+        }
+        match self.requests.result(app_id, id, wait.min(REPLY_WITHIN)).await {
+            Some(Some(reply)) => Said::Done(reply),
+            Some(None) => Said::Waiting(self.unfinished(id)),
+            None => Said::Done(unknown_request(id)),
+        }
+    }
+
+    pub async fn answer_in_app(
+        &self,
+        app_id: &str,
+        token: &str,
+        answer: Answered,
+        now: i64,
+    ) -> Result<Taken, Reply> {
+        self.check_pass(app_id, token, now).await?;
+        let Answered { id, code, choice, tool, arguments } = answer;
+        let key = key_of(&tool, &arguments);
+        Ok(self.requests.answer_in_app(app_id, &id, key, &code, choice))
+    }
+
+    pub async fn hand_back(
+        &self,
+        app_id: &str,
+        token: &str,
+        id: &str,
+        code: &str,
+        now: i64,
+    ) -> Result<Taken, Reply> {
+        self.check_pass(app_id, token, now).await?;
+        Ok(self.requests.hand_back(app_id, id, code))
+    }
+
+    async fn check_pass(&self, app_id: &str, token: &str, now: i64) -> Result<(), Reply> {
+        let (app_id, token) = (
+            app_id.to_string(),
+            zeroize::Zeroizing::new(token.to_string()),
+        );
+        self.with_db(move |db| admit(db, &app_id, &token, now).map(|_| ())).await
+    }
+
+    async fn start(self: &Arc<Self>, change: Change, in_app: bool) -> Said {
         let app_id = change.app.id.clone();
         let id = match self.requests.open(&app_id, &change.app.name, change.key) {
             Opened::TooMany => {
-                return Reply::failure(
+                return Said::Done(Reply::failure(
                     "Too many requests from this app are still open. Wait for the user to answer them in Aster Bridge.",
-                )
+                ))
             }
             Opened::Joined(id) => id,
             Opened::New(id) => {
+                if in_app {
+                    self.requests.ask_in_app(&id);
+                }
                 let (gateway, request) = (self.clone(), id.clone());
                 tokio::spawn(async move {
                     let work = tokio::spawn(gateway.clone().work(request.clone(), change));
@@ -329,27 +392,41 @@ impl Gateway {
                 id
             }
         };
-        self.wait_for(&app_id, &id).await
+        if !in_app {
+            return Said::Done(self.wait_for(&app_id, &id).await);
+        }
+        match self.requests.progress(&app_id, &id, REPLY_WITHIN).await {
+            Some(Progress::Finished(reply)) => Said::Done(reply),
+            Some(Progress::Asked(asked)) => Said::Asks(asked),
+            Some(Progress::Open) => {
+                self.requests.ask_in_bridge(&id);
+                Said::Waiting(self.unfinished(&id))
+            }
+            None => Said::Done(unknown_request(&id)),
+        }
     }
 
     async fn wait_for(&self, app_id: &str, id: &str) -> Reply {
         match self.requests.result(app_id, id, REPLY_WITHIN).await {
             Some(Some(reply)) => reply,
-            Some(None) => {
-                let asks = self.requests.waiting().iter().any(|one| one.id == id);
-                let state = match asks {
-                    true => "This is still waiting for the user's approval in Aster Bridge.",
-                    false => "Aster Bridge is still working on this.",
-                };
-                Reply {
-                    text: format!(
-                        "{state} The request ID is {id}. To get the result, call {CHECK_REQUEST} with it. Don't \
-                         start the same request again."
-                    ),
-                    failed: false,
-                }
-            }
-            None => Reply::failure(format!("There is no request with the ID \"{}\".", text::line(id, 60))),
+            Some(None) => self.unfinished(id),
+            None => unknown_request(id),
+        }
+    }
+
+    fn unfinished(&self, id: &str) -> Reply {
+        let waiting = self.requests.waiting();
+        let state = match waiting.iter().find(|one| one.id == id).map(|one| one.in_app) {
+            Some(true) => "This is still waiting for the user's answer, in this app or in Aster Bridge.",
+            Some(false) => "This is still waiting for the user's approval in Aster Bridge.",
+            None => "Aster Bridge is still working on this.",
+        };
+        Reply {
+            text: format!(
+                "{state} The request ID is {id}. To get the result, call {CHECK_REQUEST} with it. Don't start the \
+                 same request again."
+            ),
+            failed: false,
         }
     }
 
@@ -364,7 +441,7 @@ impl Gateway {
             let before = approved.as_ref().map(|(plan, _)| plan.clone());
             let (app, plan) = match self.consider(&change, before).await {
                 Ok(Considered::Ready(app, plan)) => {
-                    return self.perform(&change, app, plan, approved).await;
+                    return self.perform(&id, &change, app, plan, approved).await;
                 }
                 Ok(Considered::Ask(app, plan)) => (app, plan),
                 Err(reply) => return reply,
@@ -395,7 +472,7 @@ impl Gateway {
                     Outcome::Stopped,
                 ),
             };
-            self.note_after(app, plan.action, plan.items, outcome, change.clock).await;
+            self.note_after(&id, app, plan.action, plan.items, outcome, change.clock).await;
             return reply;
         }
     }
@@ -458,7 +535,12 @@ impl Gateway {
                     (change.prepare)(&desk, args)
                 });
             let plan = match prepared {
-                Ok(plan) => plan,
+                Ok(mut plan) => {
+                    if !plan.action.can_be_always_allowed() {
+                        plan.preview.people.clear();
+                    }
+                    plan
+                }
                 Err(stop) => {
                     let (reply, items, outcome) = stopped_by(stop);
                     return Err(refuse(reply, items, outcome));
@@ -552,6 +634,7 @@ impl Gateway {
 
     async fn perform(
         &self,
+        id: &str,
         change: &Change,
         app: App,
         plan: Plan,
@@ -588,7 +671,7 @@ impl Gateway {
                 (reply, plan.items, outcome)
             }
         };
-        self.note_after(app, plan.action, items, outcome, change.clock).await;
+        self.note_after(id, app, plan.action, items, outcome, change.clock).await;
         reply
     }
 
@@ -624,10 +707,19 @@ impl Gateway {
         }
     }
 
-    async fn note_after(&self, app: App, action: Action, items: usize, outcome: Outcome, clock: Clock) {
+    async fn note_after(
+        &self,
+        id: &str,
+        app: App,
+        action: Action,
+        items: usize,
+        outcome: Outcome,
+        clock: Clock,
+    ) {
+        let answered_in = self.requests.answered_in(id);
         let db = self.ctx.db.clone();
         let noted = tokio::task::spawn_blocking(move || {
-            activity::record(&db, &app, action, items, outcome, clock.now())
+            activity::record_answered(&db, &app, action, items, outcome, answered_in, clock.now())
         })
         .await
         .unwrap_or_else(|error| Err(error.to_string()));
@@ -663,6 +755,10 @@ fn canceled() -> Reply {
 
 fn key_of(tool: &str, args: &Value) -> Key {
     Sha256::digest(json!([tool, args]).to_string()).into()
+}
+
+fn unknown_request(id: &str) -> Reply {
+    Reply::failure(format!("There is no request with the ID \"{}\".", text::line(id, 60)))
 }
 
 fn request_id(args: Value) -> Result<String, String> {

@@ -37,6 +37,21 @@ pub enum Outcome {
     Failed,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnsweredIn {
+    AiApp,
+    Bridge,
+}
+
+impl AnsweredIn {
+    fn code(self) -> &'static str {
+        match self {
+            AnsweredIn::AiApp => "ai_app",
+            AnsweredIn::Bridge => "bridge",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Event {
     pub seq: i64,
@@ -46,6 +61,7 @@ pub struct Event {
     pub action: String,
     pub items: i64,
     pub outcome: Outcome,
+    pub answered_in: Option<String>,
 }
 
 const KEEP_SECONDS: i64 = 90 * 86_400;
@@ -100,11 +116,23 @@ pub fn record(
     outcome: Outcome,
     now: i64,
 ) -> Result<(), String> {
+    record_answered(db, app, action, items, outcome, None, now)
+}
+
+pub(super) fn record_answered(
+    db: &Database,
+    app: &App,
+    action: Action,
+    items: usize,
+    outcome: Outcome,
+    answered_in: Option<AnsweredIn>,
+    now: i64,
+) -> Result<(), String> {
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO mcp_activity (at, app_id, app_name, action, is_change, items, outcome)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            "INSERT INTO mcp_activity (at, app_id, app_name, action, is_change, items, outcome, answered_in)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
             params![
                 now,
                 app.id,
@@ -112,7 +140,8 @@ pub fn record(
                 action.code(),
                 action.is_change(),
                 count_of(items),
-                outcome.code()
+                outcome.code(),
+                answered_in.map(AnsweredIn::code)
             ],
         )?;
         tx.execute(
@@ -134,7 +163,7 @@ pub fn record(
 pub fn since(db: &Database, at: i64, after_seq: i64, limit: usize) -> Result<Vec<Event>, String> {
     db.with_conn(|conn| {
         conn.prepare(
-            "SELECT seq, at, app_id, app_name, action, items, outcome FROM (
+            "SELECT seq, at, app_id, app_name, action, items, outcome, answered_in FROM (
                  SELECT * FROM mcp_activity WHERE at >= ?1 AND seq > ?2 ORDER BY seq DESC LIMIT ?3
              ) ORDER BY seq",
         )?
@@ -147,6 +176,7 @@ pub fn since(db: &Database, at: i64, after_seq: i64, limit: usize) -> Result<Vec
                 action: row.get(4)?,
                 items: row.get(5)?,
                 outcome: Outcome::from_code(&row.get::<_, String>(6)?),
+                answered_in: row.get(7)?,
             })
         })?
         .collect()

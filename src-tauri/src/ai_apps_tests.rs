@@ -266,6 +266,7 @@ async fn open_requests_are_taken_off_the_screen_when_bridge_stops() {
             people: Vec::new(),
         },
         seconds_left: 300,
+        in_app: false,
     };
     let (change, changes) = watch::channel(());
     let (closed, closing) = oneshot::channel::<()>();

@@ -21,6 +21,7 @@ import {
   real_name,
   ability_change,
   allowed_people_key,
+  answered_key,
   unreachable_key,
   activity_answer,
   request_inbox,
@@ -225,7 +226,7 @@ describe("request_inbox", () => {
 
 describe("requests", () => {
   const request = (id: string) => ({
-    id, app_id: "a", app: "Claude", title: "Send an email", fields: [], body: null, people: [], seconds_left: 300,
+    id, app_id: "a", app: "Claude", title: "Send an email", fields: [], body: null, people: [], seconds_left: 300, in_app: false,
   });
 
   it("turns a title into the end of a sentence", () => {
@@ -238,6 +239,20 @@ describe("requests", () => {
     expect(next_request(waiting, new Set())?.id).toBe("1");
     expect(next_request(waiting, new Set(["1"]))?.id).toBe("2");
     expect(next_request(waiting, new Set(["1", "2"]))).toBeNull();
+  });
+
+  it("leaves a question asked in the AI app alone until the person opens it", () => {
+    const waiting = [{ ...request("1"), in_app: true }, request("2")];
+    expect(next_request(waiting, new Set())?.id).toBe("2");
+    expect(next_request(waiting, new Set(["2"]))).toBeNull();
+    expect(next_request(waiting, new Set(), new Set(["1"]))?.id).toBe("1");
+  });
+
+  it("says where an answer came from", () => {
+    const event = (answered_in: AiEvent["answered_in"]) => ({ answered_in }) as AiEvent;
+    expect(en[answered_key(event("ai_app")) as keyof typeof en]).toBe("Answered in the AI app");
+    expect(en[answered_key(event("bridge")) as keyof typeof en]).toBe("Answered in Aster Bridge");
+    expect(answered_key(event(null))).toBeNull();
   });
 
   it("counts down from the moment the request arrived and stops at zero", () => {
@@ -263,7 +278,7 @@ describe("is_problem", () => {
 });
 
 describe("items_label", () => {
-  const event = { seq: 1, at: 1, app: "Claude", action: "search_mail", items: 0, outcome: "done" };
+  const event = { seq: 1, at: 1, app: "Claude", action: "search_mail", items: 0, outcome: "done", answered_in: null };
 
   it("counts search results, even when there are none", () => {
     expect(items_label(event)).toEqual({ key: "ai_items_many", params: { total: 0 } });
