@@ -445,8 +445,13 @@ impl RunningBridge {
         client: Arc<ApiClient>,
     ) -> Arc<crate::mcp::gateway::Gateway> {
         let ctx = crate::jmap::state::JmapContext::new(session, db, client, self.broadcaster.clone());
-        tokio::spawn(crate::mcp::scheduled::keep_sending(ctx.clone(), self.stop_rx.clone()));
-        Arc::new(crate::mcp::gateway::Gateway::new(ctx, self.stop_rx.clone()))
+        let is_signed_in: crate::mcp::gateway::SignedIn = Arc::new(|| !crate::auth::session::session_rejected());
+        tokio::spawn(crate::mcp::scheduled::keep_sending(
+            ctx.clone(),
+            self.stop_rx.clone(),
+            is_signed_in.clone(),
+        ));
+        Arc::new(crate::mcp::gateway::Gateway::new(ctx, self.stop_rx.clone(), is_signed_in))
     }
 
     pub fn is_running(&self) -> bool {

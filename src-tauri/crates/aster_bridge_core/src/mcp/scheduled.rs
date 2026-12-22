@@ -34,7 +34,7 @@ use super::calendar::chosen_zone;
 use super::changes::{self, explain, finished, Desk, Job, Plan};
 use super::compose::{subject_text, Letter};
 use super::contacts::tell;
-use super::gateway;
+use super::gateway::{self, SignedIn};
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::people::{self, Own};
 use super::policy::{decide, Action, Decision, MailContent, Pace, Recipients};
@@ -476,9 +476,13 @@ pub(super) fn cancel(db: &Database, app_id: &str, id: &str) -> Result<Answer, St
     }
 }
 
-pub(crate) async fn keep_sending(ctx: Arc<JmapContext>, mut stopped: watch::Receiver<Option<StopReason>>) {
+pub(crate) async fn keep_sending(
+    ctx: Arc<JmapContext>,
+    mut stopped: watch::Receiver<Option<StopReason>>,
+    is_signed_in: SignedIn,
+) {
     let state = stopped.clone();
-    let is_running = move || state.borrow().is_none();
+    let is_running = move || state.borrow().is_none() && is_signed_in();
     let mut ticks = tokio::time::interval(CHECK_EVERY);
     ticks.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -489,7 +493,9 @@ pub(crate) async fn keep_sending(ctx: Arc<JmapContext>, mut stopped: watch::Rece
         if is_over {
             return;
         }
-        send_due(&ctx, &|| Utc::now().timestamp(), &is_running).await;
+        if is_running() {
+            send_due(&ctx, &|| Utc::now().timestamp(), &is_running).await;
+        }
     }
 }
 
@@ -557,9 +563,10 @@ async fn settle(
     is_running: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Option<End>, String> {
     let was_tried = entry.state == State::Sending;
-    let stopped = |reason: &str| match was_tried {
-        true => Ok(Some(End::Unsure)),
-        false => Ok(Some(End::NotSent(reason.to_string()))),
+    let stopped = |reason: &str| match (is_running(), was_tried) {
+        (false, _) => Ok(None),
+        (true, true) => Ok(Some(End::Unsure)),
+        (true, false) => Ok(Some(End::NotSent(reason.to_string()))),
     };
     let is_late = || clock() - entry.due_at > LATEST;
     if was_tried && outbox::sent_copy_exists(&ctx.db, &entry.as_queued()) {
@@ -597,7 +604,7 @@ async fn settle(
             }
             Some(End::Sent)
         }
-        Err(error) if is_transient_send_error(&error) => None,
+        Err(error) if is_transient_send_error(&error) || !is_running() => None,
         Err(_) if was_tried => Some(End::Unsure),
         Err(error) => Some(End::NotSent(changes::send_problem(&error))),
     })

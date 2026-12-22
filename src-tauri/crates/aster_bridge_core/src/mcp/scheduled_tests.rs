@@ -18,6 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -26,7 +27,7 @@ use super::activity::Outcome;
 use super::apps;
 use super::changes_tests::{office, Office};
 use super::policy::{Ability, Access, Mode};
-use super::reading_tests::{LETTER, NOW};
+use super::reading_tests::{signed_in_now, LETTER, NOW};
 use super::scheduled;
 
 const DUE: i64 = 1_766_044_800;
@@ -61,6 +62,11 @@ async fn approved(office: &Office, args: Value) -> String {
 
 async fn tick(office: &Office, now: i64) {
     scheduled::send_due(&office.ctx, &|| now, &|| true).await;
+}
+
+fn keep_sending(office: &Office) -> tokio::task::JoinHandle<()> {
+    let is_signed_in = signed_in_now(&office.signed_in);
+    tokio::spawn(scheduled::keep_sending(office.ctx.clone(), office.stop.subscribe(), is_signed_in))
 }
 
 async fn list(office: &Office) -> String {
@@ -420,7 +426,7 @@ async fn the_loop_sends_what_is_due_and_stops_with_bridge() {
         .db
         .with_conn(|conn| conn.execute("UPDATE mcp_scheduled SET due_at = ?1", [past]))
         .unwrap();
-    let task = tokio::spawn(scheduled::keep_sending(office.ctx.clone(), office.stop.subscribe()));
+    let task = keep_sending(&office);
     for _ in 0..6000 {
         if !office.sent().is_empty() {
             break;
@@ -468,5 +474,42 @@ async fn an_older_entry_is_checked_against_the_blocks() {
         .unwrap();
     office.block_sender("rosa@friends.test");
     tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+}
+
+#[tokio::test]
+async fn nothing_scheduled_is_sent_while_signed_out() {
+    let office = office().await;
+    approved(&office, later()).await;
+    let past = chrono::Utc::now().timestamp() - 5;
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE mcp_scheduled SET due_at = ?1", [past]))
+        .unwrap();
+    office.signed_in.store(false, Ordering::SeqCst);
+    let task = keep_sending(&office);
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    office.stop.send(Some(crate::runtime::StopReason::UserRequested)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert!(office.sent().is_empty());
+    let state: String = office
+        .db
+        .with_conn(|conn| conn.query_row("SELECT state FROM mcp_scheduled", [], |row| row.get(0)))
+        .unwrap();
+    assert_eq!(state, "waiting");
+}
+
+#[tokio::test]
+async fn a_scheduled_email_is_kept_when_the_sign_in_ends_during_the_check() {
+    let office = office().await;
+    approved(&office, later()).await;
+    let asked = AtomicUsize::new(0);
+    let runs_once = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+    scheduled::send_due(&office.ctx, &|| DUE + 3_600, &runs_once).await;
+    let state: String = office
+        .db
+        .with_conn(|conn| conn.query_row("SELECT state FROM mcp_scheduled", [], |row| row.get(0)))
+        .unwrap();
+    assert_eq!(state, "waiting");
     assert!(office.sent().is_empty());
 }

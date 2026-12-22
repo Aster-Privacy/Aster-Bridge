@@ -17,6 +17,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -26,7 +27,7 @@ use uuid::Uuid;
 use super::activity::{self, Outcome};
 use super::apps;
 use super::blocks::{self, Target};
-use super::gateway::{Gateway, Reply};
+use super::gateway::{Gateway, Reply, SignedIn};
 use super::policy::{Ability, Access, Mode};
 use crate::auth::session::Session;
 use crate::calendar::codec_ics::IcsCodec;
@@ -45,6 +46,7 @@ pub(super) struct Desk {
     pub app_id: String,
     pub token: String,
     pub stop: watch::Sender<Option<StopReason>>,
+    pub signed_in: Arc<AtomicBool>,
     pub(super) dir: tempfile::TempDir,
 }
 
@@ -92,10 +94,11 @@ pub(super) fn desk_with(client: crate::api_client::ApiClient, session: Session) 
     );
     let added = apps::connect(&db, "Claude", Mode::AskFirst, NOW).unwrap();
     let (stop, stopped) = watch::channel(None);
+    let signed_in = Arc::new(AtomicBool::new(true));
     Desk {
         ctx: ctx.clone(),
         gateway: Arc::new(
-            Gateway::new(ctx, stopped)
+            Gateway::new(ctx, stopped, signed_in_now(&signed_in))
                 .saving_in(dir.path().join("Downloads"))
                 .with_calendar(calendar),
         ),
@@ -103,8 +106,14 @@ pub(super) fn desk_with(client: crate::api_client::ApiClient, session: Session) 
         app_id: added.app.id,
         token: added.token.to_string(),
         stop,
+        signed_in,
         dir,
     }
+}
+
+pub(super) fn signed_in_now(state: &Arc<AtomicBool>) -> SignedIn {
+    let state = state.clone();
+    Arc::new(move || state.load(Ordering::SeqCst))
 }
 
 pub(super) struct Letter<'a> {

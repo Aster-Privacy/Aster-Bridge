@@ -2132,3 +2132,59 @@ async fn nothing_is_changed_once_access_has_ended() {
         assert!(refusal.contains("access ended"), "{shown}: {refusal}");
     }
 }
+
+const SIGN_IN_AGAIN: &str = "sign in to Aster Bridge again";
+
+#[tokio::test]
+async fn a_signed_out_bridge_refuses_every_call_until_it_recovers() {
+    let office = office().await;
+    office.put(LETTER);
+    office.ok("read_message", json!({"message_id": LETTER.id})).await;
+    office.signed_in.store(false, Ordering::SeqCst);
+    for (tool, args) in [
+        ("read_message", json!({"message_id": LETTER.id})),
+        ("search_mail", json!({})),
+        ("whats_new", json!({})),
+        ("list_scheduled", json!({})),
+        ("send_mail", hello()),
+        ("mark_mail", json!({"message_ids": [LETTER.id], "read": true})),
+        ("check_request", json!({"request_id": "00000000"})),
+    ] {
+        let refusal = office.refused(tool, args).await;
+        assert!(refusal.contains(SIGN_IN_AGAIN), "{tool}: {refusal}");
+    }
+    let tools = office.gateway.tools(&office.app_id, &office.token, NOW).await;
+    assert!(tools.unwrap_err().text.contains(SIGN_IN_AGAIN));
+    assert!(office.waiting().await.is_empty());
+    office.signed_in.store(true, Ordering::SeqCst);
+    office.ok("read_message", json!({"message_id": LETTER.id})).await;
+}
+
+#[tokio::test]
+async fn an_approval_while_signed_out_changes_nothing() {
+    let office = office().await;
+    let call = office.start("send_mail", hello());
+    office.question().await;
+    office.signed_in.store(false, Ordering::SeqCst);
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert!(reply.failed && reply.text.contains(SIGN_IN_AGAIN), "{}", reply.text);
+    assert!(office.backend.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_change_under_way_ends_when_the_sign_in_does() {
+    let office = office().await;
+    for id in ["c1", "c2", "c3"] {
+        office.contact(id, json!({"first_name": id, "last_name": "", "emails": []}));
+    }
+    let signed_in = office.signed_in.clone();
+    *office.backend.after_change.lock().unwrap() =
+        Some(Box::new(move || signed_in.store(false, Ordering::SeqCst)));
+    let call = office.start("delete_contacts", json!({"contact_ids": ["c1", "c2", "c3"]}));
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert_eq!(office.contacts().len(), 2, "{}", reply.text);
+    assert!(reply.text.contains("Deleted 1 of 3"), "{}", reply.text);
+    assert!(reply.text.contains(SIGN_IN_AGAIN), "{}", reply.text);
+}
