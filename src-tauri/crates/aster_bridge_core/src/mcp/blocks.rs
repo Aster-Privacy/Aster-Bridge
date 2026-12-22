@@ -53,7 +53,66 @@ pub struct BlockSet {
 const HIDES_CODES: &str = "hides_codes";
 const CHUNK: usize = 500;
 const NEAR_CHARS: usize = 60;
-const CODE_WORDS: &[&str] = &["code", "codes", "pin", "pins", "otp", "otps", "passcode", "passcodes"];
+const HINDI_JOINER: char = '\u{094D}';
+const PURPOSE_CHARS: usize = 60;
+const CODE_WORDS: &[&str] = &[
+    "code", "codes", "pin", "pins", "otp", "otps", "passcode", "passcodes", "código", "códigos", "codigo",
+    "codigos", "codice", "codici", "kod", "kodu", "kodun", "kodunuz", "kody", "koden", "код", "кода", "коды",
+    "коди", "코드", "코드는", "코드를", "코드가", "코드로", "コード", "رمز", "الرمز", "رمزك", "كود", "الكود", "कोड",
+];
+const CODE_TERMS: &[&str] = &[
+    "código de confirmación", "código de seguridad", "código de acceso", "contraseña de un solo uso",
+    "contraseña temporal", "code de confirmation", "code de connexion", "mot de passe à usage unique",
+    "mot de passe unique", "einmalpasswort", "einmalcode", "einmalkennwort", "anmeldecode", "zugangscode",
+    "verifizierungscode", "codice di sicurezza", "codice di conferma", "password monouso",
+    "password temporanea", "código de verificação", "código de confirmação", "código de segurança",
+    "senha de uso único", "senha temporária", "verificatiecode", "bevestigingscode", "beveiligingscode",
+    "inlogcode", "toegangscode", "eenmalig wachtwoord", "eenmalige code", "kod weryfikacyjny",
+    "kod potwierdzający", "kod bezpieczeństwa", "hasło jednorazowe", "jednorazowe hasło", "verifieringskod",
+    "engångskod", "säkerhetskod", "inloggningskod", "bekräftelsekod", "engångslösenord", "doğrulama kodu",
+    "onay kodu", "güvenlik kodu", "tek kullanimlik şifre", "tek kullanimlik parola", "код подтверждения",
+    "проверочный код", "код безопасности", "одноразовый пароль", "одноразовый код", "код підтвердження",
+    "код перевірки", "код безпеки", "одноразовий пароль", "одноразовий код", "ワンタイムパスワード", "ワンタイムコード",
+    "セキュリティコード", "認証番号", "確認番号", "暗証番号", "认证码", "校验码", "动态码", "动态密码", "一次性密码", "安全码", "驗證碼", "認證碼", "校驗碼",
+    "動態密碼", "一次性密碼", "安全碼", "인증번호", "인증 번호", "인증코드", "인증 코드", "확인 코드", "보안 코드", "보안코드", "일회용 비밀번호", "일회용 코드",
+    "رمز التحقق", "رمز التأكيد", "رمز الأمان", "كلمة مرور لمرة واحدة", "كلمة المرور لمرة واحدة", "सत्यापन कोड",
+    "सुरक्षा कोड", "ओटीपी", "वन-टाइम पासवर्ड", "वन टाइम पासवर्ड",
+];
+const ORDINARY_WORDS: &[&str] = &[
+    "postal", "zip", "promo", "promotional", "discount", "coupon",
+    "product", "tracking", "booking", "order", "area", "error", "bar", "qr",
+    "promocional", "descuento", "cupón", "producto", "pedido", "reserva", "barras", "rastreo", "seguimiento",
+    "país", "área", "réduction", "remise", "promotionnel", "commande", "produit", "réservation", "suivi",
+    "barres", "pays", "erreur", "postale", "sconto", "promozionale", "prodotto", "ordine", "prenotazione",
+    "tracciamento", "barre", "paese", "errore", "desconto", "cupom", "produto", "encomenda", "rastreio",
+    "rastreamento", "erro", "pocztowy", "rabatowy", "promocyjny", "produktu", "zamówienia", "kreskowy", "błędu",
+    "kraju", "posta", "indirim", "promosyon", "kupon", "ürün", "sipariş", "takip", "barkod", "hata", "ülke",
+    "товара", "товару", "заказа", "скидки", "посылки", "отправления", "ошибки", "страны", "города", "почтовый",
+    "индекс", "знижки", "замовлення", "посилки", "помилки", "країни", "міста", "поштовий", "商品", "クーポン", "バー",
+    "郵便", "割引", "注文", "エラー", "할인", "쿠폰", "상품", "주문", "우편", "국가", "오류", "البريدي", "الخصم", "خصم", "المنتج",
+    "الطلب", "البلد", "الخطأ", "पिन", "डाक", "छूट", "प्रोमो", "कूपन", "उत्पाद", "ऑर्डर",
+];
+const LINKING_WORDS: &[&str] = &[
+    "de", "del", "di", "da", "do", "du", "d", "la", "des", "of", "dla", "для",
+];
+const UNITS: &[&str] = &[
+    "eur", "euro", "euros", "usd", "dollar", "dollars", "gbp", "pounds", "chf", "pln", "zł", "złotych", "kr",
+    "sek", "nok", "dkk", "tl", "lira", "usdt", "руб", "рублей", "рубля", "грн", "гривень", "円", "元", "원", "yen",
+    "yuan", "ريال", "درهم", "جنيه", "रुपये", "रुपए", "年", "年度", "月", "日", "년", "월", "일",
+];
+const ENTER_WORDS: &[&str] = &[
+    "enter", "use", "type", "input", "introduce", "introduzca", "ingresa", "ingrese", "usa", "saisissez",
+    "entrez", "utilisez", "gib", "geben", "verwende", "inserisci", "digite", "insira", "voer", "gebruik",
+    "wpisz", "użyj", "ange", "använd", "gir", "girin", "введите", "введіть", "أدخل",
+];
+const BEFORE_NUMBERS: &[&str] = &[
+    "the number", "this number", "el número", "le numéro", "il numero", "o número", "sie", "число",
+];
+const PURPOSES: &[&str] = &[
+    "sign in", "sign-in", "signing in", "log in", "log-in", "login", "verify", "iniciar sesión",
+    "vous connecter", "anzumelden", "einzuloggen", "accedere", "iniciar sessão", "fazer login", "in te loggen",
+    "zalogować", "logga in", "giriş yap", "войти", "увійти", "لتسجيل الدخول",
+];
 const CODE_PHRASES: &[&str] = &[
     "verification code",
     "one-time password",
@@ -299,12 +358,84 @@ fn without_tags(text: &str, gap: &str) -> String {
     out
 }
 
+fn is_east_asian(ch: char) -> bool {
+    matches!(ch, '\u{3005}'..='\u{30FF}' | '\u{3400}'..='\u{9FFF}' | '\u{AC00}'..='\u{D7A3}' | '\u{F900}'..='\u{FAFF}')
+}
+
+fn is_katakana(ch: char) -> bool {
+    matches!(ch, '\u{30A1}'..='\u{30FF}')
+}
+
+fn joins_number(ch: char) -> bool {
+    ch.is_alphanumeric() && !is_east_asian(ch)
+}
+
+fn plain_character(ch: char) -> Option<char> {
+    let zero = match ch {
+        '\u{0307}' => return None,
+        'ı' => return Some('i'),
+        '\u{0660}'..='\u{0669}' => 0x0660,
+        '\u{06F0}'..='\u{06F9}' => 0x06F0,
+        '\u{0966}'..='\u{096F}' => 0x0966,
+        '\u{FF10}'..='\u{FF19}' => 0xFF10,
+        _ => return Some(ch),
+    };
+    char::from_digit(ch as u32 - zero, 10)
+}
+
+fn date_end(chars: &[char], start: usize) -> Option<usize> {
+    let mut groups = [0; 3];
+    let mut at = start;
+    let mut mark = None;
+    for (index, group) in groups.iter_mut().enumerate() {
+        if index > 0 {
+            let next = chars.get(at).filter(|ch| matches!(ch, '.' | '/' | '-'))?;
+            if *mark.get_or_insert(*next) != *next {
+                return None;
+            }
+            at += 1;
+        }
+        *group = chars[at..].iter().take(5).take_while(|ch| ch.is_ascii_digit()).count();
+        at += *group;
+    }
+    let year = match groups {
+        [4, 1 | 2, 1 | 2] => start,
+        [1 | 2, 1 | 2, 4] => at - 4,
+        _ => return None,
+    };
+    matches!(chars[year..year + 2], ['1', '9'] | ['2', '0']).then_some(at)
+}
+
+fn is_amount(chars: &[char], start: usize, end: usize) -> bool {
+    let is_sign = |ch: &char| matches!(ch, '$' | '€' | '£' | '¥' | '₹' | '₽' | '₺' | '₴' | '₩');
+    let mut before = chars[..start].iter().rev();
+    let sign = before.next().filter(|ch| **ch != ' ').or_else(|| before.next());
+    let mut after = &chars[end..];
+    if let [',' | '.', first, second, rest @ ..] = after {
+        if first.is_ascii_digit() && second.is_ascii_digit() && !rest.first().is_some_and(char::is_ascii_digit) {
+            after = rest;
+        }
+    }
+    let after = after.strip_prefix(&[' ']).unwrap_or(after);
+    let unit: String = after.iter().take_while(|ch| ch.is_alphabetic()).take(10).collect();
+    let is_counted = after.first().is_some_and(|ch| is_sign(ch) || *ch == '%' || is_east_asian(*ch) && is_unit(*ch));
+    sign.is_some_and(|ch| is_sign(ch) || *ch == '+') || is_counted || UNITS.contains(&unit.as_str())
+}
+
+fn is_unit(ch: char) -> bool {
+    matches!(ch, '円' | '元' | '원' | '年' | '月' | '日' | '년' | '월')
+}
+
 fn number_starts(chars: &[char]) -> Vec<usize> {
     let mut starts = Vec::new();
     let mut at = 0;
     while at < chars.len() {
-        if !chars[at].is_ascii_digit() || (at > 0 && chars[at - 1].is_alphanumeric()) {
+        if !chars[at].is_ascii_digit() || (at > 0 && joins_number(chars[at - 1])) {
             at += 1;
+            continue;
+        }
+        if let Some(end) = date_end(chars, at) {
+            at = end;
             continue;
         }
         let start = at;
@@ -325,8 +456,8 @@ fn number_starts(chars: &[char]) -> Vec<usize> {
         }
         let is_split = run < total;
         has_code_run |= (4..=8).contains(&run);
-        let ends_cleanly = chars.get(at).is_none_or(|ch| !ch.is_alphanumeric());
-        if ends_cleanly && (has_code_run || (is_split && total >= 4)) {
+        let ends_cleanly = chars.get(at).is_none_or(|ch| !joins_number(*ch));
+        if ends_cleanly && (has_code_run || (is_split && total >= 4)) && !is_amount(chars, start, at) {
             starts.push(start);
         }
     }
@@ -341,12 +472,12 @@ fn mixed_starts(chars: &[char]) -> Vec<usize> {
         let (mut total, mut switches, mut before) = (0, 0, None);
         while at < chars.len() {
             let ch = chars[at];
-            if ch.is_alphanumeric() {
+            if joins_number(ch) {
                 let is_digit = ch.is_ascii_digit();
                 switches += usize::from(before.is_some_and(|before| before != is_digit));
                 before = Some(is_digit);
                 total += 1;
-            } else if ch != '-' || at == start || !chars.get(at + 1).is_some_and(|next| next.is_alphanumeric()) {
+            } else if ch != '-' || at == start || !chars.get(at + 1).is_some_and(|next| joins_number(*next)) {
                 break;
             }
             at += 1;
@@ -359,40 +490,85 @@ fn mixed_starts(chars: &[char]) -> Vec<usize> {
     starts
 }
 
-fn word_starts(chars: &[char]) -> Vec<usize> {
-    let mut starts = Vec::new();
+fn words_of(chars: &[char]) -> Vec<(usize, usize)> {
+    let mut found = Vec::new();
     let mut at = 0;
     while at < chars.len() {
         let start = at;
-        while at < chars.len() && chars[at].is_alphanumeric() {
+        while at < chars.len()
+            && (chars[at].is_alphanumeric() || chars[at] == HINDI_JOINER)
+            && is_katakana(chars[at]) == is_katakana(chars[start])
+        {
             at += 1;
         }
-        if CODE_WORDS
-            .iter()
-            .any(|word| word.chars().eq(chars[start..at].iter().copied()))
-        {
-            starts.push(start);
+        if at > start {
+            found.push((start, at));
         }
         at = at.max(start + 1);
     }
-    starts
+    found
+}
+
+fn is_listed(word: &[char], known: &[&str]) -> bool {
+    known.iter().any(|known| known.chars().eq(word.iter().copied()))
+}
+
+fn word_starts(chars: &[char], words: &[(usize, usize)]) -> Vec<usize> {
+    let is_near = |left: usize, right: usize| {
+        right < words.len() && matches!(chars[words[left].1..words[right].0], [] | [' ' | '-'])
+    };
+    let holds = |at: usize, known: &[&str]| is_listed(&chars[words[at].0..words[at].1], known);
+    let is_ordinary = |at: usize| {
+        at > 0 && is_near(at - 1, at) && holds(at - 1, ORDINARY_WORDS)
+            || is_near(at, at + 1)
+                && (holds(at + 1, ORDINARY_WORDS)
+                    || holds(at + 1, LINKING_WORDS) && is_near(at + 1, at + 2) && holds(at + 2, ORDINARY_WORDS))
+    };
+    (0..words.len())
+        .filter(|at| holds(*at, CODE_WORDS) && !is_ordinary(*at))
+        .map(|at| words[at].0)
+        .collect()
+}
+
+fn term_starts(text: &str) -> Vec<usize> {
+    let offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    CODE_TERMS
+        .iter()
+        .flat_map(|term| text.match_indices(term))
+        .map(|(at, _)| offsets.partition_point(|offset| *offset < at))
+        .collect()
+}
+
+fn is_asked_for(chars: &[char], words: &[(usize, usize)], number: usize) -> bool {
+    let next = words.partition_point(|(_, end)| *end <= number);
+    let is_told = words[..next].iter().rev().take(3).any(|(start, end)| {
+        let gap: String = chars[*end..number].iter().take(NEAR_CHARS).collect();
+        let gap = gap.trim_matches(|ch: char| !ch.is_alphanumeric());
+        is_listed(&chars[*start..*end], ENTER_WORDS) && (gap.is_empty() || BEFORE_NUMBERS.contains(&gap))
+    });
+    let after: String = chars[number..].iter().take(PURPOSE_CHARS).collect();
+    is_told && PURPOSES.iter().any(|purpose| after.contains(purpose))
 }
 
 fn holds_code(text: &str) -> bool {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let text: String = text.chars().filter_map(plain_character).collect();
     if CODE_PHRASES.iter().any(|phrase| text.contains(phrase)) {
         return true;
     }
     let chars: Vec<char> = text.chars().collect();
-    let words = word_starts(&chars);
-    if words.is_empty() {
+    let mut numbers = number_starts(&chars);
+    numbers.extend(mixed_starts(&chars));
+    if numbers.is_empty() {
         return false;
     }
-    number_starts(&chars).into_iter().chain(mixed_starts(&chars)).any(|number| {
-        let next = words.partition_point(|word| word + NEAR_CHARS < number);
-        words
-            .get(next)
-            .is_some_and(|word| *word <= number + NEAR_CHARS)
+    let words = words_of(&chars);
+    let mut hints = word_starts(&chars, &words);
+    hints.extend(term_starts(&text));
+    hints.sort_unstable();
+    numbers.into_iter().any(|number| {
+        let next = hints.partition_point(|hint| hint + NEAR_CHARS < number);
+        hints.get(next).is_some_and(|hint| *hint <= number + NEAR_CHARS) || is_asked_for(&chars, &words, number)
     })
 }
 

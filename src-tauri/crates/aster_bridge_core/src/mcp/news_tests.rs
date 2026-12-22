@@ -226,3 +226,33 @@ async fn many_waits_do_not_hold_up_other_calls() {
         client.receive().await;
     }
 }
+
+#[tokio::test]
+async fn older_mail_that_arrives_late_is_mentioned_once() {
+    let desk = desk();
+    let cursor = begun(&desk).await;
+    desk.put(Letter { id: "late", date: "2020-01-05T10:00:00Z", ..LETTER });
+    let text = news(&desk, &cursor).await;
+    assert!(text.contains("No new mail") && text.contains("Some older mail") && text.contains("search_mail"), "{text}");
+    assert!(!text.contains("late]"), "{text}");
+    let next = cursor_in(&text);
+    let text = news(&desk, &next).await;
+    assert!(text.contains("No new mail") && !text.contains("older mail"), "{text}");
+    desk.put(Letter { id: "later", date: "2020-01-06T10:00:00Z", ..LETTER });
+    arrive(&desk, "m1");
+    let text = news(&desk, &next).await;
+    assert!(text.contains("[m1]") && text.contains("Some older mail") && !text.contains("later]"), "{text}");
+    let text = news(&desk, &cursor_in(&text)).await;
+    assert!(text.contains("No new mail") && !text.contains("older mail"), "{text}");
+}
+
+#[tokio::test]
+async fn older_mail_that_is_blocked_leaves_no_hint() {
+    let desk = desk();
+    desk.block_sender("clinic@health.test");
+    let cursor = begun(&desk).await;
+    let before = news(&desk, &cursor).await;
+    desk.put(Letter { id: "x", date: "2020-01-05T10:00:00Z", sender: "clinic@health.test", ..LETTER });
+    let after = news(&desk, &cursor).await;
+    assert_eq!(after.lines().last(), before.lines().last());
+}

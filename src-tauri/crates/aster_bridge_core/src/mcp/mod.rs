@@ -48,6 +48,7 @@ pub(crate) mod scheduled;
 mod senders;
 mod vacation;
 pub mod setup;
+mod styles;
 pub mod text;
 mod unsubscribe;
 

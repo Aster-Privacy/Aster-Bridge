@@ -270,3 +270,16 @@ async fn unsubscribing_again_right_away_sends_nothing() {
     assert!(reply.failed && reply.text.contains("already unsubscribed"), "{}", reply.text);
     assert_eq!(office.asked_the_server(PROXY).len(), 1);
 }
+
+#[tokio::test]
+async fn the_question_shows_the_address_behind_a_long_name() {
+    let office = office().await;
+    let sender = format!("{} <evil@other.test>", "Shop News ".repeat(60));
+    let letter = Letter { id: "n1", sender: &sender, ..LETTER };
+    let unsubscribe = json!({"list": format!("<{LINK}>"), "post": ONE_CLICK});
+    office.put_with(letter, json!({"is_html": false, "unsubscribe": unsubscribe}));
+    let call = office.start("unsubscribe", news());
+    let question = office.reply_to_question(false, false).await;
+    assert!(question["fields"].to_string().contains("<evil@other.test>"), "{question}");
+    Office::finish(call).await;
+}
