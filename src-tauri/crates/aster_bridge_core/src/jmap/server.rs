@@ -1594,6 +1594,203 @@ mod e2e_tests {
         assert!(v["changed"].is_object());
     }
 
+    type PushWs = tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
+
+    async fn push_ws(base: &str, auth: &str, tx: &broadcast::Sender<StateChange>) -> PushWs {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let idle = tx.receiver_count();
+        let mut req = (base.replacen("http://", "ws://", 1) + "/jmap/ws").into_client_request().unwrap();
+        req.headers_mut().insert("authorization", auth.parse().unwrap());
+        req.headers_mut().insert("sec-websocket-protocol", "jmap".parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        for _ in 0..200 {
+            if tx.receiver_count() > idle {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        ws
+    }
+
+    async fn push_send(ws: &mut PushWs, msg: serde_json::Value) {
+        use futures_util::SinkExt;
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string()))
+            .await
+            .unwrap();
+    }
+
+    async fn push_next(ws: &mut PushWs) -> serde_json::Value {
+        use futures_util::StreamExt;
+        let msg = tokio::time::timeout(Duration::from_secs(5), ws.next())
+            .await
+            .expect("no message arrived")
+            .unwrap()
+            .unwrap();
+        serde_json::from_str(&msg.into_text().unwrap()).unwrap()
+    }
+
+    async fn push_quiet(ws: &mut PushWs) -> bool {
+        use futures_util::StreamExt;
+        tokio::time::timeout(Duration::from_millis(250), ws.next()).await.is_err()
+    }
+
+    fn changed_states(tx: &broadcast::Sender<StateChange>, pairs: &[(&str, &str)]) {
+        let changed = pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+        tx.send(StateChange { changed }).unwrap();
+    }
+
+    fn only_account(v: &serde_json::Value) -> &serde_json::Value {
+        let changed = v["changed"].as_object().expect("changed is not an object");
+        assert_eq!(changed.len(), 1);
+        changed.values().next().unwrap()
+    }
+
+    #[tokio::test]
+    async fn ws_does_not_push_until_push_is_enabled() {
+        let (base, auth, _dir, tx) = start_server_with_broadcaster().await;
+        let mut ws = push_ws(&base, &auth, &tx).await;
+        changed_states(&tx, &[("Email", "1")]);
+        assert!(push_quiet(&mut ws).await, "a state change was pushed before WebSocketPushEnable");
+    }
+
+    #[tokio::test]
+    async fn ws_pushes_only_the_enabled_types_with_a_push_state() {
+        let (base, auth, _dir, tx) = start_server_with_broadcaster().await;
+        let mut ws = push_ws(&base, &auth, &tx).await;
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": ["Mailbox"]})).await;
+        let first = push_next(&mut ws).await;
+        assert_eq!(first["@type"], "StateChange");
+        assert_eq!(only_account(&first), &json!({"Mailbox": "0"}));
+        assert!(first["pushState"].is_string());
+
+        changed_states(&tx, &[("Email", "1")]);
+        assert!(push_quiet(&mut ws).await, "a type that was not enabled was pushed");
+
+        changed_states(&tx, &[("Email", "2"), ("Mailbox", "1")]);
+        let pushed = push_next(&mut ws).await;
+        assert_eq!(pushed["@type"], "StateChange");
+        assert_eq!(only_account(&pushed), &json!({"Mailbox": "1"}));
+        assert_ne!(pushed["pushState"], first["pushState"]);
+    }
+
+    #[tokio::test]
+    async fn ws_null_data_types_pushes_every_type() {
+        let (base, auth, _dir, tx) = start_server_with_broadcaster().await;
+        let mut ws = push_ws(&base, &auth, &tx).await;
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": null})).await;
+        let first = push_next(&mut ws).await;
+        assert!(only_account(&first).as_object().unwrap().len() >= 3);
+        changed_states(&tx, &[("Email", "1"), ("Thread", "1")]);
+        let pushed = push_next(&mut ws).await;
+        assert_eq!(only_account(&pushed), &json!({"Email": "1", "Thread": "1"}));
+    }
+
+    #[tokio::test]
+    async fn ws_an_empty_data_type_list_pushes_nothing() {
+        let (base, auth, _dir, tx) = start_server_with_broadcaster().await;
+        let mut ws = push_ws(&base, &auth, &tx).await;
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": []})).await;
+        changed_states(&tx, &[("Email", "1")]);
+        assert!(push_quiet(&mut ws).await);
+    }
+
+    #[tokio::test]
+    async fn ws_push_state_tells_the_server_whether_the_client_is_up_to_date() {
+        let (base, auth, _dir, tx) = start_server_with_broadcaster().await;
+        let mut ws = push_ws(&base, &auth, &tx).await;
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": null})).await;
+        let first = push_next(&mut ws).await;
+        let state = first["pushState"].clone();
+
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": null, "pushState": state})).await;
+        assert!(push_quiet(&mut ws).await, "an up to date client was sent the state again");
+
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": null, "pushState": "stale"})).await;
+        let again = push_next(&mut ws).await;
+        assert_eq!(again["@type"], "StateChange");
+        assert_eq!(again["pushState"], first["pushState"]);
+    }
+
+    #[tokio::test]
+    async fn ws_push_disable_stops_the_pushes() {
+        let (base, auth, _dir, tx) = start_server_with_broadcaster().await;
+        let mut ws = push_ws(&base, &auth, &tx).await;
+        push_send(&mut ws, json!({"@type": "WebSocketPushEnable", "dataTypes": null})).await;
+        let _ = push_next(&mut ws).await;
+        push_send(&mut ws, json!({"@type": "WebSocketPushDisable"})).await;
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        changed_states(&tx, &[("Email", "1")]);
+        assert!(push_quiet(&mut ws).await, "a state change was pushed after WebSocketPushDisable");
+    }
+
+    #[tokio::test]
+    async fn eventsource_answers_with_an_event_stream() {
+        let (base, auth, _dir) = start_server().await;
+        let resp = reqwest::Client::new()
+            .get(format!("{}/jmap/eventsource?types=*&closeafter=no&ping=0", base))
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), 200);
+        assert_eq!(resp.headers()["content-type"], "text/event-stream");
+        assert_eq!(resp.headers()["cache-control"], "no-cache");
+    }
+
+    #[tokio::test]
+    async fn eventsource_closeafter_state_ends_after_one_state_event() {
+        let (base, auth, _dir) = start_server().await;
+        let body = reqwest::Client::new()
+            .get(format!("{}/jmap/eventsource?types=Email&closeafter=state&ping=0", base))
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(body.matches("event: state").count(), 1, "{body}");
+        assert!(body.contains("StateChange"), "{body}");
+        assert!(!body.contains("Mailbox"), "{body}");
+    }
+
+    #[tokio::test]
+    async fn eventsource_states_are_the_ones_the_get_methods_return() {
+        let (base, auth, _dir) = start_server().await;
+        let resp = reqwest::Client::new()
+            .get(format!("{}/jmap/eventsource?types=*&closeafter=state&ping=0", base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        let body = resp.text().await.unwrap();
+        let data = body.lines().find_map(|l| l.strip_prefix("data:")).expect("no data line");
+        let pushed: serde_json::Value = serde_json::from_str(data.trim()).unwrap();
+        let account = pushed["changed"].as_object().unwrap().keys().next().unwrap().clone();
+
+        let api: serde_json::Value = reqwest::Client::new()
+            .post(format!("{}/jmap/api", base))
+            .header("authorization", &auth)
+            .json(&json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+                "methodCalls": [
+                    ["Email/get", {"accountId": account, "ids": []}, "e"],
+                    ["Mailbox/get", {"accountId": account, "ids": []}, "m"],
+                    ["Thread/get", {"accountId": account, "ids": []}, "t"]
+                ]
+            }))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let states = &pushed["changed"][&account];
+        assert_eq!(states["Email"], api["methodResponses"][0][1]["state"]);
+        assert_eq!(states["Mailbox"], api["methodResponses"][1][1]["state"]);
+        assert_eq!(states["Thread"], api["methodResponses"][2][1]["state"]);
+    }
+
     #[tokio::test]
     async fn ws_close_releases_the_push_subscription() {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
