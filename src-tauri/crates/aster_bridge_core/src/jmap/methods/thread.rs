@@ -218,6 +218,7 @@ mod tests {
     async fn a_client_listing_mail_then_loading_threads_sees_one_conversation() {
         let (ctx, _d) = github_pair(false).await;
         add_headed(&ctx, "other", "2026-01-03T00:00:00Z", json!({"message_id": "<unrelated@x.test>"}));
+        let account = ctx.account_id().await;
         let call = |calls: Value| {
             let ctx = ctx.clone();
             async move {
@@ -226,8 +227,8 @@ mod tests {
             }
         };
         let resp = call(json!([
-            ["Email/query", {"collapseThreads": true, "sort": [{"property": "receivedAt", "isAscending": false}]}, "q"],
-            ["Email/get", {"#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "properties": ["threadId"]}, "e"],
+            ["Email/query", {"accountId": account, "collapseThreads": true, "sort": [{"property": "receivedAt", "isAscending": false}]}, "q"],
+            ["Email/get", {"accountId": account, "#ids": {"resultOf": "q", "name": "Email/query", "path": "/ids"}, "properties": ["threadId"]}, "e"],
         ]))
         .await;
         let emails = resp["methodResponses"][1][1]["list"].as_array().unwrap().clone();
@@ -238,7 +239,7 @@ mod tests {
         let mut ids: Vec<Value> = emails.iter().map(|e| e["threadId"].clone()).collect();
         ids.sort_by_key(|v| v.to_string());
         ids.dedup();
-        let resp = call(json!([["Thread/get", {"ids": ids}, "t"]])).await;
+        let resp = call(json!([["Thread/get", {"accountId": account, "ids": ids}, "t"]])).await;
         let threads = resp["methodResponses"][0][1]["list"].as_array().unwrap();
         assert_eq!(threads.len(), 2, "two conversations, not three: {:?}", threads);
         let shared = threads.iter().find(|t| t["id"] == thread_of_email("orig")).unwrap();

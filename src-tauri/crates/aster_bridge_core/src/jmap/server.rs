@@ -138,11 +138,12 @@ fn build_app(
         .route("/jmap/session", get(super::session::session_resource))
         .route(
             "/jmap/api",
-            post(super::dispatcher::handle).layer(DefaultBodyLimit::max(10_000_000)),
+            post(super::dispatcher::handle)
+                .layer(DefaultBodyLimit::max(super::dispatcher::MAX_SIZE_REQUEST)),
         )
         .route(
             "/jmap/upload/:account_id",
-            post(super::blob::upload).layer(DefaultBodyLimit::max(50_000_000)),
+            post(super::blob::upload).layer(DefaultBodyLimit::max(super::blob::MAX_SIZE_UPLOAD)),
         )
         .route(
             "/jmap/download/:account_id/:blob_id/:name",
@@ -175,7 +176,6 @@ async fn host_guard(req: Request, next: Next, port: u16, use_https: bool) -> Res
     }
 
     let path = req.uri().path();
-    let method = req.method().clone();
     let is_sensitive = matches!(
         path,
         "/.well-known/jmap" | "/jmap/session" | "/jmap/api" | "/jmap/eventsource" | "/jmap/ws"
@@ -200,22 +200,6 @@ async fn host_guard(req: Request, next: Next, port: u16, use_https: bool) -> Res
         }
     }
 
-    if path == "/jmap/api" && method == axum::http::Method::POST {
-        let ct = req
-            .headers()
-            .get(header::CONTENT_TYPE)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or("");
-        let base = ct.split(';').next().unwrap_or("").trim();
-        if !base.eq_ignore_ascii_case("application/json") {
-            return (
-                StatusCode::UNSUPPORTED_MEDIA_TYPE,
-                "content-type must be application/json",
-            )
-                .into_response();
-        }
-    }
-
     next.run(req).await
 }
 
@@ -229,6 +213,32 @@ mod e2e_tests {
     use serde_json::json;
     use std::time::Duration;
     use uuid::Uuid;
+
+    async fn account_of(base: &str, auth: &str) -> String {
+        let session: serde_json::Value = reqwest::Client::new()
+            .get(format!("{}/jmap/session", base))
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        session["primaryAccounts"]["urn:ietf:params:jmap:mail"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    }
+
+    /// Adds the account id every method requires to each call that has none.
+    async fn with_account(base: &str, auth: &str, mut body: serde_json::Value) -> serde_json::Value {
+        let account = account_of(base, auth).await;
+        for call in body["methodCalls"].as_array_mut().unwrap() {
+            let args = call[1].as_object_mut().unwrap();
+            args.entry("accountId").or_insert_with(|| json!(account));
+        }
+        body
+    }
 
     async fn start_server() -> (String, String, tempfile::TempDir) {
         let (base, auth, dir, _passwords, _id, _tx) = start_server_full().await;
@@ -467,6 +477,7 @@ mod e2e_tests {
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
             "methodCalls": [["Mailbox/get", {}, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -603,6 +614,7 @@ mod e2e_tests {
                 }, "c1"]
             ]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -623,6 +635,7 @@ mod e2e_tests {
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:submission"],
             "methodCalls": [["Identity/get", {}, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -744,18 +757,154 @@ mod e2e_tests {
         }
     }
 
-    #[tokio::test]
-    async fn api_text_plain_rejected() {
-        let (base, auth, _dir) = start_server().await;
-        let r = reqwest::Client::new()
+    async fn post_api(
+        base: &str,
+        auth: &str,
+        content_type: Option<&str>,
+        body: Vec<u8>,
+    ) -> (u16, Option<String>, serde_json::Value) {
+        let mut req = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
-            .header("authorization", auth)
-            .header("content-type", "text/plain")
-            .body("{}")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.status(), 415);
+            .header("authorization", auth);
+        if let Some(ct) = content_type {
+            req = req.header("content-type", ct);
+        }
+        let r = req.body(body).send().await.unwrap();
+        let status = r.status().as_u16();
+        let ct = r
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .map(String::from);
+        let v = r.json().await.unwrap_or(serde_json::Value::Null);
+        (status, ct, v)
+    }
+
+    #[tokio::test]
+    async fn api_text_plain_is_a_not_json_problem() {
+        let (base, auth, _dir) = start_server().await;
+        for ct in [Some("text/plain"), None] {
+            let (status, ct, v) = post_api(&base, &auth, ct, b"{}".to_vec()).await;
+            assert_eq!(status, 400);
+            assert_eq!(ct.as_deref(), Some("application/problem+json"));
+            assert_eq!(v["type"], "urn:ietf:params:jmap:error:notJSON");
+            assert_eq!(v["status"], 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn api_json_content_type_may_carry_a_charset() {
+        let (base, auth, _dir) = start_server().await;
+        let body = json!({"using": ["urn:ietf:params:jmap:core"], "methodCalls": []});
+        let (status, ct, v) = post_api(
+            &base,
+            &auth,
+            Some("application/json; charset=utf-8"),
+            body.to_string().into_bytes(),
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(ct.as_deref(), Some("application/json"));
+        assert!(v["methodResponses"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn api_unparseable_body_is_a_not_json_problem() {
+        let (base, auth, _dir) = start_server().await;
+        for raw in [&b"{not json"[..], b"", b"\xff\xfe"] {
+            let (status, ct, v) =
+                post_api(&base, &auth, Some("application/json"), raw.to_vec()).await;
+            assert_eq!(status, 400, "{:?}", raw);
+            assert_eq!(ct.as_deref(), Some("application/problem+json"));
+            assert_eq!(v["type"], "urn:ietf:params:jmap:error:notJSON");
+        }
+    }
+
+    #[tokio::test]
+    async fn api_json_that_is_not_a_request_is_a_not_request_problem() {
+        let (base, auth, _dir) = start_server().await;
+        for raw in [
+            json!([1, 2]),
+            json!("x"),
+            json!({}),
+            json!({"using": [], "methodCalls": "x"}),
+            json!({"using": [], "methodCalls": [["Mailbox/get", {}]]}),
+            json!({"using": [], "methodCalls": [[1, {}, "c0"]]}),
+            json!({"using": [], "methodCalls": [["Mailbox/get", {}, 7]]}),
+        ] {
+            let (status, ct, v) = post_api(
+                &base,
+                &auth,
+                Some("application/json"),
+                raw.to_string().into_bytes(),
+            )
+            .await;
+            assert_eq!(status, 400, "{}", raw);
+            assert_eq!(ct.as_deref(), Some("application/problem+json"), "{}", raw);
+            assert_eq!(v["type"], "urn:ietf:params:jmap:error:notRequest", "{}", raw);
+            assert_eq!(v["status"], 400);
+        }
+    }
+
+    #[tokio::test]
+    async fn api_too_many_calls_is_a_limit_problem_naming_the_limit() {
+        let (base, auth, _dir) = start_server().await;
+        let calls: Vec<serde_json::Value> = (0..33)
+            .map(|i| json!(["Mailbox/get", {"accountId": "x"}, format!("c{}", i)]))
+            .collect();
+        let body = json!({"using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"], "methodCalls": calls});
+        let (status, ct, v) =
+            post_api(&base, &auth, Some("application/json"), body.to_string().into_bytes()).await;
+        assert_eq!(status, 400);
+        assert_eq!(ct.as_deref(), Some("application/problem+json"));
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:limit");
+        assert_eq!(v["limit"], "maxCallsInRequest");
+    }
+
+    #[tokio::test]
+    async fn api_oversized_body_is_a_limit_problem_naming_the_limit() {
+        let (base, auth, _dir) = start_server().await;
+        let mut raw = br#"{"using":[],"methodCalls":[],"pad":""#.to_vec();
+        raw.resize(10_000_001, b'a');
+        raw.extend_from_slice(br#""}"#);
+        let (status, ct, v) = post_api(&base, &auth, Some("application/json"), raw).await;
+        assert_eq!(status, 400);
+        assert_eq!(ct.as_deref(), Some("application/problem+json"));
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:limit");
+        assert_eq!(v["limit"], "maxSizeRequest");
+        assert_eq!(v["status"], 400);
+    }
+
+    #[tokio::test]
+    async fn api_unknown_capability_is_problem_json() {
+        let (base, auth, _dir) = start_server().await;
+        let body = json!({"using": ["urn:example:bogus"], "methodCalls": []});
+        let (status, ct, v) =
+            post_api(&base, &auth, Some("application/json"), body.to_string().into_bytes()).await;
+        assert_eq!(status, 400);
+        assert_eq!(ct.as_deref(), Some("application/problem+json"));
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:unknownCapability");
+    }
+
+    #[tokio::test]
+    async fn api_call_without_account_id_is_invalid_arguments_and_the_rest_still_run() {
+        let (base, auth, _dir) = start_server().await;
+        let account = account_of(&base, &auth).await;
+        let body = json!({
+            "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
+            "methodCalls": [
+                ["Mailbox/get", {}, "c0"],
+                ["Mailbox/get", {"accountId": "other"}, "c1"],
+                ["Mailbox/get", {"accountId": account}, "c2"],
+            ]
+        });
+        let (status, _, v) =
+            post_api(&base, &auth, Some("application/json"), body.to_string().into_bytes()).await;
+        assert_eq!(status, 200);
+        let r = &v["methodResponses"];
+        assert_eq!(r[0][1]["type"], "invalidArguments");
+        assert_eq!(r[1][1]["type"], "accountNotFound");
+        assert_eq!(r[2][0], "Mailbox/get");
     }
 
     #[tokio::test]
@@ -790,6 +939,7 @@ mod e2e_tests {
                 }, "c1"]
             ]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -853,6 +1003,7 @@ mod e2e_tests {
                 }, "c1"]
             ]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -889,6 +1040,7 @@ mod e2e_tests {
                 "filter": {"text": "numbers"}
             }, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -1002,6 +1154,61 @@ mod e2e_tests {
     }
 
     #[tokio::test]
+    async fn blob_upload_to_an_unknown_account_is_a_problem() {
+        let (base, auth, _db, _dir) = start_server_with_db().await;
+        let r = reqwest::Client::new()
+            .post(format!("{}/jmap/upload/nobody", base))
+            .header("authorization", auth)
+            .body("data")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 404);
+        assert_eq!(r.headers()["content-type"], "application/problem+json");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["status"], 404);
+        assert!(v["type"].is_string());
+        assert!(v["detail"].is_string());
+    }
+
+    #[tokio::test]
+    async fn blob_upload_over_the_limit_is_a_limit_problem_naming_the_limit() {
+        let (base, auth, _db, _dir) = start_server_with_db().await;
+        let account = account_of(&base, &auth).await;
+        let r = reqwest::Client::new()
+            .post(format!("{}/jmap/upload/{}", base, account))
+            .header("authorization", auth)
+            .body(vec![0u8; 50_000_001])
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 413);
+        assert_eq!(r.headers()["content-type"], "application/problem+json");
+        let v: serde_json::Value = r.json().await.unwrap();
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:limit");
+        assert_eq!(v["limit"], "maxSizeUpload");
+        assert_eq!(v["status"], 413);
+    }
+
+    #[tokio::test]
+    async fn blob_download_failures_are_problems() {
+        let (base, auth, _db, _dir) = start_server_with_db().await;
+        let account = account_of(&base, &auth).await;
+        for (acct, blob) in [(account.as_str(), "blob-missing"), ("nobody", "blob-missing")] {
+            let r = reqwest::Client::new()
+                .get(format!("{}/jmap/download/{}/{}/file.bin", base, acct, blob))
+                .header("authorization", auth.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 404, "{}", acct);
+            assert_eq!(r.headers()["content-type"], "application/problem+json");
+            let v: serde_json::Value = r.json().await.unwrap();
+            assert_eq!(v["status"], 404);
+        }
+    }
+
+    #[tokio::test]
     async fn mailbox_get_too_many_ids() {
         let (base, auth, _dir) = start_server().await;
         let many: Vec<String> = (0..600).map(|i| format!("id{}", i)).collect();
@@ -1009,6 +1216,7 @@ mod e2e_tests {
             "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
             "methodCalls": [["Mailbox/get", {"ids": many}, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -1045,20 +1253,6 @@ mod e2e_tests {
     }
 
     #[tokio::test]
-    async fn malformed_json_rejected_gracefully() {
-        let (base, auth, _dir) = start_server().await;
-        let r = reqwest::Client::new()
-            .post(format!("{}/jmap/api", base))
-            .header("authorization", auth)
-            .header("content-type", "application/json")
-            .body("{not json")
-            .send()
-            .await
-            .unwrap();
-        assert!(r.status().is_client_error());
-    }
-
-    #[tokio::test]
     async fn evil_host_header_rejected() {
         let (base, auth, _dir) = start_server().await;
         let r = reqwest::Client::new()
@@ -1082,6 +1276,7 @@ mod e2e_tests {
             "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
             "methodCalls": [["Email/query", {"filter": {"text": "revenue"}}, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -1111,6 +1306,7 @@ mod e2e_tests {
             "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
             "methodCalls": [["Email/query", {"filter": {"subject": "kangaroo"}}, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -1139,6 +1335,7 @@ mod e2e_tests {
                 "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
                 "methodCalls": [["Email/query", {"filter": {"text": evil}}, "c0"]]
             });
+            let body = with_account(&base, &auth, body).await;
             let r = reqwest::Client::new()
                 .post(format!("{}/jmap/api", base))
                 .header("authorization", auth.clone())
@@ -1150,13 +1347,19 @@ mod e2e_tests {
             let v: serde_json::Value = r.json().await.unwrap();
             assert_eq!(v["methodResponses"][0][0], "Email/query", "evil={}", evil);
         }
+        let body = with_account(
+            &base,
+            &auth,
+            json!({
+                "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Mailbox/get", {}, "c0"]]
+            }),
+        )
+        .await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
-            .json(&json!({
-                "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
-                "methodCalls": [["Mailbox/get", {}, "c0"]]
-            }))
+            .json(&body)
             .send()
             .await
             .unwrap();
@@ -1184,6 +1387,7 @@ mod e2e_tests {
                 "filter": {"text": "deployment"}
             }, "c0"]]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -1214,6 +1418,7 @@ mod e2e_tests {
                 ["Email/query", {"filter": {"text": "old"}}, "c1"]
             ]
         });
+        let body = with_account(&base, &auth, body).await;
         let r = reqwest::Client::new()
             .post(format!("{}/jmap/api", base))
             .header("authorization", auth)
@@ -1270,7 +1475,7 @@ mod e2e_tests {
             "@type": "Request",
             "id": "req-7",
             "using": ["urn:ietf:params:jmap:core","urn:ietf:params:jmap:mail"],
-            "methodCalls": [["Mailbox/get", {}, "c0"]]
+            "methodCalls": [["Mailbox/get", {"accountId": account_of(&base, &auth).await}, "c0"]]
         });
         ws.send(tokio_tungstenite::tungstenite::Message::Text(msg.to_string()))
             .await
@@ -1281,6 +1486,84 @@ mod e2e_tests {
         assert_eq!(v["@type"], "Response");
         assert_eq!(v["requestId"], "req-7");
         assert_eq!(v["methodResponses"][0][0], "Mailbox/get");
+    }
+
+    async fn ws_connect(base: &str, auth: &str) -> tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>> {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let ws_url = base.replacen("http://", "ws://", 1) + "/jmap/ws";
+        let mut req = ws_url.into_client_request().unwrap();
+        req.headers_mut().insert("authorization", auth.parse().unwrap());
+        req.headers_mut()
+            .insert("sec-websocket-protocol", "jmap".parse().unwrap());
+        tokio_tungstenite::connect_async(req).await.unwrap().0
+    }
+
+    async fn ws_exchange(
+        ws: &mut tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>,
+        text: String,
+    ) -> serde_json::Value {
+        use futures_util::{SinkExt, StreamExt};
+        ws.send(tokio_tungstenite::tungstenite::Message::Text(text))
+            .await
+            .unwrap();
+        let reply = ws.next().await.unwrap().unwrap();
+        serde_json::from_str(&reply.into_text().unwrap()).unwrap()
+    }
+
+    #[tokio::test]
+    async fn ws_message_that_is_not_json_is_a_not_json_request_error() {
+        let (base, auth, _dir) = start_server().await;
+        let mut ws = ws_connect(&base, &auth).await;
+        let v = ws_exchange(&mut ws, "The quick brown fox".to_string()).await;
+        assert_eq!(v["@type"], "RequestError");
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:notJSON");
+        assert_eq!(v["status"], 400);
+        assert!(v["requestId"].is_null());
+        assert!(v.as_object().unwrap().contains_key("requestId"));
+    }
+
+    #[tokio::test]
+    async fn ws_request_errors_carry_the_request_id() {
+        let (base, auth, _dir) = start_server().await;
+        let mut ws = ws_connect(&base, &auth).await;
+        let calls: Vec<serde_json::Value> = (0..33)
+            .map(|i| json!(["Mailbox/get", {"accountId": "x"}, format!("c{}", i)]))
+            .collect();
+        let cases = [
+            (
+                json!({"@type": "Request", "id": "r1", "using": ["urn:example:bogus"], "methodCalls": []}),
+                "urn:ietf:params:jmap:error:unknownCapability",
+            ),
+            (
+                json!({"@type": "Request", "id": "r2", "using": ["urn:ietf:params:jmap:core"], "methodCalls": calls}),
+                "urn:ietf:params:jmap:error:limit",
+            ),
+            (
+                json!({"@type": "Request", "id": "r3", "using": ["urn:ietf:params:jmap:core"], "methodCalls": [["x"]]}),
+                "urn:ietf:params:jmap:error:notRequest",
+            ),
+            (
+                json!({"@type": "Bogus", "id": "r4"}),
+                "urn:ietf:params:jmap:error:notRequest",
+            ),
+        ];
+        for (request, kind) in cases {
+            let id = request["id"].clone();
+            let v = ws_exchange(&mut ws, request.to_string()).await;
+            assert_eq!(v["@type"], "RequestError");
+            assert_eq!(v["type"], kind);
+            assert_eq!(v["status"], 400);
+            assert_eq!(v["requestId"], id);
+            if kind.ends_with(":limit") {
+                assert_eq!(v["limit"], "maxCallsInRequest");
+            }
+        }
+        let v = ws_exchange(
+            &mut ws,
+            json!({"@type": "Request", "using": ["urn:example:bogus"], "methodCalls": []}).to_string(),
+        )
+        .await;
+        assert!(v["requestId"].is_null());
     }
 
     #[tokio::test]

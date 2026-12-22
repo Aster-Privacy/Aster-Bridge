@@ -709,9 +709,10 @@ mod tests {
     #[tokio::test]
     async fn the_dispatcher_routes_email_import() {
         let (ctx, _d) = test_ctx();
+        let account = ctx.account_id().await;
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            "methodCalls": [["Email/import", {"emails": {"d": {"blobId": "blob-nope", "mailboxIds": {"mbx_drafts": true}}}}, "i"]],
+            "methodCalls": [["Email/import", {"accountId": account, "emails": {"d": {"blobId": "blob-nope", "mailboxIds": {"mbx_drafts": true}}}}, "i"]],
         });
         let Ok(resp) = crate::jmap::dispatcher::dispatch_request(&ctx, body).await else {
             panic!("the request was refused");
@@ -744,6 +745,7 @@ mod tests {
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": [["EmailSubmission/set", {
+                "accountId": account,
                 "create": {"s": {"emailId": "e9", "identityId": format!("identity-{}", account)}},
                 "onSuccessUpdateEmail": {"#s": {"keywords/$seen": true}},
             }, "send"]],

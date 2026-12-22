@@ -158,12 +158,9 @@ async fn recv_loop(
         match msg {
             Message::Text(text) => {
                 let Ok(parsed): Result<Value, _> = serde_json::from_str(&text) else {
-                    let _ = out_tx
-                        .send(Message::Text(
-                            json!({"@type":"RequestError","type":"invalidJson"})
-                                .to_string(),
-                        ))
-                        .await;
+                    let error = DispatchError::NotJson("the message did not parse as JSON".into());
+                    let envelope = request_error(&error, None);
+                    let _ = out_tx.send(Message::Text(envelope.to_string())).await;
                     continue;
                 };
                 let typ = parsed.get("@type").and_then(|v| v.as_str()).unwrap_or("");
@@ -174,35 +171,18 @@ async fn recv_loop(
 
                 match typ {
                     "Request" | "WebSocketRequest" => {
-                        let resp = match dispatch_request(&ctx, parsed.clone()).await {
+                        let envelope = match dispatch_request(&ctx, parsed.clone()).await {
                             Ok(mut v) => {
                                 if let Some(obj) = v.as_object_mut() {
                                     obj.insert("@type".to_string(), json!("Response"));
+                                    if let Some(id) = &request_id {
+                                        obj.insert("requestId".to_string(), json!(id));
+                                    }
                                 }
                                 v
                             }
-                            Err(DispatchError::UnknownCapability(cap)) => json!({
-                                "@type": "RequestError",
-                                "type": "urn:ietf:params:jmap:error:unknownCapability",
-                                "detail": format!("unknown capability: {}", cap),
-                            }),
-                            Err(DispatchError::BadRequest(m)) => json!({
-                                "@type": "RequestError",
-                                "type": "urn:ietf:params:jmap:error:notRequest",
-                                "detail": m,
-                            }),
-                            Err(DispatchError::TooLarge(m)) => json!({
-                                "@type": "RequestError",
-                                "type": "urn:ietf:params:jmap:error:limit",
-                                "detail": m,
-                            }),
+                            Err(e) => request_error(&e, request_id.as_deref()),
                         };
-                        let mut envelope = resp;
-                        if let Some(id) = request_id {
-                            if let Some(obj) = envelope.as_object_mut() {
-                                obj.insert("requestId".to_string(), json!(id));
-                            }
-                        }
                         if out_tx
                             .send(Message::Text(envelope.to_string()))
                             .await
@@ -244,16 +224,9 @@ async fn recv_loop(
                         f.types.clear();
                     }
                     _ => {
-                        let _ = out_tx
-                            .send(Message::Text(
-                                json!({
-                                    "@type": "RequestError",
-                                    "type": "urn:ietf:params:jmap:error:notRequest",
-                                    "detail": format!("unknown @type: {}", typ),
-                                })
-                                .to_string(),
-                            ))
-                            .await;
+                        let error = DispatchError::NotRequest(format!("unknown @type: {}", typ));
+                        let envelope = request_error(&error, request_id.as_deref());
+                        let _ = out_tx.send(Message::Text(envelope.to_string())).await;
                     }
                 }
             }
@@ -264,6 +237,16 @@ async fn recv_loop(
             _ => {}
         }
     }
+}
+
+/// A request-level error as a WebSocket message (RFC 8887 section 4.3.4): the
+/// problem details plus `@type` and the client's `requestId`, `null` when the
+/// message gave none.
+fn request_error(error: &DispatchError, request_id: Option<&str>) -> Value {
+    let mut envelope = error.problem();
+    envelope["@type"] = json!("RequestError");
+    envelope["requestId"] = json!(request_id);
+    envelope
 }
 
 fn apply_push_filter(
@@ -344,5 +327,27 @@ mod tests {
             types: ["Thread".to_string()].into_iter().collect(),
         };
         assert!(apply_push_filter(&f, changed_email_mailbox()).is_none());
+    }
+
+    #[test]
+    fn request_errors_are_problem_details_with_the_websocket_members() {
+        let error = DispatchError::Limit {
+            name: "maxCallsInRequest",
+            detail: "too many".into(),
+        };
+        let v = request_error(&error, Some("r1"));
+        assert_eq!(v["@type"], "RequestError");
+        assert_eq!(v["requestId"], "r1");
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:limit");
+        assert_eq!(v["limit"], "maxCallsInRequest");
+        assert_eq!(v["status"], 400);
+    }
+
+    #[test]
+    fn a_request_error_without_an_id_has_a_null_request_id() {
+        let v = request_error(&DispatchError::NotJson("x".into()), None);
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:notJSON");
+        assert!(v.as_object().unwrap().contains_key("requestId"));
+        assert!(v["requestId"].is_null());
     }
 }
