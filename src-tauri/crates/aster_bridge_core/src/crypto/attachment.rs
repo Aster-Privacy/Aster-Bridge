@@ -161,6 +161,35 @@ fn is_sealed_meta_nonce(nonce: &[u8]) -> bool {
     nonce.len() == DATA_NONCE_LEN && nonce.iter().any(|b| *b != 0)
 }
 
+fn is_unkeyed_nonce(nonce: &[u8]) -> bool {
+    nonce.len() == DATA_NONCE_LEN && nonce.iter().all(|b| *b == 0)
+}
+
+fn open_imported_meta(
+    encrypted_meta: &[u8],
+    meta_nonce: &[u8],
+    row_key_allowed: bool,
+) -> Option<RowMeta> {
+    if !is_unkeyed_nonce(meta_nonce) {
+        return None;
+    }
+    let parsed: serde_json::Value = serde_json::from_slice(encrypted_meta).ok()?;
+    let session_key = match parsed.get("session_key").and_then(|x| x.as_str())? {
+        "" => None,
+        _ if row_key_allowed => Some(json_string(&parsed, "session_key")?),
+        _ => return None,
+    };
+    parsed.get("filename").and_then(|x| x.as_str())?;
+    parsed.get("content_type").and_then(|x| x.as_str())?;
+    Some(RowMeta {
+        filename: json_string(&parsed, "filename"),
+        content_type: json_string(&parsed, "content_type"),
+        session_key,
+        content_id: json_string(&parsed, "content_id"),
+        is_inline: parsed.get("is_inline").and_then(|x| x.as_bool()),
+    })
+}
+
 fn json_string(v: &serde_json::Value, key: &str) -> Option<String> {
     v.get(key)
         .and_then(|x| x.as_str())
@@ -339,7 +368,7 @@ pub fn decrypt_attachment(
     identity_key: Option<&str>,
     previous_keys: &[String],
 ) -> Result<DecryptedAttachment> {
-    decrypt_attachment_with_external_key(row, entry, passphrase, identity_key, previous_keys, None)
+    decrypt_attachment_with_external_key(row, entry, passphrase, identity_key, previous_keys, None, true)
 }
 
 pub fn decrypt_attachment_with_external_key(
@@ -349,6 +378,7 @@ pub fn decrypt_attachment_with_external_key(
     identity_key: Option<&str>,
     previous_keys: &[String],
     external_key: Option<&ExternalPgpKey>,
+    raw_rows_allowed: bool,
 ) -> Result<DecryptedAttachment> {
     let storage_keys = crate::crypto::envelope::mail_storage_envelope_keys();
     decrypt_attachment_with_storage_keys(
@@ -359,9 +389,11 @@ pub fn decrypt_attachment_with_external_key(
         previous_keys,
         &storage_keys,
         external_key,
+        raw_rows_allowed,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn decrypt_attachment_with_storage_keys(
     row: &AttachmentResponse,
     entry: Option<&AttachmentKeyEntry>,
@@ -370,6 +402,7 @@ fn decrypt_attachment_with_storage_keys(
     previous_keys: &[String],
     storage_keys: &[Zeroizing<[u8; 32]>],
     external_key: Option<&ExternalPgpKey>,
+    raw_rows_allowed: bool,
 ) -> Result<DecryptedAttachment> {
     let seq = row.seq_num as i64;
     let encrypted_meta = STANDARD
@@ -405,14 +438,21 @@ fn decrypt_attachment_with_storage_keys(
             external_key,
         );
     }
-    let row_meta = row_meta.unwrap_or_default();
+    let from_manifest = entry.is_some_and(|e| e.from_manifest);
+    let raw_allowed = raw_rows_allowed && !from_manifest;
+    let imported_meta = if row_meta.is_none() && raw_allowed {
+        open_imported_meta(&encrypted_meta, &meta_nonce, entry_key.is_none())
+    } else {
+        None
+    };
+    let imported_row = imported_meta.is_some();
+    let row_meta = row_meta.or(imported_meta).unwrap_or_default();
 
     let session_key = match entry_key {
         Some(key) => Some(key.to_string()),
         None => row_meta.session_key.clone(),
     };
 
-    let from_manifest = entry.is_some_and(|e| e.from_manifest);
     let content_type = normalize_content_type(
         entry
             .and_then(|e| e.content_type.as_deref())
@@ -446,8 +486,16 @@ fn decrypt_attachment_with_storage_keys(
         || entry
             .and_then(|e| e.sha256.as_deref())
             .is_some_and(|h| !h.trim().is_empty());
+    let stored_unkeyed = raw_allowed && is_unkeyed_nonce(&data_nonce);
     let data = match session_key {
-        Some(key) => decrypt_data_at_slot(seq, &encrypted_data, &data_nonce, &key, unbound_allowed)?,
+        Some(key) => {
+            match decrypt_data_at_slot(seq, &encrypted_data, &data_nonce, &key, unbound_allowed) {
+                Ok(plain) => plain,
+                Err(_) if stored_unkeyed && entry_key.is_some() => encrypted_data,
+                Err(e) => return Err(e),
+            }
+        }
+        None if stored_unkeyed && imported_row => encrypted_data,
         None => {
             return Err(BridgeError::Crypto(
                 "attachment key unavailable".to_string(),
@@ -805,7 +853,7 @@ mod tests {
     }
 
     #[test]
-    fn a_received_copy_cannot_get_its_key_from_plain_meta() {
+    fn a_received_copy_opens_with_its_row_key_only_when_allowed() {
         let att = outgoing("notes.txt", "text/plain", None, b"plain notes");
         let sealed = seal_attachment(&att, b"vault-pass", 0).unwrap();
         let received_row = row(
@@ -815,7 +863,13 @@ mod tests {
             sealed.plain_meta.as_bytes(),
             &[0u8; 12],
         );
-        assert!(decrypt_attachment(&received_row, None, b"other-pass", None, &[]).is_err());
+        let open = |allowed| {
+            decrypt_attachment_with_external_key(&received_row, None, b"other-pass", None, &[], None, allowed)
+        };
+        assert!(open(false).is_err());
+        let out = open(true).unwrap();
+        assert_eq!(out.filename, "notes.txt");
+        assert_eq!(out.data, b"plain notes");
     }
 
     #[test]
@@ -1124,13 +1178,86 @@ mod tests {
     }
 
     #[test]
-    fn stored_plaintext_is_refused_when_the_envelope_carries_a_key() {
-        let entry = AttachmentKeyEntry {
-            key: Some(STANDARD.encode(random_key())),
+    fn an_imported_file_opens_with_its_envelope_entry() {
+        let key = random_key();
+        let meta_nonce = random_nonce();
+        let bytes = b"raw stored bytes plus a tag";
+        let meta = serde_json::json!({ "filename": "scan.pdf", "content_type": "application/pdf" }).to_string();
+        let sealed_meta = seal(&key, &meta_nonce, meta.as_bytes(), b"");
+        let entry = |size: usize, from_manifest: bool, sha256: Option<String>| AttachmentKeyEntry {
+            key: Some(STANDARD.encode(key)),
+            size: Some(size as i64),
+            sha256,
+            from_manifest,
             ..Default::default()
         };
-        let r = row(0, b"raw stored bytes plus a tag", &[0u8; 12], b"", &[0u8; 12]);
-        assert!(decrypt_attachment(&r, Some(&entry), b"pass", None, &[]).is_err());
+        let r = row(0, bytes, &[0u8; 12], &sealed_meta, &meta_nonce);
+        let open = |r: &AttachmentResponse, e: AttachmentKeyEntry| {
+            decrypt_attachment(r, Some(&e), b"pass", None, &[])
+        };
+        let out = open(&r, entry(bytes.len(), false, None)).unwrap();
+        assert_eq!(out.data, bytes);
+        assert_eq!(out.filename, "scan.pdf");
+        assert!(open(&r, entry(bytes.len() + 1, false, None)).is_err());
+        assert!(open(&r, entry(bytes.len(), true, None)).is_err());
+        assert!(open(&r, entry(bytes.len(), true, Some(sha256_hex(bytes)))).is_err());
+
+        let keyed = row(0, bytes, &random_nonce(), &sealed_meta, &meta_nonce);
+        assert!(open(&keyed, entry(bytes.len(), false, None)).is_err());
+    }
+
+    #[test]
+    fn an_imported_file_waits_until_raw_rows_are_allowed() {
+        let key = random_key();
+        let nonce = random_nonce();
+        let bytes = b"%PDF-1.7 statement";
+        let entry = AttachmentKeyEntry { key: Some(STANDARD.encode(key)), ..Default::default() };
+        let blank = serde_json::json!({ "filename": "statement.pdf", "content_type": "application/pdf", "session_key": "" }).to_string();
+        let unkeyed = row(0, bytes, &[0u8; 12], blank.as_bytes(), &[0u8; 12]);
+        let open = |r: &AttachmentResponse, e: Option<&AttachmentKeyEntry>, raw_rows_allowed: bool| {
+            decrypt_attachment_with_external_key(r, e, b"pass", None, &[], None, raw_rows_allowed)
+        };
+        for listed in [None, Some(&entry)] {
+            assert!(open(&unkeyed, listed, false).is_err());
+            assert_eq!(open(&unkeyed, listed, true).unwrap().data, bytes);
+        }
+
+        let sealed = row(0, &seal(&key, &nonce, bytes, b""), &nonce, b"", &[0u8; 12]);
+        assert_eq!(open(&sealed, Some(&entry), false).unwrap().data, bytes);
+    }
+
+    #[test]
+    fn an_imported_file_opens_from_its_unkeyed_row() {
+        let meta = |session_key: &str| {
+            serde_json::json!({
+                "filename": "statement.pdf",
+                "content_type": "application/pdf",
+                "session_key": session_key,
+                "content_id": "part1",
+            })
+            .to_string()
+        };
+        let blank = meta("");
+        let bytes = b"%PDF-1.7 statement";
+        let r = row(0, bytes, &[0u8; 12], blank.as_bytes(), &[0u8; 12]);
+        let out = decrypt_attachment(&r, None, b"pass", None, &[]).unwrap();
+        assert_eq!(out.data, bytes);
+        assert_eq!(out.filename, "statement.pdf");
+        assert_eq!(out.content_type, "application/pdf");
+        assert_eq!(out.content_id.as_deref(), Some("part1"));
+
+        let listed = AttachmentKeyEntry { from_manifest: true, ..Default::default() };
+        assert!(decrypt_attachment(&r, Some(&listed), b"pass", None, &[]).is_err());
+
+        let with_key = meta(&STANDARD.encode(random_key()));
+        for refused in [
+            row(0, bytes, &random_nonce(), blank.as_bytes(), &[0u8; 12]),
+            row(0, bytes, &[0u8; 12], blank.as_bytes(), &random_nonce()),
+            row(0, bytes, &[0u8; 12], with_key.as_bytes(), &[0u8; 12]),
+            row(0, b"", &[0u8; 12], blank.as_bytes(), &[0u8; 12]),
+        ] {
+            assert!(decrypt_attachment(&refused, None, b"pass", None, &[]).is_err());
+        }
     }
 
     #[test]
@@ -1220,6 +1347,7 @@ mod tests {
             Some(&owner_armored),
             &[],
             Some(&external),
+            true,
         )
         .unwrap();
         assert_eq!(out.filename, "outside.txt");
@@ -1227,19 +1355,95 @@ mod tests {
     }
 
     #[test]
-    fn plaintext_json_meta_cannot_authorize_a_session_key() {
+    fn a_row_key_opens_its_file_only_when_allowed() {
         let key = random_key();
         let nonce = random_nonce();
         let plain = b"csv,data".to_vec();
-        let ct = seal(&key, &nonce, &plain, b"");
-        let meta = serde_json::json!({
+        let meta = row_key_meta(&STANDARD.encode(key));
+        for aad in [attachment_data_aad(3), Vec::new()] {
+            let ct = seal(&key, &nonce, &plain, &aad);
+            let r = row(3, &ct, &nonce, meta.as_bytes(), &[0u8; 12]);
+            let open = |allowed| decrypt_attachment_with_external_key(&r, None, b"pass", None, &[], None, allowed);
+            assert!(open(false).is_err());
+            let out = open(true).unwrap();
+            assert_eq!(out.filename, "x.csv");
+            assert_eq!(out.content_type, "text/csv");
+            assert_eq!(out.data, plain);
+        }
+    }
+
+    fn row_key_meta(session_key: &str) -> String {
+        serde_json::json!({
             "filename": "x.csv",
             "content_type": "text/csv",
-            "session_key": STANDARD.encode(key)
+            "session_key": session_key,
         })
-        .to_string();
+        .to_string()
+    }
+
+    #[test]
+    fn a_row_key_needs_a_complete_row_and_matching_data() {
+        let key = random_key();
+        let nonce = random_nonce();
+        let ct = seal(&key, &nonce, b"csv,data", &attachment_data_aad(0));
+        let meta = row_key_meta(&STANDARD.encode(key));
+        let open = |r: &AttachmentResponse| decrypt_attachment(r, None, b"pass", None, &[]);
+        assert!(open(&row(0, &ct, &nonce, meta.as_bytes(), &[0u8; 12])).is_ok());
+
+        for meta_nonce in [Vec::new(), vec![0u8; 11], vec![0u8; 16], random_nonce().to_vec()] {
+            assert!(open(&row(0, &ct, &nonce, meta.as_bytes(), &meta_nonce)).is_err());
+        }
+
+        let complete: serde_json::Value = serde_json::from_str(&meta).unwrap();
+        for field in ["filename", "content_type", "session_key"] {
+            for replacement in [None, Some(serde_json::json!(7))] {
+                let mut partial = complete.clone();
+                match replacement {
+                    Some(value) => partial[field] = value,
+                    None => {
+                        partial.as_object_mut().unwrap().remove(field);
+                    }
+                }
+                let r = row(0, &ct, &nonce, partial.to_string().as_bytes(), &[0u8; 12]);
+                assert!(open(&r).is_err(), "{field}");
+            }
+        }
+
+        let mut changed = ct.clone();
+        changed[0] ^= 1;
+        let empty = seal(&key, &nonce, b"", &attachment_data_aad(0));
+        let other_key = row_key_meta(&STANDARD.encode(random_key()));
+        let short_key = row_key_meta(&STANDARD.encode([1u8; 16]));
+        let blank_key = row_key_meta(" ");
+        for refused in [
+            row(0, &changed, &nonce, meta.as_bytes(), &[0u8; 12]),
+            row(1, &ct, &nonce, meta.as_bytes(), &[0u8; 12]),
+            row(0, &empty, &nonce, meta.as_bytes(), &[0u8; 12]),
+            row(0, &ct, &nonce, other_key.as_bytes(), &[0u8; 12]),
+            row(0, &ct, &nonce, short_key.as_bytes(), &[0u8; 12]),
+            row(0, b"csv,data", &[0u8; 12], meta.as_bytes(), &[0u8; 12]),
+            row(0, b"csv,data", &[0u8; 12], blank_key.as_bytes(), &[0u8; 12]),
+        ] {
+            assert!(open(&refused).is_err());
+        }
+    }
+
+    #[test]
+    fn a_row_key_is_not_used_when_the_message_lists_the_file() {
+        let key = random_key();
+        let nonce = random_nonce();
+        let ct = seal(&key, &nonce, b"csv,data", &attachment_data_aad(0));
+        let meta = row_key_meta(&STANDARD.encode(key));
         let r = row(0, &ct, &nonce, meta.as_bytes(), &[0u8; 12]);
-        assert!(decrypt_attachment(&r, None, b"pass", None, &[]).is_err());
+        let open = |entry: AttachmentKeyEntry| decrypt_attachment(&r, Some(&entry), b"pass", None, &[]);
+        assert!(open(AttachmentKeyEntry { from_manifest: true, ..Default::default() }).is_err());
+        assert!(open(AttachmentKeyEntry {
+            key: Some(STANDARD.encode(random_key())),
+            ..Default::default()
+        })
+        .is_err());
+        assert!(open(AttachmentKeyEntry { size: Some(3), ..Default::default() }).is_err());
+        assert!(open(AttachmentKeyEntry { size: Some(8), ..Default::default() }).is_ok());
     }
 
     const VECTOR_DATA_KEK: [u8; 32] = [
@@ -1291,7 +1495,7 @@ mod tests {
         passphrase: &[u8],
         keys: &[[u8; 32]],
     ) -> Result<DecryptedAttachment> {
-        decrypt_attachment_with_storage_keys(r, entry, passphrase, None, &[], &ring(keys), None)
+        decrypt_attachment_with_storage_keys(r, entry, passphrase, None, &[], &ring(keys), None, true)
     }
 
     #[test]

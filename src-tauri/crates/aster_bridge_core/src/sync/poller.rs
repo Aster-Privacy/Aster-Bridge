@@ -286,6 +286,7 @@ fn normalize_content_type(raw: Option<String>) -> String {
 }
 
 const NO_ATTACHMENTS_LISTED_META_KEY: &str = "no_attachments_listed";
+const ATTACHMENT_LIST_UNREADABLE_META_KEY: &str = "attachment_list_unreadable";
 
 fn manifest_entry_seq(entry: &serde_json::Value) -> Option<i64> {
     let seq = entry.get("seq")?;
@@ -339,16 +340,37 @@ fn envelope_lists_no_attachments(v: &serde_json::Value) -> bool {
     envelope_attachment_manifest(v).is_some_and(|listed| listed.is_empty())
 }
 
-fn listed_no_attachments(raw_headers: Option<&str>) -> bool {
+fn envelope_list_unreadable(v: &serde_json::Value) -> bool {
+    !v.is_object()
+        || (v.get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD).is_some()
+            && envelope_attachment_manifest(v).is_none())
+}
+
+fn message_body_opened(body: Option<&str>) -> bool {
+    body.is_none_or(|body| {
+        body != RATCHET_PLACEHOLDER && !crate::crypto::pgp_mime::contains_armored_message(body)
+    })
+}
+
+fn cached_meta_flag(raw_headers: Option<&str>, key: &str) -> bool {
     raw_headers
         .and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
-        .and_then(|meta| meta.get(NO_ATTACHMENTS_LISTED_META_KEY).and_then(|x| x.as_bool()))
+        .and_then(|meta| meta.get(key).and_then(|x| x.as_bool()))
         .unwrap_or(false)
+}
+
+fn listed_no_attachments(raw_headers: Option<&str>) -> bool {
+    cached_meta_flag(raw_headers, NO_ATTACHMENTS_LISTED_META_KEY)
+}
+
+fn attachment_list_unreadable(raw_headers: Option<&str>) -> bool {
+    cached_meta_flag(raw_headers, ATTACHMENT_LIST_UNREADABLE_META_KEY)
 }
 
 fn mark_no_attachments_listed(meta_map: &mut serde_json::Map<String, serde_json::Value>) {
     meta_map.insert("attachment_count".to_string(), serde_json::json!(0));
     meta_map.remove("attachments");
+    meta_map.remove(ATTACHMENT_LIST_UNREADABLE_META_KEY);
     meta_map.remove(crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG);
     meta_map.insert(NO_ATTACHMENTS_LISTED_META_KEY.to_string(), serde_json::json!(true));
 }
@@ -380,7 +402,9 @@ fn sealed_list_satisfied(entries: &[EnvelopeAttachment], written: &[(i64, &[u8])
 
 fn attachment_write_allowed(current: Option<&str>, snapshot: Option<&str>, written: &[(i64, &[u8])]) -> bool {
     let entries = cached_attachment_entries(current);
-    if entries != cached_attachment_entries(snapshot) {
+    if entries != cached_attachment_entries(snapshot)
+        || attachment_list_unreadable(current) != attachment_list_unreadable(snapshot)
+    {
         return false;
     }
     if written.is_empty() {
@@ -423,15 +447,29 @@ fn store_checked_download(
     })
 }
 
-fn fail_pending_download(db: &Database, aster_id: &str) {
-    if let Err(e) = db.write_attachments_checked(
-        aster_id,
+fn fail_pending_download(db: &Database, msg: &CachedMessage) {
+    match db.write_attachments_checked(
+        &msg.aster_id,
         Some(ATTACHMENTS_PENDING),
         AttachmentWrite::Clear(ATTACHMENTS_FAILED),
         None,
         |_| true,
     ) {
-        tracing::warn!("marking attachments for {} unavailable failed: {}", aster_id, e);
+        Ok(true) => requeue_if_opened_since(db, msg),
+        Ok(false) => {}
+        Err(e) => tracing::warn!("marking attachments for {} unavailable failed: {}", msg.aster_id, e),
+    }
+}
+
+fn requeue_if_opened_since(db: &Database, msg: &CachedMessage) {
+    if msg.body_text.as_deref() == Some(RATCHET_PLACEHOLDER) && !db_body_is_placeholder(db, &msg.aster_id) {
+        requeue_attachments(db, &msg.aster_id);
+    }
+}
+
+fn requeue_attachments(db: &Database, aster_id: &str) {
+    if let Err(e) = db.drop_attachment_parts(aster_id, ATTACHMENTS_PENDING) {
+        tracing::warn!("attachment reset for {} failed: {}", aster_id, e);
     }
 }
 
@@ -634,6 +672,9 @@ fn merge_attachment_meta(raw_headers: Option<&str>, entries: &[EnvelopeAttachmen
         serde_json::json!(entries.len()),
     );
     map.insert("attachments".to_string(), attachment_meta_json(entries));
+    if !unsigned && entries.iter().any(|e| e.from_manifest) {
+        map.remove(ATTACHMENT_LIST_UNREADABLE_META_KEY);
+    }
     if unsigned && !entries.is_empty() {
         map.insert(
             crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG.to_string(),
@@ -789,6 +830,7 @@ async fn fetch_and_decrypt_attachments(
     external_key: Option<&ExternalPgpKey>,
     owner: Option<[u8; 16]>,
     timeout: Option<std::time::Duration>,
+    raw_rows_allowed: bool,
 ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
     let resp = client
         .list_attachments_for_mail(access_token, mail_id, timeout)
@@ -814,6 +856,7 @@ async fn fetch_and_decrypt_attachments(
                 identity_key.as_deref(),
                 &previous_keys,
                 external_key.as_ref(),
+                raw_rows_allowed,
             )
         })
     })
@@ -828,7 +871,9 @@ fn decrypt_listed_rows(
     identity_key: Option<&str>,
     previous_keys: &[String],
     external_key: Option<&ExternalPgpKey>,
+    raw_rows_allowed: bool,
 ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
+    let envelope_has_keys = entries.iter().any(|e| e.key.is_some());
     let mut out: Vec<CachedAttachment> = Vec::with_capacity(rows.len());
     for (position, row) in rows.iter().enumerate() {
         let seq = row.seq_num as i64;
@@ -850,6 +895,7 @@ fn decrypt_listed_rows(
             identity_key,
             previous_keys,
             external_key,
+            raw_rows_allowed && (!envelope_has_keys || entry.as_ref().is_some_and(|e| e.key.is_some())),
         )
         .map_err(classify_decrypt_error)?;
         out.push(CachedAttachment {
@@ -916,6 +962,7 @@ async fn refresh_attachment_keys(
         sealed_ratchet,
         external_key_allowed,
         none_listed: !sealed_ratchet && envelope_lists_no_attachments(&parsed),
+        list_unreadable: !sealed_ratchet && envelope_list_unreadable(&parsed),
     })
 }
 
@@ -924,6 +971,7 @@ struct RefreshedKeys {
     sealed_ratchet: bool,
     external_key_allowed: bool,
     none_listed: bool,
+    list_unreadable: bool,
 }
 
 const ITEM_TYPE_META_KEY: &str = "item_type";
@@ -964,6 +1012,9 @@ async fn download_backlog_item(
     let mut entries = cached_attachment_entries(msg.raw_headers.as_deref());
     let mut meta_json = msg.raw_headers.clone();
     let cached_type = cached_item_type(msg.raw_headers.as_deref());
+    let mut keys_unconfirmed = false;
+    let mut raw_rows_allowed = message_body_opened(msg.body_text.as_deref())
+        && !attachment_list_unreadable(msg.raw_headers.as_deref());
     let mut external_key = crate::crypto::external_pgp_key::external_key_for(
         external_key,
         &folder,
@@ -1015,6 +1066,7 @@ async fn download_backlog_item(
                 };
             }
             Ok(refreshed) if !refreshed.entries.is_empty() => {
+                raw_rows_allowed &= !refreshed.list_unreadable;
                 meta_json = Some(merge_attachment_meta(
                     msg.raw_headers.as_deref(),
                     &refreshed.entries,
@@ -1024,6 +1076,7 @@ async fn download_backlog_item(
                 external_key = external_key.filter(|_| refreshed.external_key_allowed);
             }
             Ok(refreshed) => {
+                raw_rows_allowed &= !refreshed.list_unreadable;
                 if refreshed.sealed_ratchet && entries.is_empty() {
                     meta_json = Some(mark_attachments_unverified(msg.raw_headers.as_deref()));
                 }
@@ -1039,8 +1092,14 @@ async fn download_backlog_item(
                     result: Err(AttachmentFetchError::Transport(e)),
                 };
             }
-            Err(AttachmentFetchError::Permanent(e)) | Err(AttachmentFetchError::Content(e)) => {
+            Err(AttachmentFetchError::Permanent(e)) => {
                 tracing::debug!("attachment key refresh for {} skipped: {}", aster_id, e);
+                raw_rows_allowed = false;
+            }
+            Err(AttachmentFetchError::Content(e)) => {
+                tracing::debug!("attachment key refresh for {} skipped: {}", aster_id, e);
+                keys_unconfirmed = raw_rows_allowed;
+                raw_rows_allowed = false;
             }
         }
     }
@@ -1055,8 +1114,13 @@ async fn download_backlog_item(
         external_key,
         inbound_keys.iter().find_map(|key| key.owner),
         Some(crate::api_client::ATTACHMENT_TRANSFER_TIMEOUT),
+        raw_rows_allowed,
     )
-    .await;
+    .await
+    .map_err(|e| match e {
+        AttachmentFetchError::Permanent(e) if keys_unconfirmed => AttachmentFetchError::Content(e),
+        other => other,
+    });
     BacklogDownload {
         aster_id,
         folder,
@@ -1181,7 +1245,7 @@ async fn backfill_pending_attachments(
                     stop = true;
                 }
                 Err(AttachmentFetchError::Permanent(e)) => {
-                    fail_pending_download(db, &aster_id);
+                    fail_pending_download(db, &msg);
                     tracing::debug!("attachment download for {} unavailable: {}", aster_id, e);
                     unavailable += 1;
                     updated.push(aster_id);
@@ -1195,7 +1259,7 @@ async fn backfill_pending_attachments(
                         e
                     );
                     if attempts >= ATTACHMENT_MAX_ATTEMPTS {
-                        fail_pending_download(db, &aster_id);
+                        fail_pending_download(db, &msg);
                         unavailable += 1;
                         updated.push(aster_id);
                     }
@@ -1515,6 +1579,7 @@ struct PreparedMessage {
     attachments_unlisted: bool,
     external_key_allowed: bool,
     none_listed: bool,
+    list_unreadable: bool,
     decrypted_parts: Vec<CachedAttachment>,
 }
 
@@ -1752,6 +1817,7 @@ fn prepare_mail_item(
         attachments_unlisted,
         external_key_allowed,
         none_listed,
+        list_unreadable: !unencrypted && !is_ratchet_envelope && envelope_list_unreadable(&parsed),
         decrypted_parts,
     })
 }
@@ -1990,6 +2056,9 @@ fn commit_prepared(
     }
     if prepared.none_listed {
         raw_headers_map.insert(NO_ATTACHMENTS_LISTED_META_KEY.to_string(), serde_json::json!(true));
+    }
+    if prepared.list_unreadable {
+        raw_headers_map.insert(ATTACHMENT_LIST_UNREADABLE_META_KEY.to_string(), serde_json::json!(true));
     }
     if !prepared.attachments.is_empty() {
         raw_headers_map.insert(
@@ -3496,6 +3565,9 @@ fn store_unsealed_message(
         .as_deref()
         .and_then(parse_attachment_manifest);
     let none_listed = sealed_list.as_ref().is_some_and(|l| l.is_empty());
+    if bundle.attachment_manifest.is_some() && sealed_list.is_none() {
+        meta_map.insert(ATTACHMENT_LIST_UNREADABLE_META_KEY.to_string(), serde_json::json!(true));
+    }
     let listed = sealed_list.unwrap_or_default();
     if !listed.is_empty() {
         meta_map.insert(
@@ -3504,6 +3576,7 @@ fn store_unsealed_message(
         );
         meta_map.insert("attachments".to_string(), attachment_meta_json(&listed));
         meta_map.remove(NO_ATTACHMENTS_LISTED_META_KEY);
+        meta_map.remove(ATTACHMENT_LIST_UNREADABLE_META_KEY);
     }
     if none_listed {
         mark_no_attachments_listed(&mut meta_map);
@@ -3543,6 +3616,7 @@ fn store_unsealed_message(
         map.remove(flag);
     }
     let meta = meta.to_string();
+    let first_opening = db_body_is_placeholder(db, aster_id);
     if let Err(e) = db.update_opened_body(aster_id, &bundle.body, &meta) {
         tracing::warn!("storing decrypted ratchet body for {} failed: {}", aster_id, e);
         return false;
@@ -3568,6 +3642,11 @@ fn store_unsealed_message(
         }
     } else if !listed.is_empty() {
         reconcile_listed_attachments(db, aster_id, &listed);
+    } else if first_opening
+        && !attachment_list_unreadable(Some(&meta))
+        && db.attachments_state(aster_id).ok() == Some(ATTACHMENTS_FAILED)
+    {
+        requeue_attachments(db, aster_id);
     }
     if let Some(subject) = bundle
         .subject
@@ -4467,6 +4546,9 @@ async fn run_sync_pass(
                                         external_key.as_ref().filter(|_| prepared.external_key_allowed),
                                         inbound_keys.iter().find_map(|key| key.owner),
                                         None,
+                                        !prepared.sealed_ratchet
+                                            && !prepared.list_unreadable
+                                            && message_body_opened(prepared.body_text.as_deref()),
                                     )
                                     .await
                                     {
@@ -12052,13 +12134,13 @@ mod tests {
         assert!(entries.iter().all(|e| e.from_manifest));
 
         let both = vec![sealed_row(0, &first_key, b"first"), sealed_row(1, &second_key, b"second")];
-        let out = decrypt_listed_rows(&both, &entries, b"pass", None, &[], None)
+        let out = decrypt_listed_rows(&both, &entries, b"pass", None, &[], None, true)
             .unwrap_or_else(|_| panic!("both listed rows must decrypt"));
         assert_eq!(out.len(), 2);
 
         let short = vec![sealed_row(0, &first_key, b"first")];
         assert!(matches!(
-            decrypt_listed_rows(&short, &entries, b"pass", None, &[], None),
+            decrypt_listed_rows(&short, &entries, b"pass", None, &[], None, true),
             Err(AttachmentFetchError::Content(_))
         ));
     }
@@ -12084,6 +12166,7 @@ mod tests {
             attachments_unlisted: false,
             external_key_allowed: false,
             none_listed: false,
+            list_unreadable: false,
             decrypted_parts: Vec::new(),
         }
     }
@@ -12127,7 +12210,7 @@ mod tests {
         let entries = parse_envelope_attachments(&serde_json::json!({"attachment_keys": [
             {"seq": 0, "key": STANDARD.encode(listed_key), "filename": "listed.txt", "size": 6}
         ]}));
-        let out = decrypt_listed_rows(&rows, &entries, b"pass", None, &[], None)
+        let out = decrypt_listed_rows(&rows, &entries, b"pass", None, &[], None, true)
             .unwrap_or_else(|_| panic!("listed row must decrypt"));
         assert_eq!(out.len(), 1);
         assert_eq!(out[0].seq, 0);
@@ -12135,19 +12218,22 @@ mod tests {
         assert_eq!(out[0].data, b"listed");
 
         let only_injected = vec![sealed_row(1, &injected_key, b"injected by the server")];
-        assert!(decrypt_listed_rows(&only_injected, &entries, b"pass", None, &[], None).is_err());
+        assert!(decrypt_listed_rows(&only_injected, &entries, b"pass", None, &[], None, true).is_err());
     }
 
     #[test]
     fn rows_are_all_read_when_the_envelope_lists_no_attachments() {
         let mut rows = vec![sealed_row(0, &[1u8; 32], b"a"), sealed_row(1, &[2u8; 32], b"b")];
-        assert!(decrypt_listed_rows(&rows, &[], b"pass", None, &[], None).is_err());
+        assert!(decrypt_listed_rows(&rows, &[], b"pass", None, &[], None, false).is_err());
+        let out = decrypt_listed_rows(&rows, &[], b"pass", None, &[], None, true)
+            .unwrap_or_else(|_| panic!("rows that carry their key must open"));
+        assert_eq!(out.len(), 2);
         for row in &mut rows {
             let meta = String::from_utf8(STANDARD.decode(&row.encrypted_meta).unwrap()).unwrap();
             row.encrypted_meta = crate::crypto::envelope::encrypt_pbkdf2_envelope(&meta, b"pass").unwrap();
             row.meta_nonce = STANDARD.encode([8u8; 12]);
         }
-        let out = decrypt_listed_rows(&rows, &[], b"pass", None, &[], None)
+        let out = decrypt_listed_rows(&rows, &[], b"pass", None, &[], None, false)
             .unwrap_or_else(|_| panic!("legacy rows must decrypt"));
         assert_eq!(out.len(), 2);
     }
@@ -13027,6 +13113,225 @@ mod tests {
         assert_eq!(db.attachments_state("mail-broken").unwrap(), ATTACHMENTS_FAILED);
     }
 
+    const RAW_BYTES: &[u8] = b"%PDF-1.7 statement";
+
+    fn unkeyed_row() -> crate::api_client::AttachmentResponse {
+        let meta = serde_json::json!({
+            "filename": "statement.pdf",
+            "content_type": "application/pdf",
+            "session_key": "",
+        })
+        .to_string();
+        crate::api_client::AttachmentResponse {
+            encrypted_data: STANDARD.encode(RAW_BYTES),
+            data_nonce: STANDARD.encode([0u8; 12]),
+            encrypted_meta: STANDARD.encode(meta),
+            meta_nonce: STANDARD.encode([0u8; 12]),
+            ..sealed_row(0, &[1u8; 32], RAW_BYTES)
+        }
+    }
+
+    fn unkeyed_server_row() -> serde_json::Value {
+        server_row(unkeyed_row())
+    }
+
+    fn row_key_server_row() -> serde_json::Value {
+        server_row(sealed_row(0, &[6u8; 32], RAW_BYTES))
+    }
+
+    fn server_row(row: crate::api_client::AttachmentResponse) -> serde_json::Value {
+        let mut value = sealed_attachment_row(0, &[1u8; 32], RAW_BYTES, "statement.pdf", "application/pdf");
+        value["encrypted_data"] = serde_json::json!(row.encrypted_data);
+        value["data_nonce"] = serde_json::json!(row.data_nonce);
+        value["encrypted_meta"] = serde_json::json!(row.encrypted_meta);
+        value["meta_nonce"] = serde_json::json!(row.meta_nonce);
+        value
+    }
+
+    fn opened_without_details(manifest: Option<Vec<serde_json::Value>>) -> crate::crypto::ratchet_recovery::SubjectBundle {
+        crate::crypto::ratchet_recovery::SubjectBundle {
+            subject: Some("Statement".to_string()),
+            body: "opened body".to_string(),
+            sender_unverified: false,
+            sender_held: false,
+            attachment_manifest: manifest,
+            details: None,
+        }
+    }
+
+    async fn drain_backlog(db: &Database, client: &ApiClient) {
+        backfill_pending_attachments(db, client, "tok", b"pass", IK, &[], &[], None, &HashSet::new()).await;
+    }
+
+    #[test]
+    fn unkeyed_rows_are_read_only_when_allowed() {
+        let rows = vec![unkeyed_row()];
+        assert!(matches!(
+            decrypt_listed_rows(&rows, &[], b"pass", None, &[], None, false),
+            Err(AttachmentFetchError::Permanent(_))
+        ));
+        let out = decrypt_listed_rows(&rows, &[], b"pass", None, &[], None, true)
+            .unwrap_or_else(|_| panic!("an imported row must open"));
+        assert_eq!(out[0].data, RAW_BYTES);
+
+        let key = [7u8; 32];
+        let entries = sealed_entries_for(&[(0, &key, b"first")]);
+        let keyed = vec![sealed_row(0, &key, b"first")];
+        assert!(decrypt_listed_rows(&keyed, &entries, b"pass", None, &[], None, false).is_ok());
+    }
+
+    #[test]
+    fn a_row_key_is_unused_when_the_envelope_has_keys() {
+        let (first_key, second_key) = ([3u8; 32], [4u8; 32]);
+        let rows = vec![sealed_row(0, &first_key, b"first"), sealed_row(1, &second_key, b"second")];
+        let open = |keys: serde_json::Value| {
+            let entries = parse_envelope_attachments(&serde_json::json!({"attachment_keys": keys}));
+            decrypt_listed_rows(&rows, &entries, b"pass", None, &[], None, true)
+        };
+        let first = STANDARD.encode(first_key);
+        assert_eq!(open(serde_json::json!([{"seq": 0, "key": first}])).ok().map(|out| out.len()), Some(1));
+        assert!(open(serde_json::json!([{"seq": 0, "key": first}, {"seq": 1, "filename": "b.bin"}])).is_err());
+        assert!(open(serde_json::json!([{"seq": 0, "key": first}, {"seq": 1, "key": first}])).is_err());
+        assert!(open(serde_json::json!([{"seq": 7, "key": first}])).is_err());
+        let unkeyed = open(serde_json::json!([{"seq": 0, "filename": "a.bin"}, {"seq": 1, "filename": "b.bin"}]));
+        assert_eq!(unkeyed.ok().map(|out| out.len()), Some(2));
+    }
+
+    #[test]
+    fn a_body_counts_as_opened_once_nothing_in_it_is_sealed() {
+        assert!(message_body_opened(Some("see attached")));
+        assert!(message_body_opened(Some("")));
+        assert!(message_body_opened(None));
+        assert!(!message_body_opened(Some(RATCHET_PLACEHOLDER)));
+        assert!(!message_body_opened(Some("-----BEGIN PGP MESSAGE-----\n\nabc")));
+        assert!(!message_body_opened(Some("intro\n-----BEGIN PGP MESSAGE-----\n\nabc")));
+        assert!(envelope_list_unreadable(&serde_json::Value::Null));
+        assert!(!envelope_list_unreadable(&serde_json::json!({"body_text": "b"})));
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_row_key_arrives_once_its_message_opens() {
+        for (id, manifest, expected) in [
+            ("mail-unlisted", None, ATTACHMENTS_STORED),
+            ("mail-unreadable", Some(vec![serde_json::Value::Null]), ATTACHMENTS_FAILED),
+        ] {
+            let (_dir, db) = temp_db();
+            let db = Arc::new(db);
+            let envelope = serde_json::json!({
+                "body_text": serde_json::json!({"type": "double_ratchet_v2", "recipients": {}}).to_string(),
+            });
+            let item = server_item_with_envelope(id, &envelope);
+            let (base, _hits) =
+                spawn_mock_attachment_server(vec![item.clone()], item.clone(), vec![row_key_server_row()]).await;
+            let client = Arc::new(ApiClient::new_with_base_url(&base));
+            run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+            assert!(db_body_is_placeholder(&db, id));
+            assert_eq!(db.attachments_state(id).unwrap(), ATTACHMENTS_FAILED);
+            assert!(store_unsealed_message(&db, id, &opened_without_details(manifest)));
+
+            if expected == ATTACHMENTS_STORED {
+                let mut unreadable = item.clone();
+                unreadable["encrypted_envelope"] = serde_json::json!(STANDARD.encode("unreadable"));
+                let (base, _hits) =
+                    spawn_mock_attachment_server(Vec::new(), unreadable, vec![row_key_server_row()]).await;
+                drain_backlog(&db, &ApiClient::new_with_base_url(&base)).await;
+                assert_eq!(db.attachments_state(id).unwrap(), ATTACHMENTS_PENDING);
+                assert!(db.get_message_attachments(id).unwrap().is_empty());
+            }
+
+            drain_backlog(&db, &client).await;
+            assert_eq!(db.attachments_state(id).unwrap(), expected, "{id}");
+            let stored = db.get_message_attachments(id).unwrap();
+            assert_eq!(stored.len(), usize::from(expected == ATTACHMENTS_STORED));
+            assert!(stored.iter().all(|a| a.name == "row-0.bin" && a.data == RAW_BYTES));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_file_with_a_row_key_waits_for_a_readable_body() {
+        for (id, body, expected) in [
+            ("mail-readable", "see attached", ATTACHMENTS_STORED),
+            ("mail-sealed", "-----BEGIN PGP MESSAGE-----\n\nabc\n-----END PGP MESSAGE-----", ATTACHMENTS_FAILED),
+        ] {
+            let (_dir, db) = temp_db();
+            let db = Arc::new(db);
+            let item = server_item_with_envelope(id, &serde_json::json!({"subject": "s", "body_text": body}));
+            let (base, _hits) =
+                spawn_mock_attachment_server(vec![item.clone()], item, vec![row_key_server_row()]).await;
+            let client = Arc::new(ApiClient::new_with_base_url(&base));
+            run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+            assert_eq!(db.attachments_state(id).unwrap(), expected, "{id}");
+
+            db.drop_attachment_parts(id, ATTACHMENTS_PENDING).unwrap();
+            drain_backlog(&db, &client).await;
+            assert_eq!(db.attachments_state(id).unwrap(), expected, "{id}");
+        }
+    }
+
+    #[tokio::test]
+    async fn an_imported_file_arrives_once_its_message_opens() {
+        for (id, manifest, expected) in [
+            ("mail-unlisted", None, ATTACHMENTS_STORED),
+            ("mail-unreadable", Some(vec![serde_json::Value::Null]), ATTACHMENTS_FAILED),
+        ] {
+            let (_dir, db) = temp_db();
+            let db = Arc::new(db);
+            let envelope = serde_json::json!({
+                "body_text": serde_json::json!({"type": "double_ratchet_v2", "recipients": {}}).to_string(),
+            });
+            let item = server_item_with_envelope(id, &envelope);
+            let (base, _hits) =
+                spawn_mock_attachment_server(vec![item.clone()], item, vec![unkeyed_server_row()]).await;
+            let client = Arc::new(ApiClient::new_with_base_url(&base));
+            run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+
+            assert!(db_body_is_placeholder(&db, id));
+            assert!(db.get_message_attachments(id).unwrap().is_empty());
+            assert_eq!(db.attachments_state(id).unwrap(), ATTACHMENTS_FAILED);
+
+            assert!(store_unsealed_message(&db, id, &opened_without_details(manifest)));
+            drain_backlog(&db, &client).await;
+            assert_eq!(db.attachments_state(id).unwrap(), expected, "{id}");
+            let stored = db.get_message_attachments(id).unwrap();
+            if expected == ATTACHMENTS_STORED {
+                assert_eq!(stored.len(), 1);
+                assert_eq!(stored[0].name, "statement.pdf");
+                assert_eq!(stored[0].data, RAW_BYTES);
+            } else {
+                assert!(stored.is_empty());
+            }
+            assert_eq!(db.get_cached_message(id).unwrap().unwrap().body_text.as_deref(), Some("opened body"));
+        }
+    }
+
+    #[tokio::test]
+    async fn an_imported_file_of_a_plain_message_needs_a_readable_list() {
+        for (id, manifest, expected) in [
+            ("mail-plain", None, ATTACHMENTS_STORED),
+            ("mail-bad-list", Some(serde_json::json!({})), ATTACHMENTS_FAILED),
+            ("mail-bad-entry", Some(serde_json::json!([{"seq": 0}])), ATTACHMENTS_FAILED),
+        ] {
+            let (_dir, db) = temp_db();
+            let db = Arc::new(db);
+            let mut envelope = serde_json::json!({"subject": "Statement", "body_text": "see attached"});
+            if let Some(manifest) = manifest {
+                envelope["attachment_manifest"] = manifest;
+            }
+            let item = server_item_with_envelope(id, &envelope);
+            let (base, _hits) =
+                spawn_mock_attachment_server(vec![item.clone()], item, vec![unkeyed_server_row()]).await;
+            let client = Arc::new(ApiClient::new_with_base_url(&base));
+            run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+            assert_eq!(db.attachments_state(id).unwrap(), expected, "{id}");
+            let raw_headers = db.get_cached_message(id).unwrap().unwrap().raw_headers;
+            assert_eq!(attachment_list_unreadable(raw_headers.as_deref()), expected == ATTACHMENTS_FAILED);
+
+            db.drop_attachment_parts(id, ATTACHMENTS_PENDING).unwrap();
+            drain_backlog(&db, &client).await;
+            assert_eq!(db.attachments_state(id).unwrap(), expected, "{id}");
+        }
+    }
+
     #[tokio::test]
     async fn an_unreachable_attachment_endpoint_leaves_the_message_pending_without_an_attempt() {
         let (_dir, db) = temp_db();
@@ -13559,6 +13864,45 @@ mod sealed_retry_tests {
         assert_eq!(stored.len(), 1);
         assert_eq!(stored[0].name, "invoice.pdf");
         assert_eq!(stored[0].data, b"real invoice");
+    }
+
+    #[test]
+    fn an_unreadable_sender_list_is_remembered_until_a_valid_one_arrives() {
+        let (_dir, db) = temp_db();
+        let unreadable = |id: &str| {
+            attachment_list_unreadable(db.get_cached_message(id).unwrap().unwrap().raw_headers.as_deref())
+        };
+        let broken = || opened_bundle(Some(vec![serde_json::json!({"seq": 0})]));
+        for (id, valid) in [("relisted", manifest_bundle(b"real invoice")), ("emptied", opened_bundle(Some(Vec::new())))] {
+            cache_sealed(&db, id);
+            assert!(store_unsealed_message(&db, id, &opened_bundle(None)));
+            assert!(!unreadable(id));
+            assert!(store_unsealed_message(&db, id, &broken()));
+            assert!(unreadable(id));
+            assert!(store_unsealed_message(&db, id, &opened_bundle(None)));
+            assert!(unreadable(id));
+            assert!(store_unsealed_message(&db, id, &valid));
+            assert!(!unreadable(id));
+        }
+    }
+
+    #[test]
+    fn a_download_that_failed_while_the_message_opened_is_tried_again() {
+        let (_dir, db) = temp_db();
+        pending_with_server_entries(&db, "background");
+        let before = db.get_cached_message("background").unwrap().unwrap();
+        assert!(store_unsealed_message(&db, "background", &opened_bundle(None)));
+        fail_pending_download(&db, &before);
+        assert_eq!(db.attachments_state("background").unwrap(), ATTACHMENTS_PENDING);
+        let opened = db.get_cached_message("background").unwrap().unwrap();
+        fail_pending_download(&db, &opened);
+        assert_eq!(db.attachments_state("background").unwrap(), ATTACHMENTS_FAILED);
+
+        on_demand_with_server_rows(&db, "lazy");
+        let before = db.get_cached_message("lazy").unwrap().unwrap();
+        assert!(store_unsealed_message(&db, "lazy", &opened_bundle(None)));
+        on_demand::give_up(&db, &before, "INBOX", None);
+        assert_eq!(db.attachments_state("lazy").unwrap(), ATTACHMENTS_PENDING);
     }
 
     #[test]

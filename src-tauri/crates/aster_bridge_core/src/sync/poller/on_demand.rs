@@ -216,7 +216,7 @@ pub(super) fn store_filled_attachments(
     }
 }
 
-fn give_up(
+pub(super) fn give_up(
     db: &Database,
     msg: &CachedMessage,
     folder: &str,
@@ -230,6 +230,7 @@ fn give_up(
         |_| true,
     ) {
         Ok(true) => {
+            requeue_if_opened_since(db, msg);
             renumber(db, msg, folder, notify);
             AttachmentFill::Replaced
         }
