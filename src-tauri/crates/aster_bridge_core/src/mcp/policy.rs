@@ -106,6 +106,19 @@ pub enum Action {
     ReadAliases,
     ChangeAlias(AliasEffect),
     DeleteAlias,
+    ChangeFolder,
+    DeleteFolder,
+    ChangeLabel,
+    ReportSpam,
+    NotSpam,
+    BlockSender(BlockEffect),
+    UnblockSender,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockEffect {
+    Stranger,
+    Contact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -224,6 +237,13 @@ impl Action {
             Action::ReadAliases => "read_aliases",
             Action::ChangeAlias(_) => "change_alias",
             Action::DeleteAlias => "delete_alias",
+            Action::ChangeFolder => "change_folder",
+            Action::DeleteFolder => "delete_folder",
+            Action::ChangeLabel => "change_label",
+            Action::ReportSpam => "report_spam",
+            Action::NotSpam => "not_spam",
+            Action::BlockSender(_) => "block_sender",
+            Action::UnblockSender => "unblock_sender",
         }
     }
 
@@ -238,7 +258,14 @@ impl Action {
             | Action::LabelMail
             | Action::MarkMail
             | Action::TrashMail
-            | Action::DeleteForever => Ability::Organize,
+            | Action::DeleteForever
+            | Action::ChangeFolder
+            | Action::DeleteFolder
+            | Action::ChangeLabel
+            | Action::ReportSpam
+            | Action::NotSpam
+            | Action::BlockSender(_)
+            | Action::UnblockSender => Ability::Organize,
             Action::ReadAttachment | Action::SaveAttachment => Ability::Attachments,
             Action::ReadContacts
             | Action::ChangeContact(_)
@@ -285,6 +312,11 @@ impl Action {
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeAlias(_)
+                | Action::ChangeFolder
+                | Action::DeleteFolder
+                | Action::ChangeLabel
+                | Action::BlockSender(_)
+                | Action::UnblockSender
         )
     }
 
@@ -299,9 +331,12 @@ impl Action {
             | Action::ChangeContact(Edit::Removes)
             | Action::ChangeEvent(Edit::Removes)
             | Action::DeleteRule
-            | Action::DeleteAlias => Some(AskReason::PermanentDelete),
+            | Action::DeleteAlias
+            | Action::DeleteFolder => Some(AskReason::PermanentDelete),
             Action::ChangeRule(RuleEffect::SortsOldMail) => Some(AskReason::OldMail),
-            Action::ChangeAlias(AliasEffect::TurnsOff) => Some(AskReason::StopsMail),
+            Action::ChangeAlias(AliasEffect::TurnsOff) | Action::BlockSender(BlockEffect::Contact) => {
+                Some(AskReason::StopsMail)
+            }
             Action::ChangeRule(RuleEffect::TouchesBlocked) => Some(AskReason::OpensBlocked),
             Action::SendMail(_, MailContent::Forwarded | MailContent::WithFiles)
             | Action::ChangeRule(RuleEffect::ForwardsOrDeletes) => Some(AskReason::LeavesAccount),

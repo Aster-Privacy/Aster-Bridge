@@ -352,6 +352,20 @@ fn action_name(event: &Value) -> &'static str {
         "change_alias" => "Change an alias",
         "delete_alias" if happened => "Deleted an alias forever",
         "delete_alias" => "Delete an alias forever",
+        "change_folder" if happened => "Changed a folder",
+        "change_folder" => "Change a folder",
+        "delete_folder" if happened => "Deleted a folder",
+        "delete_folder" => "Delete a folder",
+        "change_label" if happened => "Changed a label",
+        "change_label" => "Change a label",
+        "report_spam" if happened => "Reported spam",
+        "report_spam" => "Report spam",
+        "not_spam" if happened => "Marked mail as not spam",
+        "not_spam" => "Mark mail as not spam",
+        "block_sender" if happened => "Blocked a sender for the whole account",
+        "block_sender" => "Block a sender for the whole account",
+        "unblock_sender" if happened => "Unblocked a sender for the whole account",
+        "unblock_sender" => "Unblock a sender for the whole account",
         _ if happened => "Used your mail",
         _ => "Use your mail",
     }
@@ -708,11 +722,13 @@ mod tests {
     use crate::cli::{ColorChoice, ThemeChoice};
     use serde_json::json;
 
-    const ACTIONS: [&str; 25] = [
+    const ACTIONS: [&str; 32] = [
         "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
         "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment",
         "read_contacts", "change_contact", "delete_contact", "delete_rule", "read_calendar", "change_event",
         "trash_event", "read_rules", "change_rule", "read_aliases", "change_alias", "delete_alias",
+        "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender",
+        "unblock_sender",
     ];
 
     fn name(action: &str, outcome: &str) -> &'static str {

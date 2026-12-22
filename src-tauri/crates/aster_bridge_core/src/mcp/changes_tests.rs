@@ -58,6 +58,7 @@ pub(super) struct Backend {
     contacts_fail: AtomicBool,
     rules: Mutex<Vec<Value>>,
     aliases: Mutex<Vec<Value>>,
+    blocked_senders: Mutex<Vec<Value>>,
     refusal: Mutex<Option<(u16, Value)>>,
     slow: AtomicBool,
 }
@@ -118,6 +119,27 @@ impl Backend {
         }
     }
 
+    fn blocked_senders(&self, method: &Method, query: Option<&str>, body: Value) -> (StatusCode, Json<Value>) {
+        if let ("POST" | "DELETE", Some((status, body))) = (method.as_str(), self.refusal.lock().unwrap().clone()) {
+            return (StatusCode::from_u16(status).unwrap(), Json(body));
+        }
+        let mut records = self.blocked_senders.lock().unwrap();
+        match *method {
+            Method::GET => (StatusCode::OK, Json(json!({"blocked_senders": *records, "total": records.len()}))),
+            Method::POST => {
+                records.push(body);
+                (StatusCode::OK, Json(json!({"success": true})))
+            }
+            _ => {
+                let asked = query.and_then(|query| query.strip_prefix("sender_token=")).unwrap();
+                let token = percent_encoding::percent_decode_str(asked).decode_utf8().unwrap();
+                let before = records.len();
+                records.retain(|record| record["sender_token"] != *token);
+                (StatusCode::OK, Json(json!({"success": records.len() < before})))
+            }
+        }
+    }
+
     fn settings(&self, method: &Method, path: &str, body: Value) -> (StatusCode, Json<Value>) {
         if let ("POST" | "PATCH" | "DELETE", Some((status, body))) =
             (method.as_str(), self.refusal.lock().unwrap().clone())
@@ -170,6 +192,9 @@ async fn answer(
         .lock()
         .unwrap()
         .push((format!("{method} {path}"), body.clone()));
+    if path.contains("/contacts/v1/blocked_senders") {
+        return backend.blocked_senders(&method, uri.query(), body);
+    }
     if path.contains("/contacts/v1") {
         return backend.contacts(&method, &path, body);
     }
@@ -192,6 +217,12 @@ async fn answer(
             StatusCode::OK,
             Json(json!({"id": "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11", "version": 1, "success": true})),
         );
+    }
+    if path.contains("/mail/v1/labels") || path.contains("/mail/v1/tags/") {
+        if let Some((status, body)) = backend.refusal.lock().unwrap().clone() {
+            return (StatusCode::from_u16(status).unwrap(), Json(body));
+        }
+        return (StatusCode::OK, Json(json!({"id": "srv-folder", "success": true})));
     }
     if path.ends_with("/mail/v1/tags") {
         return (StatusCode::OK, Json(json!({"id": "srv-tag", "success": true})));
@@ -413,6 +444,20 @@ impl Office {
             record["note_nonce"] = json!(nonce);
         }
         self.backend.aliases.lock().unwrap().push(record);
+    }
+
+    pub(super) fn blocked_sender(&self, token: &str, sender_hash: Option<&str>, is_domain: bool) {
+        self.backend.blocked_senders.lock().unwrap().push(json!({
+            "id": "one",
+            "sender_token": token,
+            "sender_hash": sender_hash,
+            "is_domain": is_domain,
+            "action": "spam",
+        }));
+    }
+
+    pub(super) fn blocked_senders(&self) -> Vec<Value> {
+        self.backend.blocked_senders.lock().unwrap().clone()
     }
 
     pub(super) fn spoil_the_last_note(&self) {
@@ -742,6 +787,10 @@ async fn read_only_and_abilities_refuse_before_anything_happens() {
         ("send_mail", hello()),
         ("save_draft", hello()),
         ("trash_mail", json!({"message_ids": ["m1"]})),
+        ("report_spam", json!({"message_ids": ["m1"]})),
+        ("not_spam", json!({"message_ids": ["m1"]})),
+        ("block_mail_from", json!({"addresses": ["ads@shop.test"]})),
+        ("unblock_mail_from", json!({"addresses": ["ads@shop.test"]})),
         ("delete_forever", json!({"message_ids": ["m1"]})),
     ] {
         let text = office.refused(tool, args).await;
@@ -864,6 +913,8 @@ async fn blocked_mail_is_refused_by_every_change() {
         ("label_mail", json!({"message_ids": ids, "add": ["Trips"]})),
         ("mark_mail", json!({"message_ids": ids, "read": true})),
         ("trash_mail", json!({"message_ids": ids})),
+        ("report_spam", json!({"message_ids": ids})),
+        ("not_spam", json!({"message_ids": ids})),
         ("delete_forever", json!({"message_ids": ids})),
         ("forward_message", json!({"message_id": "m1", "to": ["lee@else.test"]})),
         ("send_mail", json!({"reply_to": "m1", "body": "Hi"})),
@@ -888,6 +939,63 @@ async fn mail_cannot_be_moved_into_a_blocked_folder() {
         .await;
     assert!(text.contains("There is no folder named \"Archive\""), "{text}");
     assert_eq!(office.folder_of("m1"), "inbox");
+}
+
+#[tokio::test]
+async fn spam_is_reported_and_brought_back_in_batches_without_a_prompt() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "m2", folder: "trash", ..LETTER });
+    let both = json!({"message_ids": ["m1", "m2"]});
+
+    office.ok("report_spam", both.clone()).await;
+    assert_eq!((office.folder_of("m1"), office.folder_of("m2")), ("spam".into(), "spam".into()));
+    office.ok("not_spam", both).await;
+    assert_eq!((office.folder_of("m1"), office.folder_of("m2")), ("inbox".into(), "inbox".into()));
+
+    assert!(office.waiting().await.is_empty());
+    assert_eq!(
+        office.outcomes(),
+        [
+            ("report_spam".to_string(), 2, Outcome::Done),
+            ("not_spam".to_string(), 2, Outcome::Done)
+        ]
+    );
+    let calls = office.backend.calls.lock().unwrap();
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|(made, _)| made.contains("/messages/")), "{calls:?}");
+}
+
+#[tokio::test]
+async fn only_received_mail_is_spam_and_only_spam_is_brought_back() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "d1", folder: "drafts", ..LETTER });
+    office.put(Letter { id: "s1", folder: "sent", ..LETTER });
+    office.put(Letter { id: "j1", folder: "spam", ..LETTER });
+    for id in ["d1", "s1"] {
+        let text = office.refused("report_spam", json!({"message_ids": ["m1", id]})).await;
+        assert!(text.contains(id) && text.contains("Nothing changed"), "{text}");
+    }
+    let text = office.refused("not_spam", json!({"message_ids": ["j1", "m1"]})).await;
+    assert!(text.contains("m1") && text.contains("Nothing changed"), "{text}");
+    assert_eq!(office.folder_of("m1"), "inbox");
+    assert_eq!(office.folder_of("j1"), "spam");
+    assert!(office.backend.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn spam_tools_stay_out_of_blocked_folders() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "j1", folder: "spam", ..LETTER });
+    blocks::add(&office.db, &Target::Folder("spam".to_string()), None, NOW).unwrap();
+    let text = office.refused("report_spam", json!({"message_ids": ["m1"]})).await;
+    assert!(text.contains("There is no folder named \"Spam\""), "{text}");
+    let text = office.refused("not_spam", json!({"message_ids": ["j1"]})).await;
+    assert!(text.contains("no message with the ID \"j1\""), "{text}");
+    assert_eq!(office.folder_of("m1"), "inbox");
+    assert_eq!(office.folder_of("j1"), "spam");
 }
 
 #[tokio::test]
@@ -1179,7 +1287,7 @@ async fn tools_say_what_they_change() {
             .unwrap_or_else(|| panic!("{name} is missing"));
         (tool.read_only, tool.destructive)
     };
-    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail"] {
+    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail", "report_spam", "not_spam", "block_mail_from", "unblock_mail_from"] {
         assert_eq!(hints(name), (false, false), "{name}");
     }
     assert_eq!(hints("delete_forever"), (false, true));

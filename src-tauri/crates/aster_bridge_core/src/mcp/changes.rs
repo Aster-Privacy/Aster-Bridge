@@ -32,12 +32,14 @@ use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
 use super::files;
-use super::mail::{self, Answer, Mailbox, Stop};
+use super::mail::{self, Answer, Folder, Mailbox, Stop};
 use super::people::{self, addresses_of, Own};
+use super::places::{self, Place};
 use super::policy::{Action, MailContent, Recipients};
 use super::quotes;
 use super::requests::Preview;
 use super::rules::{self, SavedRule};
+use super::senders::{self, Blocked, SenderBlocks};
 use super::text;
 use crate::address::{meta_address_text, split_address_list};
 use crate::calendar::store::CalendarStore;
@@ -80,6 +82,9 @@ pub(super) enum Job {
     DeleteRule { id: String, name: String },
     SaveAlias(SavedAlias),
     DeleteAlias { id: String, address: String },
+    Place(Place),
+    BlockSenders(Vec<String>),
+    UnblockSenders(Vec<Blocked>),
     Tell { text: String, items: usize },
 }
 
@@ -115,6 +120,7 @@ pub(super) struct Desk<'a> {
     pub calendar: &'a Diary,
     pub rules: &'a [Value],
     pub aliases: &'a [Alias],
+    pub sender_blocks: &'a SenderBlocks,
     pub now: i64,
     pub db: &'a Database,
     pub app_id: &'a str,
@@ -588,20 +594,10 @@ pub(super) fn move_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let ids = message_ids(&mut args)?;
     let name = args.required("folder").map_err(Stop::Explain)?;
     finished(args)?;
-    let labels = desk.mailbox.labels_named(&name)?;
-    let shown = text::line(&name, 100);
-    let [label] = labels.as_slice() else {
-        return explain(format!(
-            "More than one folder is named \"{shown}\". Use the full path from list_folders."
-        ));
-    };
-    if matches!(label.as_str(), "drafts" | "sent") {
-        return explain(format!("Mail can't be moved to \"{shown}\"."));
+    let folder = one_folder(desk, &name)?;
+    if matches!(folder.row.folder_label.as_str(), "drafts" | "sent") {
+        return explain(format!("Mail can't be moved to \"{}\".", text::line(&name, 100)));
     }
-    let folders = desk.mailbox.folders()?;
-    let Some(folder) = folders.iter().find(|folder| folder.row.folder_label == *label) else {
-        return explain(format!("There is no folder named \"{shown}\"."));
-    };
     seen_by_app(desk, &ids)?;
     Ok(Plan {
         action: Action::MoveMail,
@@ -612,6 +608,18 @@ pub(super) fn move_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
             patch: json!({"mailboxIds": {folder.row.id.as_str(): true}}),
         },
     })
+}
+
+pub(super) fn one_folder(desk: &Desk<'_>, name: &str) -> Result<Folder, Stop> {
+    let labels = desk.mailbox.labels_named(name)?;
+    let shown = text::line(name, 100);
+    let [label] = labels.as_slice() else {
+        return explain(format!(
+            "More than one folder is named \"{shown}\". Use the full path from list_folders."
+        ));
+    };
+    let folder = desk.mailbox.folders()?.into_iter().find(|folder| folder.row.folder_label == *label);
+    folder.ok_or_else(|| Stop::Explain(format!("There is no folder named \"{shown}\".")))
 }
 
 pub(super) fn trash_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
@@ -625,6 +633,50 @@ pub(super) fn trash_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
         job: Job::Update {
             ids,
             patch: json!({"mailboxIds": {"mbx_trash": true}}),
+        },
+    })
+}
+
+pub(super) fn report_spam(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
+    let ids = message_ids(&mut args)?;
+    finished(args)?;
+    let spam = one_folder(desk, "Spam")?;
+    let received = |message: &CachedMessage| !matches!(message.folder.as_str(), "drafts" | "sent");
+    if let Some(other) = seen_by_app(desk, &ids)?.into_iter().find(|message| !received(message)) {
+        return explain(format!(
+            "Message \"{}\" is a draft or a sent email, so it can't be reported as spam. Nothing changed.",
+            other.aster_id
+        ));
+    }
+    Ok(Plan {
+        action: Action::ReportSpam,
+        items: ids.len(),
+        preview: quiet(format!("Report {} as spam", count(ids.len()))),
+        job: Job::Update {
+            ids,
+            patch: json!({"mailboxIds": {spam.row.id.as_str(): true}}),
+        },
+    })
+}
+
+pub(super) fn not_spam(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
+    let ids = message_ids(&mut args)?;
+    finished(args)?;
+    let messages = seen_by_app(desk, &ids)?;
+    let inbox = one_folder(desk, "Inbox")?;
+    if let Some(other) = messages.iter().find(|message| message.folder != "spam") {
+        return explain(format!(
+            "Message \"{}\" isn't in Spam. Nothing changed. To move it, use move_mail.",
+            other.aster_id
+        ));
+    }
+    Ok(Plan {
+        action: Action::NotSpam,
+        items: ids.len(),
+        preview: quiet(format!("Move {} from Spam to Inbox", count(ids.len()))),
+        job: Job::Update {
+            ids,
+            patch: json!({"mailboxIds": {inbox.row.id.as_str(): true}}),
         },
     })
 }
@@ -886,6 +938,9 @@ pub(super) async fn carry_out(
         Job::SaveRule(rule) => rules::save(ctx, rule, may_go_on).await,
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,
         Job::SaveAlias(alias) => aliases::save(ctx, alias).await,
+        Job::Place(place) => places::carry_out(ctx, place).await,
+        Job::BlockSenders(addresses) => senders::save_blocks(ctx, addresses, may_go_on).await,
+        Job::UnblockSenders(list) => senders::remove_blocks(ctx, list, may_go_on).await,
         Job::DeleteAlias { id, address } => aliases::delete(ctx, id, address).await,
         Job::Tell { text, items } => Ok(Answer { text: text.clone(), items: *items }),
     }

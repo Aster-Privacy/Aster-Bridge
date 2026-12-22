@@ -41,9 +41,11 @@ use super::contacts;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
 use super::people::{self, Own};
-use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
+use super::places;
+use super::policy::{decide, Action, AliasEffect, BlockEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Progress, Requests, Verdict, Waiting};
 use super::rules;
+use super::senders::{self, SenderBlocks};
 use super::text;
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
@@ -487,6 +489,7 @@ impl Gateway {
         let diary = self.calendar_for(change, approved.is_some()).await;
         let rules = self.rules_for(change).await;
         let aliases = self.aliases_for(change).await;
+        let sender_blocks = self.sender_blocks_for(change).await;
         let sent_lately = self.requests.sent_lately(&change.app.id, change.key);
         let change = change.clone();
         let downloads = self.downloads.clone();
@@ -526,6 +529,7 @@ impl Gateway {
                         calendar: &diary.map_err(Stop::Explain)?,
                         rules: &rules.map_err(Stop::Explain)?,
                         aliases: &aliases.map_err(Stop::Explain)?,
+                        sender_blocks: &sender_blocks.map_err(Stop::Explain)?,
                         now,
                         db,
                         app_id: &app.id,
@@ -576,7 +580,10 @@ impl Gateway {
     ) -> Result<Vec<ContactEntry>, String> {
         let needed = matches!(
             change.action,
-            Action::ReadContacts | Action::ChangeContact(_) | Action::DeleteContact
+            Action::ReadContacts
+                | Action::ChangeContact(_)
+                | Action::DeleteContact
+                | Action::BlockSender(_)
         );
         if !needed || refusal(&change.app, change.action).is_some() {
             return Ok(Vec::new());
@@ -615,6 +622,17 @@ impl Gateway {
         aliases::load(&self.ctx).await.map_err(|error| {
             tracing::warn!("loading the aliases for an AI app failed: {error}");
             "Aster couldn't load the aliases. Try again in a moment.".to_string()
+        })
+    }
+
+    async fn sender_blocks_for(&self, change: &Change) -> Result<SenderBlocks, String> {
+        let needed = matches!(change.action, Action::BlockSender(_) | Action::UnblockSender);
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(SenderBlocks::default());
+        }
+        senders::load(&self.ctx).await.map_err(|error| {
+            tracing::warn!("loading the blocked senders for an AI app failed: {error}");
+            "Aster couldn't load the blocked senders. Nothing changed. Try again in a moment.".to_string()
         })
     }
 
@@ -898,7 +916,11 @@ fn changes(
         read_only: !action.is_change(),
         destructive: matches!(
             action,
-            Action::DeleteForever | Action::DeleteContact | Action::DeleteRule | Action::DeleteAlias
+            Action::DeleteForever
+                | Action::DeleteContact
+                | Action::DeleteRule
+                | Action::DeleteAlias
+                | Action::DeleteFolder
         ),
         open_world: matches!(action, Action::SendMail(..)),
     };
@@ -1359,6 +1381,120 @@ fn offers() -> Vec<Offer> {
             fields(
                 json!({"alias": {"type": "string", "description": "The alias address or its ID"}}),
                 &["alias"],
+            ),
+        ),
+        changes(
+            Action::ChangeFolder,
+            places::create_folder,
+            "create_folder",
+            "Create a folder",
+            "Creates a mail folder, on its own or inside another one.",
+            fields(
+                json!({
+                    "name": {"type": "string", "description": "Up to 100 characters, without a slash"},
+                    "inside": {"type": "string", "description": "The folder to put it in, by path"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "Color of the folder"},
+                }),
+                &["name"],
+            ),
+        ),
+        changes(
+            Action::ChangeFolder,
+            places::change_folder,
+            "change_folder",
+            "Change a folder",
+            "Renames a folder or changes its color. Aster's own folders, such as Inbox, can't be changed.",
+            fields(
+                json!({
+                    "folder": {"type": "string", "description": "Name or path from list_folders"},
+                    "name": {"type": "string", "description": "The new name"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "The new color"},
+                }),
+                &["folder"],
+            ),
+        ),
+        changes(
+            Action::DeleteFolder,
+            places::delete_folder,
+            "delete_folder",
+            "Delete a folder",
+            "Deletes a folder and moves its emails to the inbox. No email is deleted. The user is asked first.",
+            fields(
+                json!({"folder": {"type": "string", "description": "Name or path from list_folders"}}),
+                &["folder"],
+            ),
+        ),
+        changes(
+            Action::ChangeLabel,
+            places::create_label,
+            "create_label",
+            "Create a label",
+            "Creates a label. To add labels to messages, use label_mail.",
+            fields(
+                json!({
+                    "name": {"type": "string", "description": "Up to 100 characters, without a slash"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "Color of the label"},
+                }),
+                &["name"],
+            ),
+        ),
+        changes(
+            Action::ChangeLabel,
+            places::change_label,
+            "change_label",
+            "Change a label",
+            "Renames a label or changes its color, everywhere the label is used.",
+            fields(
+                json!({
+                    "label": {"type": "string", "description": "The label's name"},
+                    "name": {"type": "string", "description": "The new name"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "The new color"},
+                }),
+                &["label"],
+            ),
+        ),
+        changes(
+            Action::ReportSpam,
+            changes::report_spam,
+            "report_spam",
+            "Report spam",
+            "Moves received messages to Spam. It doesn't block the sender.",
+            fields(
+                json!({"message_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "description": "IDs from search_mail"}}),
+                &["message_ids"],
+            ),
+        ),
+        changes(
+            Action::NotSpam,
+            changes::not_spam,
+            "not_spam",
+            "Mark as not spam",
+            "Moves messages from Spam back to the inbox.",
+            fields(
+                json!({"message_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "description": "IDs from search_mail"}}),
+                &["message_ids"],
+            ),
+        ),
+        changes(
+            Action::BlockSender(BlockEffect::Stranger),
+            senders::block,
+            "block_mail_from",
+            "Block mail from a sender",
+            "Blocks addresses for the whole account, so new mail from them goes to Spam. It doesn't hide mail from AI apps. Only the user can do that, in Aster Bridge.",
+            fields(
+                json!({"addresses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "Full email addresses to block"}}),
+                &["addresses"],
+            ),
+        ),
+        changes(
+            Action::UnblockSender,
+            senders::unblock,
+            "unblock_mail_from",
+            "Unblock mail from a sender",
+            "Removes blocks that apply to the whole account. It can't change what the user hides from AI apps.",
+            fields(
+                json!({"addresses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "Full email addresses to unblock"}}),
+                &["addresses"],
             ),
         ),
     ]

@@ -781,13 +781,23 @@ pub struct CreateTagBody<'a> {
     pub encrypted_name: &'a str,
     pub name_nonce: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_token: Option<&'a str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct UpdateTagBody<'a> {
-    pub encrypted_name: &'a str,
-    pub name_nonce: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -802,6 +812,10 @@ pub struct CreateFolderBody<'a> {
     pub name_nonce: &'a str,
     pub folder_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_token: Option<&'a str>,
 }
 
@@ -811,6 +825,10 @@ pub struct UpdateFolderBody<'a> {
     pub encrypted_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_token: Option<&'a str>,
 }
@@ -2742,6 +2760,68 @@ impl ApiClient {
 
         Ok(())
     }
+
+    pub async fn list_blocked_senders(&self, access_token: &str) -> Result<Vec<BlockedSender>> {
+        let resp = self
+            .client
+            .get(format!("{}/contacts/v1/blocked_senders", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let list: BlockedSenders = resp.json().await?;
+        Ok(list.blocked_senders)
+    }
+
+    pub async fn block_sender(&self, access_token: &str, body: &serde_json::Value) -> Result<()> {
+        let resp = self
+            .client
+            .post(format!("{}/contacts/v1/blocked_senders", self.base_url))
+            .bearer_auth(access_token)
+            .json(body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        Ok(())
+    }
+
+    pub async fn unblock_sender(&self, access_token: &str, sender_token: &str) -> Result<()> {
+        let resp = self
+            .client
+            .delete(format!("{}/contacts/v1/blocked_senders", self.base_url))
+            .query(&[("sender_token", sender_token)])
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BlockedSender {
+    pub sender_token: String,
+    #[serde(default)]
+    pub sender_hash: Option<String>,
+    #[serde(default)]
+    pub is_domain: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct BlockedSenders {
+    blocked_senders: Vec<BlockedSender>,
 }
 
 #[cfg(test)]

@@ -94,7 +94,7 @@ fn values(contact: &Value, plain: &str, entries: &str) -> Vec<String> {
     found
 }
 
-fn emails(contact: &Value) -> Vec<String> {
+pub(super) fn emails(contact: &Value) -> Vec<String> {
     values(contact, "emails", "email_entries")
 }
 

@@ -36,10 +36,12 @@ mod mail;
 pub mod manage;
 pub mod people;
 pub mod policy;
+mod places;
 mod quotes;
 pub mod relay;
 mod rules;
 pub mod requests;
+mod senders;
 pub mod setup;
 pub mod text;
 
@@ -66,6 +68,8 @@ mod manage_tests;
 #[cfg(test)]
 mod people_tests;
 #[cfg(test)]
+mod places_tests;
+#[cfg(test)]
 mod quotes_tests;
 #[cfg(test)]
 mod reading_tests;
@@ -73,6 +77,8 @@ mod reading_tests;
 mod relay_tests;
 #[cfg(test)]
 mod requests_tests;
+#[cfg(test)]
+mod senders_tests;
 #[cfg(test)]
 mod rules_tests;
 #[cfg(test)]

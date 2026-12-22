@@ -751,6 +751,15 @@ async fn every_tool_describes_itself() {
             "find_aliases",
             "save_alias",
             "delete_alias",
+            "create_folder",
+            "change_folder",
+            "delete_folder",
+            "create_label",
+            "change_label",
+            "report_spam",
+            "not_spam",
+            "block_mail_from",
+            "unblock_mail_from",
             "check_request"
         ]
     );
