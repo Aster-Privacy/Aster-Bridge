@@ -2324,6 +2324,7 @@ mod e2e_tests {
                     "accountId": account,
                     "create": {"s": {
                         "emailId": "#d",
+                        "identityId": format!("identity-{}", account),
                         "envelope": {
                             "mailFrom": {"email": "tester@aster.test"},
                             "rcptTo": [{"email": "friend@example.org"}, {"email": "hidden@example.net"}],
@@ -2345,6 +2346,16 @@ mod e2e_tests {
             "{}",
             resp
         );
+        let made = &responses[1][1]["created"]["s"];
+        assert!(made["sendAt"].as_str().is_some_and(|d| d.ends_with('Z')), "{}", resp);
+        assert_eq!(made["undoStatus"], json!("final"), "{}", resp);
+        assert_eq!(made["envelope"]["rcptTo"].as_array().map(|l| l.len()), Some(2), "{}", resp);
+        let kept = call(json!({
+            "using": using,
+            "methodCalls": [["EmailSubmission/get", {"accountId": account, "ids": [made["id"]]}, "g"]],
+        }))
+        .await;
+        assert_eq!(kept["methodResponses"][0][1]["list"][0]["emailId"], json!(email_id), "{}", kept);
         assert_eq!(responses.len(), 3, "{}", resp);
         assert_eq!(responses[2][0], json!("Email/set"));
         assert_eq!(responses[2][2], json!("s"));

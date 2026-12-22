@@ -356,8 +356,13 @@ async fn dispatch_one(
         "Thread/get" => methods::thread::get(ctx, args).await,
         "Thread/changes" => methods::thread::changes(ctx, args).await,
         "EmailSubmission/get" => methods::submission::get(ctx, args).await,
+        "EmailSubmission/changes" => methods::submission::changes(ctx, args).await,
+        "EmailSubmission/query" => methods::submission::query(ctx, args).await,
+        "EmailSubmission/queryChanges" => methods::submission::query_changes(ctx, args).await,
         "EmailSubmission/set" => methods::submission::set(ctx, args, created_ids_out).await,
         "Identity/get" => methods::identity::get(ctx, args).await,
+        "Identity/changes" => methods::identity::changes(ctx, args).await,
+        "Identity/set" => methods::identity::set(ctx, args).await,
         "SearchSnippet/get" => methods::snippet::get(ctx, args).await,
         other => Err(MethodError::new(
             "unknownMethod",

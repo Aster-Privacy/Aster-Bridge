@@ -740,7 +740,7 @@ mod tests {
         let (ctx, _d) = test_ctx();
         let account = ctx.account_id().await;
         ctx.db
-            .upsert_cached_message("e9", "inbox", Some("S"), Some("a@b.com"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 4, Some("body"), Some("{}"))
+            .upsert_cached_message("e9", "inbox", Some("S"), Some("tester@aster.test"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 4, Some("body"), Some("{}"))
             .unwrap();
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],

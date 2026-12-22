@@ -51,9 +51,21 @@ fn identity_json(account_id: &str, identity: &SendIdentity) -> Value {
     })
 }
 
+const IDENTITY_PROPERTIES: &[&str] = &[
+    "id",
+    "name",
+    "email",
+    "replyTo",
+    "bcc",
+    "textSignature",
+    "htmlSignature",
+    "mayDelete",
+];
+
 pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
-    let list: Vec<Value> = {
+    let properties = crate::jmap::methods::submission::requested_properties(&args, IDENTITY_PROPERTIES)?;
+    let all: Vec<Value> = {
         let s = ctx.session.read().await;
         if s.send_identities.is_empty() {
             // No cached identities (e.g. vault not decryptable): fall back to a
@@ -78,12 +90,127 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
                 .collect()
         }
     };
+    let mut list: Vec<Value> = Vec::new();
+    let mut not_found: Vec<String> = Vec::new();
+    match args.get("ids") {
+        None | Some(Value::Null) => list = all,
+        Some(Value::Array(ids)) => {
+            if ids.len() > 500 {
+                return Err(MethodError::new("requestTooLarge", "too many ids"));
+            }
+            for id in ids {
+                let id = id
+                    .as_str()
+                    .ok_or_else(|| MethodError::invalid_args("ids must be a list of strings"))?;
+                match all.iter().find(|identity| identity["id"] == id) {
+                    Some(identity) => list.push(identity.clone()),
+                    None => not_found.push(id.to_string()),
+                }
+            }
+        }
+        Some(_) => return Err(MethodError::invalid_args("ids must be a list of strings")),
+    }
     let state = ctx.db.jmap_state_get("Identity").unwrap_or(0);
     Ok(json!({
         "accountId": account_id,
         "state": state.to_string(),
-        "list": list,
-        "notFound": []
+        "list": list
+            .into_iter()
+            .map(|v| crate::jmap::methods::submission::project(v, &properties))
+            .collect::<Vec<_>>(),
+        "notFound": not_found
+    }))
+}
+
+// Identities come from the account (its address, aliases and custom domains)
+// and nothing in the Bridge records a change to them, so the state only moves
+// with this counter. An older state cannot be diffed.
+pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
+    let account_id = ctx.require_account(&args).await?;
+    let since = args
+        .get("sinceState")
+        .and_then(|v| v.as_str())
+        .and_then(|s| s.parse::<i64>().ok())
+        .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
+    let (entries, partial_state, too_old, has_more) = ctx
+        .db
+        .jmap_changes_since("Identity", since)
+        .map_err(|e| MethodError::new("serverError", e))?;
+    let current = ctx.db.jmap_state_get("Identity").unwrap_or(0);
+    if too_old || (since != current && entries.is_empty()) {
+        return Err(MethodError::new("cannotCalculateChanges", "sinceState is not known"));
+    }
+    let new_state = if has_more { partial_state } else { current };
+    let (created, updated, destroyed) = crate::jmap::methods::mailbox::partition_ops(entries);
+    Ok(json!({
+        "accountId": account_id,
+        "oldState": since.to_string(),
+        "newState": new_state.to_string(),
+        "hasMoreChanges": has_more,
+        "created": created,
+        "updated": updated,
+        "destroyed": destroyed,
+    }))
+}
+
+// RFC 8621 6.3: the Bridge cannot write identities (name, signatures and the
+// rest are managed in the account), so every change is refused with forbidden.
+pub async fn set(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
+    let account_id = ctx.require_account(&args).await?;
+    let state = ctx.db.jmap_state_get("Identity").unwrap_or(0).to_string();
+    if let Some(expected) = args.get("ifInState").and_then(|v| v.as_str()) {
+        if expected != state {
+            return Err(MethodError::new("stateMismatch", "identity state has changed"));
+        }
+    }
+    let known: Vec<String> = {
+        let get = get(ctx, json!({"accountId": account_id, "properties": ["id"]})).await?;
+        get["list"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|v| v["id"].as_str().map(String::from))
+            .collect()
+    };
+    let forbidden = |description: &str| json!({"type": "forbidden", "description": description});
+    let mut not_created = serde_json::Map::new();
+    for creation_id in args.get("create").and_then(|v| v.as_object()).into_iter().flat_map(|m| m.keys()) {
+        not_created.insert(
+            creation_id.clone(),
+            forbidden("identities are managed in the account and cannot be created here"),
+        );
+    }
+    let mut not_updated = serde_json::Map::new();
+    for id in args.get("update").and_then(|v| v.as_object()).into_iter().flat_map(|m| m.keys()) {
+        let error = if known.contains(id) {
+            forbidden("identities are managed in the account and cannot be changed here")
+        } else {
+            json!({"type": "notFound"})
+        };
+        not_updated.insert(id.clone(), error);
+    }
+    let mut not_destroyed = serde_json::Map::new();
+    for id in args.get("destroy").and_then(|v| v.as_array()).into_iter().flatten().filter_map(|v| v.as_str()) {
+        let error = if known.iter().any(|k| k == id) {
+            forbidden("identities cannot be deleted here")
+        } else {
+            json!({"type": "notFound"})
+        };
+        not_destroyed.insert(id.to_string(), error);
+    }
+    let or_null = |map: serde_json::Map<String, Value>| {
+        if map.is_empty() { Value::Null } else { Value::Object(map) }
+    };
+    Ok(json!({
+        "accountId": account_id,
+        "oldState": state,
+        "newState": state,
+        "created": null,
+        "notCreated": or_null(not_created),
+        "updated": null,
+        "notUpdated": or_null(not_updated),
+        "destroyed": null,
+        "notDestroyed": or_null(not_destroyed),
     }))
 }
 
@@ -257,5 +384,58 @@ mod tests {
         assert_eq!(list[0]["id"], json!(format!("identity-{}", account)));
         assert_eq!(list[1]["email"], json!("sales@example.com"));
         assert_eq!(list[1]["name"], json!("Sales"));
+    }
+
+    #[tokio::test]
+    async fn get_honours_ids_and_properties() {
+        let (ctx, account, _d) = test_ctx("alice@aster.test");
+        let mine = format!("identity-{}", account);
+        let res = ok(get(&ctx, json!({"ids": [mine, "identity-ghost"], "properties": ["email"]})).await);
+        assert_eq!(res["list"], json!([{"id": mine, "email": "alice@aster.test"}]));
+        assert_eq!(res["notFound"], json!(["identity-ghost"]));
+        assert_eq!(
+            err_kind(get(&ctx, json!({"properties": ["nope"]})).await),
+            "invalidArguments"
+        );
+        assert_eq!(err_kind(get(&ctx, json!({"ids": "x"})).await), "invalidArguments");
+    }
+
+    #[tokio::test]
+    async fn changes_is_empty_at_the_current_state_and_refuses_others() {
+        let (ctx, _account, _d) = test_ctx("alice@aster.test");
+        let res = ok(changes(&ctx, json!({"sinceState": "0"})).await);
+        assert_eq!(res["created"], json!([]));
+        assert_eq!(res["newState"], json!("0"));
+        assert_eq!(
+            err_kind(changes(&ctx, json!({"sinceState": "5"})).await),
+            "cannotCalculateChanges"
+        );
+        assert_eq!(err_kind(changes(&ctx, json!({})).await), "invalidArguments");
+    }
+
+    #[tokio::test]
+    async fn set_forbids_every_change_and_reports_unknown_ids() {
+        let (ctx, account, _d) = test_ctx("alice@aster.test");
+        let mine = format!("identity-{}", account);
+        let args = json!({
+            "create": {"n": {"name": "New", "email": "new@aster.test"}},
+            "update": {mine.clone(): {"name": "Renamed"}, "ghost": {"name": "x"}},
+            "destroy": [mine.clone(), "ghost"],
+        });
+        let res = ok(set(&ctx, args).await);
+        assert_eq!(res["notCreated"]["n"]["type"], json!("forbidden"));
+        assert_eq!(res["notUpdated"][&mine]["type"], json!("forbidden"));
+        assert_eq!(res["notUpdated"]["ghost"]["type"], json!("notFound"));
+        assert_eq!(res["notDestroyed"][&mine]["type"], json!("forbidden"));
+        assert_eq!(res["notDestroyed"]["ghost"]["type"], json!("notFound"));
+        assert_eq!(res["oldState"], res["newState"]);
+        assert_eq!(res["created"], Value::Null);
+    }
+
+    #[tokio::test]
+    async fn set_checks_if_in_state() {
+        let (ctx, _account, _d) = test_ctx("alice@aster.test");
+        assert_eq!(err_kind(set(&ctx, json!({"ifInState": "7"})).await), "stateMismatch");
+        assert!(set(&ctx, json!({"ifInState": "0"})).await.is_ok());
     }
 }

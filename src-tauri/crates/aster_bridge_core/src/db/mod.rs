@@ -656,6 +656,10 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     ("jmap_state", &["type", "counter"]),
     ("jmap_change_log", &["seq", "type", "state", "object_id", "op", "ts"]),
     ("jmap_blob", &["blob_id", "data", "content_type", "size", "created_ts"]),
+    (
+        "jmap_submission",
+        &["id", "email_id", "thread_id", "identity_id", "envelope", "send_at", "undo_status"],
+    ),
     ("envelope_nonces", &["aster_id", "nonce", "first_seen"]),
     (
         "message_attachment",
@@ -876,6 +880,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "jmap_state",
     "jmap_change_log",
     "jmap_blob",
+    "jmap_submission",
     "envelope_nonces",
     "envelope_nonce_superseded",
     "recipient_key_pin",
@@ -1316,6 +1321,16 @@ impl Database {
                 content_type TEXT,
                 size INTEGER NOT NULL,
                 created_ts INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS jmap_submission (
+                id TEXT PRIMARY KEY,
+                email_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                identity_id TEXT NOT NULL,
+                envelope TEXT NOT NULL,
+                send_at TEXT NOT NULL,
+                undo_status TEXT NOT NULL
             );
             ",
         )
@@ -4087,6 +4102,57 @@ impl Database {
         })
     }
 
+    pub fn jmap_submission_put(&self, row: &JmapSubmissionRow) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO jmap_submission
+                 (id, email_id, thread_id, identity_id, envelope, send_at, undo_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    row.id,
+                    row.email_id,
+                    row.thread_id,
+                    row.identity_id,
+                    row.envelope,
+                    row.send_at,
+                    row.undo_status
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn jmap_submission_list(&self) -> Result<Vec<JmapSubmissionRow>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, email_id, thread_id, identity_id, envelope, send_at, undo_status
+                 FROM jmap_submission ORDER BY rowid",
+            )?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(JmapSubmissionRow {
+                        id: r.get(0)?,
+                        email_id: r.get(1)?,
+                        thread_id: r.get(2)?,
+                        identity_id: r.get(3)?,
+                        envelope: r.get(4)?,
+                        send_at: r.get(5)?,
+                        undo_status: r.get(6)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn jmap_submission_get(&self, id: &str) -> Result<Option<JmapSubmissionRow>, String> {
+        Ok(self.jmap_submission_list()?.into_iter().find(|row| row.id == id))
+    }
+
+    pub fn jmap_submission_delete(&self, id: &str) -> Result<bool, String> {
+        self.with_conn(|conn| Ok(conn.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])? > 0))
+    }
+
     pub fn jmap_blob_put(
         &self,
         blob_id: &str,
@@ -4533,6 +4599,7 @@ impl Database {
                  DELETE FROM jmap_state;
                  DELETE FROM jmap_change_log;
                  DELETE FROM jmap_blob;
+                 DELETE FROM jmap_submission;
                  DELETE FROM uid_map;
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
@@ -4564,6 +4631,7 @@ impl Database {
                  DELETE FROM jmap_state;
                  DELETE FROM jmap_change_log;
                  DELETE FROM jmap_blob;
+                 DELETE FROM jmap_submission;
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM outbox;
@@ -5480,6 +5548,17 @@ pub struct JmapMailboxRow {
     pub role: Option<String>,
     pub sort_order: i32,
     pub folder_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct JmapSubmissionRow {
+    pub id: String,
+    pub email_id: String,
+    pub thread_id: String,
+    pub identity_id: String,
+    pub envelope: String,
+    pub send_at: String,
+    pub undo_status: String,
 }
 
 pub enum AttachmentWrite<'a> {
