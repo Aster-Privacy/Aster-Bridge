@@ -21,6 +21,7 @@
 use std::collections::{HashMap, HashSet};
 
 use rusqlite::{params, params_from_iter, Connection};
+use sha2::{Digest, Sha256};
 
 use super::text::is_invisible;
 use crate::db::Database;
@@ -526,6 +527,16 @@ impl BlockSet {
 
     pub(super) fn hides_any_sender(&self) -> bool {
         !self.addresses.is_empty() || !self.domains.is_empty()
+    }
+
+    pub(super) fn sender_fingerprint(&self) -> String {
+        let sorted = |list: &HashSet<String>| {
+            let mut sorted: Vec<String> = list.iter().cloned().collect();
+            sorted.sort();
+            sorted
+        };
+        let senders = serde_json::json!([sorted(&self.addresses), sorted(&self.domains)]);
+        format!("{:x}", Sha256::digest(senders.to_string()))
     }
 
     pub(super) fn names_hidden(&self, text: &str) -> bool {

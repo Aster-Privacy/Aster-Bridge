@@ -60,7 +60,7 @@ async fn approved(office: &Office, args: Value) -> String {
 }
 
 async fn tick(office: &Office, now: i64) {
-    scheduled::send_due(&office.ctx, now, &|| true).await;
+    scheduled::send_due(&office.ctx, &|| now, &|| true).await;
 }
 
 async fn list(office: &Office) -> String {
@@ -179,20 +179,25 @@ async fn only_so_many_can_wait() {
 
 fn approved_rows(office: &Office, count: usize) {
     for number in 0..count {
+        let raw = format!(
+            "Message-ID: <row{number}@aster.test>\r\nFrom: maya@aster.test\r\nTo: rosa@friends.test\r\n\
+             Subject: {number}\r\n\r\nHi"
+        );
         office
             .db
             .with_conn(|conn| {
                 conn.execute(
                     "INSERT INTO mcp_scheduled
                         (id, app_id, letter, raw, zone, due_at, approved, named_hidden, state)
-                     VALUES (?1, ?2, ?3, x'', 'UTC', ?4, 1, 0, 'waiting')",
+                     VALUES (?1, ?2, ?3, ?5, 'UTC', ?4, 1, 0, 'waiting')",
                     rusqlite::params![
                         format!("row{number}"),
                         office.app_id,
                         json!({"from": "maya@aster.test", "to": ["rosa@friends.test"], "cc": [], "bcc": [],
                                "subject": number.to_string(), "body": "Hi", "answers": null})
                         .to_string(),
-                        DUE
+                        DUE,
+                        raw.as_bytes()
                     ],
                 )
             })
@@ -382,7 +387,7 @@ async fn a_refused_email_is_reported_and_not_tried_again() {
 async fn nothing_goes_out_while_bridge_is_stopping() {
     let office = office().await;
     approved(&office, later()).await;
-    scheduled::send_due(&office.ctx, DUE, &|| false).await;
+    scheduled::send_due(&office.ctx, &|| DUE, &|| false).await;
     assert!(office.sent().is_empty());
     assert!(list(&office).await.contains("Waiting"));
 }
@@ -426,4 +431,42 @@ async fn the_loop_sends_what_is_due_and_stops_with_bridge() {
     office.stop.send(Some(crate::runtime::StopReason::UserRequested)).unwrap();
     tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
     assert!(NOW < past);
+}
+
+#[tokio::test]
+async fn a_long_pause_between_two_emails_stops_the_second() {
+    let office = office().await;
+    approved_rows(&office, 2);
+    let clock = || if office.sent().is_empty() { DUE } else { DUE + 3600 };
+    scheduled::send_due(&office.ctx, &clock, &|| true).await;
+    assert_eq!(office.sent().len(), 1);
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && text.contains("wasn't running"), "{text}");
+}
+
+#[tokio::test]
+async fn an_accepted_mention_of_a_blocked_sender_lasts_until_the_blocks_change() {
+    for (is_changed, expected) in [(false, 1), (true, 0)] {
+        let office = office().await;
+        office.block_sender("rosa@friends.test");
+        approved(&office, later()).await;
+        if is_changed {
+            office.block_sender("eve@evil.test");
+        }
+        tick(&office, DUE).await;
+        assert_eq!(office.sent().len(), expected);
+    }
+}
+
+#[tokio::test]
+async fn an_older_entry_is_checked_against_the_blocks() {
+    let office = office().await;
+    approved_rows(&office, 1);
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE mcp_scheduled SET named_hidden = 1", []))
+        .unwrap();
+    office.block_sender("rosa@friends.test");
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
 }

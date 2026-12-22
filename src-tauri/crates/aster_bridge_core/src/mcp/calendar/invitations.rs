@@ -52,6 +52,7 @@ enum After {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::mcp) struct Mailing {
+    app_id: String,
     first: Option<SavedEvent>,
     mails: Vec<Mail>,
     method: &'static str,
@@ -392,6 +393,7 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
         items: 1,
         preview,
         job: Job::Invite(Mailing {
+            app_id: desk.app_id.to_string(),
             first,
             mails: vec![Mail { letter: reply, file }],
             method: Method::Reply.name(),
@@ -574,6 +576,7 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
         items: mails.len(),
         preview,
         job: Job::Invite(Mailing {
+            app_id: desk.app_id.to_string(),
             first: Some(saved_as(host.entry, std::slice::from_ref(&host.event))?),
             mails,
             method: Method::Request.name(),
@@ -642,6 +645,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
         items: mails.len(),
         preview,
         job: Job::Invite(Mailing {
+            app_id: desk.app_id.to_string(),
             first: None,
             mails,
             method: Method::Cancel.name(),
@@ -680,7 +684,7 @@ pub(in crate::mcp) async fn deliver(
             content_type: format!("text/calendar; method={}", mailing.method),
             data: stamped(&mail.file, Utc::now().timestamp()).into_bytes(),
         };
-        match send_file(ctx, &mail.letter, file, may_go_on).await {
+        match send_file(ctx, &mailing.app_id, &mail.letter, file, may_go_on).await {
             Ok(said) => lines.push(said),
             Err(stop) => {
                 missed.extend(mail.letter.to.iter().cloned());

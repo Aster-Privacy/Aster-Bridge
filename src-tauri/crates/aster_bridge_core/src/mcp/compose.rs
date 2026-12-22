@@ -147,7 +147,7 @@ impl Letter {
                  Content-Type: {}\r\n\
                  Content-Transfer-Encoding: base64\r\n\
                  Content-Disposition: attachment{}\r\n\r\n{}",
-                content_type(&file.content_type),
+                sent_type(file),
                 file_name(&file.name),
                 base64_lines(&file.data)
             ));
@@ -240,6 +240,14 @@ fn base64_lines(data: &[u8]) -> String {
         lines.push_str("\r\n");
     }
     lines
+}
+
+fn sent_type(file: &Attached) -> String {
+    let written = content_type(&file.content_type);
+    match written.starts_with("text/") && std::str::from_utf8(&file.data).is_err() {
+        true => "application/octet-stream".to_string(),
+        false => written,
+    }
 }
 
 fn content_type(written: &str) -> String {

@@ -216,7 +216,7 @@ fn by_mail(desk: &Desk<'_>, message: &CachedMessage, note: Note, suspicious: boo
         action: Action::Unsubscribe,
         items: 1,
         preview,
-        job: Job::Send(letter),
+        job: Job::Send { app_id: desk.app_id.to_string(), letter },
     })
 }
 
