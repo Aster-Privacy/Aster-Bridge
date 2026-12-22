@@ -176,9 +176,46 @@ fn apply_key(conn: &Connection, key: &[u8; 32]) -> Result<(), String> {
     res.map_err(|e| e.to_string())
 }
 
+/// Whether a database error message describes a passing or environmental
+/// problem (a lock held elsewhere, an I/O failure, a full disk, a read-only
+/// file, memory pressure) rather than damage to the file or its schema. Such
+/// errors must never cause the database to be moved aside.
+fn is_transient_db_error(message: &str) -> bool {
+    const MARKERS: [&str; 10] = [
+        "is locked",
+        "database is busy",
+        "disk i/o error",
+        "database or disk is full",
+        "readonly database",
+        "read-only",
+        "out of memory",
+        "unable to open database file",
+        "interrupted",
+        "locking protocol",
+    ];
+    let lower = message.to_ascii_lowercase();
+    MARKERS.iter().any(|m| lower.contains(m))
+}
+
+/// `Ok(true)` when the database reads with the current key, `Ok(false)` when
+/// it does not (wrong key or not a database), and `Err` when the read failed
+/// for a transient reason, so the caller can tell a busy file from a wrong key.
+fn readable_state(conn: &Connection) -> Result<bool, String> {
+    match conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(())) {
+        Ok(()) => Ok(true),
+        Err(e) => {
+            let message = e.to_string();
+            if is_transient_db_error(&message) {
+                Err(format!("could not read the database: {}", message))
+            } else {
+                Ok(false)
+            }
+        }
+    }
+}
+
 fn is_readable(conn: &Connection) -> bool {
-    conn.query_row("SELECT count(*) FROM sqlite_master", [], |_| Ok(()))
-        .is_ok()
+    matches!(readable_state(conn), Ok(true))
 }
 
 fn assert_cipher_active(conn: &Connection) -> Result<(), String> {
@@ -805,7 +842,7 @@ fn open_keyed(db_path: &Path, key: &[u8; 32]) -> Result<Connection, String> {
     if db_path.exists() {
         let probe = Connection::open(db_path).map_err(|e| e.to_string())?;
         apply_key(&probe, key)?;
-        let readable = is_readable(&probe);
+        let readable = readable_state(&probe)?;
         drop(probe);
         if !readable {
             if plaintext_is_readable(db_path) {
@@ -1234,6 +1271,12 @@ impl Database {
             Ok(()) => conn,
             Err(e) => {
                 drop(conn);
+                if is_transient_db_error(&e) {
+                    return Err(format!(
+                        "could not prepare the database (it was left untouched): {}",
+                        e
+                    ));
+                }
                 quarantine_incompatible_db(&db_path, &e)?;
                 let fresh = open_keyed(&db_path, key)?;
                 Self::prepare_schema(&fresh)?;
@@ -1261,6 +1304,8 @@ impl Database {
     }
 
     fn prepare_schema(conn: &Connection) -> Result<(), String> {
+        conn.busy_timeout(std::time::Duration::from_secs(5))
+            .map_err(|e| e.to_string())?;
         let journal_mode: String = conn
             .pragma_update_and_check(None, "journal_mode", "WAL", |r| r.get(0))
             .map_err(|e| e.to_string())?;
@@ -1273,8 +1318,6 @@ impl Database {
         conn.pragma_update(None, "foreign_keys", "ON")
             .map_err(|e| e.to_string())?;
         conn.pragma_update(None, "secure_delete", "ON")
-            .map_err(|e| e.to_string())?;
-        conn.busy_timeout(std::time::Duration::from_secs(5))
             .map_err(|e| e.to_string())?;
 
         conn.execute_batch(
@@ -1756,7 +1799,10 @@ impl Database {
                  COMMIT;",
                 WIRE_SIZE_REVISION
             ))
-            .map_err(|e| format!("message size repair failed: {}", e))?;
+            .map_err(|e| {
+                let _ = conn.execute_batch("ROLLBACK");
+                format!("message size repair failed: {}", e)
+            })?;
         }
         if schema_revision < PIN_EVIDENCE_REVISION {
             conn.execute_batch(&format!(
@@ -1770,7 +1816,10 @@ impl Database {
                 crate::crypto::recipient_trust::ROOT_EVIDENCE_SIGNED_BUNDLE,
                 PIN_EVIDENCE_REVISION
             ))
-            .map_err(|e| format!("recipient pin update failed: {}", e))?;
+            .map_err(|e| {
+                let _ = conn.execute_batch("ROLLBACK");
+                format!("recipient pin update failed: {}", e)
+            })?;
         }
         if schema_revision < THREAD_KEY_REVISION {
             conn.execute_batch("BEGIN IMMEDIATE")
@@ -6168,6 +6217,53 @@ mod encryption_tests {
         let reopened = Database::open_with_key(dir.path(), &key).unwrap();
         assert!(reopened.get_cached_message("a1").unwrap().is_some());
         assert_eq!(quarantined_files(dir.path()).len(), 1, "a healthy database is not quarantined again");
+    }
+
+    #[test]
+    fn transient_errors_are_not_treated_as_schema_errors() {
+        for message in [
+            "database is locked",
+            "database table is locked",
+            "message size repair failed: database is locked",
+            "disk I/O error",
+            "database or disk is full",
+            "attempt to write a readonly database",
+            "out of memory",
+            "unable to open database file",
+        ] {
+            assert!(is_transient_db_error(message), "{}", message);
+        }
+        for message in [
+            "table message_cache is missing columns: folder",
+            "file is not a database",
+            "database disk image is malformed",
+            "FTS migration failed: no such column: payload",
+            "no such table: outbox",
+        ] {
+            assert!(!is_transient_db_error(message), "{}", message);
+        }
+    }
+
+    #[test]
+    fn busy_database_is_reported_not_quarantined() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [8u8; 32];
+        drop(Database::open_with_key(dir.path(), &key).unwrap());
+
+        let holder = Connection::open(dir.path().join("bridge.db")).unwrap();
+        apply_key(&holder, &key).unwrap();
+        holder.pragma_update(None, "journal_mode", "DELETE").unwrap();
+        holder.execute_batch("BEGIN EXCLUSIVE").unwrap();
+
+        let result = Database::open_with_key(dir.path(), &key);
+        assert!(result.is_err(), "a locked database must fail to open");
+        assert!(quarantined_files(dir.path()).is_empty());
+        assert!(dir.path().join("bridge.db").is_file());
+        holder.execute_batch("ROLLBACK").unwrap();
+        drop(holder);
+
+        assert!(Database::open_with_key(dir.path(), &key).is_ok());
+        assert!(quarantined_files(dir.path()).is_empty());
     }
 
     #[test]
