@@ -79,7 +79,11 @@ pub fn build_rfc5322(m: &CachedMessage, attachments: &[CachedAttachment]) -> Vec
         out.push_str(&format!("Subject: {}\r\n", sanitize_header_value(s)));
     }
     if let Some(id) = mid {
-        out.push_str(&format!("Message-ID: <{}>\r\n", sanitize_header_value(&id)));
+        let id = sanitize_header_value(&id);
+        let bare = id.trim().trim_matches(&['<', '>'][..]).trim();
+        if !bare.is_empty() {
+            out.push_str(&format!("Message-ID: <{}>\r\n", bare));
+        }
     }
     out.push_str("MIME-Version: 1.0\r\n");
     if is_html {
@@ -156,6 +160,20 @@ mod tests {
         );
         assert_eq!(parse_message_id(&Some("{}".to_string())), None);
         assert_eq!(parse_message_id(&None), None);
+    }
+
+    #[test]
+    fn a_message_id_that_already_has_its_brackets_is_not_wrapped_twice() {
+        for stored in ["mid-9@host", "<mid-9@host>", " <mid-9@host> "] {
+            let mut m = base_msg();
+            m.raw_headers = Some(serde_json::json!({"message_id": stored}).to_string());
+            let out = String::from_utf8(build_rfc5322(&m, &[])).unwrap();
+            assert!(out.contains("Message-ID: <mid-9@host>\r\n"), "{:?}: {}", stored, out);
+        }
+        let mut m = base_msg();
+        m.raw_headers = Some(serde_json::json!({"message_id": "<>"}).to_string());
+        let out = String::from_utf8(build_rfc5322(&m, &[])).unwrap();
+        assert!(!out.contains("Message-ID"), "{}", out);
     }
 
     #[test]
