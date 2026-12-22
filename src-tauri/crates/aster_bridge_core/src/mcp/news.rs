@@ -62,19 +62,48 @@ pub(super) fn newest(db: &Database) -> Result<i64, String> {
     db.with_conn(|conn| conn.query_row("SELECT COALESCE(MAX(rowid), 0) FROM message_cache", [], |row| row.get(0)))
 }
 
-fn arrived_since(db: &Database, place: &Place) -> Result<Vec<(String, String)>, String> {
+const OLDER_MAIL: &str = "Some older mail was added to the mailbox since the last check. It can be delayed mail or mail \
+     that finished syncing. To see it, use search_mail.\n";
+
+#[derive(Clone)]
+struct Arrival {
+    id: String,
+    at: String,
+    is_new: bool,
+}
+
+fn visible(mailbox: &Mailbox<'_>, batch: &[&Arrival]) -> Result<Vec<Arrival>, Stop> {
+    let ids: Vec<String> = batch.iter().map(|arrival| arrival.id.clone()).collect();
+    let mut visible = mailbox.blocks.visible(mailbox.db, &ids)?.into_iter().peekable();
+    let shown = batch.iter().filter(|arrival| visible.next_if_eq(&arrival.id).is_some());
+    Ok(shown.map(|arrival| (*arrival).clone()).collect())
+}
+
+fn latest_older(mailbox: &Mailbox<'_>, arrivals: &[Arrival]) -> Result<Option<Arrival>, Stop> {
+    let older: Vec<&Arrival> = arrivals.iter().rev().filter(|arrival| !arrival.is_new).collect();
+    for batch in older.chunks(VISIBLE_BATCH) {
+        if let Some(latest) = visible(mailbox, batch)?.into_iter().next() {
+            return Ok(Some(latest));
+        }
+    }
+    Ok(None)
+}
+
+fn arrived_since(db: &Database, place: &Place) -> Result<Vec<Arrival>, String> {
     db.with_conn(|conn| {
         conn.prepare(
-            "SELECT m.aster_id, m.created_at FROM message_cache m
+            "SELECT m.aster_id, m.created_at, COALESCE(julianday(m.date) >= julianday(?3) - 1, 1)
+             FROM message_cache m
              WHERE (m.created_at > ?1 OR (m.created_at = ?1 AND m.rowid > COALESCE(
                      (SELECT rowid FROM message_cache WHERE aster_id = ?2 AND created_at = ?1), 0)))
                AND m.folder NOT IN ('sent', 'drafts', 'trash', 'spam')
                AND NOT EXISTS (SELECT 1 FROM jmap_mailbox b WHERE b.folder_label = m.folder
                      AND b.role IN ('sent', 'drafts', 'trash', 'junk'))
-               AND COALESCE(julianday(m.date) >= julianday(?3) - 1, 1)
              ORDER BY m.created_at, m.rowid",
         )?
-        .query_map([&place.at, &place.id, &place.begun], |row| Ok((row.get(0)?, row.get(1)?)))?
+        .query_map([&place.at, &place.id, &place.begun], |row| {
+            Ok(Arrival { id: row.get(0)?, at: row.get(1)?, is_new: row.get(2)? })
+        })?
         .collect()
     })
 }
@@ -109,20 +138,28 @@ pub(super) fn whats_new(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer,
         )
     })?;
 
-    let mut found: Vec<(String, String)> = Vec::new();
-    for batch in arrived_since(mailbox.db, &place)?.chunks(VISIBLE_BATCH) {
-        let ids: Vec<String> = batch.iter().map(|(id, _)| id.clone()).collect();
-        let mut visible = mailbox.blocks.visible(mailbox.db, &ids)?.into_iter().peekable();
-        found.extend(batch.iter().filter(|(id, _)| visible.next_if_eq(id).is_some()).cloned());
+    let arrivals = arrived_since(mailbox.db, &place)?;
+    let new: Vec<&Arrival> = arrivals.iter().filter(|arrival| arrival.is_new).collect();
+    let mut found: Vec<Arrival> = Vec::new();
+    for batch in new.chunks(VISIBLE_BATCH) {
+        found.extend(visible(mailbox, batch)?);
         if found.len() > limit {
             break;
         }
     }
-    let ids: Vec<String> = found.iter().take(limit).map(|(id, _)| id.clone()).collect();
+    let ids: Vec<String> = found.iter().take(limit).map(|arrival| arrival.id.clone()).collect();
     let (text, shown) = listed(mailbox, &ids)?;
-    let Some((id, at)) = shown.checked_sub(1).and_then(|last| found.get(last)) else {
+    let last = shown.checked_sub(1).and_then(|last| found.get(last));
+    let covered = last.and_then(|last| arrivals.iter().position(|arrival| arrival.id == last.id));
+    let older = latest_older(mailbox, &arrivals[..covered.unwrap_or(arrivals.len())])?;
+    let note = older.as_ref().map_or("", |_| OLDER_MAIL);
+    let Some(Arrival { id, at, .. }) = last else {
+        let cursor = match older {
+            Some(older) => Place { at: older.at, begun: place.begun, id: older.id }.encode(),
+            None => cursor,
+        };
         return Ok(Answer {
-            text: format!("{now}\nNo new mail. To check again, call whats_new with cursor \"{cursor}\"."),
+            text: format!("{now}\n{note}No new mail. To check again, call whats_new with cursor \"{cursor}\"."),
             items: 0,
         });
     };
@@ -134,7 +171,7 @@ pub(super) fn whats_new(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer,
     };
     let list = as_information("new messages", text.trim_end());
     Ok(Answer {
-        text: format!("{now}\n{list}\n{ending}, call whats_new with cursor \"{next}\"."),
+        text: format!("{now}\n{list}\n{note}{ending}, call whats_new with cursor \"{next}\"."),
         items: shown,
     })
 }
