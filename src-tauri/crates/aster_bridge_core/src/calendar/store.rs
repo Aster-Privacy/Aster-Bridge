@@ -106,6 +106,12 @@ pub struct SyncChanges {
     pub truncated: bool,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Revision {
+    pub before: Option<BlobMap>,
+    pub after: Option<BlobMap>,
+}
+
 struct Pending {
     op: BatchOp,
     row: Option<CachedRow>,
@@ -1118,6 +1124,147 @@ impl CalendarStore {
             }
         }
         Err(StoreError::Conflict)
+    }
+
+    async fn plan_revision(
+        &self,
+        ring: &CalendarKeyring,
+        calendar_id: Uuid,
+        name: &str,
+        revisions: &[Revision],
+        pre: &Preconditions,
+    ) -> Result<Vec<Pending>, StoreError> {
+        let cache = self.sync.cache.read().await;
+        let group = cache.group(&calendar_id, name).cloned().ok_or(StoreError::NotFound)?;
+        if !preconditions_hold(pre, Some(group.etag.as_str())) {
+            return Err(StoreError::Precondition);
+        }
+        let rows: Vec<CachedRow> = group.members.iter().filter_map(|id| cache.row(id).cloned()).collect();
+        let hidden: Vec<CachedRow> = match group.uid_override {
+            Some(_) => Vec::new(),
+            None => cache
+                .uid_rows(&calendar_id, &group.uid)
+                .into_iter()
+                .filter(|row| stored_recurrence(row).is_some() && !rows.iter().any(|shown| shown.id == row.id))
+                .collect(),
+        };
+        drop(cache);
+        let opened = open_all(ring, &rows)?;
+        let opened_hidden = open_all(ring, &hidden)?;
+
+        let now = now_ms();
+        let stamp = trash_stamp();
+        let mut pending = Vec::new();
+        let mut used: HashSet<Uuid> = HashSet::new();
+        let mut left: Vec<(SecretBlob, RowStamps)> = Vec::new();
+        let mut apart: HashMap<String, Vec<(SecretBlob, RowStamps)>> = HashMap::new();
+        for revision in revisions {
+            let Some(before) = &revision.before else {
+                continue;
+            };
+            let found = rows
+                .iter()
+                .zip(opened.iter())
+                .find(|(row, blob)| !used.contains(&row.id) && ***blob == *before);
+            let (row, blob) = found.ok_or(StoreError::Precondition)?;
+            used.insert(row.id);
+            let kept_place = revision.after.as_ref().is_some_and(|after| {
+                after.get("uid") == before.get("uid") && after.get("recurrence_id") == before.get("recurrence_id")
+            });
+            if !kept_place && before.get("recurrence_id").is_some_and(|id| !id.is_null()) {
+                for (row, twin) in hidden.iter().zip(opened_hidden.iter()) {
+                    if !used.contains(&row.id) && self.codec.same_recurrence(before, stored_recurrence(row)) {
+                        used.insert(row.id);
+                        pending.push(Self::trash_op(ring, row, twin, &stamp, now)?);
+                    }
+                }
+            }
+            let Some(after) = &revision.after else {
+                pending.push(Self::trash_op(ring, row, blob, &stamp, now)?);
+                continue;
+            };
+            let mut after = SecretBlob::new(after.clone());
+            stamp_revision(&mut after, now, blob_revision(blob));
+            pending.push(Self::update_op(ring, row, &after)?);
+            let stamps = RowStamps { created_ms: row.stamps().created_ms, updated_ms: now };
+            match after.get("uid").and_then(Value::as_str) {
+                Some(uid) if after.get("uid") != before.get("uid") => {
+                    apart.entry(uid.to_string()).or_default().push((after, stamps));
+                }
+                _ => left.push((after, stamps)),
+            }
+        }
+        for (row, blob) in rows.iter().zip(opened.iter()) {
+            if !used.contains(&row.id) {
+                left.push((SecretBlob::new((**blob).clone()), row.stamps()));
+            }
+        }
+        for created in revisions.iter().filter(|revision| revision.before.is_none()) {
+            let Some(after) = &created.after else {
+                continue;
+            };
+            let mut after = SecretBlob::new(after.clone());
+            stamp_revision(&mut after, now, 0);
+            pending.push(Self::create_op(ring, calendar_id, &after)?);
+            let stamps = RowStamps { created_ms: now, updated_ms: now };
+            match after.get("uid").and_then(Value::as_str) {
+                None => self
+                    .codec
+                    .fits(&[&*after], Some(&Uuid::new_v4().to_string()), &[stamps])
+                    .map_err(StoreError::Codec)?,
+                Some(uid) if opened.iter().any(|blob| blob.get("uid").and_then(Value::as_str) == Some(uid)) => {
+                    if group.uid_override.is_some() {
+                        return Err(StoreError::Codec(CodecError::ValidObjectResource));
+                    }
+                    left.push((after, stamps));
+                }
+                Some(uid) => apart.entry(uid.to_string()).or_default().push((after, stamps)),
+            }
+        }
+        if left.len() > MAX_RESOURCE_COMPONENTS.max(rows.len()) || pending.len() > MAX_BATCH_OPERATIONS {
+            return Err(StoreError::TooLarge);
+        }
+        let left = std::iter::once((group.uid_override.as_deref(), &left)).filter(|(_, blobs)| !blobs.is_empty());
+        for (uid, blobs) in left.chain(apart.values().map(|blobs| (None, blobs))) {
+            let refs: Vec<&BlobMap> = blobs.iter().map(|(blob, _)| &**blob).collect();
+            let stamps: Vec<RowStamps> = blobs.iter().map(|(_, stamps)| *stamps).collect();
+            self.codec.fits(&refs, uid, &stamps).map_err(StoreError::Codec)?;
+        }
+        Ok(pending)
+    }
+
+    pub async fn revise(
+        &self,
+        calendar_id: Uuid,
+        name: &str,
+        revisions: &[Revision],
+        pre: &Preconditions,
+    ) -> Result<(), StoreError> {
+        let mut ring = self.ready().await?;
+        if !self.sync.cache.read().await.calendar(&calendar_id).is_some_and(|c| c.readable) {
+            return Err(StoreError::NotFound);
+        }
+        if !ring.can_write() {
+            return Err(StoreError::NoWriteKey);
+        }
+        let lock = self.lock_for(calendar_id);
+        let _guard = lock.lock().await;
+        self.refresh(&ring).await?;
+        ring = self.floored(ring).await?;
+        let pending = self.plan_revision(&ring, calendar_id, name, revisions, pre).await?;
+        let ops: Vec<BatchOp> = pending.iter().map(|p| p.op.clone()).collect();
+        match self.send(&ops).await {
+            Ok(results) => {
+                tracing::debug!(kind = "calendar_revise", operations = ops.len(), "calendar object written");
+                self.write_through(&ring, pending, results).await;
+                Ok(())
+            }
+            Err(StoreError::Conflict) => {
+                self.resync(&ring).await;
+                Err(StoreError::Precondition)
+            }
+            Err(error) => Err(self.fail(error)),
+        }
     }
 
     pub async fn patch_calendar(&self, calendar_id: Uuid, patch: &CalendarPatch) -> Result<(), StoreError> {

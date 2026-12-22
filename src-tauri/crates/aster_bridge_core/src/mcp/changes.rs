@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use super::aliases::{self, Alias, SavedAlias};
 use super::args::Args;
-use super::calendar::{self, Diary, SavedEvent, TrashedEvent};
+use super::calendar::{self, Diary, RevisedEvent, SavedEvent, TrashedEvent};
 use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
@@ -78,6 +78,7 @@ pub(super) enum Job {
     DeleteContacts(Vec<Kept>),
     SaveEvent(SavedEvent),
     TrashEvent(TrashedEvent),
+    ReviseEvent(RevisedEvent),
     SaveRule(SavedRule),
     DeleteRule { id: String, name: String },
     SaveAlias(SavedAlias),
@@ -935,6 +936,7 @@ pub(super) async fn carry_out(
         Job::DeleteContacts(list) => contacts::delete(contacts, list, may_go_on).await,
         Job::SaveEvent(event) => calendar::save(events, event).await,
         Job::TrashEvent(event) => calendar::trash(events, event).await,
+        Job::ReviseEvent(event) => calendar::revise(events, event).await,
         Job::SaveRule(rule) => rules::save(ctx, rule, may_go_on).await,
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,
         Job::SaveAlias(alias) => aliases::save(ctx, alias).await,

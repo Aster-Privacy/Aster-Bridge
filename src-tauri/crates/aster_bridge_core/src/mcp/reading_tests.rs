@@ -743,6 +743,7 @@ async fn every_tool_describes_itself() {
             "save_contact",
             "delete_contacts",
             "find_events",
+            "find_free_time",
             "save_event",
             "trash_event",
             "find_rules",
