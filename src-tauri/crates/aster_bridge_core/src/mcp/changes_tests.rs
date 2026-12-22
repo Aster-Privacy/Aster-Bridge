@@ -670,7 +670,17 @@ async fn a_reply_goes_to_the_sender_from_the_address_that_got_the_mail() {
             ["Subject", "Re: Lunch on Friday"]
         ])
     );
-    assert!(!Office::finish(call).await.failed);
+    let reply = Office::finish(call).await;
+    assert!(!reply.failed, "{}", reply.text);
+    for line in [
+        "From: shop@aster.test",
+        "To: rosa@friends.test",
+        "Subject: Re: Lunch on Friday",
+        "Conversation: a reply to message [m1]",
+        "Encrypted end to end: not confirmed",
+    ] {
+        assert!(reply.text.contains(line), "{line}: {}", reply.text);
+    }
 
     let all = json!({"reply_to": "m1", "reply_all": true, "body": "Yes, all."});
     let call = office.start("send_mail", all);
@@ -935,6 +945,8 @@ async fn a_forward_always_asks_and_carries_the_attachments() {
     let sent = office.backend.sent();
     assert_eq!(sent.len(), 1);
     assert_eq!(sent[0]["attachments"].as_array().unwrap().len(), 1);
+    assert!(reply.text.contains("Attachments: menu.pdf"), "{}", reply.text);
+    assert!(reply.text.contains("Conversation: a new one"), "{}", reply.text);
 }
 
 #[tokio::test]
@@ -1040,6 +1052,9 @@ async fn a_saved_draft_can_be_sent_after_a_yes() {
     assert_eq!(question["body"], "See you at noon.");
     let reply = Office::finish(call).await;
     assert!(!reply.failed, "{}", reply.text);
+    assert!(reply.text.starts_with("Sent."), "{}", reply.text);
+    assert!(reply.text.contains("From: maya@aster.test"), "{}", reply.text);
+    assert!(reply.text.contains("To: rosa@friends.test"), "{}", reply.text);
     assert_eq!(office.backend.sent().len(), 1);
     assert!(office
         .db
@@ -1114,6 +1129,7 @@ async fn a_send_without_a_connection_waits_in_the_outbox() {
     people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
     let text = office.ok("send_mail", hello()).await;
     assert!(text.contains("back online"), "{text}");
+    assert!(text.contains("From: maya@aster.test") && !text.contains("Encrypted"), "{text}");
     assert_eq!(office.db.outbox_list_pending().unwrap().len(), 1);
     office.refused("send_mail", hello()).await;
     assert_eq!(office.db.outbox_list_pending().unwrap().len(), 1);
