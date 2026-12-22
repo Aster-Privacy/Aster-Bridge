@@ -385,9 +385,6 @@ pub fn build_imported_message(
         (None, None) => (now, false),
     };
 
-    // mail-parser also returns a text/plain body as HTML, converted. Storing
-    // that made a plain text message come back over IMAP as text/html, so
-    // only a real HTML part is stored.
     let html_body = parsed
         .body_html(0)
         .map(|s| s.to_string())
