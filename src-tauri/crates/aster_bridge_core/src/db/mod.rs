@@ -5246,9 +5246,15 @@ impl Database {
         Err(last_error)
     }
 
-    pub fn finish_pending_clear(&self, data_dir: &Path) -> Result<bool, String> {
+    pub fn finish_pending_clear(&self, data_dir: &Path, device_linked: bool) -> Result<bool, String> {
         let marker = data_dir.join(PENDING_CLEAR_MARKER);
         if !marker.exists() {
+            return Ok(false);
+        }
+        if device_linked {
+            if let Err(e) = std::fs::remove_file(&marker) {
+                tracing::warn!("could not remove the note of an earlier sign-out: {}", e);
+            }
             return Ok(false);
         }
         self.clear_all_user_data()?;
@@ -7990,15 +7996,29 @@ mod db_tests {
         assert!(outcome.is_err());
         assert!(Database::clear_pending(dir.path()));
         assert_eq!(db.count_cached_messages("inbox").unwrap(), 1);
-        assert!(db.finish_pending_clear(dir.path()).is_err());
+        assert!(db.finish_pending_clear(dir.path(), false).is_err());
         assert!(Database::clear_pending(dir.path()));
 
         db.with_conn(|conn| conn.execute_batch("ALTER TABLE outbox_aside RENAME TO outbox;"))
             .unwrap();
-        assert_eq!(db.finish_pending_clear(dir.path()), Ok(true));
+        assert_eq!(db.finish_pending_clear(dir.path(), false), Ok(true));
         assert!(!Database::clear_pending(dir.path()));
         assert_eq!(db.count_cached_messages("inbox").unwrap(), 0);
-        assert_eq!(db.finish_pending_clear(dir.path()), Ok(false));
+        assert_eq!(db.finish_pending_clear(dir.path(), false), Ok(false));
+    }
+
+    #[test]
+    fn a_pending_clear_keeps_the_data_of_a_linked_account() {
+        let (dir, db) = open_db();
+        std::fs::write(dir.path().join(PENDING_CLEAR_MARKER), b"").unwrap();
+        insert(&db, "a1", "inbox");
+
+        assert_eq!(db.finish_pending_clear(dir.path(), true), Ok(false));
+        assert_eq!(db.count_cached_messages("inbox").unwrap(), 1);
+        assert!(!Database::clear_pending(dir.path()));
+
+        assert_eq!(db.finish_pending_clear(dir.path(), false), Ok(false));
+        assert_eq!(db.count_cached_messages("inbox").unwrap(), 1);
     }
 
     #[test]
