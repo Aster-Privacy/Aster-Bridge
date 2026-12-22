@@ -212,6 +212,7 @@ type SetupState =
   | "requesting_code"
   | "showing_code"
   | "update_required"
+  | "data_kept"
   | "expired"
   | "denied"
   | "error";
@@ -885,6 +886,12 @@ function SetupView({
               set_state("update_required");
               return;
             }
+            if (api.kept_previous_data(error)) {
+              stop_polling();
+              set_code(null);
+              set_state("data_kept");
+              return;
+            }
             /* keep polling on transient errors */
           }
           schedule_poll();
@@ -1008,13 +1015,15 @@ function SetupView({
             </>
           )}
 
-          {(state === "error" || state === "update_required") && (
+          {(state === "error" || state === "data_kept" || state === "update_required") && (
             <>
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">
                 {state === "update_required" ? t("notif_update_title") : t("setup_error_title")}
               </h1>
               <p role="alert" className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">
-                {state === "update_required" ? t("toast_bridge_update_required") : t("setup_error_subtitle")}
+                {state === "update_required" && t("toast_bridge_update_required")}
+                {state === "data_kept" && t("setup_data_kept_subtitle")}
+                {state === "error" && t("setup_error_subtitle")}
               </p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_try_again")}</Button>
               {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}

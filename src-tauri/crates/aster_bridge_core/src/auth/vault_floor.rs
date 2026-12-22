@@ -369,6 +369,16 @@ pub fn record_pq(user_id: &Uuid) -> Result<(), String> {
     })?
 }
 
+pub fn known_accounts(data_dir: &Path) -> Vec<Uuid> {
+    let Ok(files) = std::fs::read_dir(data_dir.join(FLOOR_DIR)) else {
+        return Vec::new();
+    };
+    files
+        .flatten()
+        .filter_map(|file| Uuid::parse_str(file.path().file_stem()?.to_str()?).ok())
+        .collect()
+}
+
 pub fn forget_all(data_dir: &Path) -> Result<(), String> {
     floors().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clear();
     match std::fs::remove_dir_all(data_dir.join(FLOOR_DIR)) {

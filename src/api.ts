@@ -118,6 +118,10 @@ export function requires_bridge_update(error: unknown): boolean {
   return typeof message === "string" && message.startsWith("client_upgrade_required:");
 }
 
+export function kept_previous_data(error: unknown): boolean {
+  return (error instanceof Error ? error.message : error) === "user_data_not_cleared";
+}
+
 async function tauri_invoke<T>(
   cmd: string,
   args?: Record<string, unknown>,

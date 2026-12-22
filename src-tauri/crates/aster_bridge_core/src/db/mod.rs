@@ -4398,9 +4398,9 @@ impl Database {
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM account_unbound_opening;
-                 DELETE FROM system_message;
-                 DELETE FROM sync_state;",
+                 DELETE FROM system_message;",
             )?;
+            conn.execute("DELETE FROM sync_state WHERE key <> ?1", [crate::data_owner::OWNER_KEY])?;
             conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
             Ok(())
         })

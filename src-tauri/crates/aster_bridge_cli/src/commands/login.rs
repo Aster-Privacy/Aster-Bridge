@@ -330,9 +330,7 @@ async fn finish(ctx: &Context, client: &ApiClient, session: Session) -> CliResul
 
     let db = Database::open(dir).map_err(|e| map_store_error("Couldn't create the mail cache", e))?;
     let previous_owner = state::load(dir).cache_user_id;
-    if previous_owner.as_deref().is_some_and(|owner| owner != user_id) {
-        common::clear_previous_account(&db, dir)?;
-    }
+    common::take_over_data(&db, dir, &user_id, previous_owner.as_deref())?;
     drop(db);
 
     let config = common::load_config()?;

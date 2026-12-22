@@ -29,6 +29,7 @@ pub mod cert_trust;
 pub mod config;
 pub mod conn_limit;
 pub mod crypto;
+pub mod data_owner;
 pub mod dav;
 pub mod db;
 pub mod diagnostics;
