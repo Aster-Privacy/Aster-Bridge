@@ -27,7 +27,7 @@ use chrono::{Local, TimeZone};
 use serde_json::Value;
 
 use super::asking::Decided;
-use super::{access_of, is_on, list, text as field};
+use super::{Checked, access_of, is_on, list, text as field};
 use crate::commands::common;
 use crate::output::{format_relative, pad, terminal_width, truncate_visible, visible_len, wrapped, Output, Tone};
 use crate::state;
@@ -38,6 +38,7 @@ const USUAL_WIDTH: usize = 80;
 const NARROWEST_TEXT: usize = 16;
 const RECIPIENTS: [&str; 3] = ["To", "Cc", "Bcc"];
 const MAX_NAME: usize = 80;
+const MAX_PROBLEM: usize = 400;
 const APP_COLUMN: usize = 17;
 const ACTION_COLUMN: usize = 25;
 const RESULT_COLUMN: usize = 18;
@@ -432,6 +433,66 @@ fn event_line(out: &Output, event: &Value, width: Option<usize>) -> String {
         truncate_visible(&line, room)
     } else {
         line
+    }
+}
+
+pub fn check(out: &Output, ready: bool, running: bool, on: bool, apps: &[Checked]) {
+    if ready {
+        out.banner(Tone::Good, "Ready");
+    } else {
+        out.banner(Tone::Warn, "Not ready yet");
+    }
+    out.blank();
+    let room = terminal_width().unwrap_or(USUAL_WIDTH).saturating_sub(6).max(NARROWEST_TEXT);
+    let row = |good: bool, text: String| {
+        let tone = if good { Tone::Good } else { Tone::Bad };
+        out.line(format!("{} {text}", out.mark(tone)));
+    };
+    let mut steps: Vec<(String, String)> = Vec::new();
+    let mut fix = |text: String, command: String| steps.push((text, command));
+    row(running, if running { "Aster Bridge is running" } else { "Aster Bridge isn't running" }.to_string());
+    if !running {
+        fix("Start Aster Bridge".to_string(), "aster-bridge serve".to_string());
+    }
+    row(on, if on { "AI apps are on" } else { "AI apps are off" }.to_string());
+    if !on {
+        fix("Turn AI apps on".to_string(), "aster-bridge mcp start".to_string());
+    }
+    if apps.is_empty() {
+        row(false, "No AI app is connected".to_string());
+        fix("Connect an app".to_string(), "aster-bridge mcp connect".to_string());
+    }
+    for app in apps {
+        let name = shown(&app.name);
+        let broken = app.set_up == Some(false) || (running && on && app.tools.is_none());
+        let words = match (broken, app.set_up, app.tools) {
+            (true, _, _) => format!("{name} needs to be connected again"),
+            (false, Some(_), Some(_)) => format!("{name} can reach your mail"),
+            (false, None, Some(_)) => format!("Aster Bridge is ready for {name}, which you set up yourself"),
+            (false, Some(_), None) => format!("{name} is set up"),
+            (false, None, None) => format!("{name} was set up by you"),
+        };
+        row(!broken, words);
+        if broken {
+            if let Some(problem) = &app.problem {
+                for line in wrapped(&text::line(problem, MAX_PROBLEM), room) {
+                    out.line(format!("  {}", out.dim(&line)));
+                }
+            }
+            let command = match app.known {
+                Some(id) => format!("aster-bridge mcp connect {id}"),
+                None => "aster-bridge mcp connect".to_string(),
+            };
+            fix(format!("Connect {name} again"), command);
+        }
+    }
+    out.blank();
+    if ready {
+        out.line(out.dim("If an app was open when you connected it, quit it and open it again."));
+        return;
+    }
+    for line in next_lines(out, &steps) {
+        out.line(line);
     }
 }
 

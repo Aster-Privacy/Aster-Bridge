@@ -226,6 +226,8 @@ pub enum McpCommand {
         #[arg(long, help = "Show today only")]
         today: bool,
     },
+    #[command(about = "Check that your AI apps can reach your mail")]
+    Check,
     #[command(about = "Turn off every AI app at once")]
     Stop,
     #[command(about = "Turn AI apps on again")]

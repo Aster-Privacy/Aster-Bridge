@@ -395,6 +395,75 @@ fn a_signed_out_bridge_says_so() {
 }
 
 #[test]
+fn a_check_says_that_a_connected_app_is_ready() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    let mut serve = env.serve(&[]);
+    serve.wait_event("ready", READY_TIMEOUT);
+    let run = env.json(&["mcp", "check"]);
+    run.expect(0);
+    let found = run.json();
+    assert_eq!(found["ready"], true);
+    assert_eq!(found["running"], true);
+    assert_eq!(found["on"], true);
+    assert_eq!(found["apps"][0]["name"], CLAUDE);
+    assert_eq!(found["apps"][0]["set_up"], true);
+    assert!(found["apps"][0]["tools"].as_u64().unwrap() > 10);
+    let log = env.json(&["mcp", "log"]);
+    assert_eq!(log.json()["events"], json!([]));
+
+    let shown = env.run(&["mcp", "check"]);
+    shown.expect(0);
+    assert!(shown.stdout.contains("Ready"), "{}", shown.stdout);
+}
+
+#[test]
+fn a_check_finds_what_stops_an_app_and_says_how_to_fix_it() {
+    let env = Env::new();
+    env.login();
+    let none = env.run(&["mcp", "check"]);
+    none.expect(3);
+    assert!(none.stdout.contains("aster-bridge mcp connect"), "{}", none.stdout);
+
+    connect(&env, &["claude"]);
+    let closed = env.run(&["mcp", "check"]);
+    closed.expect(3);
+    assert!(closed.stdout.contains("aster-bridge serve"), "{}", closed.stdout);
+
+    let mut serve = env.serve(&[]);
+    serve.wait_event("ready", READY_TIMEOUT);
+    std::fs::write(claude_file(&env), "{}").unwrap();
+    let missing = env.json(&["mcp", "check"]);
+    missing.expect(3);
+    assert_eq!(missing.json()["ready"], false);
+    assert_eq!(missing.json()["apps"][0]["set_up"], false);
+    assert_eq!(std::fs::read_to_string(claude_file(&env)).unwrap(), "{}");
+    let shown = env.run(&["mcp", "check"]);
+    shown.expect(3);
+    assert!(shown.stdout.contains("aster-bridge mcp connect claude"), "{}", shown.stdout);
+
+    connect(&env, &["claude"]);
+    env.json(&["mcp", "stop"]).expect(0);
+    let stopped = env.run(&["mcp", "check"]);
+    stopped.expect(3);
+    assert!(stopped.stdout.contains("aster-bridge mcp start"), "{}", stopped.stdout);
+}
+
+#[test]
+fn a_check_covers_an_app_that_was_set_up_by_hand() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["My Robot"]);
+    let mut serve = env.serve(&[]);
+    serve.wait_event("ready", READY_TIMEOUT);
+    let run = env.json(&["mcp", "check"]);
+    run.expect(0);
+    assert_eq!(run.json()["apps"][0]["set_up"], Value::Null);
+    assert_eq!(run.json()["ready"], true);
+}
+
+#[test]
 fn plain_screens_are_readable_without_color() {
     let env = Env::new();
     env.login();

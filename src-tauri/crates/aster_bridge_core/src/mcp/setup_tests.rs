@@ -267,6 +267,24 @@ fn adding_twice_keeps_one_entry_and_the_newest_app() {
 }
 
 #[test]
+fn an_entry_counts_only_while_it_is_there_and_unchanged() {
+    let computer = computer();
+    let app = computer.app("claude");
+    assert_eq!(app.has(&entry(ID)), Ok(false));
+    assert!(!app.files[0].exists());
+
+    app.add(&entry(ID)).unwrap();
+    assert_eq!(app.has(&entry(ID)), Ok(true));
+    assert_eq!(app.has(&entry(OTHER_ID)), Ok(false));
+    let moved = Entry { command: "/somewhere/else/aster-bridge".to_string(), ..entry(ID) };
+    assert_eq!(app.has(&moved), Ok(false));
+
+    fs::write(&app.files[0], "{ not json").unwrap();
+    assert!(app.has(&entry(ID)).is_err());
+    assert_eq!(read(&app.files[0]), "{ not json");
+}
+
+#[test]
 fn the_file_from_before_the_change_is_kept() {
     let computer = computer();
     let path = computer.seed("cursor", "{\"theme\": \"dark\"}");

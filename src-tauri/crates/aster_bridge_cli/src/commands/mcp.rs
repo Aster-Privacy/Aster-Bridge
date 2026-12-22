@@ -26,7 +26,7 @@ use std::ffi::OsStr;
 use std::time::Duration;
 
 use aster_bridge_core::auth::app_passwords::clean_label;
-use aster_bridge_core::mcp::manage;
+use aster_bridge_core::mcp::{door, keys, manage};
 use aster_bridge_core::mcp::policy::{Ability, Access, Mode};
 use aster_bridge_core::mcp::relay::Relay;
 use aster_bridge_core::mcp::setup::{self, as_text, find_known, Entry, KnownApp, Places};
@@ -41,7 +41,7 @@ use crate::control;
 use crate::events;
 use crate::exit::{
     CliError, CliResult, CODE_AI_APP_SETUP, CODE_CONTROL_OUTDATED, CODE_INTERNAL, CODE_NOT_FOUND,
-    EXIT_OK,
+    EXIT_NOT_READY, EXIT_OK,
 };
 use crate::keyboard::Keyboard;
 use crate::output::Output;
@@ -102,6 +102,7 @@ pub async fn run(ctx: &Context, args: McpArgs) -> CliResult<i32> {
         Some(McpCommand::Forget { app, address }) => forget(ctx, &app, &address).await,
         Some(McpCommand::Watch) => watch(ctx).await,
         Some(McpCommand::Log { today }) => log(ctx, today).await,
+        Some(McpCommand::Check) => check(ctx).await,
         Some(McpCommand::Stop) => stop(ctx).await,
         Some(McpCommand::Start) => start(ctx).await,
     }
@@ -361,6 +362,87 @@ async fn connect(ctx: &Context, name: Option<String>, mode: Option<ModeChoice>) 
         }
     }
     Ok(EXIT_OK)
+}
+
+async fn check(ctx: &Context) -> CliResult<i32> {
+    let Answer { value, running } = overview(ctx).await?;
+    let on = is_on(&value, "on");
+    let mut apps = Vec::new();
+    for app in list(&value, "apps") {
+        apps.push(check_app(ctx, app, running && on).await?);
+    }
+    let ready = running && on && !apps.is_empty() && apps.iter().all(Checked::is_ready);
+    if ctx.out.json {
+        let apps: Vec<Value> = apps.iter().map(Checked::to_json).collect();
+        ctx.out.json(json!({ "ready": ready, "running": running, "on": on, "apps": apps }));
+    } else {
+        screens::check(&ctx.out, ready, running, on, &apps);
+    }
+    Ok(if ready { EXIT_OK } else { EXIT_NOT_READY })
+}
+
+pub struct Checked {
+    id: String,
+    name: String,
+    known: Option<&'static str>,
+    set_up: Option<bool>,
+    tools: Option<usize>,
+    problem: Option<String>,
+}
+
+impl Checked {
+    fn is_ready(&self) -> bool {
+        self.set_up != Some(false) && self.tools.is_some()
+    }
+
+    fn to_json(&self) -> Value {
+        json!({
+            "id": self.id,
+            "name": self.name,
+            "set_up": self.set_up,
+            "tools": self.tools,
+            "problem": self.problem,
+        })
+    }
+}
+
+async fn check_app(ctx: &Context, app: &Value, can_answer: bool) -> CliResult<Checked> {
+    let (id, name) = (text(app, "id"), text(app, "name"));
+    let mut problem = None;
+    let known = find_known(known_apps(), name);
+    let known_id = known.as_ref().map(|known| known.id);
+    let set_up = match known {
+        Some(known) => {
+            let (command, data_dir) = launch_details(ctx)?;
+            let found = known.has(&Entry::starting(command, id, data_dir.as_deref()));
+            Some(found.unwrap_or_else(|why| {
+                problem = Some(why);
+                false
+            }))
+        }
+        None => None,
+    };
+    let tools = match can_answer {
+        true => match tools_for(ctx, id).await {
+            Ok(count) => Some(count),
+            Err(why) => {
+                problem.get_or_insert(why);
+                None
+            }
+        },
+        false => None,
+    };
+    Ok(Checked { id: id.to_string(), name: name.to_string(), known: known_id, set_up, tools, problem })
+}
+
+async fn tools_for(ctx: &Context, app_id: &str) -> Result<usize, String> {
+    let token = keys::load(&ctx.data_dir, app_id)?
+        .ok_or_else(|| "The key for this app is missing.".to_string())?;
+    match door::tools(&ctx.data_dir, &door::Pass { app_id, token: &token }).await {
+        Ok(Ok(tools)) => Ok(tools.len()),
+        Ok(Err(reply)) => Err(reply.text),
+        Err(_) => Err("Aster Bridge didn't answer.".to_string()),
+    }
 }
 
 async fn show(ctx: &Context, name: &str) -> CliResult<i32> {

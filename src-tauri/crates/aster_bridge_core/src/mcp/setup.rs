@@ -276,6 +276,16 @@ impl KnownApp {
         Ok(())
     }
 
+    pub fn has(&self, entry: &Entry) -> Result<bool, String> {
+        for file in &self.files {
+            let edit = self.prepare(file, |text| with_entry(self.format_of(file), text, entry).map(Some))?;
+            if edit.is_none_or(|edit| edit.text.is_some()) {
+                return Ok(false);
+            }
+        }
+        Ok(!self.files.is_empty())
+    }
+
     pub fn remove(&self, app_id: &str) -> Result<bool, String> {
         let mut removed = false;
         for file in self.files.iter().filter(|file| may_mention(file, app_id)) {
