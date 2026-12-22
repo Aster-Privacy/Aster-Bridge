@@ -2157,6 +2157,97 @@ fn index_thread_keys_on(conn: &Connection) -> rusqlite::Result<usize> {
     Ok(count)
 }
 
+const MAILBOX_COUNTS_KEY: &str = "jmap_mailbox_counts";
+
+fn mailbox_counts_on(conn: &Connection) -> rusqlite::Result<HashMap<String, [u32; 4]>> {
+    let mut stmt = conn.prepare(
+        "WITH keyed AS (
+             SELECT folder, flags, COALESCE(thread_id, aster_id) AS k FROM message_cache
+         ), unread AS (
+             SELECT DISTINCT k FROM keyed WHERE (flags & 17) = 0
+         )
+         SELECT folder,
+                COUNT(*),
+                SUM(CASE WHEN (flags & 17) = 0 THEN 1 ELSE 0 END),
+                COUNT(DISTINCT k),
+                COUNT(DISTINCT CASE WHEN k IN (SELECT k FROM unread) THEN k END)
+         FROM keyed GROUP BY folder",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            [
+                r.get::<_, i64>(1)? as u32,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0) as u32,
+                r.get::<_, i64>(3)? as u32,
+                r.get::<_, i64>(4)? as u32,
+            ],
+        ))
+    })?;
+    rows.collect()
+}
+
+/// Mailbox counts are part of the Mailbox object, so a mailbox whose counts
+/// moved since the last bump is logged as updated, and Mailbox/changes can
+/// tell a client which ones to refetch.
+fn log_mailbox_count_changes_on(conn: &Connection, state: i64) -> rusqlite::Result<()> {
+    let current = mailbox_counts_on(conn)?;
+    let previous: HashMap<String, [u32; 4]> = conn
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            [MAILBOX_COUNTS_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if current == previous {
+        return Ok(());
+    }
+    let mut ids: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT folder_label, id FROM jmap_mailbox")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (label, id) = row?;
+            ids.insert(label, id);
+        }
+        let mut stmt = conn.prepare("SELECT label_token FROM custom_folder")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for token in rows {
+            let token = token?;
+            ids.insert(crate::folders::folder_label(&token), crate::folders::jmap_mailbox_id(&token));
+        }
+    }
+    let mut changed: Vec<&String> = current
+        .keys()
+        .chain(previous.keys())
+        .filter(|label| current.get(*label) != previous.get(*label))
+        .collect();
+    changed.sort();
+    changed.dedup();
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    for label in changed {
+        let Some(id) = ids.get(label) else { continue };
+        conn.execute(
+            "INSERT INTO jmap_change_log (type, state, object_id, op, ts) VALUES ('Mailbox', ?1, ?2, 'updated', ?3)",
+            rusqlite::params![state, id, now],
+        )?;
+    }
+    if let Ok(raw) = serde_json::to_string(&current) {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![MAILBOX_COUNTS_KEY, raw],
+        )?;
+    }
+    Ok(())
+}
+
 fn record_jmap_changes_on(conn: &Connection, ty: &str, ids: &[&str], op: &str) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO jmap_state (type, counter) VALUES (?1, 1)
@@ -3893,8 +3984,17 @@ impl Database {
                 [ty],
                 |r| r.get(0),
             )?;
+            if ty == "Mailbox" {
+                let _ = log_mailbox_count_changes_on(conn, new);
+            }
             Ok(new)
         })
+    }
+
+    /// Message totals per folder label: (total, unread, threads, unread threads),
+    /// counted the way RFC 8621 section 2 defines the Mailbox count properties.
+    pub fn mailbox_counts_by_folder(&self) -> Result<HashMap<String, [u32; 4]>, String> {
+        self.with_conn(mailbox_counts_on)
     }
 
     pub fn jmap_change_log_append(
@@ -3929,6 +4029,20 @@ impl Database {
         ty: &str,
         since: i64,
     ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
+        self.jmap_changes_since_limited(ty, since, 500)
+    }
+
+    /// Changes after `since`, at most `max_changes` of them, always cut between
+    /// states. The returned state is the last one that was fully included, so a
+    /// follow-up call from it never skips the rest of a batch. A single state
+    /// that alone holds more than `max_changes` entries is returned whole.
+    pub fn jmap_changes_since_limited(
+        &self,
+        ty: &str,
+        since: i64,
+        max_changes: usize,
+    ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
+        let max_changes = max_changes.max(1);
         self.with_conn(|conn| {
             let oldest: Option<i64> = conn
                 .query_row(
@@ -3948,15 +4062,25 @@ impl Database {
             let mut stmt = conn.prepare(
                 "SELECT object_id, op, state FROM jmap_change_log
                  WHERE type = ?1 AND state > ?2
-                 ORDER BY seq ASC LIMIT 501",
+                 ORDER BY seq ASC",
             )?;
             let rows = stmt
                 .query_map(rusqlite::params![ty, since], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let has_more = rows.len() > 500;
-            let rows: Vec<_> = rows.into_iter().take(500).collect();
+            let mut keep = rows.len().min(max_changes);
+            let has_more = rows.len() > keep;
+            if has_more {
+                while keep > 0 && rows[keep - 1].2 == rows[keep].2 {
+                    keep -= 1;
+                }
+                if keep == 0 {
+                    keep = rows.iter().take_while(|r| r.2 == rows[0].2).count();
+                }
+            }
+            let has_more = rows.len() > keep;
+            let rows: Vec<_> = rows.into_iter().take(keep).collect();
             let new_state = rows.last().map(|(_, _, s)| *s).unwrap_or(since);
             let entries = rows.into_iter().map(|(id, op, _)| (id, op)).collect();
             Ok((entries, new_state, false, has_more))
