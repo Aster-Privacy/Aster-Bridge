@@ -25,12 +25,14 @@ use std::path::{Path, PathBuf};
 use mail_parser::decoders::charsets::map::charset_decoder;
 use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
 
+use super::documents::{self, Contents, Problem};
 use super::text;
 
 const LONGEST_NAME: usize = 100;
 const LONGEST_NAME_BYTES: usize = 180;
 const LONGEST_ENDING: usize = 16;
 const MOST_NESTED: usize = 10;
+const MOST_DOCUMENTS: usize = 10;
 const MOST_COPIES: usize = 1_000;
 const NO_NAME: &str = "attachment";
 
@@ -60,6 +62,11 @@ enum Kind {
     Page,
     Mail,
     Other,
+}
+
+struct Found {
+    texts: Vec<String>,
+    documents_left: usize,
 }
 
 fn ending(name: &str) -> String {
@@ -276,17 +283,17 @@ fn mail_text(mail: &Message<'_>) -> String {
     shown.join("\n")
 }
 
-fn gather_mail(mail: &Message<'_>, depth: usize, found: &mut Vec<String>) -> bool {
-    found.push(mail_text(mail));
+fn gather_mail(mail: &Message<'_>, depth: usize, found: &mut Found) -> bool {
+    found.texts.push(mail_text(mail));
     depth > 0
         && mail.parts.iter().all(|part| match &part.body {
             PartType::Message(inner) => gather_mail(inner, depth - 1, found),
             PartType::Text(body) => {
-                found.push(text::clean(body));
+                found.texts.push(text::clean(body));
                 true
             }
             PartType::Html(page) => {
-                found.push(text::from_html(page));
+                found.texts.push(text::from_html(page));
                 true
             }
             PartType::Binary(data) | PartType::InlineBinary(data) => {
@@ -300,12 +307,30 @@ fn gather_mail(mail: &Message<'_>, depth: usize, found: &mut Vec<String>) -> boo
         })
 }
 
-fn gather(name: &str, content_type: &str, data: &[u8], depth: usize, found: &mut Vec<String>) -> bool {
-    if !is_mail(name, content_type) {
-        found.extend(readable(name, content_type, data));
-        return true;
+fn gather_file(name: &str, content_type: &str, data: &[u8], found: &mut Found) -> bool {
+    let Some(left) = found.documents_left.checked_sub(1) else {
+        return false;
+    };
+    match document(name, content_type, data) {
+        Some(Err(Problem::Busy | Problem::Failed)) => return false,
+        Some(Ok(contents)) => {
+            found.documents_left = left;
+            found.texts.push(contents.text);
+        }
+        Some(Err(_)) => {
+            found.documents_left = left;
+            found.texts.extend(readable(name, content_type, data));
+        }
+        None => found.texts.extend(readable(name, content_type, data)),
     }
-    found.extend(decoded(content_type, data));
+    true
+}
+
+fn gather(name: &str, content_type: &str, data: &[u8], depth: usize, found: &mut Found) -> bool {
+    if !is_mail(name, content_type) {
+        return gather_file(name, content_type, data, found);
+    }
+    found.texts.extend(decoded(content_type, data));
     match MessageParser::default().parse(data) {
         Some(mail) => gather_mail(&mail, depth, found),
         None => true,
@@ -313,8 +338,17 @@ fn gather(name: &str, content_type: &str, data: &[u8], depth: usize, found: &mut
 }
 
 pub(super) fn all_text(name: &str, content_type: &str, data: &[u8]) -> Option<Vec<String>> {
-    let mut found = Vec::new();
-    gather(name, content_type, data, MOST_NESTED, &mut found).then_some(found)
+    let mut found = Found { texts: Vec::new(), documents_left: MOST_DOCUMENTS };
+    gather(name, content_type, data, MOST_NESTED, &mut found).then_some(found.texts)
+}
+
+pub(super) fn document(name: &str, content_type: &str, data: &[u8]) -> Option<documents::Reply> {
+    let kind = kind_of(name, content_type);
+    if kind == Kind::Mail {
+        return None;
+    }
+    let reply = documents::read(&ending(name), content_type, kind != Kind::Other, data)?;
+    Some(reply.map(|contents| Contents { text: text::clean(&contents.text), ..contents }))
 }
 
 pub(super) fn readable(name: &str, content_type: &str, data: &[u8]) -> Option<String> {

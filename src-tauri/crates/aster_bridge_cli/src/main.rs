@@ -39,10 +39,14 @@ mod theme;
 
 use std::time::Duration;
 
+use aster_bridge_core::mcp::documents;
 use clap::error::ErrorKind;
 use clap::Parser;
 
 fn main() {
+    if documents::asked(std::env::args_os()) {
+        documents::serve();
+    }
     let code = run();
     output::restore_console();
     std::process::exit(code);

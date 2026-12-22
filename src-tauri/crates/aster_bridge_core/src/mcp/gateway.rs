@@ -1130,8 +1130,8 @@ fn offers() -> Vec<Offer> {
             changes::read_attachment,
             "read_attachment",
             "Read an attachment",
-            "Reads the text in an attached text, CSV, HTML, calendar, or email file. For other kinds of files, \
-             use save_attachment.",
+            "Reads the text in an attached text, CSV, HTML, calendar, email, Word, Excel, PowerPoint, or PDF file. \
+             It can't read scans or pictures. For other kinds of files, use save_attachment.",
             fields(
                 json!({
                     "message_id": {"type": "string", "description": "From search_mail"},

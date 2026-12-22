@@ -28,6 +28,7 @@ mod calendar;
 mod changes;
 mod compose;
 mod contacts;
+pub mod documents;
 pub mod door;
 mod files;
 pub mod gateway;
@@ -53,6 +54,8 @@ mod changes_tests;
 mod compose_tests;
 #[cfg(test)]
 mod contacts_tests;
+#[cfg(test)]
+mod documents_tests;
 #[cfg(test)]
 mod door_tests;
 #[cfg(test)]
