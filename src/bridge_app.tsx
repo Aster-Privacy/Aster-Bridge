@@ -23,7 +23,12 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, ArrowRightStartOnRectangleIcon, QuestionMarkCircleIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
+import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
+import {
+  ArrowRightStartOnRectangleIcon as SolidArrowRightStartOnRectangleIcon,
+  ExclamationTriangleIcon as SolidExclamationTriangleIcon,
+  QuestionMarkCircleIcon as SolidQuestionMarkCircleIcon,
+} from "@heroicons/react/24/solid";
 import i18next from "./i18n";
 import * as api from "@/api";
 import type { BridgeServices, ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
@@ -1059,6 +1064,18 @@ function SidebarNavButton({
   );
 }
 
+function AccountMenuInfoIcon() {
+  return (
+    <svg aria-hidden="true" fill="currentColor" viewBox="0 0 24 24">
+      <path
+        clipRule="evenodd"
+        d="M12 2.25a9.75 9.75 0 1 0 0 19.5 9.75 9.75 0 0 0 0-19.5Zm0 4a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 0 0 0-2.7Zm0 4a1.1 1.1 0 0 0-1.1 1.1v5.3a1.1 1.1 0 1 0 2.2 0v-5.3a1.1 1.1 0 0 0-1.1-1.1Z"
+        fillRule="evenodd"
+      />
+    </svg>
+  );
+}
+
 function AccountMenu({
   email,
   display_address,
@@ -1080,6 +1097,7 @@ function AccountMenu({
   const [show_menu, set_show_menu] = useState(false);
   const [show_sign_out_modal, set_show_sign_out_modal] = useState(false);
   const [greeting, set_greeting] = useState("");
+  const [app_version, set_app_version] = useState("");
   const menu_ref = useRef<HTMLDivElement>(null);
   const pointer_close_ref = useRef(false);
   const shown_address = display_address?.address ?? email;
@@ -1104,6 +1122,11 @@ function AccountMenu({
     const key = account_menu_greeting_key(new Date().getHours());
     set_greeting(t("greeting_with_comma", { greeting: t(key) }));
   }, [show_menu, t]);
+
+  useEffect(() => {
+    if (!show_menu || app_version) return;
+    import("@tauri-apps/api/app").then(({ getVersion }) => getVersion()).then(set_app_version).catch(() => {});
+  }, [show_menu, app_version]);
 
   const copy_email = (value: string | null) => {
     if (!value) return;
@@ -1150,15 +1173,20 @@ function AccountMenu({
           }}
           onPointerDownOutside={() => { pointer_close_ref.current = true; }}
         >
+          <div className="account_menu_logo">
+            <BridgeWordmark />
+          </div>
           <div className="account_menu_card rounded-[18px] px-4 py-4">
             <div className="flex items-center gap-3.5">
-              <UserAvatar
-                email={email || ""}
-                profile_picture={profile_picture}
-                profile_color={profile_color}
-                display_name={display_name}
-                size={48}
-              />
+              <span className={plan_tier ? "plan_ring" : "inline-flex leading-none flex-shrink-0"}>
+                <UserAvatar
+                  email={email || ""}
+                  profile_picture={profile_picture}
+                  profile_color={profile_color}
+                  display_name={display_name}
+                  size={48}
+                />
+              </span>
               <div className="flex flex-col min-w-0 flex-1 gap-0.5">
                 <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
                   {greeting}
@@ -1179,9 +1207,10 @@ function AccountMenu({
                   />
                 </span>
                 <button
-                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
+                  aria-label={shown_address ? `${shown_address}, ${t("copy")}` : undefined}
+                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
                   style={{ color: "var(--text-muted)" }}
-                  title={t("copy_address")}
+                  title={shown_address ?? undefined}
                   type="button"
                   onClick={() => copy_email(shown_address)}
                 >
@@ -1189,9 +1218,10 @@ function AccountMenu({
                 </button>
                 {signs_in_as && (
                   <button
-                    className="text-[11px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
+                    aria-label={`${t("signs_in_as", { email: signs_in_as })}, ${t("copy")}`}
+                    className="text-[11px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
                     style={{ color: "var(--text-muted)" }}
-                    title={t("copy_address")}
+                    title={t("signs_in_as", { email: signs_in_as })}
                     type="button"
                     onClick={() => copy_email(signs_in_as)}
                   >
@@ -1211,37 +1241,47 @@ function AccountMenu({
           </div>
 
           <div className="mt-2 flex flex-col gap-2">
-            <button
-              className="account_menu_tile"
-              type="button"
-              onClick={() => open_menu_link(HELP_CENTER_URL)}
-            >
-              <span className="account_menu_tile_icon">
-                <QuestionMarkCircleIcon className="w-[18px] h-[18px]" />
-              </span>
-              <span className="account_menu_tile_label">{t("help_center")}</span>
-            </button>
-            <button
-              className="account_menu_tile"
-              type="button"
-              onClick={() => open_menu_link(REPORT_BUG_URL)}
-            >
-              <span className="account_menu_tile_icon">
-                <ExclamationTriangleIcon className="w-[18px] h-[18px]" />
-              </span>
-              <span className="account_menu_tile_label">{t("report_bug")}</span>
-            </button>
-            <button
-              className="account_menu_tile"
-              type="button"
-              onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
-            >
-              <span className="account_menu_tile_icon">
-                <ArrowRightStartOnRectangleIcon className="w-[18px] h-[18px]" />
-              </span>
-              <span className="account_menu_tile_label">{t("sign_out")}</span>
-            </button>
+            <div className="account_menu_group">
+              <button
+                className="account_menu_tile"
+                type="button"
+                onClick={() => open_menu_link(HELP_CENTER_URL)}
+              >
+                <span className="account_menu_tile_icon">
+                  <SolidQuestionMarkCircleIcon className="w-[18px] h-[18px]" />
+                </span>
+                <span className="account_menu_tile_label">{t("help_center")}</span>
+              </button>
+              <button
+                className="account_menu_tile"
+                type="button"
+                onClick={() => open_menu_link(REPORT_BUG_URL)}
+              >
+                <span className="account_menu_tile_icon">
+                  <SolidExclamationTriangleIcon className="w-[18px] h-[18px]" />
+                </span>
+                <span className="account_menu_tile_label">{t("report_bug")}</span>
+              </button>
+            </div>
+            <div className="account_menu_group">
+              <button
+                className="account_menu_tile account_menu_tile_danger"
+                type="button"
+                onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
+              >
+                <span className="account_menu_tile_icon">
+                  <SolidArrowRightStartOnRectangleIcon className="w-[18px] h-[18px] stroke-current stroke-[0.85]" />
+                </span>
+                <span className="account_menu_tile_label">{t("sign_out")}</span>
+              </button>
+            </div>
           </div>
+          {app_version && (
+            <p className="account_menu_version">
+              <AccountMenuInfoIcon />
+              <span dir="ltr">{`${t("app_name")} ${app_version}`}</span>
+            </p>
+          )}
         </PopoverContent>
       </Popover>
       <Modal open={show_sign_out_modal} on_close={() => set_show_sign_out_modal(false)}>
