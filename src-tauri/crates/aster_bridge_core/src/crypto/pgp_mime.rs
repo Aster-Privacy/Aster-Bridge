@@ -87,6 +87,10 @@ pub fn is_armored_message(body: &str) -> bool {
     body.trim_start().starts_with(PGP_MESSAGE_ARMOR)
 }
 
+pub fn contains_armored_message(body: &str) -> bool {
+    body.contains(PGP_MESSAGE_ARMOR)
+}
+
 pub fn open_armored_body(
     armored: &str,
     identity_key: Option<&str>,

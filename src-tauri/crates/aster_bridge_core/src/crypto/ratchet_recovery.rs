@@ -694,11 +694,16 @@ fn is_bundle_framing(c: char) -> bool {
 
 fn bundle_attachment_manifest(payload: &str) -> Option<Vec<Value>> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(payload) else {
-        return None;
+        return Some(vec![Value::Null]);
     };
+    if map.get("attachment_count").and_then(Value::as_f64) == Some(0.0) {
+        return Some(Vec::new());
+    }
     match map.get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD) {
         Some(Value::Array(entries)) => Some(entries.clone()),
-        _ => None,
+        Some(_) => Some(vec![Value::Null]),
+        None if map.contains_key("attachment_count") => Some(vec![Value::Null]),
+        None => None,
     }
 }
 
@@ -807,7 +812,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
             body,
             sender_unverified: false,
             sender_held: false,
-            attachment_manifest: None,
+            attachment_manifest: bundle_payload(decrypted).map(|_| vec![Value::Null]),
             details: None,
         };
     }
@@ -1746,7 +1751,16 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         let wrapped = wrap_subject_bundle("x", "y", &[]);
         assert_eq!(extract_subject_bundle(&wrapped).attachment_manifest, Some(Vec::new()));
         let not_a_list = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_manifest\":{}}");
-        assert_eq!(not_a_list.attachment_manifest, None);
+        assert_eq!(not_a_list.attachment_manifest, Some(vec![Value::Null]));
+        let counted = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_count\":0}");
+        assert_eq!(counted.attachment_manifest, Some(Vec::new()));
+        let unlisted = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_count\":2}");
+        assert_eq!(unlisted.attachment_manifest, Some(vec![Value::Null]));
+        for incomplete in ["{\"s\":\"x\"}", "{\"s\":\"x\",\"b\":"] {
+            let opened = extract_subject_bundle(&format!("\u{1}ASTER_BUNDLE_V2\u{1}{incomplete}"));
+            assert_eq!(opened.attachment_manifest, Some(vec![Value::Null]));
+        }
+        assert_eq!(extract_subject_bundle("plain body").attachment_manifest, None);
     }
 
     const DETAILS_FIXTURE: &str = "{\"v\":1,\"from_name\":\"Ana Real\",\"to\":[{\"name\":\"\",\"email\":\"bo@astermail.org\"},{\"name\":\"Cy Real\",\"email\":\"cy@astermail.org\"}],\"cc\":[{\"name\":\"Di Real\",\"email\":\"di@astermail.org\"}],\"sent_at\":\"2026-11-12T10:15:00.000Z\"}";
