@@ -109,6 +109,11 @@ fn last_used(app: &Value) -> String {
     }
 }
 
+const WAYS_TO_START: [(&str, &str); 2] = [
+    ("Run Aster Bridge in the background", "aster-bridge service install"),
+    ("Run it in this window", "aster-bridge serve"),
+];
+
 pub fn home(out: &Output, overview: &Value, running: bool) {
     let apps = list(overview, "apps");
     let turned_on = is_on(overview, "on");
@@ -148,7 +153,7 @@ pub fn home(out: &Output, overview: &Value, running: bool) {
         steps.push(("Turn AI apps on", "aster-bridge mcp start"));
     }
     if !running {
-        steps.push(("Start Aster Bridge", "aster-bridge serve"));
+        steps.extend(WAYS_TO_START);
     }
     steps.push(("Connect another app", "aster-bridge mcp connect"));
     steps.push(("Watch them work", "aster-bridge mcp watch"));
@@ -183,7 +188,8 @@ pub fn connected(out: &Output, done: &Connected) {
     }
     if !done.running {
         out.blank();
-        out.line("AI apps work while Aster Bridge is running. To start it, run: aster-bridge serve");
+        out.line("AI apps work while Aster Bridge is running.");
+        next(out, &WAYS_TO_START);
     }
     if done.introduce {
         out.blank();
@@ -473,7 +479,9 @@ pub fn check(out: &Output, ready: bool, running: bool, on: bool, apps: &[Checked
     let mut fix = |text: String, command: String| steps.push((text, command));
     row(running, if running { "Aster Bridge is running" } else { "Aster Bridge isn't running" }.to_string());
     if !running {
-        fix("Start Aster Bridge".to_string(), "aster-bridge serve".to_string());
+        for (text, command) in WAYS_TO_START {
+            fix(text.to_string(), command.to_string());
+        }
     }
     row(on, if on { "AI apps are on" } else { "AI apps are off" }.to_string());
     if !on {

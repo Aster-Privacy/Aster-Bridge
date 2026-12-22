@@ -372,6 +372,20 @@ fn a_failed_reconnect_keeps_the_old_access() {
 }
 
 #[test]
+fn a_closed_bridge_offers_to_run_in_the_background_first() {
+    let env = Env::new();
+    env.login();
+    let connected = env.run(&["mcp", "connect", "claude"]);
+    let home = env.run(&["mcp"]);
+    let checked = env.run(&["mcp", "check"]);
+    for run in [connected, home, checked] {
+        let background = run.stdout.find("aster-bridge service install");
+        let window = run.stdout.find("aster-bridge serve\n");
+        assert!(background.is_some() && background < window, "{}", run.stdout);
+    }
+}
+
+#[test]
 fn connecting_again_keeps_one_app_and_its_access() {
     let env = Env::new();
     env.login();
