@@ -655,7 +655,7 @@ pub fn forgotten(out: &Output, app: &Value, address: &str) {
     let (title, more) = forgotten_words(app, address);
     out.banner(Tone::Good, &title);
     if let Some(more) = more {
-        out.line(format!("{more}"));
+        out.line(more);
     }
 }
 
