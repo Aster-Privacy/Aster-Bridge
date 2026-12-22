@@ -34,6 +34,7 @@ import i18next from "./i18n";
 import * as api from "@/api";
 import { AiAppsPanel, type AiAppsTools, type AiAppsView } from "@/ai_apps_panel";
 import { ai_apps_page } from "@/lib/ai_apps";
+import { startup_problem } from "@/lib/autostart";
 import { AiRequestDialog, use_ai_requests } from "@/ai_request_dialog";
 import type { BridgeServices, ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
 import {
@@ -2488,18 +2489,8 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
       show_toast(enabled ? t("toast_autolaunch_enabled") : t("toast_autolaunch_disabled"), "success");
     } catch (autostart_error) {
       set_autostart(!new_value);
-      const is_windows = navigator.userAgent.includes("Windows");
-      if (autostart_error === "autostart_machine_wide" && is_windows) {
-        show_toast(t("toast_autolaunch_failed_machine_wide"), "info", 8000);
-      } else {
-        show_toast(
-          autostart_error === "autostart_access_denied"
-            ? t("toast_autolaunch_failed_access_denied")
-            : t("toast_autolaunch_failed"),
-          "error",
-          5000,
-        );
-      }
+      const failure = startup_problem(autostart_error, navigator.userAgent.includes("Windows"));
+      show_toast(t(failure.key), failure.type, failure.duration);
       await sync_service_settings();
     }
     set_autostart_loading(false);

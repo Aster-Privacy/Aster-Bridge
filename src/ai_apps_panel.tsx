@@ -65,6 +65,7 @@ import {
   sentence_part,
   unreachable_key,
 } from "@/lib/ai_apps";
+import { startup_problem } from "@/lib/autostart";
 
 const REFRESH_MS = 4000;
 const LOG_DAYS = 90;
@@ -91,6 +92,47 @@ function use_refresh(refresh: () => Promise<void>) {
     }, REFRESH_MS);
     return () => clearInterval(timer);
   }, [refresh]);
+}
+
+function StartupOffer({ tools }: { tools: AiAppsTools }) {
+  const { t } = useTranslation();
+  const [offered, set_offered] = useState(false);
+  const [checked, set_checked] = useState(false);
+  const [busy, set_busy] = useState(false);
+
+  useEffect(() => {
+    let is_open = true;
+    api.get_autostart_enabled()
+      .then((enabled) => { if (is_open) set_offered(!enabled); })
+      .catch(() => undefined);
+    return () => { is_open = false; };
+  }, []);
+
+  const change = async (wanted: boolean) => {
+    set_checked(wanted);
+    set_busy(true);
+    try {
+      const enabled = await api.set_autostart_enabled(wanted);
+      set_checked(enabled);
+      tools.toast(t(enabled ? "toast_autolaunch_enabled" : "toast_autolaunch_disabled"), "success");
+    } catch (error) {
+      set_checked(!wanted);
+      const failure = startup_problem(error, navigator.userAgent.includes("Windows"));
+      tools.toast(t(failure.key), failure.type, failure.duration);
+    }
+    set_busy(false);
+  };
+
+  if (!offered) return null;
+  return (
+    <IslandSection className="mt-4" divided>
+      <IslandRow
+        description={t("ai_startup_hint")}
+        label={t("launch_on_startup")}
+        toggle={{ checked, on_change: change, disabled: busy, aria_label: t("launch_on_startup") }}
+      />
+    </IslandSection>
+  );
 }
 
 function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: string | null; apps: AiAppsOverview["apps"]; introduced: boolean; on: boolean; tools: AiAppsTools; on_close: () => void }) {
@@ -161,6 +203,7 @@ function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: st
               </pre>
             )}
             {unreachable && <p className="mt-3 text-[13px] text-txt-muted">{t(unreachable)}</p>}
+            <StartupOffer tools={tools} />
           </ModalBody>
           <ModalActions>
             {connected.paste && (

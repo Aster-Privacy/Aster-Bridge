@@ -559,6 +559,7 @@ const en = {
   ai_connected_added: "If {{app}} is open, restart it. Then ask it about your mail.",
   ai_connected_paste_title: "Finish in {{app}}",
   ai_connected_paste: "Add this to the MCP settings of {{app}}, then restart it.",
+  ai_startup_hint: "AI apps work only while Aster Bridge is running.",
   ai_done: "Done",
   ai_mode_read_only: "Read only",
   ai_mode_read_only_line: "Finds and reads mail, and never changes anything.",
