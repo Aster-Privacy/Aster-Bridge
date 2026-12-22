@@ -25,7 +25,7 @@ use uuid::Uuid;
 use super::args::Args;
 use super::changes::{finished, quiet, Desk, Job, Plan};
 use super::contacts::{explain, tell, text_edit, texts_in, written, Difference};
-use super::mail::{framed, Answer, Stop};
+use super::mail::{framed, now_line, Answer, Stop};
 use super::policy::{Action, Edit};
 use super::requests::Preview;
 use super::text;
@@ -440,7 +440,8 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
     let limit = limit.unwrap_or(DEFAULT_EVENTS).min(MOST_EVENTS);
     let start = args.number("start", 0).map_err(Stop::Explain)?.unwrap_or(0);
     finished(args)?;
-    let zone_line = format!("Times are in {}.", zone.name());
+    let now = DateTime::from_timestamp(desk.now, 0).unwrap_or_default();
+    let zone_line = format!("Times are in {}. {}", zone.name(), now_line(now, zone));
 
     if let Some(id) = id {
         let shown = in_full(desk, known(desk, &id)?, zone);
@@ -506,14 +507,15 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
             0 => format!("No events match from {range}. To look further, set \"from\" and \"to\"."),
             count => format!("No more events. There are {count} from {range}."),
         };
+        let text = format!("{text}\n{zone_line}");
         return Ok(tell(Action::ReadCalendar, with_warnings(text, is_partial, desk.calendar.lost_some), 0));
     }
-    let shown: Vec<String> = rows
-        .iter()
-        .skip(start)
-        .take(limit)
-        .map(|row| in_short(row, zone, !words.is_empty()))
-        .collect();
+    let shown = text::fitting(
+        rows.iter()
+            .skip(start)
+            .take(limit)
+            .map(|row| in_short(row, zone, !words.is_empty())),
+    );
     let items = shown.len();
     let mut text = format!("{}\n{zone_line}", framed(OPENING, "events", &shown.join("\n")));
     let next = start + items;

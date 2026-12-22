@@ -83,6 +83,7 @@ pub enum Edit {
 pub enum Action {
     ListFolders,
     SearchMail,
+    WhatsNew,
     ReadMessage,
     ReadConversation,
     SaveDraft,
@@ -215,6 +216,7 @@ impl Action {
         match self {
             Action::ListFolders => "list_folders",
             Action::SearchMail => "search_mail",
+            Action::WhatsNew => "whats_new",
             Action::ReadMessage => "read_message",
             Action::ReadConversation => "read_conversation",
             Action::SaveDraft => "save_draft",
@@ -253,6 +255,7 @@ impl Action {
         match self {
             Action::ListFolders
             | Action::SearchMail
+            | Action::WhatsNew
             | Action::ReadMessage
             | Action::ReadConversation => Ability::ReadMail,
             Action::SaveDraft | Action::SendMail(..) | Action::Unsubscribe => Ability::WriteMail,
@@ -289,6 +292,7 @@ impl Action {
             self,
             Action::ListFolders
                 | Action::SearchMail
+                | Action::WhatsNew
                 | Action::ReadMessage
                 | Action::ReadConversation
                 | Action::ReadAttachment

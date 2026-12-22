@@ -149,6 +149,8 @@ async fn an_ai_app_connects_and_reads_mail() {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["annotations"]["readOnlyHint"].is_boolean());
             assert!(tool["annotations"]["destructiveHint"].is_boolean());
+            assert!(tool["annotations"]["idempotentHint"].is_boolean());
+            assert!(!tool["title"].as_str().unwrap().is_empty());
             assert!(tool["description"].is_string());
             let sends = [
                 "send_mail", "send_draft", "forward_message", "respond_to_invitation", "send_invitation",
@@ -483,4 +485,39 @@ async fn checking_for_changed_tools_does_not_count_as_using_the_app() {
     assert_ne!(last_used(), before);
     let wrong = Pass { app_id: &desk.app_id, token: "aster_mcp_wrong" };
     assert!(door::peek(dir.path(), &wrong).await.unwrap().is_err());
+}
+
+#[tokio::test]
+async fn an_app_is_told_where_to_find_the_current_time() {
+    let (desk, dir) = connected();
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    let hello = client.start("2025-11-25").await;
+    let instructions = hello["instructions"].as_str().unwrap();
+    assert!(instructions.contains("For the current date and time, use list_folders"), "{instructions}");
+}
+
+#[tokio::test]
+async fn an_app_can_offer_ready_made_prompts() {
+    let (desk, dir) = connected();
+    let _door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    let hello = client.start("2025-11-25").await;
+    assert!(hello["capabilities"]["prompts"].is_object(), "{hello}");
+    let listed = client.ask("prompts/list", json!({})).await;
+    let prompts = listed["result"]["prompts"].as_array().unwrap().clone();
+    let names: Vec<&str> = prompts.iter().map(|prompt| prompt["name"].as_str().unwrap()).collect();
+    assert_eq!(names, ["catch_up", "draft_reply", "find_file", "clean_up_newsletters", "plan_week"]);
+    for prompt in &prompts {
+        assert!(!prompt["title"].as_str().unwrap().is_empty() && !prompt["description"].as_str().unwrap().is_empty());
+        let shown = client.ask("prompts/get", json!({"name": prompt["name"]})).await;
+        let message = &shown["result"]["messages"][0];
+        let text = message["content"]["text"].as_str().unwrap_or_else(|| panic!("{shown}"));
+        assert_eq!(message["role"], "user");
+        assert!(!text.contains("Lunch") && !text.contains("rosa@"), "{text}");
+        for word in text.split(|ch: char| !ch.is_ascii_alphanumeric() && ch != '_').filter(|word| word.contains('_')) {
+            assert!(super::gateway::catalog().iter().any(|tool| tool.name == word), "{word}");
+        }
+    }
+    let missing = client.ask("prompts/get", json!({"name": "rob_a_bank"})).await;
+    assert_eq!(missing["error"]["code"], -32602, "{missing}");
 }

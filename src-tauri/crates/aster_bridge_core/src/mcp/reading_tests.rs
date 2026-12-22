@@ -726,6 +726,7 @@ async fn every_tool_describes_itself() {
         [
             "list_folders",
             "search_mail",
+            "whats_new",
             "read_message",
             "read_conversation",
             "save_draft",
@@ -872,4 +873,52 @@ async fn a_blocked_address_is_recognized_inside_punctuation() {
     for text in ["notspam@evil.test", "spam@evil.test.example", "hara@friends.test", "spam@notevil.test"] {
         assert!(!blocks.names_hidden(text), "{text}");
     }
+}
+
+#[tokio::test]
+async fn a_long_list_of_folders_continues() {
+    let desk = desk();
+    desk.ok("list_folders", json!({})).await;
+    desk.db
+        .with_conn(|conn| {
+            (0..600).try_for_each(|number| {
+                conn.execute(
+                    "INSERT INTO jmap_mailbox (id, name, parent_id, role, sort_order, folder_label)
+                     VALUES (?1, ?2, NULL, NULL, 100, ?1)",
+                    [format!("f{number}"), format!("{number} {}", "n".repeat(90))],
+                )
+                .map(|_| ())
+            })
+        })
+        .unwrap();
+    let mut start = 0;
+    let mut seen = 0;
+    loop {
+        let text = desk.ok("list_folders", json!({"start": start})).await;
+        assert!(text.len() < 40_000, "{}", text.len());
+        seen += text.matches("unread of").count();
+        let Some((_, next)) = text.split_once("\"start\": ") else {
+            break;
+        };
+        start = next.split('.').next().unwrap().parse::<usize>().unwrap();
+    }
+    assert_eq!(seen, 606);
+    let past = desk.refused("list_folders", json!({"start": 900})).await;
+    assert!(past.contains("There are 606 folders"), "{past}");
+}
+
+#[test]
+fn the_current_time_names_its_zone() {
+    let now = chrono::DateTime::from_timestamp(NOW, 0).unwrap();
+    assert_eq!(
+        super::mail::now_line(now, chrono_tz::America::New_York),
+        "Now: Wednesday, 2025-12-17 14:33 -05:00 (America/New_York)."
+    );
+}
+
+#[tokio::test]
+async fn the_folder_list_tells_the_current_time() {
+    let text = desk().ok("list_folders", json!({})).await;
+    let today = chrono::Utc::now().format("%Y-%m-").to_string();
+    assert!(text.starts_with("Now: ") && text.contains(&today) && text.contains("(UTC)"), "{text}");
 }

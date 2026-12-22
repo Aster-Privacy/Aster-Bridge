@@ -34,10 +34,12 @@ mod files;
 pub mod gateway;
 pub mod keys;
 mod mail;
+mod news;
 pub mod manage;
 pub mod people;
 pub mod policy;
 mod places;
+mod prompts;
 mod quotes;
 pub mod relay;
 mod rules;
@@ -81,6 +83,8 @@ mod quotes_tests;
 mod reading_tests;
 #[cfg(test)]
 mod relay_tests;
+#[cfg(test)]
+mod news_tests;
 #[cfg(test)]
 mod requests_tests;
 #[cfg(test)]

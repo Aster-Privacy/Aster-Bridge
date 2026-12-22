@@ -319,6 +319,8 @@ fn action_name(event: &Value) -> &'static str {
         "list_folders" => "Look at your folders",
         "search_mail" if happened => "Searched mail",
         "search_mail" => "Search mail",
+        "whats_new" if happened => "Checked for new mail",
+        "whats_new" => "Check for new mail",
         "read_message" => "Read a message",
         "read_conversation" => "Read a conversation",
         "save_draft" if happened => "Saved a draft",
@@ -732,13 +734,14 @@ mod tests {
     use crate::cli::{ColorChoice, ThemeChoice};
     use serde_json::json;
 
-    const ACTIONS: [&str; 33] = [
+    const ACTIONS: [&str; 34] = [
         "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
         "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment",
         "read_contacts", "change_contact", "delete_contact", "delete_rule", "read_calendar", "change_event",
         "trash_event", "read_rules", "change_rule", "read_aliases", "change_alias", "delete_alias",
         "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender",
         "unblock_sender", "unsubscribe",
+        "whats_new",
     ];
 
     fn name(action: &str, outcome: &str) -> &'static str {

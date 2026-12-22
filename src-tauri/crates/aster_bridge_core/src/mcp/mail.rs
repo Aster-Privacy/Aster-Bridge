@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
+use chrono_tz::Tz;
 use rand::RngCore;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
@@ -31,17 +32,18 @@ use super::blocks::BlockSet;
 use super::{quotes, text};
 use crate::db::{CachedMessage, Database, JmapMailboxRow};
 use crate::folders::is_custom_label;
+use crate::ics;
 use crate::message_render::{detect_html, sender_unverified};
 use crate::sync::poller::RATCHET_PLACEHOLDER;
 
-const DEFAULT_HITS: usize = 20;
-const MAX_HITS: usize = 50;
+pub(super) const DEFAULT_HITS: usize = 20;
+pub(super) const MAX_HITS: usize = 50;
 const MAX_LIST_BYTES: usize = 20_000;
 const MAX_QUERY_CHARS: usize = 500;
 pub(super) const PART_CHARS: usize = 16_000;
 const PREVIEW_CHARS: usize = 160;
 const PREVIEW_SOURCE_BYTES: usize = 200_000;
-const VISIBLE_BATCH: usize = 100;
+pub(super) const VISIBLE_BATCH: usize = 100;
 const MAX_CONVERSATION: usize = 10;
 const MAX_EARLIER: usize = 20;
 const MAX_ATTACHMENT_NAMES: usize = 10;
@@ -73,8 +75,8 @@ impl From<String> for Stop {
 }
 
 pub(super) struct Mailbox<'a> {
-    db: &'a Database,
-    blocks: &'a BlockSet,
+    pub(super) db: &'a Database,
+    pub(super) blocks: &'a BlockSet,
 }
 
 pub(super) struct Folder {
@@ -206,7 +208,8 @@ impl<'a> Mailbox<'a> {
     }
 }
 
-pub(super) fn list_folders(mailbox: &Mailbox<'_>, args: Args) -> Result<Answer, Stop> {
+pub(super) fn list_folders(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, Stop> {
+    let start = args.number("start", 0).map_err(Stop::Explain)?.unwrap_or(0);
     args.finish().map_err(Stop::Explain)?;
     let rows: Vec<(String, String, bool)> = mailbox.db.with_conn(|conn| {
         conn.prepare("SELECT aster_id, folder, (flags & 1) = 0 FROM message_cache")?
@@ -228,19 +231,31 @@ pub(super) fn list_folders(mailbox: &Mailbox<'_>, args: Args) -> Result<Answer, 
         }
     }
     let folders = mailbox.folders()?;
-    let lines: Vec<String> = folders
-        .iter()
-        .map(|folder| {
-            let (total, unread) = counts
-                .get(&folder.row.folder_label)
-                .copied()
-                .unwrap_or_default();
-            format!("{}: {unread} unread of {total}", folder.path)
-        })
-        .collect();
+    let lines = text::fitting(folders.iter().skip(start).map(|folder| {
+        let (total, unread) = counts
+            .get(&folder.row.folder_label)
+            .copied()
+            .unwrap_or_default();
+        format!("{}: {unread} unread of {total}", folder.path)
+    }));
+    if lines.is_empty() && start > 0 {
+        return Err(Stop::Explain(format!(
+            "\"start\" is past the end. There are {} folders.",
+            folders.len()
+        )));
+    }
+    let mut text = format!("{}\n{}", now_line(Utc::now(), ics::host_tz()), lines.join("\n"));
+    let next = start + lines.len();
+    if next < folders.len() {
+        text.push_str(&format!(
+            "\nShowing {} of {} folders. For more, use \"start\": {next}.",
+            lines.len(),
+            folders.len()
+        ));
+    }
     Ok(Answer {
-        text: lines.join("\n"),
-        items: folders.len(),
+        text,
+        items: lines.len(),
     })
 }
 
@@ -440,21 +455,7 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
         .take(limit)
         .map(|position| position.id.clone())
         .collect();
-    let messages = mailbox.db.get_cached_messages(&ids, true)?;
-    let attached = with_attachments(mailbox.db, &ids)?;
-    let folders = mailbox.folder_names()?;
-
-    let mut text = String::new();
-    let mut shown = 0;
-    for id in &ids {
-        if text.len() > MAX_LIST_BYTES {
-            break;
-        }
-        if let Some(message) = messages.get(id) {
-            text.push_str(&hit(mailbox, message, &folders, attached.contains(id)));
-        }
-        shown += 1;
-    }
+    let (mut text, shown) = listed(mailbox, &ids)?;
     if shown == 0 {
         return Ok(Answer {
             text: "No messages match.".to_string(),
@@ -471,6 +472,25 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
         text: text.trim_end().to_string(),
         items: shown,
     })
+}
+
+pub(super) fn listed(mailbox: &Mailbox<'_>, ids: &[String]) -> Result<(String, usize), Stop> {
+    let messages = mailbox.db.get_cached_messages(ids, true)?;
+    let attached = with_attachments(mailbox.db, ids)?;
+    let folders = mailbox.folder_names()?;
+
+    let mut text = String::new();
+    let mut shown = 0;
+    for id in ids {
+        if text.len() > MAX_LIST_BYTES {
+            break;
+        }
+        if let Some(message) = messages.get(id) {
+            text.push_str(&hit(mailbox, message, &folders, attached.contains(id)));
+        }
+        shown += 1;
+    }
+    Ok((text, shown))
 }
 
 fn with_attachments(db: &Database, ids: &[String]) -> Result<Vec<String>, String> {
@@ -512,6 +532,11 @@ fn hit(
         }
     }
     entry
+}
+
+pub(super) fn now_line(now: DateTime<Utc>, zone: Tz) -> String {
+    let now = now.with_timezone(&zone).format("%A, %Y-%m-%d %H:%M %:z");
+    format!("Now: {now} ({}).", zone.name())
 }
 
 pub(super) fn when(date: Option<&str>, format: &str) -> String {

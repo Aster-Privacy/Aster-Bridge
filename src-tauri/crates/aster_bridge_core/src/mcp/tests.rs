@@ -64,8 +64,9 @@ fn all_abilities(mode: Mode) -> Access {
     }
 }
 
-const READS: [Action; 9] = [
+const READS: [Action; 10] = [
     Action::ListFolders,
+    Action::WhatsNew,
     Action::SearchMail,
     Action::ReadMessage,
     Action::ReadConversation,

@@ -17,7 +17,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use super::text::{clean, from_html, line, page};
+use super::text::{clean, fitting, from_html, line, page, MOST_LISTED};
 
 #[test]
 fn html_keeps_its_paragraphs() {
@@ -304,6 +304,32 @@ fn long_text_comes_in_parts() {
     let (last, end) = page(&text, 20, 10);
     assert_eq!((last.chars().count(), end), (5, None));
     assert_eq!(page(&text, 99, 10), (String::new(), None));
+}
+
+#[test]
+fn a_part_stays_small_in_every_script() {
+    let text = "\u{6f22}".repeat(25);
+    let (first, next) = page(&text, 0, 10);
+    assert_eq!((first.chars().count(), next), (6, Some(6)));
+    let mut read = 0;
+    let mut start = Some(0);
+    while let Some(from) = start {
+        let (part, next) = page(&text, from, 10);
+        read += part.chars().count();
+        start = next;
+    }
+    assert_eq!(read, 25);
+}
+
+#[test]
+fn a_list_stops_before_it_gets_too_long() {
+    let short = vec!["a".to_string(); 3];
+    assert_eq!(fitting(short.clone().into_iter()), short);
+    let long = (0..100).map(|_| "b".repeat(1000));
+    assert_eq!(fitting(long).len(), MOST_LISTED / 1000);
+    let huge = ["c".repeat(MOST_LISTED * 2), "d".to_string()];
+    assert_eq!(fitting(huge.into_iter()).len(), 1);
+    assert!(fitting(std::iter::empty()).is_empty());
 }
 
 #[test]

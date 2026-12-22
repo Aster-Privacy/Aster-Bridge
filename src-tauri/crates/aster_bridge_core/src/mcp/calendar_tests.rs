@@ -1108,3 +1108,20 @@ async fn a_long_list_of_free_time_says_where_to_continue() {
     assert!(text.contains("\"from\": \"2025-12-25\""), "{text}");
     assert_eq!(diary.outcomes(), [("read_calendar".to_string(), 3, Outcome::Done)]);
 }
+
+#[tokio::test]
+async fn long_titles_do_not_make_the_list_too_long() {
+    let diary = diary().await;
+    for number in 0..100 {
+        diary.add(&format!("{number} {}", "t".repeat(480)), "2026-01-10", json!({}));
+    }
+    let text = diary.ok("find_events", json!({"limit": 100})).await;
+    assert!(text.len() < 40_000, "{}", text.len());
+    assert!(text.contains(" of 100 events") && text.contains("\"start\": "));
+}
+
+#[tokio::test]
+async fn the_event_list_tells_the_current_time() {
+    let text = diary().await.ok("find_events", json!({})).await;
+    assert!(text.contains("Now: Wednesday, 2025-12-17"), "{text}");
+}
