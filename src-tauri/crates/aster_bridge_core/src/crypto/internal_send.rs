@@ -151,6 +151,33 @@ pub fn claims_aster_identity(db: &Database, address: &str) -> bool {
     )
 }
 
+fn is_plain_address(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !address.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | '"'))
+        && !domain.contains('@')
+}
+
+pub fn unsigned_sender_needs_notice(db: &Database, address: &str) -> bool {
+    let address = address.trim().trim_end_matches('.');
+    if !is_plain_address(address) || is_internal_address(address) {
+        return true;
+    }
+    let Some(scope) = db.aster_sender_scope() else {
+        return true;
+    };
+    if address_domain(address).is_some_and(|domain| scope.custom_domains.contains(&domain)) {
+        return true;
+    }
+    match read_recipient_pin(db, &scope.account_id, address) {
+        Ok(read) => read.pin.as_ref().is_some_and(|pin| pin.hosted),
+        Err(_) => true,
+    }
+}
+
 pub const SELF_TO_PLACEHOLDER: &str = "bridge_self_to_placeholder";
 
 pub fn take_self_to_placeholder(payload: &mut Value) -> Option<String> {
@@ -3169,6 +3196,43 @@ secret body
         assert!(!claims_aster_identity(&db, "eve@hosted.example"));
         assert!(!claims_aster_identity(&db, "frank@hosted.example"));
         assert!(!claims_aster_identity(&db, "x@example.com"));
+    }
+
+    #[test]
+    fn an_unsigned_sender_needs_no_notice_only_when_known_to_be_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        assert!(unsigned_sender_needs_notice(&db, "carol@example.com"));
+
+        db.set_aster_sender_scope(AsterSenderScope {
+            account_id: "account-1".to_string(),
+            custom_domains: vec!["mydomain.example".to_string()],
+            ..Default::default()
+        });
+        db.recipient_pin_put(
+            &pin_id("account-1", "dana@hosted.example"),
+            &RecipientPin { hosted: true, ..RecipientPin::default() },
+        )
+        .unwrap();
+        for outside in ["carol@example.com", " Carol@Example.com ", "erin@hosted.example"] {
+            assert!(!unsigned_sender_needs_notice(&db, outside), "{outside}");
+        }
+        for flagged in [
+            "",
+            "   ",
+            "not an address",
+            "@example.com",
+            "carol@",
+            "carol@example.com, bob@astermail.org",
+            "carol@example.com@example.net",
+            "bob@astermail.org",
+            "Bob@Aster.CX.",
+            "noreply@astermail.org",
+            "anyone@MyDomain.example.",
+            "dana@hosted.example",
+        ] {
+            assert!(unsigned_sender_needs_notice(&db, flagged), "{flagged}");
+        }
     }
 
     #[tokio::test]
