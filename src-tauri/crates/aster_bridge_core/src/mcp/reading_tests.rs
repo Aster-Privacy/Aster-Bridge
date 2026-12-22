@@ -726,6 +726,7 @@ async fn every_tool_describes_itself() {
         [
             "list_folders",
             "search_mail",
+            "whats_new",
             "read_message",
             "read_conversation",
             "save_draft",

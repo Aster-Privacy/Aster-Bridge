@@ -36,14 +36,14 @@ use crate::ics;
 use crate::message_render::{detect_html, sender_unverified};
 use crate::sync::poller::RATCHET_PLACEHOLDER;
 
-const DEFAULT_HITS: usize = 20;
-const MAX_HITS: usize = 50;
+pub(super) const DEFAULT_HITS: usize = 20;
+pub(super) const MAX_HITS: usize = 50;
 const MAX_LIST_BYTES: usize = 20_000;
 const MAX_QUERY_CHARS: usize = 500;
 pub(super) const PART_CHARS: usize = 16_000;
 const PREVIEW_CHARS: usize = 160;
 const PREVIEW_SOURCE_BYTES: usize = 200_000;
-const VISIBLE_BATCH: usize = 100;
+pub(super) const VISIBLE_BATCH: usize = 100;
 const MAX_CONVERSATION: usize = 10;
 const MAX_EARLIER: usize = 20;
 const MAX_ATTACHMENT_NAMES: usize = 10;
@@ -75,8 +75,8 @@ impl From<String> for Stop {
 }
 
 pub(super) struct Mailbox<'a> {
-    db: &'a Database,
-    blocks: &'a BlockSet,
+    pub(super) db: &'a Database,
+    pub(super) blocks: &'a BlockSet,
 }
 
 pub(super) struct Folder {
@@ -455,21 +455,7 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
         .take(limit)
         .map(|position| position.id.clone())
         .collect();
-    let messages = mailbox.db.get_cached_messages(&ids, true)?;
-    let attached = with_attachments(mailbox.db, &ids)?;
-    let folders = mailbox.folder_names()?;
-
-    let mut text = String::new();
-    let mut shown = 0;
-    for id in &ids {
-        if text.len() > MAX_LIST_BYTES {
-            break;
-        }
-        if let Some(message) = messages.get(id) {
-            text.push_str(&hit(mailbox, message, &folders, attached.contains(id)));
-        }
-        shown += 1;
-    }
+    let (mut text, shown) = listed(mailbox, &ids)?;
     if shown == 0 {
         return Ok(Answer {
             text: "No messages match.".to_string(),
@@ -486,6 +472,25 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
         text: text.trim_end().to_string(),
         items: shown,
     })
+}
+
+pub(super) fn listed(mailbox: &Mailbox<'_>, ids: &[String]) -> Result<(String, usize), Stop> {
+    let messages = mailbox.db.get_cached_messages(ids, true)?;
+    let attached = with_attachments(mailbox.db, ids)?;
+    let folders = mailbox.folder_names()?;
+
+    let mut text = String::new();
+    let mut shown = 0;
+    for id in ids {
+        if text.len() > MAX_LIST_BYTES {
+            break;
+        }
+        if let Some(message) = messages.get(id) {
+            text.push_str(&hit(mailbox, message, &folders, attached.contains(id)));
+        }
+        shown += 1;
+    }
+    Ok((text, shown))
 }
 
 fn with_attachments(db: &Database, ids: &[String]) -> Result<Vec<String>, String> {

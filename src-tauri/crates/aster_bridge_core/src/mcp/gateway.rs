@@ -26,7 +26,7 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
-use tokio::sync::{watch, Mutex};
+use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::time::Instant;
 
 use super::activity::{self, Outcome};
@@ -40,6 +40,7 @@ use super::changes::{self, Desk, Plan, Prepare};
 use super::contacts;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
+use super::news;
 use super::people::{self, Own};
 use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Progress, Requests, Verdict, Waiting};
@@ -102,6 +103,7 @@ type Read = fn(&Mailbox<'_>, Args) -> Result<Answer, Stop>;
 #[derive(Clone, Copy)]
 enum Run {
     Read(Read),
+    News,
     Change(Prepare),
 }
 
@@ -113,6 +115,8 @@ struct Offer {
 
 const CHECK_REQUEST: &str = "check_request";
 pub(super) const REPLY_WITHIN: Duration = Duration::from_secs(40);
+const WAITS_AT_ONCE: usize = 4;
+const LOOK_FOR_MAIL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
 pub struct Gateway {
     ctx: Arc<JmapContext>,
@@ -121,6 +125,7 @@ pub struct Gateway {
     stopped: watch::Receiver<Option<StopReason>>,
     requests: Requests,
     turns: Mutex<()>,
+    waits: Semaphore,
     downloads: Option<PathBuf>,
 }
 
@@ -136,8 +141,32 @@ impl Clock {
     }
 }
 
+struct News {
+    app_id: String,
+    token: zeroize::Zeroizing<String>,
+    args: Value,
+    clock: Clock,
+}
+
+impl News {
+    fn look(&self, db: &Database, seen: i64, is_last: bool) -> Result<Result<Reply, i64>, Reply> {
+        let app = admitted(apps::recognize(db, &self.app_id, &self.token))?;
+        let newest = news::newest(db).map_err(|error| Reply::trouble(&error))?;
+        if !is_last && newest == seen && refusal(&app, Action::WhatsNew).is_none() {
+            return Ok(Err(newest));
+        }
+        let (reply, items, outcome) = read(db, &app, Action::WhatsNew, news::whats_new, self.args.clone());
+        if !is_last && items == 0 && outcome == Outcome::Done {
+            return Ok(Err(newest));
+        }
+        note(db, &app, Action::WhatsNew, items, outcome, self.clock.now())?;
+        Ok(Ok(reply))
+    }
+}
+
 enum Step {
     Done(Reply),
+    Wait(News, i64),
     Change(Change),
     Check { app_id: String, id: String },
 }
@@ -177,6 +206,7 @@ impl Gateway {
             stopped,
             requests: Requests::default(),
             turns: Mutex::new(()),
+            waits: Semaphore::new(WAITS_AT_ONCE),
             downloads: dirs::download_dir(),
         }
     }
@@ -319,6 +349,14 @@ impl Gateway {
                         note(db, &app, action, items, outcome, now)?;
                         Ok(Step::Done(reply))
                     }
+                    Run::News => {
+                        let news = News { app_id, token, args, clock };
+                        let is_last = news::longest_wait(&news.args).is_zero();
+                        Ok(match news.look(db, -1, is_last)? {
+                            Ok(reply) => Step::Done(reply),
+                            Err(newest) => Step::Wait(news, newest),
+                        })
+                    }
                     Run::Change(prepare) => Ok(Step::Change(Change {
                         key: key_of(&tool, &args),
                         app,
@@ -332,8 +370,35 @@ impl Gateway {
             .await;
         match step {
             Ok(Step::Done(reply)) | Err(reply) => Said::Done(reply),
+            Ok(Step::Wait(news, newest)) => Said::Done(self.wait_for_mail(news, newest).await),
             Ok(Step::Check { app_id, id }) => Said::Done(self.wait_for(&app_id, &id).await),
             Ok(Step::Change(change)) => self.start(change, in_app).await,
+        }
+    }
+
+    async fn wait_for_mail(&self, news: News, mut seen: i64) -> Reply {
+        let place = self.waits.try_acquire();
+        let until = match place {
+            Ok(_) => news.clock.since + news::longest_wait(&news.args),
+            Err(_) => Instant::now(),
+        };
+        let news = Arc::new(news);
+        loop {
+            tokio::time::sleep_until(until.min(Instant::now() + LOOK_FOR_MAIL)).await;
+            let is_last = Instant::now() >= until;
+            let looking = news.clone();
+            match self.with_db(move |db| looking.look(db, seen, is_last)).await {
+                Ok(Err(newest)) => seen = newest,
+                Ok(Ok(mut reply)) => {
+                    if place.is_err() && !reply.failed {
+                        reply.text.push_str(
+                            "\nAster Bridge is already waiting for new mail in other requests, so this one didn't wait.",
+                        );
+                    }
+                    return reply;
+                }
+                Err(reply) => return reply,
+            }
         }
     }
 
@@ -1014,6 +1079,24 @@ fn offers() -> Vec<Offer> {
                 &[],
             ),
         ),
+        Offer {
+            run: Run::News,
+            ..reads(
+                Action::WhatsNew,
+                news::whats_new,
+                "What's new",
+                "Shows mail that arrived since your last check, oldest first. Call it once without a cursor to set \
+                 the starting point, then pass the cursor from the latest result each time.",
+                fields(
+                    json!({
+                        "cursor": {"type": "string", "description": "The cursor from the latest whats_new result."},
+                        "wait_seconds": {"type": "integer", "minimum": 0, "maximum": news::LONGEST_WAIT, "description": "How long to wait if there is no new mail yet. Needs a cursor."},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 50, "description": "The most messages to show"},
+                    }),
+                    &[],
+                ),
+            )
+        },
         reads(
             Action::ReadMessage,
             mail::read_message,
