@@ -113,7 +113,7 @@ pub fn this_program() -> Result<String, String> {
 
 pub struct Session {
     pub gateway: Arc<Gateway>,
-    _door: Option<Door>,
+    door: Option<Door>,
     _closed: oneshot::Sender<()>,
 }
 
@@ -131,7 +131,11 @@ impl Session {
         let watched = gateway.clone();
         let changes = gateway.request_changes();
         tokio::spawn(follow(changes, closing, move || watched.waiting(), on_change));
-        Self { gateway, _door: door, _closed: closed }
+        Self { gateway, door, _closed: closed }
+    }
+
+    pub fn is_reachable(&self) -> bool {
+        self.door.is_some()
     }
 }
 
@@ -156,18 +160,24 @@ async fn follow(
 
 pub struct Owner {
     pub gateway: Option<Arc<Gateway>>,
+    pub reachable: bool,
     pub db: Arc<Database>,
     pub data_dir: PathBuf,
+}
+
+fn with_state(mut answer: Value, bridge_on: bool, reachable: bool) -> Value {
+    answer["running"] = json!(bridge_on && reachable);
+    answer["door_failed"] = json!(bridge_on && !reachable);
+    answer
 }
 
 impl Owner {
     pub async fn send(&self, request: Value, now: i64) -> Result<Value, String> {
         if let Some(gateway) = &self.gateway {
-            let mut answer = gateway.owner(&self.data_dir, request, now).await?;
-            answer["running"] = json!(true);
-            return Ok(answer);
+            let answer = gateway.owner(&self.data_dir, request, now).await?;
+            return Ok(with_state(answer, true, self.reachable));
         }
-        let mut answer = match request["do"].as_str() {
+        let answer = match request["do"].as_str() {
             Some("waiting") => json!({ "waiting": [] }),
             Some("answer") => not_waiting(),
             _ => {
@@ -177,8 +187,7 @@ impl Owner {
                     .map_err(|e| e.to_string())??
             }
         };
-        answer["running"] = json!(false);
-        Ok(answer)
+        Ok(with_state(answer, false, self.reachable))
     }
 
     pub async fn connect(

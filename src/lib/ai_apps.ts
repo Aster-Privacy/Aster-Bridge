@@ -95,8 +95,13 @@ export function allowed_people_key(mode: AiMode): string {
   return mode === "automatic" ? "ai_always_allowed_automatic" : "ai_always_allowed_hint";
 }
 
-export function unreachable_key({ on, running }: { on: boolean; running: boolean }): string | null {
+export function next_misses(misses: number, refreshed: boolean): number {
+  return refreshed ? 0 : misses + 1;
+}
+
+export function unreachable_key({ on, running, door_failed }: { on: boolean; running: boolean; door_failed?: boolean }): string | null {
   if (!on) return "ai_all_off";
+  if (door_failed) return "ai_cant_connect";
   return running ? null : "ai_not_running";
 }
 

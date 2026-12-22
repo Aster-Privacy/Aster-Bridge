@@ -30,6 +30,7 @@ use aster_bridge_core::config::{self, BridgeConfig};
 use aster_bridge_core::crypto::recipient_trust;
 use aster_bridge_core::db::Database;
 use aster_bridge_core::error::BridgeError;
+use aster_bridge_core::mcp::keys;
 use aster_bridge_core::runtime;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -37,7 +38,7 @@ use zeroize::Zeroizing;
 use super::guard_text;
 use crate::context::{self, Context};
 use crate::exit::{
-    CliError, CliResult, CODE_APP_PASSWORD_REVOKE, CODE_APP_PASSWORD_SAVE, CODE_INTERNAL,
+    CliError, CliResult, CODE_APP_PASSWORD_REVOKE, CODE_APP_PASSWORD_SAVE, CODE_CACHE_REBUILD, CODE_INTERNAL,
     CODE_NETWORK, CODE_OUTBOX_READ, CODE_PLAN_CHECK, CODE_RECIPIENT_KEY, CODE_RECIPIENT_KEY_LOOKUP,
     CODE_RECIPIENT_KEY_MISMATCH, CODE_RECIPIENT_KEY_RETIRED, CODE_SETTINGS_READ,
     CODE_CODE_EXPIRED, CODE_SIGN_IN, CODE_SIGN_IN_DECLINED,
@@ -73,6 +74,19 @@ pub fn save_state(data_dir: &Path, f: impl FnOnce(&mut CliState)) {
     if let Err(e) = state::update(data_dir, f) {
         tracing::warn!("couldn't save state: {}", e);
     }
+}
+
+pub fn clear_previous_account(db: &Database, data_dir: &Path) -> CliResult<()> {
+    db.clear_all_user_data().map_err(|e| {
+        CliError::coded(
+            CODE_CACHE_REBUILD,
+            format!("Couldn't clear the previous account's cache: {}", e),
+        )
+    })?;
+    if let Err(e) = keys::remove_all(data_dir) {
+        tracing::warn!("the keys of the previous account's AI apps weren't deleted: {}", e);
+    }
+    Ok(())
 }
 
 pub fn forget_device(data_dir: &Path) {

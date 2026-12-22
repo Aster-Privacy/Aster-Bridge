@@ -28,6 +28,7 @@ import {
   outcome_key,
   people_label,
   items_label,
+  next_misses,
   next_request,
   seconds_left,
   sentence_part,
@@ -205,6 +206,22 @@ describe("unreachable_key", () => {
     expect(unreachable_key({ on: true, running: false })).toBe("ai_not_running");
     expect(en[unreachable_key({ on: false, running: true }) as keyof typeof en]).toContain("AI apps are off");
     expect(unreachable_key({ on: false, running: false })).toBe("ai_all_off");
+    expect(unreachable_key({ on: true, running: false, door_failed: true })).toBe("ai_cant_connect");
+    expect(unreachable_key({ on: false, running: false, door_failed: true })).toBe("ai_all_off");
+  });
+});
+
+describe("next_misses", () => {
+  it("counts failures in a row and starts over after a success", () => {
+    expect(next_misses(0, false)).toBe(1);
+    expect(next_misses(1, false)).toBe(2);
+    expect(next_misses(5, true)).toBe(0);
+  });
+});
+
+describe("the note after putting off a request", () => {
+  it("says where to answer later", () => {
+    expect(en.ai_put_off).toBe("To answer later, open the AI apps page in Aster Bridge.");
   });
 });
 

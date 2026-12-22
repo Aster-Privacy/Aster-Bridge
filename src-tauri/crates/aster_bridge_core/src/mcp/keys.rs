@@ -26,6 +26,7 @@ use crate::auth::device_identity::write_private_file;
 use crate::secrets::restrict_permissions;
 
 const FOLDER: &str = "ai_apps";
+const KEY_KIND: &str = "token";
 
 pub fn save(data_dir: &Path, app_id: &str, token: &str) -> Result<(), String> {
     let path = key_path(data_dir, app_id)?;
@@ -54,11 +55,30 @@ pub fn remove(data_dir: &Path, app_id: &str) -> Result<(), String> {
     }
 }
 
+pub fn remove_all(data_dir: &Path) -> Result<(), String> {
+    let folder = data_dir.join(FOLDER);
+    let files = match std::fs::read_dir(&folder) {
+        Ok(files) => files,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(describe(&folder, &error)),
+    };
+    let mut problem = None;
+    for file in files {
+        let path = file.map_err(|error| describe(&folder, &error))?.path();
+        if path.extension().is_some_and(|kind| kind == KEY_KIND) {
+            if let Err(error) = std::fs::remove_file(&path) {
+                problem = Some(describe(&path, &error));
+            }
+        }
+    }
+    problem.map_or(Ok(()), Err)
+}
+
 fn key_path(data_dir: &Path, app_id: &str) -> Result<PathBuf, String> {
     let id = uuid::Uuid::parse_str(app_id).map_err(|_| "This app ID isn't valid.".to_string())?;
     Ok(data_dir
         .join(FOLDER)
-        .join(format!("{}.token", id.hyphenated())))
+        .join(format!("{}.{KEY_KIND}", id.hyphenated())))
 }
 
 fn describe(path: &Path, error: &impl std::fmt::Display) -> String {
@@ -81,6 +101,20 @@ mod tests {
         remove(dir.path(), APP).unwrap();
         remove(dir.path(), APP).unwrap();
         assert!(load(dir.path(), APP).unwrap().is_none());
+    }
+
+    #[test]
+    fn removing_every_key_leaves_other_files_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        remove_all(dir.path()).unwrap();
+        save(dir.path(), APP, "aster_mcp_one").unwrap();
+        save(dir.path(), "0b5c4a7e-6f0d-4a53-9d5b-2f9a3f6f1c11", "aster_mcp_two").unwrap();
+        let other = dir.path().join(FOLDER).join("notes.txt");
+        std::fs::write(&other, "mine").unwrap();
+        remove_all(dir.path()).unwrap();
+        assert!(load(dir.path(), APP).unwrap().is_none());
+        let left: Vec<_> = std::fs::read_dir(dir.path().join(FOLDER)).unwrap().map(|file| file.unwrap().path()).collect();
+        assert_eq!(left, [other]);
     }
 
     #[test]

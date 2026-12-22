@@ -39,7 +39,7 @@ use super::common;
 use super::guard_text;
 use crate::context::{self, Context};
 use crate::exit::{
-    CliError, CliResult, CODE_CACHE_REBUILD, CODE_SIGN_IN, CODE_SIGN_IN_CANCELED, EXIT_ERROR,
+    CliError, CliResult, CODE_SIGN_IN, CODE_SIGN_IN_CANCELED, EXIT_ERROR,
     EXIT_OK, EXIT_PENDING, LINK_DEVICE_URL,
 };
 use crate::lock::InstanceLock;
@@ -331,12 +331,7 @@ async fn finish(ctx: &Context, client: &ApiClient, session: Session) -> CliResul
     let db = Database::open(dir).map_err(|e| map_store_error("Couldn't create the mail cache", e))?;
     let previous_owner = state::load(dir).cache_user_id;
     if previous_owner.as_deref().is_some_and(|owner| owner != user_id) {
-        db.clear_all_user_data().map_err(|e| {
-            CliError::coded(
-                CODE_CACHE_REBUILD,
-                format!("Couldn't clear the previous account's cache: {}", e),
-            )
-        })?;
+        common::clear_previous_account(&db, dir)?;
     }
     drop(db);
 

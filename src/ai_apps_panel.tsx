@@ -37,6 +37,7 @@ import {
   UnderlineTabs,
 } from "@aster/ui";
 import { AiAppLogo } from "@/ai_app_logo";
+import { ConfirmActions, StaleLine } from "@/ai_apps_parts";
 import { AiDialog } from "@/ai_dialog";
 import { AiModeChoice } from "@/ai_mode_choice";
 import * as api from "@/api";
@@ -59,6 +60,7 @@ import {
   mode_key,
   mode_line_key,
   mode_to_offer,
+  next_misses,
   outcome_key,
   real_name,
   request_inbox,
@@ -182,7 +184,7 @@ function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: st
   const close = () => {
     if (!busy) on_close();
   };
-  const unreachable = connected && unreachable_key({ on, running: connected.running });
+  const unreachable = connected && unreachable_key({ on, running: connected.running, door_failed: connected.door_failed });
 
   return (
     <AiDialog
@@ -220,17 +222,14 @@ function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: st
             {first_time && <p className="mt-3 text-[13px] text-txt-muted">{t("ai_privacy")}</p>}
             {problem && <p className="mt-3 text-[13px] text-[var(--color-danger)]" role="alert">{problem}</p>}
           </ModalBody>
-          <ModalActions>
-            <Button disabled={busy} onClick={close} size="md" variant="ghost">{t("cancel")}</Button>
-            <Button is_loading={busy} onClick={connect} size="md">{t("ai_connect")}</Button>
-          </ModalActions>
+          <ConfirmActions busy={busy} on_cancel={close} on_confirm={connect}>{t("ai_connect")}</ConfirmActions>
         </>
       )}
     </AiDialog>
   );
 }
 
-function AppDetails({ app, change, tools, on_back }: { app: AiApp; change: Change; tools: AiAppsTools; on_back: () => void }) {
+export function AppDetails({ app, change, tools, on_back }: { app: AiApp; change: Change; tools: AiAppsTools; on_back: () => void }) {
   const { t } = useTranslation();
   const [asking, set_asking] = useState(false);
   const [busy, set_busy] = useState(false);
@@ -317,7 +316,7 @@ function AppDetails({ app, change, tools, on_back }: { app: AiApp; change: Chang
               key={address}
               label={address}
               trailing={
-                <Button onClick={() => change({ do: "forget", app: app.id, address })} size="sm" variant="secondary">
+                <Button aria-label={t("ai_remove_item", { item: address })} onClick={() => change({ do: "forget", app: app.id, address })} size="sm" variant="secondary">
                   {t("ai_remove")}
                 </Button>
               }
@@ -332,25 +331,19 @@ function AppDetails({ app, change, tools, on_back }: { app: AiApp; change: Chang
         <ModalBody>
           <p className="text-sm text-txt-secondary">{t(mode_line_key(looser))}</p>
         </ModalBody>
-        <ModalActions>
-          <Button disabled={busy} onClick={() => set_confirming(false)} size="md" variant="ghost">{t("cancel")}</Button>
-          <Button is_loading={busy} onClick={loosen} size="md">{t("ai_loosen")}</Button>
-        </ModalActions>
+        <ConfirmActions busy={busy} on_cancel={() => set_confirming(false)} on_confirm={loosen}>{t("ai_loosen")}</ConfirmActions>
       </AiDialog>
       <AiDialog app={app.name} on_close={() => !busy && set_asking(false)} open={asking} title={t("ai_disconnect_app", { app: app.name })}>
         <ModalBody>
           <p className="text-[14px] text-txt-secondary">{t("ai_disconnect_body", { app: app.name })}</p>
         </ModalBody>
-        <ModalActions>
-          <Button onClick={() => set_asking(false)} size="md" variant="ghost">{t("cancel")}</Button>
-          <Button is_loading={busy} onClick={disconnect} size="md" variant="destructive">{t("ai_disconnect")}</Button>
-        </ModalActions>
+        <ConfirmActions busy={busy} destructive on_cancel={() => set_asking(false)} on_confirm={disconnect}>{t("ai_disconnect")}</ConfirmActions>
       </AiDialog>
     </>
   );
 }
 
-function AppsPage({ overview, known, change, tools, on_open, on_connect }: {
+export function AppsPage({ overview, known, change, tools, on_open, on_connect }: {
   overview: AiAppsOverview;
   known: KnownAiApp[];
   change: Change;
@@ -380,7 +373,7 @@ function AppsPage({ overview, known, change, tools, on_open, on_connect }: {
           <IslandSection className="mb-6" divided>
             <IslandRow
               data-search-id="ai_allow"
-              description={t(!overview.on ? "ai_allow_off" : overview.running ? "ai_allow_on" : "ai_not_running")}
+              description={t(overview.on ? unreachable_key(overview) ?? "ai_allow_on" : "ai_allow_off")}
               label={t("ai_allow_title")}
               toggle={{
                 checked: overview.on,
@@ -414,7 +407,7 @@ function AppsPage({ overview, known, change, tools, on_open, on_connect }: {
             icon={<AiAppLogo name={app.name} />}
             key={app.id}
             label={app.name}
-            trailing={<Button onClick={() => on_connect(app.name)} size="sm" variant="secondary">{t("ai_connect")}</Button>}
+            trailing={<Button aria-label={t("ai_connect_title", { app: app.name })} onClick={() => on_connect(app.name)} size="sm" variant="secondary">{t("ai_connect")}</Button>}
           />
         ))}
         <IslandRow
@@ -444,42 +437,45 @@ function AppsPage({ overview, known, change, tools, on_open, on_connect }: {
 function ActivityPage({ tools }: { tools: AiAppsTools }) {
   const { t } = useTranslation();
   const [events, set_events] = useState<AiEvent[] | null>(null);
-  const [failed, set_failed] = useState(false);
+  const [misses, set_misses] = useState(0);
 
   const refresh = useCallback(async () => {
     const since = Math.floor(Date.now() / 1000) - LOG_DAYS * 86400;
     const request = api.ai_apps_request<{ events: AiEvent[] }>({ do: "activity", since, after: 0, limit: LOG_LINES });
     const latest = activity_answer(await request.catch(() => undefined));
-    set_failed(latest === null);
+    set_misses((before) => next_misses(before, latest !== null));
     if (latest) set_events(latest);
   }, []);
   use_refresh(refresh);
 
   if (events === null) {
-    return <p className="p-5 text-center text-sm text-txt-muted">{t(failed ? "ai_activity_failed" : "loading")}</p>;
+    return <p className="p-5 text-center text-sm text-txt-muted">{t(misses > 0 ? "ai_activity_failed" : "loading")}</p>;
   }
   return (
-    <IslandSection className="mb-6" data-search-group="ai_activity" divided={events.length > 0} footer={t("ai_activity_footer")}>
-      {events.length === 0 && <IslandEmpty description={t("ai_activity_empty_body")} title={t("ai_activity_empty_title")} />}
-      {events.map((event) => {
-        const outcome = outcome_key(event.outcome);
-        const items = items_label(event);
-        const answered = answered_key(event);
-        const line = t("ai_activity_line", { app: event.app, time: tools.relative_time(event.at) });
-        return (
-          <IslandRow
-            description={answered ? `${line}. ${t(answered)}` : line}
-            key={event.seq}
-            label={t(action_key(event.action, event.outcome))}
-            value={outcome ? t(outcome) : items ? t(items.key, items.params) : undefined}
-          />
-        );
-      })}
-    </IslandSection>
+    <>
+      <StaleLine misses={misses} on_retry={refresh} />
+      <IslandSection className="mb-6" data-search-group="ai_activity" divided={events.length > 0} footer={t("ai_activity_footer")}>
+        {events.length === 0 && <IslandEmpty description={t("ai_activity_empty_body")} title={t("ai_activity_empty_title")} />}
+        {events.map((event) => {
+          const outcome = outcome_key(event.outcome);
+          const items = items_label(event);
+          const answered = answered_key(event);
+          const line = t("ai_activity_line", { app: event.app, time: tools.relative_time(event.at) });
+          return (
+            <IslandRow
+              description={answered ? `${line}. ${t(answered)}` : line}
+              key={event.seq}
+              label={t(action_key(event.action, event.outcome))}
+              value={outcome ? t(outcome) : items ? t(items.key, items.params) : undefined}
+            />
+          );
+        })}
+      </IslandSection>
+    </>
   );
 }
 
-function BlockedPage({ overview, change }: { overview: AiAppsOverview; change: Change }) {
+export function BlockedPage({ overview, change }: { overview: AiAppsOverview; change: Change }) {
   const { t } = useTranslation();
   const [kind, set_kind] = useState<AiBlockKind>("sender");
   const [value, set_value] = useState("");
@@ -519,13 +515,13 @@ function BlockedPage({ overview, change }: { overview: AiAppsOverview; change: C
         </form>
       </IslandSection>
       <IslandSection className="mb-6" divided={overview.blocks.length > 0} title={t("ai_blocked_section")}>
-        {overview.blocks.length === 0 && <IslandEmpty description={t("ai_blocked_empty_body")} title={t("ai_blocked_empty_title")} />}
+        {overview.blocks.length === 0 && <IslandEmpty description={t(overview.hides_codes ? "ai_blocked_empty_codes" : "ai_blocked_empty_body")} title={t("ai_blocked_empty_title")} />}
         {overview.blocks.map((one) => (
           <IslandRow
             description={one.app ? t("ai_blocked_for", { kind: t(`ai_block_${one.kind}`), app: one.app }) : t(`ai_block_${one.kind}`)}
             key={one.id}
             label={one.name}
-            trailing={<Button onClick={() => change({ do: "unblock", id: one.id })} size="sm" variant="secondary">{t("ai_remove")}</Button>}
+            trailing={<Button aria-label={t("ai_remove_item", { item: one.name })} onClick={() => change({ do: "unblock", id: one.id })} size="sm" variant="secondary">{t("ai_remove")}</Button>}
           />
         ))}
       </IslandSection>
@@ -537,7 +533,7 @@ function BlockedPage({ overview, change }: { overview: AiAppsOverview; change: C
           toggle={{
             checked: overview.hides_codes,
             on_change: (on) => change({ do: "hide_codes", on }),
-            aria_label: t("ai_codes_title"),
+            aria_label: t("ai_codes_toggle"),
           }}
         />
       </IslandSection>
@@ -554,7 +550,7 @@ export function AiAppsPanel({ requests, tools, view, on_view }: {
   const { t } = useTranslation();
   const { page } = view;
   const [overview, set_overview] = useState<AiAppsOverview | null>(null);
-  const [failed, set_failed] = useState(false);
+  const [misses, set_misses] = useState(0);
   const [known, set_known] = useState<KnownAiApp[]>([]);
   const set_open_app = (app: string | null) => on_view({ page, app });
   const [connecting, set_connecting] = useState<string | null>(null);
@@ -565,7 +561,7 @@ export function AiAppsPanel({ requests, tools, view, on_view }: {
     const answer = await api.ai_apps_request<AiAppsOverview>({ do: "overview" }).catch(() => null);
     const latest = answered(answer === null || is_problem(answer) ? "failed" : answer);
     if (latest === null) return;
-    set_failed(latest === "failed");
+    set_misses((before) => next_misses(before, latest !== "failed"));
     if (latest !== "failed") set_overview(latest);
   }, [inbox]);
   use_refresh(refresh);
@@ -588,7 +584,7 @@ export function AiAppsPanel({ requests, tools, view, on_view }: {
   };
 
   if (overview === null) {
-    return failed ? (
+    return misses > 0 ? (
       <div className="p-6 mx-auto max-w-3xl">
         <IslandSection>
           <IslandEmpty action={<Button onClick={refresh} size="sm" variant="secondary">{t("ai_try_again")}</Button>} title={t("ai_load_failed")} />
@@ -602,6 +598,7 @@ export function AiAppsPanel({ requests, tools, view, on_view }: {
   const details = overview.apps.find((app) => app.id === view.app);
   return (
     <div className="p-6 mx-auto max-w-3xl">
+      {(details || page !== "activity") && <StaleLine misses={misses} on_retry={refresh} />}
       {details ? (
         <AppDetails app={details} change={change} on_back={() => { set_open_app(null); void refresh(); }} tools={tools} />
       ) : (

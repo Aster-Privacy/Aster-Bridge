@@ -28,7 +28,7 @@ use aster_bridge_core::mcp::setup::{known_apps, KnownApp, Places};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{follow, program, relay_from, Connection, Owner, Relayed};
+use super::{follow, program, relay_from, with_state, Connection, Owner, Relayed};
 
 const NOW: i64 = 1_766_000_000;
 
@@ -113,7 +113,7 @@ struct Computer {
 fn computer() -> Computer {
     let dir = tempfile::tempdir().unwrap();
     let db = Arc::new(Database::open_with_key(dir.path(), &[5u8; 32]).unwrap());
-    let owner = Owner { gateway: None, db, data_dir: dir.path().to_path_buf() };
+    let owner = Owner { gateway: None, reachable: false, db, data_dir: dir.path().to_path_buf() };
     Computer { dir, owner }
 }
 
@@ -241,6 +241,14 @@ async fn disconnecting_cleans_up_the_other_app() {
 
     let again = computer.owner.disconnect(computer.known(), &id, NOW).await.unwrap();
     assert_eq!(again["problem"]["code"], "not_found");
+}
+
+#[test]
+fn bridge_says_when_ai_apps_cannot_connect_to_it() {
+    let state = |bridge_on, reachable| with_state(json!({"on": true}), bridge_on, reachable);
+    assert_eq!(state(true, true), json!({"on": true, "running": true, "door_failed": false}));
+    assert_eq!(state(true, false), json!({"on": true, "running": false, "door_failed": true}));
+    assert_eq!(state(false, false), json!({"on": true, "running": false, "door_failed": false}));
 }
 
 #[tokio::test]

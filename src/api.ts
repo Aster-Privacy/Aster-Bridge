@@ -587,6 +587,7 @@ export interface AiBlock {
 export interface AiAppsOverview {
   on: boolean;
   running: boolean;
+  door_failed?: boolean;
   hides_codes: boolean;
   introduced: boolean;
   waiting?: number;
@@ -611,6 +612,7 @@ export interface AiConnected {
   added: boolean;
   paste: string | null;
   running: boolean;
+  door_failed?: boolean;
 }
 
 export interface AiEvent {

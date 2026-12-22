@@ -342,6 +342,7 @@ async fn ai_apps_owner(state: &State<'_, AppState>) -> ai_apps::Owner {
     let guard = state.0.lock().await;
     ai_apps::Owner {
         gateway: guard.ai_apps.as_ref().map(|session| session.gateway.clone()),
+        reachable: guard.ai_apps.as_ref().is_some_and(ai_apps::Session::is_reachable),
         db: guard.db.clone(),
         data_dir: guard.config.data_dir.clone(),
     }
@@ -602,9 +603,16 @@ async fn stop_bridge_inner(state: &State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+fn forget_ai_app_keys(data_dir: &std::path::Path) {
+    if let Err(e) = aster_bridge_core::mcp::keys::remove_all(data_dir) {
+        tracing::warn!("the keys of AI apps were not removed: {}", e);
+    }
+}
+
 async fn clear_signed_out_storage(db: &db::Database, data_dir: &std::path::Path) -> Result<(), String> {
     let cleared = db.clear_user_data_or_defer(data_dir).await;
     aster_bridge_core::guard::pending::clear(data_dir);
+    forget_ai_app_keys(data_dir);
     cleared
 }
 
@@ -620,10 +628,13 @@ async fn desktop_sign_out_preserves_account_history_and_clears_session_data() {
     std::fs::create_dir_all(&floors).unwrap();
     let record = floors.join("one");
     std::fs::write(&record, b"saved").unwrap();
+    let app = "6f1c2c5e-8f0a-4a55-9a51-0d6d0f5b7a11";
+    aster_bridge_core::mcp::keys::save(dir.path(), app, "one").unwrap();
 
     clear_signed_out_storage(&db, dir.path()).await.unwrap();
 
     assert!(!pending.exists());
+    assert!(aster_bridge_core::mcp::keys::load(dir.path(), app).unwrap().is_none());
     assert!(db.get_sync_state("cursor").unwrap().is_none());
     assert_eq!(std::fs::read(record).unwrap(), b"saved");
     assert_eq!(db.claim_opening("one", "record", "other", true).unwrap(), first);
@@ -678,6 +689,7 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
     aster_bridge_core::crypto::own_address::clear_all_learned();
     aster_bridge_core::crypto::sender_key_directory::invalidate_all();
     guard.db.clear_all_user_data().map_err(|e| e.to_string())?;
+    forget_ai_app_keys(&guard.config.data_dir);
     guard.db.forget_openings().map_err(|e| e.to_string())?;
     if let Err(e) = auth::vault_floor::forget_all(&guard.config.data_dir) {
         tracing::warn!("the saved record of account keys was not removed: {}", e);
