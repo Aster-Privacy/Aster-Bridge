@@ -1125,3 +1125,24 @@ async fn the_event_list_tells_the_current_time() {
     let text = diary().await.ok("find_events", json!({})).await;
     assert!(text.contains("Now: Wednesday, 2025-12-17"), "{text}");
 }
+
+#[tokio::test]
+async fn an_event_saved_without_a_reply_shows_up_in_the_next_look() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    let find = json!({"from": "2025-12-22", "to": "2025-12-22"});
+    let text = diary.ok("find_events", find.clone()).await;
+    assert!(!text.contains("Lunch"), "{text}");
+    diary.calendars.lock().unwrap().batch_reply_lost = true;
+    let text = diary.refused("save_event", json!({"title": "Lunch", "start": "2025-12-22T12:30"})).await;
+    assert!(text.contains("find_events"), "{text}");
+    assert_eq!(diary.stored().len(), 1);
+    let text = diary.ok("find_events", find.clone()).await;
+    assert!(text.contains("Lunch"), "{text}");
+
+    let id = diary.id_of("Lunch").await;
+    diary.calendars.lock().unwrap().batch_reply_lost = true;
+    diary.refused("save_event", json!({"event_id": id, "title": "Dinner"})).await;
+    let text = diary.ok("find_events", find).await;
+    assert!(text.contains("Dinner") && !text.contains("Lunch"), "{text}");
+}

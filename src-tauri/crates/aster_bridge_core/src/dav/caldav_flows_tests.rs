@@ -70,6 +70,7 @@ pub(crate) struct Backend {
     pub(crate) conflict_once: bool,
     pub(crate) expire_delta: bool,
     pub(crate) batch_fault: Option<(StatusCode, Option<u64>, Value)>,
+    pub(crate) batch_reply_lost: bool,
 }
 
 pub(crate) type Shared = Arc<StdMutex<Backend>>;
@@ -86,6 +87,7 @@ impl Backend {
             conflict_once: false,
             expire_delta: false,
             batch_fault: None,
+            batch_reply_lost: false,
         }
     }
 
@@ -277,6 +279,9 @@ async fn batch_events(State(shared): State<Shared>, Json(body): Json<Value>) -> 
         }
     }
     let results: Vec<Value> = ops.iter().map(|op| backend.apply(op)).collect();
+    if std::mem::take(&mut backend.batch_reply_lost) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     Json(json!({"results": results})).into_response()
 }
 
