@@ -37,6 +37,7 @@ mod news;
 pub mod manage;
 pub mod people;
 pub mod policy;
+mod prompts;
 mod quotes;
 pub mod relay;
 mod rules;

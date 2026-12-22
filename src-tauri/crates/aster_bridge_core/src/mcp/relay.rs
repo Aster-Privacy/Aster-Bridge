@@ -25,7 +25,7 @@ use std::time::{Duration, Instant};
 use rmcp::handler::server::ServerHandler;
 use rmcp::model::{
     CallToolRequestParams, CallToolResponse, CallToolResult, ContentBlock, Implementation,
-    JsonObject, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
+    GetPromptRequestParams, GetPromptResponse, JsonObject, ListPromptsResult, ListToolsResult, PaginatedRequestParams, ProtocolVersion, ServerCapabilities, ServerConfig,
     ServerRequest, SubscriptionFilter, ToolAnnotations,
 };
 use rmcp::service::{
@@ -44,6 +44,7 @@ use super::asking::{self, Answered, Asked, Said, Taken, APPROVAL};
 use super::door::{self, AskError, Pass};
 use super::gateway::{catalog, Reply, Tool, REPLY_WITHIN};
 use super::keys;
+use super::prompts;
 use super::requests::{Choice, ANSWER_WITHIN};
 
 const MAX_LINE: usize = 1024 * 1024;
@@ -332,6 +333,7 @@ impl ServerHandler for Relay {
         let able = ServerCapabilities::builder()
             .enable_tools()
             .enable_tool_list_changed()
+            .enable_prompts()
             .build();
         ServerConfig::new(able)
             .with_server_info(about)
@@ -359,6 +361,24 @@ impl ServerHandler for Relay {
                 return Ok(());
             }
         }
+    }
+
+    async fn list_prompts(
+        &self,
+        _request: Option<PaginatedRequestParams>,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<ListPromptsResult, ErrorData> {
+        Ok(ListPromptsResult::with_all_items(prompts::all()))
+    }
+
+    async fn get_prompt(
+        &self,
+        request: GetPromptRequestParams,
+        _context: RequestContext<RoleServer>,
+    ) -> Result<GetPromptResponse, ErrorData> {
+        prompts::named(&request.name)
+            .map(Into::into)
+            .ok_or_else(|| ErrorData::invalid_params("There is no prompt with that name.", None))
     }
 
     async fn list_tools(
