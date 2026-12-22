@@ -68,7 +68,7 @@ impl Diary {
         backend.calendars = vec![named_calendar(&ring_with(KEY), self.work, name, &at)];
     }
 
-    fn add_locked_calendar(&self) {
+    pub(super) fn add_locked_calendar(&self) {
         let mut backend = self.calendars.lock().unwrap();
         let at = backend.tick();
         backend.calendars.push(sealed_calendar(&ring_with([42; 32]), Uuid::new_v4(), &at));

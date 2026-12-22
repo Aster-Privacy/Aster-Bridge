@@ -267,6 +267,8 @@ impl Answered {
     }
 }
 
+const MAYBE_TWICE: &str = "Some events couldn't be opened, so this one may now be in the calendar twice.";
+
 fn chosen_response(args: &mut Args) -> Result<(&'static str, &'static str), Stop> {
     match args.required("response").map_err(Stop::Explain)?.trim() {
         "accepted" => Ok(("accepted", "Going")),
@@ -414,6 +416,10 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
         note.push_str(&format!(" {warning}"));
         preview.fields.push(("Check this".to_string(), warning));
         content = MailContent::WithFiles;
+    }
+    if stored.is_none() && first.is_some() && desk.calendar.is_incomplete() {
+        note.push_str(&format!(" {MAYBE_TWICE}"));
+        preview.fields.push(("Check this".to_string(), MAYBE_TWICE.to_string()));
     }
     let trouble = match first.is_some() {
         true => "The answer is saved in the calendar, but the organizer wasn't told. To try again, use respond_to_invitation the same way.",

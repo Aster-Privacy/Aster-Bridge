@@ -749,6 +749,20 @@ async fn an_invitation_that_was_changed_later_is_not_answered() {
 }
 
 #[tokio::test]
+async fn an_answer_says_when_the_event_may_already_be_in_a_calendar_that_did_not_open() {
+    let diary = diary().await;
+    invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW));
+    trust(&diary, &[ROSA]);
+    diary.add_locked_calendar();
+    let declined = diary.ok("respond_to_invitation", answer("declined")).await;
+    assert!(!declined.contains("couldn't be opened"), "{declined}");
+    let added = diary.ok("respond_to_invitation", answer("accepted")).await;
+    assert!(added.contains("Some events couldn't be opened, so this one may now be in the calendar twice."), "{added}");
+    let again = diary.ok("respond_to_invitation", answer("tentative")).await;
+    assert!(!again.contains("twice"), "{again}");
+}
+
+#[tokio::test]
 async fn a_change_to_one_date_does_not_make_the_invitation_outdated() {
     let diary = diary().await;
     let weekly = json!({"frequency": "weekly", "interval": 1, "count": 4});
