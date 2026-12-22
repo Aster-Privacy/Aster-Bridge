@@ -84,9 +84,19 @@ pub fn is_internal_address(address: &str) -> bool {
 pub struct AsterSenderScope {
     pub account_id: String,
     pub custom_domains: Vec<String>,
+    pub own_addresses: Vec<String>,
 }
 
 impl AsterSenderScope {
+    pub fn is_own_address(&self, address: &str) -> bool {
+        let wanted = crate::crypto::own_address::canonical_own_form(address);
+        !wanted.is_empty()
+            && self
+                .own_addresses
+                .iter()
+                .any(|own| crate::crypto::own_address::canonical_own_form(own) == wanted)
+    }
+
     pub fn from_session(session: &Session) -> Self {
         let mut custom_domains: Vec<String> = session
             .send_identities
@@ -97,9 +107,16 @@ impl AsterSenderScope {
             .collect();
         custom_domains.sort();
         custom_domains.dedup();
+        let own_addresses = std::iter::once(session.email.as_str())
+            .chain(session.send_identities.iter().map(|identity| identity.address.as_str()))
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .map(str::to_string)
+            .collect();
         Self {
             account_id: session.user_id.to_string(),
             custom_domains,
+            own_addresses,
         }
     }
 }
@@ -3137,6 +3154,7 @@ secret body
         db.set_aster_sender_scope(AsterSenderScope {
             account_id: "account-1".to_string(),
             custom_domains: vec!["mydomain.example".to_string()],
+            ..Default::default()
         });
         db.recipient_pin_put(
             &pin_id("account-1", "dana@hosted.example"),
