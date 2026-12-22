@@ -91,6 +91,18 @@ impl Diary {
         id
     }
 
+    fn lose(&self, day: &str) {
+        let lost = self.add("Concert", day, json!({}));
+        let mut backend = self.calendars.lock().unwrap();
+        let at = backend.tick();
+        let changed_at = backend.clock;
+        let (starts_at, ends_at) = (format!("{day}T09:00:00.000Z"), format!("{day}T10:00:00.000Z"));
+        let blob = web_event("concert@else.test", "Concert", &starts_at, &ends_at);
+        let mut row = sealed_event(&ring_with([42; 32]), self.work, lost, &blob, &at);
+        row.id = lost;
+        backend.events.insert(lost, StoredEvent { row, changed_at });
+    }
+
     fn stored(&self) -> Vec<BlobMap> {
         let backend = self.calendars.lock().unwrap();
         backend
@@ -496,21 +508,7 @@ async fn an_event_that_cannot_be_opened_is_mentioned() {
     assert!(text.contains("Dentist") && !text.contains("couldn't be opened"), "{text}");
     let diary = diary().await;
     diary.add("Dentist", "2025-12-22", json!({}));
-    let lost = diary.add("Concert", "2025-12-22", json!({}));
-    {
-        let mut backend = diary.calendars.lock().unwrap();
-        let at = backend.tick();
-        let changed_at = backend.clock;
-        let mut row = sealed_event(
-            &ring_with([42; 32]),
-            diary.work,
-            lost,
-            &web_event("concert@else.test", "Concert", "2025-12-22T09:00:00.000Z", "2025-12-22T10:00:00.000Z"),
-            &at,
-        );
-        row.id = lost;
-        backend.events.insert(lost, StoredEvent { row, changed_at });
-    }
+    diary.lose("2025-12-22");
     let text = diary.ok("find_events", args).await;
     assert!(text.contains("Dentist") && !text.contains("Concert"), "{text}");
     assert!(text.contains("Some events couldn't be opened"), "{text}");
@@ -544,4 +542,188 @@ async fn a_new_time_keeps_a_separate_end_time_zone() {
     assert_eq!(event["starts_at"], "2025-12-24T14:00:00.000Z");
     assert_eq!(event["start_time_zone"], "America/New_York");
     assert_eq!(event["end_time_zone"], "America/Los_Angeles");
+}
+
+fn slots(text: &str) -> Vec<&str> {
+    text.lines().filter(|line| line.contains(" minutes)")).collect()
+}
+
+fn times(day: &str, start: &str, end: &str) -> Value {
+    json!({"starts_at": format!("{day}T{start}:00.000Z"), "ends_at": format!("{day}T{end}:00.000Z")})
+}
+
+#[tokio::test]
+async fn free_time_is_what_the_events_leave() {
+    let diary = diary().await;
+    diary.add("Standup", "2025-12-22", json!({}));
+    diary.add("Review", "2025-12-22", times("2025-12-22", "09:30", "11:00"));
+    diary.add("Lunch", "2025-12-22", times("2025-12-22", "11:20", "12:00"));
+    diary.add("Early", "2025-12-23", times("2025-12-23", "07:00", "09:30"));
+    let args = json!({"minutes": 30, "from": "2025-12-22", "to": "2025-12-23"});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(
+        slots(&text),
+        ["Mon 2025-12-22 12:00 to 17:00 (300 minutes)", "Tue 2025-12-23 09:30 to 17:00 (450 minutes)"],
+        "{text}"
+    );
+    assert!(text.contains("Times are in UTC") && !text.contains("may not be free"), "{text}");
+    for title in ["Standup", "Review", "Lunch", "Early"] {
+        assert!(!text.contains(title), "{text}");
+    }
+    let args = json!({"minutes": 20, "from": "2025-12-22", "to": "2025-12-22"});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(slots(&text)[0], "Mon 2025-12-22 11:00 to 11:20 (20 minutes)", "{text}");
+}
+
+#[tokio::test]
+async fn free_time_starts_from_now_and_skips_weekends() {
+    let diary = diary().await;
+    let text = diary.ok("find_free_time", json!({"minutes": 60, "day_start": "00:00", "day_end": "24:00"})).await;
+    assert!(slots(&text)[0].starts_with("Wed 2025-12-17 19:34 to Sat 2025-12-20 00:00"), "{text}");
+    assert!(slots(&text)[1].starts_with("Mon 2025-12-22 00:00 to Sat 2025-12-27 00:00"), "{text}");
+    let args = json!({"minutes": 60, "from": "2025-12-01", "to": "2025-12-05"});
+    let text = diary.ok("find_free_time", args).await;
+    assert!(slots(&text).is_empty() && text.contains("No free time"), "{text}");
+}
+
+#[tokio::test]
+async fn free_time_follows_the_chosen_days_and_hours() {
+    let diary = diary().await;
+    let args = json!({"minutes": 45, "from": "2025-12-22", "to": "2025-12-28", "days": ["Saturday", "tue"],
+                      "day_start": "18:00", "day_end": "20:30"});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(
+        slots(&text),
+        ["Tue 2025-12-23 18:00 to 20:30 (150 minutes)", "Sat 2025-12-27 18:00 to 20:30 (150 minutes)"],
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn free_time_is_right_when_the_clocks_change() {
+    let diary = diary().await;
+    let mut meeting = times("2026-03-27", "08:00", "09:00");
+    meeting["recurrence"] = json!({"frequency": "daily", "interval": 1, "count": 5, "time_zone": "Europe/Berlin"});
+    meeting["start_time_zone"] = json!("Europe/Berlin");
+    diary.add("Daily", "2026-03-27", meeting);
+    let args = json!({"minutes": 60, "from": "2026-03-27", "to": "2026-03-30", "time_zone": "Europe/Berlin",
+                      "day_start": "08:00", "day_end": "11:00"});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(
+        slots(&text),
+        [
+            "Fri 2026-03-27 08:00 to 09:00 (60 minutes)",
+            "Fri 2026-03-27 10:00 to 11:00 (60 minutes)",
+            "Mon 2026-03-30 08:00 to 09:00 (60 minutes)",
+            "Mon 2026-03-30 10:00 to 11:00 (60 minutes)",
+        ],
+        "{text}"
+    );
+    assert!(text.contains("Times are in Europe/Berlin"), "{text}");
+    let night = |day: &str| {
+        json!({"minutes": 200, "from": day, "to": day, "time_zone": "Europe/Berlin", "days": ["Sunday"],
+               "day_start": "00:00", "day_end": "04:00"})
+    };
+    let text = diary.ok("find_free_time", night("2026-03-29")).await;
+    assert!(slots(&text).is_empty(), "{text}");
+    let text = diary.ok("find_free_time", night("2026-10-25")).await;
+    assert_eq!(slots(&text), ["Sun 2026-10-25 00:00 to 04:00 (300 minutes)"], "{text}");
+}
+
+#[tokio::test]
+async fn an_all_day_event_fills_its_days_in_the_chosen_zone() {
+    let diary = diary().await;
+    diary.ok("save_event", json!({"title": "Trip", "start": "2025-12-23", "end": "2025-12-24"})).await;
+    let args = json!({"minutes": 60, "from": "2025-12-22", "to": "2025-12-25", "time_zone": "Pacific/Auckland",
+                      "day_start": "00:00", "day_end": "24:00"});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(
+        slots(&text),
+        [
+            "Mon 2025-12-22 00:00 to Tue 2025-12-23 00:00 (1440 minutes)",
+            "Thu 2025-12-25 00:00 to Fri 2025-12-26 00:00 (1440 minutes)",
+        ],
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_repeating_event_fills_only_the_dates_it_still_has() {
+    let diary = diary().await;
+    let mut extra = weekly();
+    extra["recurrence_exceptions"] = json!(["2025-12-29T09:00:00.000Z"]);
+    diary.add("Yoga", "2025-12-22", extra);
+    diary.add("Yoga", "2026-01-06", json!({"recurrence_id": "2026-01-05T09:00:00.000Z"}));
+    diary.add("Yoga", "2026-01-12", json!({"recurrence_id": "2026-01-12T09:00:00.000Z", "status": "cancelled"}));
+    let args = json!({"minutes": 60, "from": "2025-12-22", "to": "2026-01-12", "day_start": "09:00", "day_end": "10:00"});
+    let text = diary.ok("find_free_time", args).await;
+    let free = |day: &str| slots(&text).iter().any(|slot| slot.contains(day));
+    assert!(!free("2025-12-22") && free("2025-12-29") && free("2026-01-05"), "{text}");
+    assert!(!free("2026-01-06") && free("2026-01-12"), "{text}");
+}
+
+#[tokio::test]
+async fn canceled_events_and_events_marked_free_leave_the_time_free() {
+    let diary = diary().await;
+    diary.add("Canceled", "2025-12-22", json!({"status": "cancelled"}));
+    diary.add("Optional", "2025-12-22", json!({"availability": "free"}));
+    diary.add("Home", "2025-12-22", json!({"event_kind": "working_location"}));
+    let args = json!({"minutes": 60, "from": "2025-12-22", "to": "2025-12-23"});
+    let text = diary.ok("find_free_time", args.clone()).await;
+    assert!(slots(&text)[0].starts_with("Mon 2025-12-22 09:00 to 17:00"), "{text}");
+    let diary = self::diary().await;
+    diary.add("Maybe", "2025-12-22", json!({"status": "tentative"}));
+    let text = diary.ok("find_free_time", args).await;
+    assert!(slots(&text)[0].starts_with("Mon 2025-12-22 10:00 to 17:00"), "{text}");
+}
+
+#[tokio::test]
+async fn free_time_says_when_it_may_be_wrong_and_nothing_more() {
+    let diary = diary().await;
+    diary.add("Lunch", "2025-12-22", json!({"attendees": [{"email": "lee@else.test", "display_name": "Lee"}]}));
+    blocks::add(&diary.db, &Target::Sender("lee@else.test".to_string()), None, NOW).unwrap();
+    let on = |day: &str| json!({"minutes": 60, "from": day, "to": day});
+    let near = diary.ok("find_free_time", on("2025-12-22")).await;
+    let far = diary.ok("find_free_time", on("2026-02-23")).await;
+    assert!(slots(&near)[0].contains("09:00 to 17:00"), "{near}");
+    for text in [near, far] {
+        assert!(text.contains("a slot may not be free"), "{text}");
+        assert!(!text.contains("Lunch") && !text.contains("lee"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn free_time_counts_an_event_that_cannot_be_opened() {
+    let diary = diary().await;
+    diary.lose("2025-12-22");
+    let text = diary.ok("find_free_time", json!({"minutes": 60})).await;
+    assert!(text.contains("a slot may not be free"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unclear_search_for_free_time_is_explained() {
+    let diary = diary().await;
+    for (args, part) in [
+        (json!({}), "\"minutes\""),
+        (json!({"minutes": 0}), "\"minutes\""),
+        (json!({"minutes": 60, "day_start": "9am"}), "HH:MM"),
+        (json!({"minutes": 60, "day_start": "17:00", "day_end": "09:00"}), "after"),
+        (json!({"minutes": 60, "days": ["Funday"]}), "\"days\""),
+        (json!({"minutes": 60, "time_zone": "Mars/Base"}), "time zone"),
+        (json!({"minutes": 60, "from": "2026-02-02", "to": "2026-02-01"}), "\"to\""),
+        (json!({"minutes": 60, "from": "2026-01-01", "to": "2030-01-01"}), "too far apart"),
+    ] {
+        let text = diary.refused("find_free_time", args.clone()).await;
+        assert!(text.contains(part), "{args}: {text}");
+    }
+}
+
+#[tokio::test]
+async fn a_long_list_of_free_time_says_where_to_continue() {
+    let diary = diary().await;
+    let args = json!({"minutes": 60, "from": "2025-12-22", "to": "2026-01-30", "limit": 3});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(slots(&text).len(), 3, "{text}");
+    assert!(text.contains("\"from\": \"2025-12-25\""), "{text}");
+    assert_eq!(diary.outcomes(), [("read_calendar".to_string(), 3, Outcome::Done)]);
 }

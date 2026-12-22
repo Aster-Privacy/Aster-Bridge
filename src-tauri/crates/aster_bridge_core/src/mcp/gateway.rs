@@ -1136,6 +1136,27 @@ fn offers() -> Vec<Offer> {
             ),
         ),
         changes(
+            Action::ReadCalendar,
+            calendar::find_free_time,
+            "find_free_time",
+            "Find free time",
+            "Lists times with nothing on the calendar. Without other details, looks at the next 14 days, Monday to \
+             Friday, 09:00 to 17:00.",
+            fields(
+                json!({
+                    "minutes": {"type": "integer", "description": "Shortest length"},
+                    "from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "to": {"type": "string", "description": "YYYY-MM-DD"},
+                    "days": {"type": "array", "items": {"type": "string"}, "description": "Such as Monday"},
+                    "day_start": {"type": "string", "description": "HH:MM"},
+                    "day_end": {"type": "string", "description": "HH:MM, up to 24:00"},
+                    "time_zone": {"type": "string", "description": "Such as Europe/Berlin"},
+                    "limit": {"type": "integer", "description": "20 by default"},
+                }),
+                &["minutes"],
+            ),
+        ),
+        changes(
             Action::ChangeEvent(Edit::Adds),
             calendar::save_event,
             "save_event",

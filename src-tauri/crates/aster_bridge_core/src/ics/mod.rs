@@ -23,6 +23,7 @@ mod tz;
 mod windows_zones;
 mod write;
 
+pub(crate) use rrule::iso_to_ms;
 pub(crate) use timerange::occurrences;
 pub(crate) use tz::{host_tz, valid_time_zone};
 

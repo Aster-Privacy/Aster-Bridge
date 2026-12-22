@@ -33,6 +33,10 @@ use crate::calendar::store::{CalendarStore, CalendarView, OpenedResource, StoreE
 use crate::dav::store::Preconditions;
 use crate::ics;
 
+mod free_time;
+
+pub(super) use free_time::find_free_time;
+
 const DEFAULT_EVENTS: usize = 25;
 const MOST_EVENTS: usize = 100;
 const USUAL_DAYS: i64 = 30;
@@ -56,6 +60,7 @@ pub(super) struct Diary {
     calendars: Vec<CalendarView>,
     events: Vec<Entry>,
     lost_some: bool,
+    skipped_some: bool,
 }
 
 struct Entry {
@@ -107,16 +112,18 @@ impl Diary {
             let calendars = store.calendars(&ring).await;
             let mut events = Vec::new();
             let mut lost_some = false;
+            let mut skipped_some = calendars.iter().any(|calendar| !calendar.readable);
             for calendar in calendars.iter().filter(|calendar| calendar.readable) {
                 let (resources, missing) = store.open_all(&ring, calendar.id).await?;
                 lost_some |= missing;
+                skipped_some |= resources.iter().any(is_unclear);
                 events.extend(resources.into_iter().filter(is_live_event).map(|resource| Entry {
                     calendar: calendar.id,
                     id: event_id(calendar.id, &resource.href),
                     resource,
                 }));
             }
-            Ok(Self { calendars, events, lost_some })
+            Ok(Self { calendars, events, lost_some, skipped_some })
         };
         opened.await.map_err(|error: StoreError| match error {
             StoreError::Unavailable => {
@@ -216,6 +223,10 @@ fn is_live_event(resource: &OpenedResource) -> bool {
     resource.members.iter().all(|member| {
         ics::index(member).is_ok_and(|entry| !entry.is_task && !entry.trashed)
     })
+}
+
+fn is_unclear(resource: &OpenedResource) -> bool {
+    resource.members.iter().any(|member| ics::index(member).is_err())
 }
 
 fn event_id(calendar: Uuid, href: &str) -> String {
