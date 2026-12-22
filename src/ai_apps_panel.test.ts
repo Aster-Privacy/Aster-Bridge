@@ -130,3 +130,10 @@ describe("a refresh that keeps failing", () => {
     expect(line(2)).toContain("Try again");
   });
 });
+
+describe("an app whose settings lead elsewhere", () => {
+  it("needs to be connected again", () => {
+    expect(apps_page({ apps: [{ ...app, set_up: false }] })).toContain("Needs to be connected again");
+    expect(apps_page({ apps: [{ ...app, set_up: true }] })).not.toContain("Needs to be connected again");
+  });
+});

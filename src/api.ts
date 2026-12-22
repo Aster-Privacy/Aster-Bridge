@@ -571,6 +571,7 @@ export interface AiApp {
   created_at: number;
   last_used_at: number | null;
   always_allowed: string[];
+  set_up?: boolean | null;
 }
 
 export type AiBlockKind = "sender" | "folder" | "label";
@@ -655,8 +656,8 @@ export async function ai_apps_known(): Promise<KnownAiApp[]> {
   return tauri_invoke<KnownAiApp[]>("ai_apps_known");
 }
 
-export async function ai_apps_connect(name: string, mode: AiMode | null): Promise<AiConnected | AiProblem> {
-  return tauri_invoke<AiConnected | AiProblem>("ai_apps_connect", { name, mode });
+export async function ai_apps_connect(name: string, mode: AiMode | null, replace: boolean): Promise<AiConnected | AiProblem> {
+  return tauri_invoke<AiConnected | AiProblem>("ai_apps_connect", { name, mode, replace });
 }
 
 export async function ai_apps_disconnect(id: string): Promise<{ removed: boolean; left: string[] } | AiProblem> {

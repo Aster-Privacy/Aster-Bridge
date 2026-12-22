@@ -24,11 +24,12 @@ use std::sync::Arc;
 
 use aster_bridge_core::db::Database;
 use aster_bridge_core::mcp::door::Door;
+use aster_bridge_core::mcp::entries::{is_from_another_bridge, mark_set_up, Launch};
 use aster_bridge_core::mcp::gateway::{not_waiting, Gateway};
 use aster_bridge_core::mcp::manage;
 use aster_bridge_core::mcp::relay::Relay;
 use aster_bridge_core::mcp::requests::Waiting;
-use aster_bridge_core::mcp::setup::{as_text, find_known, Entry, KnownApp};
+use aster_bridge_core::mcp::setup::{as_text, find_known, KnownApp};
 use serde_json::{json, Value};
 use tokio::sync::{oneshot, watch};
 
@@ -171,6 +172,12 @@ fn with_state(mut answer: Value, bridge_on: bool, reachable: bool) -> Value {
     answer
 }
 
+fn launch(program: String) -> Result<Launch, String> {
+    let data_dir = aster_bridge_core::secrets::data_dir_override();
+    let data_dir = data_dir.as_deref().map(as_text).transpose()?;
+    Ok(Launch { command: program, data_dir })
+}
+
 impl Owner {
     pub async fn send(&self, request: Value, now: i64) -> Result<Value, String> {
         if let Some(gateway) = &self.gateway {
@@ -190,23 +197,51 @@ impl Owner {
         Ok(with_state(answer, false, self.reachable))
     }
 
+    pub async fn request(
+        &self,
+        known: Vec<KnownApp>,
+        program: Result<String, String>,
+        request: Value,
+        now: i64,
+    ) -> Result<Value, String> {
+        let is_overview = request["do"] == json!("overview");
+        let mut answer = self.send(request, now).await?;
+        let launch = match program.and_then(launch) {
+            Ok(launch) if is_overview => launch,
+            _ => return Ok(answer),
+        };
+        tokio::task::spawn_blocking(move || {
+            mark_set_up(&mut answer, &known, &launch);
+            answer
+        })
+        .await
+        .map_err(|e| e.to_string())
+    }
+
     pub async fn connect(
         &self,
         known: Vec<KnownApp>,
         name: &str,
         mode: Option<String>,
         program: String,
+        replace: bool,
         now: i64,
     ) -> Result<Value, String> {
-        let data_dir = aster_bridge_core::secrets::data_dir_override();
-        let data_dir = data_dir.as_deref().map(as_text).transpose()?;
+        let launch = launch(program)?;
         let known = find_known(known, name);
         let name = known.as_ref().map_or(name, |app| app.name);
+        if let Some(app) = known.as_ref().filter(|_| !replace) {
+            let overview = self.send(json!({ "do": "overview" }), now).await?;
+            if is_from_another_bridge(app, &launch, &overview) {
+                let text = format!("{name} is connected to another Aster Bridge on this computer.");
+                return Ok(json!({ "problem": { "code": "other_bridge", "text": text } }));
+            }
+        }
         let mut answer = self.send(json!({ "do": "connect", "name": name, "mode": mode }), now).await?;
         let Some(id) = answer["app"]["id"].as_str().map(str::to_string) else {
             return Ok(answer);
         };
-        let entry = Entry::starting(program, &id, data_dir.as_deref());
+        let entry = launch.entry(&id);
         if let Some((app, problem)) = known.as_ref().and_then(|app| Some((app, app.add(&entry).err()?))) {
             if answer["again"] == json!(true) {
                 self.send(json!({ "do": "set_access", "app": id, "mode": answer["mode_before"] }), now).await?;

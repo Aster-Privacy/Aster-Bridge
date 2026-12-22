@@ -21,13 +21,13 @@
 use std::path::MAIN_SEPARATOR;
 
 use aster_bridge_core::mcp::policy::{Ability, Access, Mode};
-use aster_bridge_core::mcp::setup::{Entry, KnownApp};
+use aster_bridge_core::mcp::setup::{find_known, Entry, KnownApp};
 use aster_bridge_core::mcp::text;
 use chrono::{Local, TimeZone};
 use serde_json::Value;
 
 use super::asking::Decided;
-use super::{Checked, access_of, is_on, list, text as field};
+use super::{Checked, access_of, is_on, known_apps, list, text as field, works_here};
 use crate::commands::common;
 use crate::output::{format_relative, pad, terminal_width, truncate_visible, visible_len, wrapped, Output, Tone};
 use crate::state;
@@ -105,6 +105,14 @@ pub fn kept(name: &str, connected: bool) -> String {
     }
 }
 
+pub fn moving(name: &str) -> String {
+    format!("{} is connected to another Aster Bridge on this computer. Connect it to this one instead?", shown(name))
+}
+
+pub fn stays(name: &str) -> String {
+    format!("{} stays connected to the other Aster Bridge.", shown(name))
+}
+
 fn name_of(app: &Value) -> String {
     shown(field(app, "name"))
 }
@@ -143,6 +151,14 @@ pub fn home(out: &Output, overview: &Value, running: bool) {
         .map(|app| vec![name_of(app), mode_name(access_of(app).mode).to_string(), last_used(app)])
         .collect();
     out.table(&["App", "Access", "Last used"], &rows);
+    let elsewhere: Vec<&Value> = apps.iter().filter(|app| !works_here(app)).collect();
+    if !elsewhere.is_empty() {
+        out.blank();
+    }
+    for app in elsewhere {
+        let id = find_known(known_apps(), field(app, "name")).map_or("", |known| known.id);
+        out.line(format!("{} needs to be connected again. Run: aster-bridge mcp connect {}", name_of(app), id));
+    }
     let blocked = list(overview, "blocks").len();
     if blocked > 0 || is_on(overview, "hides_codes") {
         out.blank();

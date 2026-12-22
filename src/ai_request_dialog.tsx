@@ -22,14 +22,13 @@
 import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, ModalActions, ModalBody } from "@aster/ui";
-import { AiDialog } from "@/ai_dialog";
+import { AiDialog, SETTLE_MS } from "@/ai_dialog";
 import * as api from "@/api";
 import type { AiRequest } from "@/api";
 import { format_countdown } from "@/guard_pending_panel";
 import { is_problem, next_request, people_label, request_inbox, seconds_left, sentence_part } from "@/lib/ai_apps";
 import { listen_tauri } from "@/lib/tauri_events";
 
-const SETTLE_MS = 400;
 const RECHECK_AFTER_MS = 1000;
 
 export interface AiRequests {

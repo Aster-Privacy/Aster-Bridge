@@ -319,3 +319,13 @@ describe("ai_apps_page", () => {
     expect(ai_apps_page("ports")).toBe("apps");
   });
 });
+
+describe("apps to connect", () => {
+  const known = [{ id: "claude", name: "Claude", found: true, also: [] }];
+  const with_set_up = (set_up?: boolean | null) => ({ ...overview, apps: [{ ...overview.apps[0], set_up }] });
+
+  it("offers an app again when its settings lead elsewhere", () => {
+    expect(apps_to_connect(known, with_set_up(false))).toEqual(known);
+    for (const set_up of [true, null, undefined]) expect(apps_to_connect(known, with_set_up(set_up))).toEqual([]);
+  });
+});
