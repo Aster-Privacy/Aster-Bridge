@@ -699,3 +699,99 @@ fn watching_without_a_keyboard_reports_the_request_once() {
     asking.env.json(&["mcp", "stop"]).expect(0);
     assert!(asking.app.join().unwrap().0);
 }
+
+#[cfg(unix)]
+struct Window {
+    screen: std::fs::File,
+    keys: std::fs::File,
+}
+
+#[cfg(unix)]
+impl Window {
+    fn open() -> Self {
+        use std::os::fd::FromRawFd;
+        let (mut screen, mut keys) = (0, 0);
+        let mut size = libc::winsize { ws_row: 50, ws_col: 100, ws_xpixel: 0, ws_ypixel: 0 };
+        let opened = unsafe {
+            libc::openpty(&mut screen, &mut keys, std::ptr::null_mut(), std::ptr::null_mut(), &mut size)
+        };
+        assert_eq!(opened, 0);
+        unsafe {
+            Self { screen: std::fs::File::from_raw_fd(screen), keys: std::fs::File::from_raw_fd(keys) }
+        }
+    }
+
+    fn run(&self, env: &Env, args: &[&str]) -> Child {
+        let side = || Stdio::from(self.keys.try_clone().unwrap());
+        let child = env
+            .command(args)
+            .env_remove("NO_COLOR")
+            .env_remove("CI")
+            .env("TERM", "xterm-256color")
+            .stdin(side())
+            .stdout(side())
+            .stderr(side())
+            .spawn()
+            .unwrap();
+        let mut screen = self.screen.try_clone().unwrap();
+        std::thread::spawn(move || std::io::copy(&mut screen, &mut std::io::sink()));
+        child
+    }
+
+    fn press(&self, keys: &str) {
+        (&self.screen).write_all(keys.as_bytes()).unwrap();
+    }
+
+    fn shows_what_is_typed(&self) -> bool {
+        use std::os::fd::AsRawFd;
+        let mut state = std::mem::MaybeUninit::<libc::termios>::uninit();
+        let state = unsafe {
+            assert_eq!(libc::tcgetattr(self.keys.as_raw_fd(), state.as_mut_ptr()), 0);
+            state.assume_init()
+        };
+        state.c_lflag & (libc::ECHO | libc::ICANON) == libc::ECHO | libc::ICANON
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn keys_pressed_before_a_question_do_not_answer_it() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    env.json(&["mcp", "stop"]).expect(0);
+    let window = Window::open();
+    window.press("y\n");
+    let mut child = window.run(&env, &["mcp", "start"]);
+    let answered = support::wait_until(std::time::Duration::from_secs(4), || child.try_wait().unwrap().is_some());
+    assert!(!answered, "the question was answered by keys from before it");
+    assert_eq!(overview(&env)["on"], false);
+    window.press("y\n");
+    assert!(child.wait().unwrap().success());
+    assert_eq!(overview(&env)["on"], true);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_command_that_is_ended_leaves_the_terminal_usable() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    let mut bridge = env.serve(&[]);
+    bridge.wait_event("ready", READY_TIMEOUT);
+    for args in [&["mcp", "watch"][..], &["mcp", "access", "Claude"]] {
+        for ending in [libc::SIGTERM, libc::SIGHUP] {
+            let window = Window::open();
+            let mut child = window.run(&env, args);
+            assert!(support::wait_until(READY_TIMEOUT, || !window.shows_what_is_typed()), "{args:?}");
+            unsafe { libc::kill(child.id() as libc::pid_t, ending) };
+            let ended = support::wait_until(READY_TIMEOUT, || child.try_wait().unwrap().is_some());
+            if !ended {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            assert!(ended, "{args:?} kept running after signal {ending}");
+            assert!(window.shows_what_is_typed(), "{args:?} after signal {ending}");
+        }
+    }
+}

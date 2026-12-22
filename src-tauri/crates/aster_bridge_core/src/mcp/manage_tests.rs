@@ -417,3 +417,37 @@ fn the_first_time_notice_counts_only_after_it_was_shown() {
     home.ask(json!({"do": "introduced"}));
     assert_eq!(home.overview()["introduced"], true);
 }
+
+#[test]
+fn two_changes_at_once_both_stay() {
+    let home = home();
+    let id = home.connect("Claude");
+    let together = std::sync::Barrier::new(2);
+    for round in 0..200 {
+        home.ask(json!({"do": "set_access", "app": id, "on": ["people", "rules"]}));
+        std::thread::scope(|scope| {
+            for ability in ["people", "rules"] {
+                let (home, id, together) = (&home, &id, &together);
+                scope.spawn(move || {
+                    together.wait();
+                    home.ask(json!({"do": "set_access", "app": id, "off": [ability]}));
+                });
+            }
+        });
+        let left = home.overview()["apps"][0]["abilities"].clone();
+        let left: Vec<&str> = left.as_array().unwrap().iter().filter_map(Value::as_str).collect();
+        assert!(!left.contains(&"people") && !left.contains(&"rules"), "round {round}: {left:?}");
+    }
+}
+
+#[test]
+fn an_app_is_disconnected_even_when_its_key_cannot_be_deleted() {
+    let home = home();
+    let id = home.connect("Claude");
+    let key = home.path().join("ai_apps").join(format!("{id}.token"));
+    std::fs::remove_file(&key).unwrap();
+    std::fs::create_dir(&key).unwrap();
+    let answer = home.ask(json!({"do": "disconnect", "app": id}));
+    assert_eq!(answer["app"]["name"], "Claude", "{answer}");
+    assert_eq!(home.overview()["apps"], json!([]));
+}

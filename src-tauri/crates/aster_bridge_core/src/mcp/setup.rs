@@ -414,7 +414,18 @@ fn put_in_place(fresh: &Path, target: &Path) -> Result<(), String> {
     replaced
 }
 
+#[cfg(unix)]
+pub(super) fn belongs_to_someone_else(path: &Path, running_as: u32) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let owner = path.ancestors().find_map(|part| fs::metadata(part).ok()).map(|found| found.uid());
+    running_as == 0 && owner.is_some_and(|owner| owner != 0)
+}
+
 fn replace(target: &Path, before: Option<&str>, text: &str) -> Result<bool, String> {
+    #[cfg(unix)]
+    if belongs_to_someone_else(target, unsafe { libc::geteuid() }) {
+        return Err("These settings belong to another user. Run the command again without sudo.".to_string());
+    }
     let explain = |error: std::io::Error| error.to_string();
     if let Some(folder) = target.parent() {
         fs::create_dir_all(folder).map_err(explain)?;

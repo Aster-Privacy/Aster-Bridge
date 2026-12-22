@@ -151,6 +151,10 @@ impl Keyboard {
     }
 }
 
+pub fn forget_typed() {
+    terminal::forget_typed();
+}
+
 fn single(typed: &[char]) -> Option<char> {
     match typed {
         [key] if key.is_ascii_alphabetic() => Some(key.to_ascii_lowercase()),
@@ -160,10 +164,54 @@ fn single(typed: &[char]) -> Option<char> {
 
 #[cfg(unix)]
 mod terminal {
+    use std::sync::OnceLock;
+
     use super::{io, CtrlC};
+
+    const ENDINGS: [libc::c_int; 3] = [libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT];
+    const SHOW_CURSOR: &[u8] = b"\x1b[?25h";
+
+    static AT_START: OnceLock<libc::termios> = OnceLock::new();
 
     pub struct Terminal {
         before: libc::termios,
+        endings: Vec<(libc::c_int, libc::sigaction)>,
+    }
+
+    pub fn forget_typed() {
+        unsafe { libc::tcflush(libc::STDIN_FILENO, libc::TCIFLUSH) };
+    }
+
+    extern "C" fn restore_and_end(ending: libc::c_int) {
+        unsafe {
+            if let Some(before) = AT_START.get() {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, before);
+            }
+            libc::write(libc::STDOUT_FILENO, SHOW_CURSOR.as_ptr().cast(), SHOW_CURSOR.len());
+            libc::raise(ending);
+        }
+    }
+
+    fn restore_when_ended() -> Vec<(libc::c_int, libc::sigaction)> {
+        let handler: extern "C" fn(libc::c_int) = restore_and_end;
+        let mut replaced = Vec::new();
+        for ending in ENDINGS {
+            unsafe {
+                let mut before: libc::sigaction = std::mem::zeroed();
+                if libc::sigaction(ending, std::ptr::null(), &mut before) != 0 || before.sa_sigaction != libc::SIG_DFL {
+                    continue;
+                }
+                let mut action: libc::sigaction = std::mem::zeroed();
+                action.sa_sigaction = handler as libc::sighandler_t;
+                action.sa_flags = libc::SA_RESETHAND;
+                libc::sigemptyset(&mut action.sa_mask);
+                libc::sigaddset(&mut action.sa_mask, libc::SIGTTOU);
+                if libc::sigaction(ending, &action, std::ptr::null_mut()) == 0 {
+                    replaced.push((ending, before));
+                }
+            }
+        }
+        replaced
     }
 
     impl Terminal {
@@ -173,6 +221,9 @@ mod terminal {
                 return Err(io::Error::last_os_error());
             }
             let before = unsafe { before.assume_init() };
+            let _ = AT_START.set(before);
+            let endings = restore_when_ended();
+            let terminal = Self { before, endings };
             let mut single_keys = before;
             single_keys.c_lflag &= !(libc::ICANON | libc::ECHO);
             if ctrl_c == CtrlC::IsAKey {
@@ -183,7 +234,7 @@ mod terminal {
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &single_keys) } != 0 {
                 return Err(io::Error::last_os_error());
             }
-            Ok(Self { before })
+            Ok(terminal)
         }
 
         pub fn read(&mut self) -> io::Result<Vec<char>> {
@@ -205,6 +256,9 @@ mod terminal {
     impl Drop for Terminal {
         fn drop(&mut self) {
             unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSAFLUSH, &self.before) };
+            for (ending, before) in &self.endings {
+                unsafe { libc::sigaction(*ending, before, std::ptr::null_mut()) };
+            }
         }
     }
 }
@@ -224,6 +278,10 @@ mod terminal {
     const VK_HOME: u16 = 0x24;
     const VK_UP: u16 = 0x26;
     const VK_DOWN: u16 = 0x28;
+
+    pub fn forget_typed() {
+        unsafe { FlushConsoleInputBuffer(GetStdHandle(STD_INPUT_HANDLE)) };
+    }
 
     pub struct Terminal {
         input: HANDLE,

@@ -23,6 +23,8 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
+#[cfg(unix)]
+use super::setup::belongs_to_someone_else;
 use super::setup::{find_known, known_apps, Entry, KnownApp, Places};
 
 const ID: &str = "0b5c4a7e-6f0d-4a53-9d5b-2f9a3f6f1c11";
@@ -516,4 +518,19 @@ fn removing_an_app_ignores_unreadable_files_that_never_mention_it() {
     assert_eq!(read(&path), "{ this is not json");
     computer.seed("claude", &format!("{{ this is not json {ID}"));
     assert!(computer.app("claude").remove(ID).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn an_administrator_does_not_take_over_settings_of_another_person() {
+    use std::os::unix::fs::MetadataExt;
+    let computer = computer();
+    let settings = computer.seed("cursor", "{}");
+    let owner = fs::metadata(&settings).unwrap().uid();
+    let new_file = computer.places.home.join("new").join("settings.json");
+    for path in [&settings, &new_file] {
+        assert!(!belongs_to_someone_else(path, owner), "{}", path.display());
+        assert!(!belongs_to_someone_else(path, owner + 1), "{}", path.display());
+        assert_eq!(belongs_to_someone_else(path, 0), owner != 0, "{}", path.display());
+    }
 }

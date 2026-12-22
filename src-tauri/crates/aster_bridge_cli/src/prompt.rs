@@ -21,10 +21,12 @@
 use std::io::{BufRead, IsTerminal, Write};
 
 use crate::exit::{CliError, CliResult, CODE_TERMINAL_REQUIRED};
+use crate::keyboard;
 
 const TRIES: usize = 3;
 
 pub fn confirm(question: &str) -> CliResult<bool> {
+    keyboard::forget_typed();
     let answer = ask(&format!("{} [y/N] ", question))?.to_lowercase();
     Ok(answer == "y" || answer == "yes")
 }

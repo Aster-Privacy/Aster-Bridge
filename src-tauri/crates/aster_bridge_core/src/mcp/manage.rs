@@ -140,7 +140,9 @@ fn run(db: &Database, data_dir: &Path, request: Request, now: i64) -> Result<Val
         Request::Disconnect { app } => {
             let app = find_app(db, &app)?;
             apps::disconnect(db, &app.id)?;
-            keys::remove(data_dir, &app.id)?;
+            if let Err(error) = keys::remove(data_dir, &app.id) {
+                tracing::warn!("a disconnected AI app's old key could not be deleted: {error}");
+            }
             Ok(json!({"app": app_json(db, &app)?}))
         }
         Request::SetAccess {
@@ -150,18 +152,18 @@ fn run(db: &Database, data_dir: &Path, request: Request, now: i64) -> Result<Val
             on,
             off,
         } => {
-            let mut app = find_app(db, &app)?;
-            if let Some(mode) = mode {
-                app.access.mode = mode_named(&mode)?;
-            }
-            if let Some(abilities) = abilities {
-                app.access.abilities = abilities_named(&abilities)?;
-            }
-            app.access.abilities.extend(abilities_named(&on)?);
-            for ability in abilities_named(&off)? {
-                app.access.abilities.remove(&ability);
-            }
-            apps::set_access(db, &app.id, &app.access)?;
+            let app = find_app(db, &app)?;
+            let mode = mode.as_deref().map(mode_named).transpose()?;
+            let abilities = abilities.as_deref().map(abilities_named).transpose()?;
+            let (on, off) = (abilities_named(&on)?, abilities_named(&off)?);
+            let app = change_access(db, &app.id, |access| {
+                access.mode = mode.unwrap_or(access.mode);
+                if let Some(abilities) = abilities {
+                    access.abilities = abilities;
+                }
+                access.abilities.extend(on);
+                access.abilities.retain(|ability| !off.contains(ability));
+            })?;
             Ok(json!({"app": app_json(db, &app)?}))
         }
         Request::Block { kind, value, app } => {
@@ -226,13 +228,12 @@ fn connect(
     let known = apps::list(db)?.into_iter().find(|app| is_called(app, name));
     let mode_before = known.as_ref().map(|app| app.access.mode.code());
     let app = match known {
-        Some(mut app) => {
+        Some(app) => {
             apps::renew(db, &app.id, |token| keys::save(data_dir, &app.id, token))?;
-            if let Some(mode) = mode {
-                app.access.mode = mode;
-                apps::set_access(db, &app.id, &app.access)?;
+            match mode {
+                Some(mode) => change_access(db, &app.id, |access| access.mode = mode)?,
+                None => app,
             }
-            app
         }
         None => {
             let added = apps::connect(db, name, mode.unwrap_or(Mode::AskFirst), now)?;
@@ -248,6 +249,13 @@ fn connect(
         answer["mode_before"] = json!(mode);
     }
     Ok(answer)
+}
+
+fn change_access(db: &Database, id: &str, change: impl FnOnce(&mut Access)) -> Result<App, Trouble> {
+    match apps::change_access(db, id, change)? {
+        Some(app) => Ok(app),
+        None => find_app(db, id),
+    }
 }
 
 fn is_called(app: &App, name: &str) -> bool {

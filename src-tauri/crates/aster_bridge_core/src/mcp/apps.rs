@@ -22,7 +22,7 @@ use std::collections::BTreeSet;
 use std::fmt::Write;
 
 use rand_core::{OsRng, RngCore};
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, Transaction, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
@@ -218,6 +218,7 @@ pub fn list(db: &Database) -> Result<Vec<App>, String> {
     })
 }
 
+#[cfg(test)]
 pub fn set_access(db: &Database, id: &str, access: &Access) -> Result<bool, String> {
     db.with_conn(|conn| {
         let changed = conn.execute(
@@ -225,6 +226,29 @@ pub fn set_access(db: &Database, id: &str, access: &Access) -> Result<bool, Stri
             params![id, access.mode.code(), codes_of(access)],
         )?;
         Ok(changed > 0)
+    })
+}
+
+pub(super) fn change_access(
+    db: &Database,
+    id: &str,
+    change: impl FnOnce(&mut Access),
+) -> Result<Option<App>, String> {
+    db.with_conn(|conn| {
+        let tx = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        let found = tx
+            .query_row(&format!("SELECT {COLUMNS} FROM mcp_app WHERE id = ?1"), [id], row_of)
+            .optional()?;
+        let Some(Row { mut app, .. }) = found else {
+            return Ok(None);
+        };
+        change(&mut app.access);
+        tx.execute(
+            "UPDATE mcp_app SET mode = ?2, abilities = ?3 WHERE id = ?1",
+            params![id, app.access.mode.code(), codes_of(&app.access)],
+        )?;
+        tx.commit()?;
+        Ok(Some(app))
     })
 }
 
