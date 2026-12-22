@@ -99,7 +99,7 @@ pub async fn decide(
     quiet.json = true;
     let live = if ctx.out.animates() { &ctx.out } else { &quiet };
     if !ctx.out.animates() {
-        ctx.out.line(format!("  {} to answer", screens::time_left(request)));
+        ctx.out.line(format!("{} to answer", screens::time_left(request)));
     }
     let mut spinner = Spinner::start(live, "Waiting for your answer");
     spinner.set_detail(screens::time_left(request));

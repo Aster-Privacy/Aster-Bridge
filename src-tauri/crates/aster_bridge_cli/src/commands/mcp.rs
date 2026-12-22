@@ -44,6 +44,8 @@ use crate::exit::{
     EXIT_OK,
 };
 use crate::keyboard::Keyboard;
+use crate::output::Output;
+use crate::picker::{self, Row};
 use crate::prompt;
 use crate::signals;
 use crate::spinner::Spinner;
@@ -222,7 +224,7 @@ fn unchanged(ctx: &Context) -> CliResult<i32> {
     if ctx.out.json {
         ctx.out.json(json!({ "changed": false }));
     } else {
-        ctx.out.line("  Nothing changed.");
+        ctx.out.line("Nothing changed.");
     }
     Ok(EXIT_OK)
 }
@@ -238,25 +240,47 @@ async fn home(ctx: &Context) -> CliResult<i32> {
     Ok(EXIT_OK)
 }
 
-fn pick_app(overview: &Value) -> CliResult<String> {
+fn app_rows(apps: &[(&str, bool, bool)]) -> Vec<Row> {
+    let row = |name: &str, note: &str| Row { name: name.to_string(), note: note.to_string() };
+    apps.iter()
+        .map(|&(name, here, connected)| match (connected, here) {
+            (true, _) => row(name, "Connected"),
+            (false, true) => row(name, "On this computer"),
+            (false, false) => row(name, ""),
+        })
+        .chain([row("Another app", "Any app that works with MCP")])
+        .collect()
+}
+
+const MODES: [Mode; 3] = [Mode::ReadOnly, Mode::AskFirst, Mode::Automatic];
+
+fn mode_rows(current: Mode) -> (Vec<Row>, usize) {
+    let rows = MODES
+        .iter()
+        .map(|mode| Row {
+            name: format!("{}{}", screens::mode_name(*mode), if *mode == current { " (now)" } else { "" }),
+            note: screens::mode_line(*mode).to_string(),
+        })
+        .collect();
+    (rows, MODES.iter().position(|mode| *mode == current).unwrap_or(0))
+}
+
+fn pick_app(out: &Output, overview: &Value) -> CliResult<Option<String>> {
     if !prompt::is_interactive() {
         return Err(CliError::usage("Say which AI app to connect, such as: aster-bridge mcp connect claude"));
     }
     let mut known = known_apps();
     known.sort_by_key(|app| !app.found);
-    let mut choices: Vec<String> = known
+    let apps: Vec<_> = known
         .iter()
-        .map(|app| match (find_app(overview, app.name), app.found) {
-            (Some(_), _) => format!("{} (connected)", app.name),
-            (None, true) => app.name.to_string(),
-            (None, false) => format!("{} (not found on this computer)", app.name),
-        })
+        .map(|app| (app.name, app.found, find_app(overview, app.name).is_some()))
         .collect();
-    choices.push("Another app".to_string());
-    let picked = prompt::choose("Which AI app do you want to connect?", &choices)?;
+    let Some(picked) = picker::pick(out, "Which AI app do you want to connect?", &app_rows(&apps), 0)? else {
+        return Ok(None);
+    };
     match known.get(picked) {
-        Some(app) => Ok(app.name.to_string()),
-        None => prompt::ask("Name of the app: "),
+        Some(app) => Ok(Some(app.name.to_string())),
+        None => prompt::ask("Name of the app: ").map(Some),
     }
 }
 
@@ -279,7 +303,10 @@ async fn connect(ctx: &Context, name: Option<String>, mode: Option<ModeChoice>) 
     let before = overview(ctx).await?.value;
     let name = match name {
         Some(name) => name,
-        None => pick_app(&before)?,
+        None => match pick_app(&ctx.out, &before)? {
+            Some(name) => name,
+            None => return unchanged(ctx),
+        },
     };
     let known = find_known(known_apps(), &name);
     let name = known.as_ref().map_or(name, |app| app.name.to_string());
@@ -366,7 +393,10 @@ async fn access(
         wanted.mode = mode.mode();
     }
     if mode.is_none() && on.is_empty() && off.is_empty() {
-        wanted.mode = pick_mode(text(app, "name"), current.mode)?;
+        match pick_mode(&ctx.out, text(app, "name"), current.mode)? {
+            Some(mode) => wanted.mode = mode,
+            None => return unchanged(ctx),
+        }
     }
     wanted.abilities.extend(on.iter().map(|choice| choice.ability()));
     for choice in off {
@@ -394,20 +424,13 @@ async fn access(
     Ok(EXIT_OK)
 }
 
-fn pick_mode(name: &str, current: Mode) -> CliResult<Mode> {
+fn pick_mode(out: &Output, name: &str, current: Mode) -> CliResult<Option<Mode>> {
     if !prompt::is_interactive() {
         return Err(CliError::usage("Say what to change with --mode, --on, or --off."));
     }
-    let modes = [Mode::ReadOnly, Mode::AskFirst, Mode::Automatic];
-    let choices: Vec<String> = modes
-        .iter()
-        .map(|mode| {
-            let now = if *mode == current { " (now)" } else { "" };
-            format!("{}{}: {}", screens::mode_name(*mode), now, screens::mode_line(*mode))
-        })
-        .collect();
+    let (rows, start) = mode_rows(current);
     let question = format!("What can {} do?", screens::shown(name));
-    Ok(modes[prompt::choose(&question, &choices)?])
+    Ok(picker::pick(out, &question, &rows, start)?.map(|picked| MODES[picked]))
 }
 
 async fn disconnect(ctx: &Context, name: &str) -> CliResult<i32> {
@@ -676,6 +699,30 @@ async fn start(ctx: &Context) -> CliResult<i32> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_app_can_be_picked_and_shows_where_it_stands() {
+        let rows = app_rows(&[("Claude", false, false), ("Cursor", true, false), ("Gemini CLI", true, true)]);
+        let rows: Vec<(&str, &str)> = rows.iter().map(|row| (row.name.as_str(), row.note.as_str())).collect();
+        assert_eq!(
+            rows,
+            [
+                ("Claude", ""),
+                ("Cursor", "On this computer"),
+                ("Gemini CLI", "Connected"),
+                ("Another app", "Any app that works with MCP"),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_current_mode_is_marked_and_picked_first() {
+        let (rows, start) = mode_rows(Mode::AskFirst);
+        assert_eq!(MODES[start], Mode::AskFirst);
+        let marked: Vec<bool> = rows.iter().map(|row| row.name.ends_with("(now)")).collect();
+        assert_eq!(marked, [false, true, false]);
+        assert!(rows.iter().all(|row| !row.note.is_empty()));
+    }
 
     #[test]
     fn ai_apps_start_bridge_through_its_launch_command() {

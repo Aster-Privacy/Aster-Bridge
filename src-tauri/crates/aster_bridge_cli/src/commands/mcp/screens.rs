@@ -18,6 +18,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::path::MAIN_SEPARATOR;
+
 use aster_bridge_core::mcp::policy::{Ability, Access, Mode};
 use aster_bridge_core::mcp::setup::{Entry, KnownApp};
 use aster_bridge_core::mcp::text;
@@ -27,7 +29,7 @@ use serde_json::Value;
 use super::asking::Decided;
 use super::{access_of, is_on, list, text as field};
 use crate::commands::common;
-use crate::output::{self, format_relative, Output, Tone};
+use crate::output::{format_relative, pad, terminal_width, truncate_visible, visible_len, wrapped, Output, Tone};
 use crate::state;
 
 const FIRST_LINES: usize = 24;
@@ -36,6 +38,9 @@ const USUAL_WIDTH: usize = 80;
 const NARROWEST_TEXT: usize = 16;
 const RECIPIENTS: [&str; 3] = ["To", "Cc", "Bcc"];
 const MAX_NAME: usize = 80;
+const APP_COLUMN: usize = 17;
+const ACTION_COLUMN: usize = 25;
+const RESULT_COLUMN: usize = 18;
 
 pub struct Connected<'a> {
     pub app: &'a Value,
@@ -108,33 +113,33 @@ pub fn home(out: &Output, overview: &Value, running: bool) {
     let turned_on = is_on(overview, "on");
     if apps.is_empty() {
         out.banner(Tone::Accent, "AI apps");
-        out.line("  Connect an AI app to search, read, and write your Aster mail.");
+        out.line("Connect an AI app to search, read, and write your Aster mail.");
         out.blank();
-        out.steps(&[("Connect an app".to_string(), "aster-bridge mcp connect".to_string())]);
+        next(out, &[("Connect an app", "aster-bridge mcp connect")]);
         return;
     }
     if turned_on {
         out.banner(Tone::Accent, "AI apps");
     } else {
         out.banner(Tone::Warn, "AI apps are off");
-        out.line("  These apps keep their settings while they're off.");
+        out.line("These apps keep their settings while they're off.");
     }
     out.blank();
     let rows: Vec<Vec<String>> = apps
         .iter()
         .map(|app| vec![name_of(app), mode_name(access_of(app).mode).to_string(), last_used(app)])
         .collect();
-    out.table(&["APP", "ACCESS", "LAST USED"], &rows);
+    out.table(&["App", "Access", "Last used"], &rows);
     let blocked = list(overview, "blocks").len();
     if blocked > 0 || is_on(overview, "hides_codes") {
         out.blank();
-        out.line(format!("  {}", out.dim("Some mail is hidden from your apps. To see what, run: aster-bridge mcp block")));
+        out.line(out.dim("Some mail is hidden from your apps. To see what, run: aster-bridge mcp block"));
     }
     out.blank();
     let mut steps = Vec::new();
     let waiting = overview["waiting"].as_u64().unwrap_or(0) as usize;
     if waiting > 0 {
-        out.line(format!("  {} waiting for your answer.", common::plural(waiting, "request is", "requests are")));
+        out.line(format!("{} waiting for your answer.", common::plural(waiting, "request is", "requests are")));
         out.blank();
         steps.push(("Answer now", "aster-bridge mcp approve"));
     }
@@ -146,8 +151,7 @@ pub fn home(out: &Output, overview: &Value, running: bool) {
     }
     steps.push(("Connect another app", "aster-bridge mcp connect"));
     steps.push(("Watch them work", "aster-bridge mcp watch"));
-    let steps: Vec<(String, String)> = steps.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-    out.steps(&steps);
+    next(out, &steps);
 }
 
 pub fn connected(out: &Output, done: &Connected) {
@@ -155,17 +159,17 @@ pub fn connected(out: &Output, done: &Connected) {
     let mode = access_of(done.app).mode;
     let verb = if done.again { "connected again" } else { "connected" };
     out.banner(Tone::Good, &format!("{} is {}", name, verb));
-    out.line(format!("  {}. {}", out.accent(mode_name(mode)), mode_line(mode)));
+    out.line(format!("{}. {}", out.accent(mode_name(mode)), mode_line(mode)));
     out.blank();
     match done.known {
         Some(known) => {
             for file in &known.files {
-                out.line(format!("  {}", out.dim(&format!("Added to {}", file.display()))));
+                out.line(out.dim(&format!("Added to {}", with_separator(&file.display().to_string(), MAIN_SEPARATOR))));
             }
-            out.line(format!("  If {} is open, restart it. Then ask it about your mail.", name));
+            out.line(format!("If {} is open, restart it. Then ask it about your mail.", name));
         }
         None => {
-            out.line(format!("  To finish, add this to the MCP settings of {}:", name));
+            out.line(format!("To finish, add this to the MCP settings of {}:", name));
             out.blank();
             for line in done.entry.to_paste().lines() {
                 out.line(line);
@@ -174,24 +178,36 @@ pub fn connected(out: &Output, done: &Connected) {
     }
     if !done.turned_on {
         out.blank();
-        out.line("  AI apps are off. To turn them on, run: aster-bridge mcp start");
+        out.line("AI apps are off. To turn them on, run: aster-bridge mcp start");
     }
     if !done.running {
         out.blank();
-        out.line("  AI apps work while Aster Bridge is running. To start it, run: aster-bridge serve");
+        out.line("AI apps work while Aster Bridge is running. To start it, run: aster-bridge serve");
     }
     if done.introduce {
         out.blank();
-        out.line("  What an AI app reads goes to the company that makes it, under its own terms.");
-        out.line("  To keep mail away from AI apps, run: aster-bridge mcp block");
+        out.line("What an AI app reads goes to the company that makes it, under its own terms.");
+        out.line("To keep mail away from AI apps, run: aster-bridge mcp block");
     }
 }
 
 pub fn app(out: &Output, app: &Value, hidden: &[&Value], hides_codes: bool) {
-    let access = access_of(app);
     out.banner(Tone::Accent, &name_of(app));
-    out.line(format!("  {}", mode_line(access.mode)));
+    out.line(mode_line(access_of(app).mode));
     out.blank();
+    print_rows(out, &app_lines(out, app, hidden, hides_codes, terminal_width()));
+    out.blank();
+    next(out, &[("Change what it can do", &format!("aster-bridge mcp access \"{}\"", name_of(app)))]);
+}
+
+fn app_lines(
+    out: &Output,
+    app: &Value,
+    hidden: &[&Value],
+    hides_codes: bool,
+    width: Option<usize>,
+) -> Vec<String> {
+    let access = access_of(app);
     let off = joined(Ability::ALL.into_iter().filter(|ability| !access.abilities.contains(ability)));
     let mut rows = vec![("Access", mode_name(access.mode).to_string())];
     if !access.abilities.is_empty() {
@@ -212,30 +228,25 @@ pub fn app(out: &Output, app: &Value, hidden: &[&Value], hides_codes: bool) {
         rows.push(("Always sends to", people.join(", ")));
     }
     rows.push(("Last used", last_used(app)));
-    out.fields(&rows);
-    out.blank();
-    out.steps(&[(
-        "Change what it can do".to_string(),
-        format!("aster-bridge mcp access \"{}\"", name_of(app)),
-    )]);
+    field_rows(out, &rows, width)
 }
 
 pub fn access(out: &Output, app: &Value) {
     let access = access_of(app);
     out.banner(Tone::Good, &format!("{} is set to {}", name_of(app), mode_name(access.mode)));
-    out.line(format!("  {}", mode_line(access.mode)));
+    out.line(mode_line(access.mode));
     let off = joined(Ability::ALL.into_iter().filter(|ability| !access.abilities.contains(ability)));
     if !off.is_empty() {
-        out.line(format!("  It can't: {}.", off));
+        out.line(format!("It can't: {}.", off));
     }
 }
 
 pub fn disconnected(out: &Output, app: &Value, removed: bool) {
     out.banner(Tone::Good, &format!("{} is disconnected", name_of(app)));
-    out.line("  It can't reach your mail anymore.");
-    out.line("  Bridge also forgot the blocks and people you set for this app only.");
+    out.line("It can't reach your mail anymore.");
+    out.line("Bridge also forgot the blocks and people you set for this app only.");
     if !removed {
-        out.line("  If you added Aster Mail to its settings yourself, you can remove that entry.");
+        out.line("If you added Aster Mail to its settings yourself, you can remove that entry.");
     }
 }
 
@@ -256,8 +267,7 @@ pub fn blocks(out: &Output, blocks: &[Value], hides_codes: bool) {
             ("Hide a folder", "aster-bridge mcp block folder Archive"),
             ("Hide sign-in codes", "aster-bridge mcp block codes"),
         ];
-        let steps: Vec<(String, String)> = steps.iter().map(|(a, b)| (a.to_string(), b.to_string())).collect();
-        out.steps(&steps);
+        next(out, &steps);
         return;
     }
     out.banner(Tone::Accent, "Hidden from your AI apps");
@@ -275,19 +285,19 @@ pub fn blocks(out: &Output, blocks: &[Value], hides_codes: bool) {
     if hides_codes {
         rows.push(vec!["Codes".into(), "Sign-in codes and password resets".into(), "All apps".into()]);
     }
-    out.table(&["TYPE", "NAME", "HIDDEN FROM"], &rows);
+    out.table(&["Type", "Name", "Hidden from"], &rows);
 }
 
 pub fn blocked(out: &Output, block: Option<&Value>) {
     let Some(block) = block else {
         out.banner(Tone::Good, "Sign-in codes are hidden");
-        out.line("  Your AI apps can't see emails that look like they hold a code or a password reset.");
+        out.line("Your AI apps can't see emails that look like they hold a code or a password reset.");
         return;
     };
     out.banner(Tone::Good, &format!("{} is hidden", shown(field(block, "name"))));
     match field(block, "app") {
-        "" => out.line("  Your AI apps can't see this mail."),
-        app => out.line(format!("  {} can't see this mail.", shown(app))),
+        "" => out.line("Your AI apps can't see this mail."),
+        app => out.line(format!("{} can't see this mail.", shown(app))),
     }
 }
 
@@ -391,12 +401,9 @@ pub fn log(out: &Output, events: &[Value], today: bool) {
             ]
         })
         .collect();
-    out.table(&["TIME", "APP", "ACTION", "RESULT"], &rows);
+    out.table(&["Time", "App", "Action", "Result"], &rows);
     out.blank();
-    out.line(format!(
-        "  {}",
-        out.dim("This log stays on your computer and never holds the text of your mail.")
-    ));
+    out.line(out.dim("This log stays on your computer and never holds the text of your mail."));
 }
 
 pub fn watching(out: &Output) {
@@ -405,44 +412,69 @@ pub fn watching(out: &Output) {
 }
 
 pub fn event(out: &Output, event: &Value) {
+    out.line(event_line(out, event, terminal_width()).trim_end());
+}
+
+fn event_line(out: &Output, event: &Value, width: Option<usize>) -> String {
+    let room = width.unwrap_or(usize::MAX).saturating_sub(3);
+    let time = clock(event, "%H:%M:%S");
+    let app = shown(field(event, "app"));
+    let action = action_name(event);
     let (result, tone) = result(event);
-    let line = format!(
-        "  {}  {}  {}  {}",
-        out.dim(&clock(event, "%H:%M:%S")),
-        out.strong_accent(&shown(field(event, "app"))),
-        action_name(event),
-        out.tone(&result, tone)
-    );
-    out.line(line.trim_end());
+    let lined_up = visible_len(&time) + APP_COLUMN + ACTION_COLUMN + RESULT_COLUMN + 6 <= room;
+    let (app, action) = if lined_up {
+        (pad(&truncate_visible(&app, APP_COLUMN), APP_COLUMN), pad(action, ACTION_COLUMN))
+    } else {
+        (app, action.to_string())
+    };
+    let line = format!("{}  {}  {}  {}", out.dim(&time), out.bold(&app), action, out.tone(&result, tone));
+    if visible_len(&line) > room {
+        truncate_visible(&line, room)
+    } else {
+        line
+    }
 }
 
-fn event_line(_out: &Output, _event: &Value, _width: Option<usize>) -> String {
-    String::new()
+fn next_lines(out: &Output, steps: &[(String, String)]) -> Vec<String> {
+    let width = steps.iter().map(|(text, _)| visible_len(text)).max().unwrap_or(0);
+    steps
+        .iter()
+        .map(|(text, command)| format!("{}  {}", pad(text, width), out.strong_accent(command)))
+        .collect()
 }
 
-fn next_lines(_out: &Output, _steps: &[(String, String)]) -> Vec<String> {
-    Vec::new()
+fn next(out: &Output, steps: &[(&str, &str)]) {
+    let steps: Vec<(String, String)> =
+        steps.iter().map(|(text, command)| (text.to_string(), command.to_string())).collect();
+    for line in next_lines(out, &steps) {
+        out.line(line);
+    }
 }
 
-fn app_lines(_out: &Output, _app: &Value, _hidden: &[&Value], _hides_codes: bool, _width: Option<usize>) -> Vec<String> {
-    Vec::new()
+fn print_rows(out: &Output, rows: &[String]) {
+    for row in rows {
+        out.line_as_written(row.strip_prefix("  ").unwrap_or(row));
+    }
 }
 
-fn with_separator(path: &str, _separator: char) -> String {
-    path.to_string()
+fn with_separator(path: &str, separator: char) -> String {
+    match separator {
+        '\\' => path.replace('/', "\\"),
+        _ => path.to_string(),
+    }
 }
 
 pub fn stopped(out: &Output) {
     out.banner(Tone::Good, "AI apps are off");
-    out.line("  None of them can reach your mail. They keep their settings while they're off.");
+    out.line("None of them can reach your mail. They keep their settings while they're off.");
     out.blank();
-    out.steps(&[("Turn them on again".to_string(), "aster-bridge mcp start".to_string())]);
+    next(out, &[("Turn them on again", "aster-bridge mcp start")]);
 }
 
 pub fn started(out: &Output, apps: usize) {
     out.banner(Tone::Good, "AI apps are on");
     if apps > 0 {
-        out.line(format!("  {} can use your mail.", common::plural(apps, "app", "apps")));
+        out.line(format!("{} can use your mail.", common::plural(apps, "app", "apps")));
     }
 }
 
@@ -454,10 +486,8 @@ pub fn request(out: &Output, request: &Value) -> Vec<String> {
     out.blank();
     out.line_as_written(&out.titled(Tone::Accent, &wish(request)));
     out.blank();
-    let (lines, rest) = opening(out, request, output::terminal_width());
-    for line in lines {
-        out.line_as_written(&line);
-    }
+    let (lines, rest) = opening(out, request, terminal_width());
+    print_rows(out, &lines);
     out.blank();
     rest
 }
@@ -492,16 +522,14 @@ fn opening(out: &Output, request: &Value, width: Option<usize>) -> (Vec<String>,
 }
 
 pub fn rest_of_request(out: &Output, request: &Value, rest: Vec<String>) {
-    for line in rest {
-        out.line_as_written(&line);
-    }
+    print_rows(out, &rest);
     out.blank();
-    out.line(format!("  {}", keys(out, request, false)));
+    out.line(keys(out, request, false));
     out.blank();
 }
 
 pub fn unanswered(out: &Output, request: &Value) {
-    out.line(format!("  {}. To answer, run: {}", wish(request), out.strong_accent("aster-bridge mcp approve")));
+    out.line(format!("{}. To answer, run: {}", wish(request), out.strong_accent("aster-bridge mcp approve")));
 }
 
 pub fn decided(out: &Output, request: &Value, decided: Decided) {
@@ -510,11 +538,11 @@ pub fn decided(out: &Output, request: &Value, decided: Decided) {
         Decided::Approved => out.banner(Tone::Good, "Approved"),
         Decided::Always => {
             out.banner(Tone::Good, "Approved");
-            out.line(format!("  From now on, {} can send to {} without asking.", app, people_of(request)));
+            out.line(format!("From now on, {} can send to {} without asking.", app, people_of(request)));
         }
         Decided::Declined => out.banner(Tone::Warn, "Declined"),
-        Decided::Ended => out.line("  This request isn't waiting anymore."),
-        Decided::Left => out.line(format!("  {} is still waiting for your answer.", app)),
+        Decided::Ended => out.line("This request isn't waiting anymore."),
+        Decided::Left => out.line(format!("{} is still waiting for your answer.", app)),
     }
     out.blank();
 }
@@ -523,7 +551,7 @@ pub fn forgotten(out: &Output, app: &Value, address: &str) {
     let (title, more) = forgotten_words(app, address);
     out.banner(Tone::Good, &title);
     if let Some(more) = more {
-        out.line(format!("  {more}"));
+        out.line(format!("{more}"));
     }
 }
 
@@ -590,7 +618,7 @@ fn body_rows(out: &Output, request: &Value, width: Option<usize>) -> Vec<String>
 }
 
 fn field_rows(out: &Output, rows: &[(&str, String)], width: Option<usize>) -> Vec<String> {
-    let label = rows.iter().map(|(label, _)| output::visible_len(label)).max().unwrap_or(0);
+    let label = rows.iter().map(|(label, _)| visible_len(label)).max().unwrap_or(0);
     let room = text_room(width, label + 4);
     let rows: Vec<(&str, String)> = rows
         .iter()
@@ -606,27 +634,6 @@ fn field_rows(out: &Output, rows: &[(&str, String)], width: Option<usize>) -> Ve
 
 fn text_room(width: Option<usize>, used: usize) -> usize {
     width.unwrap_or(USUAL_WIDTH).saturating_sub(used + 1).max(NARROWEST_TEXT)
-}
-
-fn wrapped(line: &str, room: usize) -> Vec<String> {
-    let mut rows = Vec::new();
-    let mut row = String::new();
-    let mut used = 0;
-    for letter in line.chars() {
-        let columns = output::char_columns(letter);
-        if used + columns > room {
-            let rest = match row.rfind(' ') {
-                Some(space) if space > 0 => row.split_off(space + 1),
-                _ => String::new(),
-            };
-            rows.push(std::mem::replace(&mut row, rest).trim_end().to_string());
-            used = output::visible_len(&row);
-        }
-        row.push(letter);
-        used += columns;
-    }
-    rows.push(row);
-    rows
 }
 
 #[cfg(test)]
@@ -671,7 +678,7 @@ mod tests {
         assert!(last - first <= FIRST_LINES, "{screen:#?}");
         for row in &screen[first..last] {
             assert!(row.starts_with("  \u{2502} ") || row.starts_with("  | "), "{row}");
-            assert!(output::visible_len(row) <= 60, "{row}");
+            assert!(visible_len(row) <= 60, "{row}");
         }
         assert!(screen[last..].iter().any(|row| row.contains("eve@new.test, mallory@new.test")), "{screen:#?}");
     }
@@ -726,7 +733,7 @@ mod tests {
         let event = json!({"app": "ChatGPT and Codex", "action": "delete_contact", "outcome": "expired", "at": 0});
         for width in [30, 50, 70, 90] {
             let line = event_line(&plain(), &event, Some(width));
-            assert!(!line.is_empty() && output::visible_len(&line) + 2 < width, "{width}: {line}");
+            assert!(!line.is_empty() && visible_len(&line) + 2 < width, "{width}: {line}");
         }
     }
 
@@ -747,7 +754,7 @@ mod tests {
         let can = lines.iter().position(|line| line.contains("read mail")).expect("abilities are listed");
         let start = lines[can].find("read mail").unwrap();
         assert!(lines[can + 1].starts_with(&" ".repeat(start)), "{lines:#?}");
-        assert!(lines.iter().all(|line| output::visible_len(line) < 60), "{lines:#?}");
+        assert!(lines.iter().all(|line| visible_len(line) < 60), "{lines:#?}");
     }
 
     #[test]

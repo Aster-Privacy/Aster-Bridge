@@ -211,7 +211,7 @@ async fn install(ctx: &Context) -> CliResult<i32> {
     }
     out.line(format!(
         "{} Installed the background service. Aster Bridge starts when you sign in to this computer.",
-        out.dot(Tone::Good)
+        out.mark(Tone::Good)
     ));
     out.fields(&[
         ("Manager", platform::MANAGER.to_string()),
@@ -250,7 +250,7 @@ async fn uninstall(ctx: &Context) -> CliResult<i32> {
     } else {
         out.line(format!(
             "{} Removed the background service. Aster Bridge no longer starts on its own.",
-            out.dot(Tone::Muted)
+            out.mark(Tone::Good)
         ));
     }
     Ok(EXIT_OK)
@@ -277,7 +277,7 @@ async fn status(ctx: &Context) -> CliResult<i32> {
         return Ok(code);
     }
     if !installed {
-        out.line(format!("{} {}", out.dot(Tone::Muted), out.bold("Not installed")));
+        out.line(out.titled(Tone::Muted, "Not installed"));
         out.blank();
         out.line("To start Aster Bridge when you sign in to this computer, run: aster-bridge service install");
         return Ok(code);
@@ -287,7 +287,7 @@ async fn status(ctx: &Context) -> CliResult<i32> {
     } else {
         (Tone::Warn, "Installed, not running")
     };
-    out.line(format!("{} {}", out.dot(tone), out.bold(label)));
+    out.line(out.titled(tone, label));
     let mut rows = vec![
         ("Manager", platform::MANAGER.to_string()),
         ("Location", platform::location(dir)),

@@ -93,6 +93,12 @@ impl Guard {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum CtrlC {
+    Stops,
+    IsAKey,
+}
+
 enum Source {
     Terminal(terminal::Terminal),
     Script(std::vec::IntoIter<char>),
@@ -100,12 +106,27 @@ enum Source {
 
 impl Keyboard {
     pub fn open() -> Option<Self> {
+        Self::open_with(CtrlC::Stops)
+    }
+
+    pub fn open_for_choosing() -> Option<Self> {
+        Self::open_with(CtrlC::IsAKey)
+    }
+
+    fn open_with(ctrl_c: CtrlC) -> Option<Self> {
         let source = match prompt::test_answer() {
             Some(keys) => Source::Script(keys.chars().collect::<Vec<_>>().into_iter()),
-            None if prompt::is_interactive() && io::stdout().is_terminal() => Source::Terminal(terminal::Terminal::open().ok()?),
+            None if prompt::is_interactive() && io::stdout().is_terminal() => Source::Terminal(terminal::Terminal::open(ctrl_c).ok()?),
             None => return None,
         };
         Some(Self { source, guard: Guard::ready(Instant::now()) })
+    }
+
+    pub fn typed(&mut self) -> Option<Vec<char>> {
+        match &mut self.source {
+            Source::Terminal(terminal) => terminal.read().ok(),
+            Source::Script(_) => None,
+        }
     }
 
     pub fn settle(&mut self) {
@@ -139,14 +160,14 @@ fn single(typed: &[char]) -> Option<char> {
 
 #[cfg(unix)]
 mod terminal {
-    use super::io;
+    use super::{io, CtrlC};
 
     pub struct Terminal {
         before: libc::termios,
     }
 
     impl Terminal {
-        pub fn open() -> io::Result<Self> {
+        pub fn open(ctrl_c: CtrlC) -> io::Result<Self> {
             let mut before = std::mem::MaybeUninit::<libc::termios>::uninit();
             if unsafe { libc::tcgetattr(libc::STDIN_FILENO, before.as_mut_ptr()) } != 0 {
                 return Err(io::Error::last_os_error());
@@ -154,6 +175,9 @@ mod terminal {
             let before = unsafe { before.assume_init() };
             let mut single_keys = before;
             single_keys.c_lflag &= !(libc::ICANON | libc::ECHO);
+            if ctrl_c == CtrlC::IsAKey {
+                single_keys.c_lflag &= !libc::ISIG;
+            }
             single_keys.c_cc[libc::VMIN] = 0;
             single_keys.c_cc[libc::VTIME] = 0;
             if unsafe { libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &single_keys) } != 0 {
@@ -190,11 +214,16 @@ mod terminal {
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::System::Console::{
         FlushConsoleInputBuffer, GetConsoleMode, GetNumberOfConsoleInputEvents, GetStdHandle,
-        ReadConsoleInputW, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, INPUT_RECORD,
-        KEY_EVENT, STD_INPUT_HANDLE,
+        ReadConsoleInputW, SetConsoleMode, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT,
+        ENABLE_PROCESSED_INPUT, INPUT_RECORD, KEY_EVENT, STD_INPUT_HANDLE,
     };
 
-    use super::io;
+    use super::{io, CtrlC};
+
+    const VK_END: u16 = 0x23;
+    const VK_HOME: u16 = 0x24;
+    const VK_UP: u16 = 0x26;
+    const VK_DOWN: u16 = 0x28;
 
     pub struct Terminal {
         input: HANDLE,
@@ -202,13 +231,15 @@ mod terminal {
     }
 
     impl Terminal {
-        pub fn open() -> io::Result<Self> {
+        pub fn open(ctrl_c: CtrlC) -> io::Result<Self> {
             let mut before = 0;
             let input = unsafe { GetStdHandle(STD_INPUT_HANDLE) };
             worked(unsafe { GetConsoleMode(input, &mut before) })?;
-            worked(unsafe {
-                SetConsoleMode(input, before & !(ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT))
-            })?;
+            let mut cooked = ENABLE_LINE_INPUT | ENABLE_ECHO_INPUT;
+            if ctrl_c == CtrlC::IsAKey {
+                cooked |= ENABLE_PROCESSED_INPUT;
+            }
+            worked(unsafe { SetConsoleMode(input, before & !cooked) })?;
             Ok(Self { input, before })
         }
 
@@ -264,15 +295,28 @@ mod terminal {
         if u32::from(record.EventType) != KEY_EVENT {
             return Vec::new();
         }
-        let (down, unit, times) = unsafe {
+        let (down, code, unit, times) = unsafe {
             let key = record.Event.KeyEvent;
-            (key.bKeyDown != 0, key.uChar.UnicodeChar, key.wRepeatCount.max(1))
+            (key.bKeyDown != 0, key.wVirtualKeyCode, key.uChar.UnicodeChar, key.wRepeatCount.max(1))
         };
-        if !down || unit == 0 {
+        if !down {
             return Vec::new();
+        }
+        if unit == 0 {
+            return arrow(code).repeat(usize::from(times)).chars().collect();
         }
         let typed = char::from_u32(u32::from(unit)).unwrap_or('\u{fffd}');
         vec![typed; usize::from(times)]
+    }
+
+    fn arrow(code: u16) -> &'static str {
+        match code {
+            VK_UP => "\x1b[A",
+            VK_DOWN => "\x1b[B",
+            VK_HOME => "\x1b[H",
+            VK_END => "\x1b[F",
+            _ => "",
+        }
     }
 
     fn worked(result: i32) -> io::Result<()> {

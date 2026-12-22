@@ -184,16 +184,16 @@ fn show_code(out: &Output, pending: &PendingLogin, fingerprint: &str, no_wait: b
     out.banner(Tone::Accent, "Link this device");
     out.blank();
     out.line(format!(
-        "  {} Open {} in a browser where you're signed in to Aster Mail.",
+        "{} Open {} in a browser where you're signed in to Aster Mail.",
         out.accent("1."),
         out.bold(LINK_DEVICE_URL)
     ));
-    out.line(format!("  {} Enter this code:", out.accent("2.")));
+    out.line(format!("{} Enter this code:", out.accent("2.")));
     out.blank();
-    out.line(format!("      {}", out.heading(&pending.code)));
+    out.line(format!("    {}", out.heading(&pending.code)));
     out.blank();
-    out.line(format!("  Device fingerprint: {}", out.bold(fingerprint)));
-    out.line("  If Aster Mail shows a device fingerprint when you enter the code, make sure that it matches this one before you approve the device.");
+    out.line(format!("Device fingerprint: {}", out.bold(fingerprint)));
+    out.line("If Aster Mail shows a device fingerprint when you enter the code, make sure that it matches this one before you approve the device.");
     out.blank();
     if no_wait {
         out.line(format!(

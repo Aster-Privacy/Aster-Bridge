@@ -19,7 +19,19 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
-use crate::output::Output;
+use std::time::Duration;
+
+use crate::exit::CliResult;
+use crate::keyboard::Keyboard;
+use crate::output::{self, terminal_height, terminal_width, truncate_visible, visible_len, Output};
+use crate::prompt;
+
+const GUTTER: usize = 4;
+const GAP: usize = 4;
+const NARROWEST_NOTE: usize = 16;
+const NARROWEST_WITH_NOTES: usize = 40;
+const LONGEST_SEQUENCE: usize = 64;
+const LOOK_AGAIN: Duration = Duration::from_millis(30);
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Row {
@@ -51,18 +63,231 @@ struct Keys {
 }
 
 impl Keys {
-    fn read(&mut self, _typed: &[char]) -> Vec<Move> {
-        self.unfinished.clear();
-        Vec::new()
+    fn read(&mut self, typed: &[char]) -> Vec<Move> {
+        if typed.is_empty() {
+            let waiting = std::mem::take(&mut self.unfinished);
+            return if waiting == ['\x1b'] { vec![Move::Cancel] } else { Vec::new() };
+        }
+        let mut keys = std::mem::take(&mut self.unfinished);
+        keys.extend_from_slice(typed);
+        let mut moves = Vec::new();
+        let mut rest = keys.as_slice();
+        while !rest.is_empty() {
+            let Some((moved, used)) = next_key(rest) else {
+                if rest.len() <= LONGEST_SEQUENCE {
+                    self.unfinished = rest.to_vec();
+                }
+                break;
+            };
+            moves.extend(moved);
+            rest = &rest[used..];
+        }
+        moves
     }
 }
 
-fn step(_rows: &[Row], at: usize, _moved: Move) -> Step {
-    Step::At(at)
+fn next_key(keys: &[char]) -> Option<(Option<Move>, usize)> {
+    match keys {
+        ['\x1b'] | ['\x1b', '['] | ['\x1b', 'O'] => None,
+        ['\x1b', '\x1b', ..] => Some((Some(Move::Cancel), 1)),
+        ['\x1b', '[', rest @ ..] => {
+            let end = rest.iter().position(|key| ('\x40'..='\x7e').contains(key))?;
+            let moved = match (&rest[..end], rest[end]) {
+                ([], key) => arrow(key),
+                (['1'], '~') => Some(Move::First),
+                (['4'], '~') => Some(Move::Last),
+                _ => None,
+            };
+            Some((moved, end + 3))
+        }
+        ['\x1b', 'O', key, ..] => Some((arrow(*key), 3)),
+        ['\x1b', _, ..] => Some((None, 2)),
+        ['\r' | '\n', ..] => Some((Some(Move::Choose), 1)),
+        ['\x03', ..] => Some((Some(Move::Cancel), 1)),
+        [letter, ..] if letter.is_ascii_alphabetic() => Some((Some(Move::Letter(*letter)), 1)),
+        _ => Some((None, 1)),
+    }
 }
 
-fn view(_out: &Output, _question: &str, _rows: &[Row], _at: usize, _width: usize) -> Vec<String> {
-    Vec::new()
+fn arrow(key: char) -> Option<Move> {
+    match key {
+        'A' => Some(Move::Up),
+        'B' => Some(Move::Down),
+        'H' => Some(Move::First),
+        'F' => Some(Move::Last),
+        _ => None,
+    }
+}
+
+fn step(rows: &[Row], at: usize, moved: Move) -> Step {
+    let last = rows.len() - 1;
+    Step::At(match moved {
+        Move::Choose => return Step::Chosen(at),
+        Move::Cancel => return Step::Canceled,
+        Move::Up => at.checked_sub(1).unwrap_or(last),
+        Move::Down if at == last => 0,
+        Move::Down => at + 1,
+        Move::First => 0,
+        Move::Last => last,
+        Move::Letter(letter) => (1..=rows.len())
+            .map(|ahead| (at + ahead) % rows.len())
+            .find(|row| starts_with(&rows[*row].name, letter))
+            .unwrap_or(at),
+    })
+}
+
+fn starts_with(name: &str, letter: char) -> bool {
+    name.chars().next().is_some_and(|first| first.eq_ignore_ascii_case(&letter))
+}
+
+fn view(out: &Output, question: &str, rows: &[Row], at: usize, width: usize) -> Vec<String> {
+    let longest = rows.iter().map(|row| visible_len(&row.name)).max().unwrap_or(0);
+    let note_at = GUTTER + longest + GAP;
+    let note_room = width.saturating_sub(note_at + 1);
+    let has_notes = width >= NARROWEST_WITH_NOTES && note_room >= NARROWEST_NOTE;
+    let (pointer, keys) = if out.unicode() {
+        ("  \u{203a} ", "\u{2191}\u{2193} Move   Enter Choose   Esc Cancel")
+    } else {
+        ("  > ", "Up/Down Move   Enter Choose   Esc Cancel")
+    };
+
+    let mut lines: Vec<String> = output::wrapped(question, width.saturating_sub(3).max(1))
+        .iter()
+        .map(|line| format!("  {}", out.heading(line)))
+        .collect();
+    lines.push(String::new());
+    for (index, row) in rows.iter().enumerate() {
+        let is_selected = index == at;
+        let name = shortened(&row.name, width.saturating_sub(GUTTER + 1));
+        let notes = if has_notes && !row.note.is_empty() {
+            output::wrapped(&row.note, note_room)
+        } else {
+            Vec::new()
+        };
+        let mut notes = notes.into_iter().map(|note| if is_selected { note } else { out.dim(&note) });
+        let first = notes.next().map_or_else(String::new, |note| {
+            format!("{}{note}", " ".repeat(longest - visible_len(&name) + GAP))
+        });
+        lines.push(if is_selected {
+            format!("{}{}{first}", out.accent(pointer), out.strong_accent(&name))
+        } else {
+            format!("{}{name}{first}", " ".repeat(GUTTER))
+        });
+        lines.extend(notes.map(|note| format!("{}{note}", " ".repeat(note_at))));
+    }
+    lines.push(String::new());
+    lines.push(format!("  {}", out.dim(&shortened(keys, width.saturating_sub(3)))));
+    lines
+}
+
+fn shortened(text: &str, room: usize) -> String {
+    if room == 0 {
+        return String::new();
+    }
+    truncate_visible(text, room)
+}
+
+pub fn pick(out: &Output, question: &str, rows: &[Row], start: usize) -> CliResult<Option<usize>> {
+    if rows.is_empty() {
+        return Ok(None);
+    }
+    let start = start.min(rows.len() - 1);
+    if let Some(list) = List::open(out, question, rows, start) {
+        return Ok(list.answer());
+    }
+    let longest = rows.iter().map(|row| visible_len(&row.name)).max().unwrap_or(0);
+    let choices: Vec<String> = rows
+        .iter()
+        .map(|row| {
+            let gap = " ".repeat(longest - visible_len(&row.name) + GAP);
+            format!("{}{gap}{}", row.name, row.note).trim_end().to_string()
+        })
+        .collect();
+    prompt::choose(question, &choices).map(Some)
+}
+
+struct List<'a> {
+    out: &'a Output,
+    question: &'a str,
+    rows: &'a [Row],
+    at: usize,
+    keyboard: Keyboard,
+    drawn: Vec<usize>,
+}
+
+impl<'a> List<'a> {
+    fn open(out: &'a Output, question: &'a str, rows: &'a [Row], at: usize) -> Option<Self> {
+        if !out.animates() || !out.ansi() || prompt::test_answer().is_some() {
+            return None;
+        }
+        if view(out, question, rows, at, terminal_width()?).len() >= terminal_height()? {
+            return None;
+        }
+        let keyboard = Keyboard::open_for_choosing()?;
+        output::write_stdout_raw("\x1b[?25l");
+        Some(Self { out, question, rows, at, keyboard, drawn: Vec::new() })
+    }
+
+    fn answer(mut self) -> Option<usize> {
+        let mut keys = Keys::default();
+        self.draw();
+        loop {
+            let typed = self.keyboard.typed()?;
+            for moved in keys.read(&typed) {
+                match step(self.rows, self.at, moved) {
+                    Step::At(at) if at == self.at => {}
+                    Step::At(at) => {
+                        self.at = at;
+                        self.draw();
+                    }
+                    Step::Canceled => return None,
+                    Step::Chosen(at) => {
+                        self.erase();
+                        self.out.line(format!("{}  {}", self.out.dim(self.question), self.out.strong_accent(&self.rows[at].name)));
+                        return Some(at);
+                    }
+                }
+            }
+            std::thread::sleep(LOOK_AGAIN);
+        }
+    }
+
+    fn draw(&mut self) {
+        let lines = view(self.out, self.question, self.rows, self.at, width());
+        let mut frame = back_to_start(&self.drawn, width());
+        for line in &lines {
+            frame.push_str(line);
+            frame.push('\n');
+        }
+        self.drawn = lines.iter().map(|line| visible_len(line)).collect();
+        output::write_stdout_raw(&frame);
+    }
+
+    fn erase(&mut self) {
+        if !self.drawn.is_empty() {
+            output::write_stdout_raw(&back_to_start(&self.drawn, width()));
+            self.drawn.clear();
+        }
+    }
+}
+
+impl Drop for List<'_> {
+    fn drop(&mut self) {
+        self.erase();
+        output::write_stdout_raw("\x1b[?25h");
+    }
+}
+
+fn width() -> usize {
+    terminal_width().unwrap_or(NARROWEST_WITH_NOTES)
+}
+
+fn back_to_start(drawn: &[usize], width: usize) -> String {
+    if drawn.is_empty() {
+        return String::new();
+    }
+    let rows: usize = drawn.iter().map(|columns| columns.div_ceil(width.max(1)).max(1)).sum();
+    format!("\x1b[{rows}A\r\x1b[J")
 }
 
 #[cfg(test)]
@@ -115,6 +340,14 @@ mod tests {
         assert_eq!(typed("\r"), [Move::Choose]);
         assert_eq!(typed("\n"), [Move::Choose]);
         assert_eq!(typed("\x1b"), [Move::Cancel]);
+        assert_eq!(typed("\x03"), [Move::Cancel]);
+    }
+
+    #[test]
+    fn a_redraw_starts_at_the_top_even_after_the_window_gets_narrower() {
+        assert_eq!(back_to_start(&[], 80), "");
+        assert_eq!(back_to_start(&[20, 0, 60], 80), "\x1b[3A\r\x1b[J");
+        assert_eq!(back_to_start(&[20, 0, 60], 30), "\x1b[4A\r\x1b[J");
     }
 
     #[test]

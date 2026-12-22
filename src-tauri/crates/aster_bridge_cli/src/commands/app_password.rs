@@ -68,7 +68,7 @@ async fn create(ctx: &Context, label: Option<String>, email: &str) -> CliResult<
     out.banner(Tone::Good, "App password created");
     out.fields(&[("Label", text("label")), ("ID", text("id"))]);
     out.blank();
-    out.line(format!("    {}", out.heading(&text("password"))));
+    out.line(format!("  {}", out.heading(&text("password"))));
     out.blank();
     out.line("Copy this password now. Aster Bridge doesn't show it again.");
     out.line(format!(

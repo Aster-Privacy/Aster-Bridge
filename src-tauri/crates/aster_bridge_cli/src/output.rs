@@ -186,10 +186,6 @@ impl Output {
         self.unicode
     }
 
-    pub fn rich_unicode(&self) -> bool {
-        self.rich_unicode
-    }
-
     pub fn stdout_is_terminal(&self) -> bool {
         !self.json && std::io::stdout().is_terminal()
     }
@@ -278,6 +274,10 @@ impl Output {
         painted
     }
 
+    pub fn sweeps(&self) -> bool {
+        self.ansi() && self.palette.depth != ColorDepth::Ansi16
+    }
+
     pub fn sweep(&self, text: &str, frame: usize) -> String {
         if !self.ansi() {
             return text.to_string();
@@ -316,22 +316,13 @@ impl Output {
         format!("\x1b[1m{}", self.gradient(text))
     }
 
-    pub fn dot(&self, tone: Tone) -> String {
-        let glyph = if self.rich_unicode {
-            "\u{2726}"
-        } else if self.unicode {
-            "\u{25CF}"
-        } else {
-            "*"
-        };
-        self.tone(glyph, tone)
-    }
-
     pub fn mark(&self, tone: Tone) -> String {
         let glyph = match (tone, self.unicode) {
-            (Tone::Good, true) => "\u{2713}",
+            (Tone::Good, true) if self.rich_unicode => "\u{2713}",
+            (Tone::Good, true) => "\u{221a}",
             (Tone::Good, false) => "+",
-            (Tone::Bad, true) => "\u{2717}",
+            (Tone::Bad, true) if self.rich_unicode => "\u{2717}",
+            (Tone::Bad, true) => "\u{d7}",
             (Tone::Bad, false) => "x",
             (Tone::Warn, _) => "!",
             (Tone::Muted, true) | (Tone::Accent, true) => "\u{2022}",
@@ -353,18 +344,10 @@ impl Output {
     }
 
     pub fn titled(&self, tone: Tone, title: &str) -> String {
-        let lively = tone == Tone::Good || tone == Tone::Accent;
-        let glyph = if lively {
-            self.dot(tone)
-        } else {
-            self.mark(tone)
-        };
-        let title = if lively {
-            self.heading(title)
-        } else {
-            self.bold(title)
-        };
-        format!("{glyph} {title}")
+        match tone {
+            Tone::Good | Tone::Accent => self.heading(title),
+            Tone::Warn | Tone::Bad | Tone::Muted => self.bold(title),
+        }
     }
 
     pub fn fields(&self, rows: &[(&str, String)]) {
@@ -511,11 +494,19 @@ pub fn terminal_width() -> Option<usize> {
             return Some(columns);
         }
     }
-    console_width()
+    console_size().map(|(width, _)| width)
+}
+
+pub fn terminal_height() -> Option<usize> {
+    console_size().and_then(|(_, height)| height)
+}
+
+fn at_least_one(cells: i32) -> Option<usize> {
+    usize::try_from(cells).ok().filter(|cells| *cells > 0)
 }
 
 #[cfg(windows)]
-fn console_width() -> Option<usize> {
+fn console_size() -> Option<(usize, Option<usize>)> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_OUTPUT_HANDLE,
@@ -529,13 +520,15 @@ fn console_width() -> Option<usize> {
         if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
             return None;
         }
-        let width = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
-        usize::try_from(width).ok().filter(|width| *width > 0)
+        let window = info.srWindow;
+        let width = i32::from(window.Right) - i32::from(window.Left) + 1;
+        let height = i32::from(window.Bottom) - i32::from(window.Top) + 1;
+        Some((at_least_one(width)?, at_least_one(height)))
     }
 }
 
 #[cfg(unix)]
-fn console_width() -> Option<usize> {
+fn console_size() -> Option<(usize, Option<usize>)> {
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -545,14 +538,14 @@ fn console_width() -> Option<usize> {
     for descriptor in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
         let ok = unsafe { libc::ioctl(descriptor, libc::TIOCGWINSZ, &mut size) } == 0;
         if ok && size.ws_col > 0 {
-            return Some(usize::from(size.ws_col));
+            return Some((usize::from(size.ws_col), at_least_one(i32::from(size.ws_row))));
         }
     }
     None
 }
 
 #[cfg(not(any(windows, unix)))]
-fn console_width() -> Option<usize> {
+fn console_size() -> Option<(usize, Option<usize>)> {
     None
 }
 
@@ -770,7 +763,28 @@ pub fn char_columns(character: char) -> usize {
     }
 }
 
-fn pad(text: &str, width: usize) -> String {
+pub fn wrapped(line: &str, room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    for letter in line.chars() {
+        let columns = char_columns(letter);
+        if used + columns > room {
+            let rest = match row.rfind(' ') {
+                Some(space) if space > 0 => row.split_off(space + 1),
+                _ => String::new(),
+            };
+            rows.push(std::mem::replace(&mut row, rest).trim_end().to_string());
+            used = visible_len(&row);
+        }
+        row.push(letter);
+        used += columns;
+    }
+    rows.push(row);
+    rows
+}
+
+pub fn pad(text: &str, width: usize) -> String {
     let len = visible_len(text);
     if len >= width {
         text.to_string()
@@ -884,7 +898,7 @@ mod tests {
         assert_eq!(out.tone("hi", Tone::Good), "hi");
         assert_eq!(out.heading("hi"), "hi");
         assert!(!out.animates());
-        assert!(!out.dot(Tone::Good).contains('\x1b'));
+        assert!(!out.mark(Tone::Good).contains('\x1b'));
     }
 
     #[test]
@@ -907,9 +921,9 @@ mod tests {
     #[test]
     fn the_classic_console_gets_marks_that_its_font_has() {
         let classic = Output { rich_unicode: false, ..Output::true_color() };
-        assert_eq!(classic.mark(Tone::Good), "\u{221a}");
-        assert_eq!(classic.mark(Tone::Bad), "\u{d7}");
-        assert_eq!(Output::true_color().mark(Tone::Good), "\u{2713}");
+        assert_eq!(strip_ansi(&classic.mark(Tone::Good)), "\u{221a}");
+        assert_eq!(strip_ansi(&classic.mark(Tone::Bad)), "\u{d7}");
+        assert_eq!(strip_ansi(&Output::true_color().mark(Tone::Good)), "\u{2713}");
     }
 
     #[test]
