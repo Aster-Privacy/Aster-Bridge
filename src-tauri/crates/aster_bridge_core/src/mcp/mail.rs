@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use chrono::{DateTime, Local, NaiveDate, NaiveTime, SecondsFormat, TimeZone, Utc};
+use chrono_tz::Tz;
 use rand::RngCore;
 use rusqlite::params_from_iter;
 use rusqlite::types::Value as SqlValue;
@@ -31,6 +32,7 @@ use super::blocks::BlockSet;
 use super::{quotes, text};
 use crate::db::{CachedMessage, Database, JmapMailboxRow};
 use crate::folders::is_custom_label;
+use crate::ics;
 use crate::message_render::{detect_html, sender_unverified};
 use crate::sync::poller::RATCHET_PLACEHOLDER;
 
@@ -242,7 +244,7 @@ pub(super) fn list_folders(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answ
             folders.len()
         )));
     }
-    let mut text = lines.join("\n");
+    let mut text = format!("{}\n{}", now_line(Utc::now(), ics::host_tz()), lines.join("\n"));
     let next = start + lines.len();
     if next < folders.len() {
         text.push_str(&format!(
@@ -525,6 +527,11 @@ fn hit(
         }
     }
     entry
+}
+
+pub(super) fn now_line(now: DateTime<Utc>, zone: Tz) -> String {
+    let now = now.with_timezone(&zone).format("%A, %Y-%m-%d %H:%M %:z");
+    format!("Now: {now} ({}).", zone.name())
 }
 
 pub(super) fn when(date: Option<&str>, format: &str) -> String {

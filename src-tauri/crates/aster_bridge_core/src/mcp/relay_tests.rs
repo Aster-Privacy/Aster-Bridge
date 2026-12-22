@@ -482,3 +482,12 @@ async fn checking_for_changed_tools_does_not_count_as_using_the_app() {
     let wrong = Pass { app_id: &desk.app_id, token: "aster_mcp_wrong" };
     assert!(door::peek(dir.path(), &wrong).await.unwrap().is_err());
 }
+
+#[tokio::test]
+async fn an_app_is_told_where_to_find_the_current_time() {
+    let (desk, dir) = connected();
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    let hello = client.start("2025-11-25").await;
+    let instructions = hello["instructions"].as_str().unwrap();
+    assert!(instructions.contains("For the current date and time, use list_folders"), "{instructions}");
+}

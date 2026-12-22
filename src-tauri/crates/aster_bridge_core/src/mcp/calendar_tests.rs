@@ -556,3 +556,9 @@ async fn long_titles_do_not_make_the_list_too_long() {
     assert!(text.len() < 40_000, "{}", text.len());
     assert!(text.contains(" of 100 events") && text.contains("\"start\": "));
 }
+
+#[tokio::test]
+async fn the_event_list_tells_the_current_time() {
+    let text = diary().await.ok("find_events", json!({})).await;
+    assert!(text.contains("Now: Wednesday, 2025-12-17"), "{text}");
+}

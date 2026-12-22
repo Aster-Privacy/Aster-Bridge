@@ -891,3 +891,19 @@ async fn a_long_list_of_folders_continues() {
     let past = desk.refused("list_folders", json!({"start": 900})).await;
     assert!(past.contains("There are 606 folders"), "{past}");
 }
+
+#[test]
+fn the_current_time_names_its_zone() {
+    let now = chrono::DateTime::from_timestamp(NOW, 0).unwrap();
+    assert_eq!(
+        super::mail::now_line(now, chrono_tz::America::New_York),
+        "Now: Wednesday, 2025-12-17 14:33 -05:00 (America/New_York)."
+    );
+}
+
+#[tokio::test]
+async fn the_folder_list_tells_the_current_time() {
+    let text = desk().ok("list_folders", json!({})).await;
+    let today = chrono::Utc::now().format("%Y-%m-").to_string();
+    assert!(text.starts_with("Now: ") && text.contains(&today) && text.contains("(UTC)"), "{text}");
+}

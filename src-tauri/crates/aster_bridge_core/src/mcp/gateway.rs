@@ -985,7 +985,7 @@ fn offers() -> Vec<Offer> {
             Action::ListFolders,
             mail::list_folders,
             "List folders",
-            "Lists the mail folders with how many messages each one holds and how many are unread.",
+            "Lists the mail folders with their message and unread counts. Also gives the date, time, and time zone.",
             fields(
                 json!({"start": {"type": "integer", "minimum": 0, "description": "Where to continue a long list"}}),
                 &[],
