@@ -35,7 +35,7 @@ fn span_of(blob: &Map<String, Value>) -> Option<Span> {
     })
 }
 
-fn has_period_dates(blob: &Map<String, Value>) -> bool {
+pub(crate) fn has_period_dates(blob: &Map<String, Value>) -> bool {
     extra_object(blob)
         .and_then(|o| o.get("props"))
         .and_then(Value::as_array)

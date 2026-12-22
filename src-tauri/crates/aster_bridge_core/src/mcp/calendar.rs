@@ -33,8 +33,10 @@ use crate::calendar::store::{CalendarStore, CalendarView, OpenedResource, StoreE
 use crate::dav::store::Preconditions;
 use crate::ics;
 
+mod dates;
 mod free_time;
 
+pub(super) use dates::{revise, RevisedEvent};
 pub(super) use free_time::find_free_time;
 
 const DEFAULT_EVENTS: usize = 25;
@@ -157,7 +159,7 @@ impl Entry {
     fn repeats(&self) -> bool {
         self.resource.members.len() > 1
             || self.base().get("recurrence").is_some_and(|rule| !rule.is_null())
-            || !field(self.base(), "recurrence_id").is_empty()
+            || ics::has_period_dates(self.base())
     }
 }
 
@@ -809,104 +811,142 @@ fn set_when(event: &mut Event, when: When, (starts_in, ends_in): (Tz, Tz), now: 
     Ok(())
 }
 
-fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop> {
-    let entry = known(desk, id)?;
-    let home = ics::host_tz();
-    let title = written(&mut args, "title", TITLE_CHARS)?;
-    let place = written(&mut args, "place", TITLE_CHARS)?;
-    let notes = written(&mut args, "notes", NOTES_CHARS)?;
-    let start = moment(&mut args, "start")?;
-    let end = moment(&mut args, "end")?;
-    let zone = chosen_zone(&mut args)?;
-    for name in ["calendar", "repeat", "repeat_until"] {
-        if args.text(name).map_err(Stop::Explain)?.is_some() {
-            return explain(format!("\"{name}\" works only for a new event. To change it, open Aster Calendar."));
-        }
-    }
-    finished(args)?;
-    if title.as_ref().is_some_and(String::is_empty) {
-        return explain("\"title\" can't be empty.");
-    }
-    if zone.is_some() && start.is_none() {
-        return explain("To change the time zone, also give \"start\".");
-    }
-    let moves = start.is_some() || end.is_some();
-    if moves && entry.repeats() {
-        return explain(
-            "This event repeats, and Bridge can't change the time of a repeating event. To change it, open Aster Calendar.",
-        );
-    }
-    ensure_writable(desk, entry.calendar)?;
+struct Details {
+    title: Option<String>,
+    place: Option<String>,
+    notes: Option<String>,
+    start: Option<Moment>,
+    end: Option<Moment>,
+    zone: Option<Tz>,
+}
 
-    let mut members: Vec<Event> = entry.members().into_iter().cloned().collect();
-    let base = members
-        .iter()
-        .position(|event| field(event, "recurrence_id").is_empty())
-        .unwrap_or(0);
-    let old_title = title_of(&members[base]);
-    let mut changes: Vec<Difference> = Vec::new();
-    changes.extend(set_text(&mut members, base, title, "title", "Title"));
-    if moves {
-        let Some(before) = When::of_event(&members[base]) else {
-            return not_saved();
+impl Details {
+    fn read(args: &mut Args) -> Result<Self, Stop> {
+        let details = Self {
+            title: written(args, "title", TITLE_CHARS)?,
+            place: written(args, "place", TITLE_CHARS)?,
+            notes: written(args, "notes", NOTES_CHARS)?,
+            start: moment(args, "start")?,
+            end: moment(args, "end")?,
+            zone: chosen_zone(args)?,
         };
-        let own_zone = |name: &str| ics::valid_time_zone(field(&members[base], name));
-        let starts_in = zone.or(own_zone("start_time_zone")).unwrap_or(home);
-        let ends_in = zone.or(own_zone("end_time_zone")).unwrap_or(starts_in);
-        let zone = zone.unwrap_or(home);
-        let after = match start {
-            Some(start) => new_when(start, end, zone, Some(before))?,
+        for name in ["calendar", "repeat", "repeat_until"] {
+            if args.text(name).map_err(Stop::Explain)?.is_some() {
+                return explain(format!("\"{name}\" works only for a new event. To change it, open Aster Calendar."));
+            }
+        }
+        if details.title.as_ref().is_some_and(String::is_empty) {
+            return explain("\"title\" can't be empty.");
+        }
+        if details.zone.is_some() && details.start.is_none() {
+            return explain("To change the time zone, also give \"start\".");
+        }
+        Ok(details)
+    }
+
+    fn moves(&self) -> bool {
+        self.start.is_some() || self.end.is_some()
+    }
+
+    fn new_when(&self, before: When) -> Result<When, Stop> {
+        let zone = self.zone.unwrap_or_else(ics::host_tz);
+        match self.start {
+            Some(start) => new_when(start, self.end, zone, Some(before)),
+            None if self.end.is_none() => Ok(before),
             None => {
                 let start = match before {
                     When::Days { first, .. } => Moment::Day(first),
                     When::Times { start, .. } => Moment::Exact(start),
                 };
-                new_when(start, end, zone, None)?
+                new_when(start, self.end, zone, None)
             }
-        };
-        if after != before {
-            set_when(&mut members[base], after, (starts_in, ends_in), desk.now)?;
-            changes.push(Difference {
-                label: "When",
-                old: before.shown(home),
-                new: after.shown(home),
-                edit: Edit::Replaces,
-            });
         }
     }
-    changes.extend(set_text(&mut members, base, place, "location", "Place"));
-    changes.extend(set_text(&mut members, base, notes, "description", "Notes"));
 
-    let title = title_of(&members[base]);
+    fn move_one(&self, event: &mut Event, now: i64) -> Result<Option<Difference>, Stop> {
+        let Some(before) = When::of_event(event) else {
+            return not_saved();
+        };
+        let own_zone = |name: &str| ics::valid_time_zone(field(event, name));
+        let starts_in = self.zone.or(own_zone("start_time_zone")).unwrap_or_else(ics::host_tz);
+        let ends_in = self.zone.or(own_zone("end_time_zone")).unwrap_or(starts_in);
+        let after = self.new_when(before)?;
+        if after == before {
+            return Ok(None);
+        }
+        set_when(event, after, (starts_in, ends_in), now)?;
+        Ok(Some(moved(before, after)))
+    }
+
+    fn set_texts(self, members: &mut [Event], base: usize) -> Vec<Difference> {
+        [
+            set_text(members, base, self.title, "title", "Title"),
+            set_text(members, base, self.place, "location", "Place"),
+            set_text(members, base, self.notes, "description", "Notes"),
+        ]
+        .into_iter()
+        .flatten()
+        .collect()
+    }
+}
+
+fn moved(before: When, after: When) -> Difference {
+    let zone = ics::host_tz();
+    Difference {
+        label: "When",
+        old: before.shown(zone),
+        new: after.shown(zone),
+        edit: Edit::Replaces,
+    }
+}
+
+fn change_lines(changes: &[Difference]) -> String {
+    let mut lines = String::new();
+    if changes.iter().any(|change| change.label == "When") {
+        lines.push_str(&format!(" Times are in {}.", ics::host_tz().name()));
+    }
+    for change in changes {
+        lines.push_str(&format!("\n{}: {}", change.label, change.shown()));
+    }
+    lines
+}
+
+fn untold(entry: &Entry) -> &'static str {
+    match entry.members().into_iter().any(|event| !attendees(event).is_empty()) {
+        true => "\nAster didn't tell the other people on this event.",
+        false => "",
+    }
+}
+
+fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop> {
+    let entry = known(desk, id)?;
+    let choice = dates::Choice::read(&mut args)?;
+    let details = Details::read(&mut args)?;
+    finished(args)?;
+    ensure_writable(desk, entry.calendar)?;
+    if let Some(choice) = choice.for_event(entry)? {
+        return dates::change(desk, entry, &choice, details);
+    }
+
+    let mut members: Vec<Event> = entry.members().into_iter().cloned().collect();
+    let old_title = title_of(&members[0]);
+    let mut changes: Vec<Difference> = Vec::new();
+    if details.moves() {
+        changes.extend(details.move_one(&mut members[0], desk.now)?);
+    }
+    changes.extend(details.set_texts(&mut members, 0));
+    let title = title_of(&members[0]);
     if changes.is_empty() {
-        let text = format!("{title} already has these details, so nothing changed.");
-        return Ok(tell(Action::ChangeEvent(Edit::Adds), text, 0));
+        return Ok(nothing_new(&title));
     }
     let edit = changes.iter().map(|one| one.edit).max().unwrap_or(Edit::Adds);
     let refs: Vec<&Event> = members.iter().collect();
     let Ok(body) = ics::render_resource(&refs, None, &entry.resource.stamps) else {
         return not_saved();
     };
-
     let mut fields = vec![("Event".to_string(), old_title)];
     fields.extend(changes.iter().map(|change| (change.label.to_string(), change.shown())));
-    if entry.repeats() {
-        fields.push(("Applies to".to_string(), "Every date".to_string()));
-    }
-    let mut report = format!("Updated {title}.");
-    if moves {
-        report.push_str(&format!(" Times are in {}.", home.name()));
-    }
-    for change in &changes {
-        report.push_str(&format!("\n{}: {}", change.label, change.shown()));
-    }
-    if entry.repeats() {
-        report.push_str("\nThis applies to every date, except dates that already had their own details.");
-    }
-    if entry.members().into_iter().any(|event| !attendees(event).is_empty()) {
-        report.push_str("\nAster didn't tell the other people on this event.");
-    }
-    report.push_str(&format!("\nID: {}", entry.id));
+    let report = format!("Updated {title}.{}{}\nID: {}", change_lines(&changes), untold(entry), entry.id);
     Ok(Plan {
         action: Action::ChangeEvent(edit),
         items: 1,
@@ -921,6 +961,11 @@ fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop>
     })
 }
 
+fn nothing_new(title: &str) -> Plan {
+    let text = format!("{title} already has these details, so nothing changed.");
+    tell(Action::ChangeEvent(Edit::Adds), text, 0)
+}
+
 pub(super) fn save_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     match args.text("event_id").map_err(Stop::Explain)? {
         Some(id) => change_event(desk, &id, args),
@@ -930,10 +975,18 @@ pub(super) fn save_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
 
 pub(super) fn trash_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let id = args.required("event_id").map_err(Stop::Explain)?;
+    let choice = dates::Choice::read(&mut args)?;
     finished(args)?;
     let entry = known(desk, &id)?;
     ensure_writable(desk, entry.calendar)?;
-    Ok(Plan {
+    match choice.for_event(entry)? {
+        Some(choice) => dates::remove(entry, &choice),
+        None => Ok(trash_whole(entry)),
+    }
+}
+
+fn trash_whole(entry: &Entry) -> Plan {
+    Plan {
         action: Action::TrashEvent,
         items: 1,
         preview: quiet("Move an event to the trash".to_string()),
@@ -943,7 +996,7 @@ pub(super) fn trash_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
             etag: entry.resource.etag.clone(),
             title: title_of(entry.base()),
         }),
-    })
+    }
 }
 
 fn problem<T>(error: &StoreError) -> Result<T, Stop> {
@@ -955,6 +1008,7 @@ fn problem<T>(error: &StoreError) -> Result<T, Stop> {
         StoreError::NoWriteKey | StoreError::Location => "This calendar can only be read, so nothing was done.",
         StoreError::Quota => "The account is out of storage, so nothing was saved.",
         StoreError::TooLarge => "This event is too large to save.",
+        StoreError::Codec(_) => "Aster Calendar can't store this change, so nothing was saved.",
         _ => "Aster couldn't confirm that the change was saved. Check with find_events before trying again.",
     })
 }

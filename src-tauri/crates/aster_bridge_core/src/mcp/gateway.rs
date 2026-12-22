@@ -754,6 +754,14 @@ fn read(db: &Database, app: &App, action: Action, run: Read, args: Value) -> (Re
     }
 }
 
+fn which_dates() -> Value {
+    json!({
+        "type": "string",
+        "enum": ["one_date", "following", "every_date"],
+        "description": "For a repeating event"
+    })
+}
+
 fn fields(properties: Value, required: &[&str]) -> Value {
     json!({
         "type": "object",
@@ -1120,17 +1128,17 @@ fn offers() -> Vec<Offer> {
             calendar::find_events,
             "find_events",
             "Find events",
-            "Lists events by date, or finds them by words in the title, place, notes, or people. Without dates, \
-             shows the next 30 days, or the next year for a search. To see one event in full, give its \"event_id\".",
+            "Lists events in the next 30 days, or between two dates. Also finds events by words in the title, \
+             place, notes, or people.",
             fields(
                 json!({
-                    "from": {"type": "string", "description": "First day, YYYY-MM-DD"},
-                    "to": {"type": "string", "description": "Last day, YYYY-MM-DD"},
-                    "query": {"type": "string", "description": "Words to look for"},
-                    "event_id": {"type": "string", "description": "Shows one event in full"},
-                    "calendar": {"type": "string", "description": "Calendar name"},
-                    "limit": {"type": "integer", "minimum": 1, "maximum": 100, "description": "25 by default"},
-                    "start": {"type": "integer", "minimum": 0, "description": "Where to continue a long list"},
+                    "from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "to": {"type": "string", "description": "YYYY-MM-DD"},
+                    "query": {"type": "string", "description": "Words to find"},
+                    "event_id": {"type": "string", "description": "One event in full"},
+                    "calendar": {"type": "string", "description": "Name"},
+                    "limit": {"type": "integer", "description": "25 by default"},
+                    "start": {"type": "integer", "description": "Skip this many"},
                 }),
                 &[],
             ),
@@ -1140,8 +1148,7 @@ fn offers() -> Vec<Offer> {
             calendar::find_free_time,
             "find_free_time",
             "Find free time",
-            "Lists times with nothing on the calendar. Without other details, looks at the next 14 days, Monday to \
-             Friday, 09:00 to 17:00.",
+            "Lists free times in the calendar. By default: the next 14 days, Monday to Friday, 09:00 to 17:00.",
             fields(
                 json!({
                     "minutes": {"type": "integer", "description": "Shortest length"},
@@ -1149,7 +1156,7 @@ fn offers() -> Vec<Offer> {
                     "to": {"type": "string", "description": "YYYY-MM-DD"},
                     "days": {"type": "array", "items": {"type": "string"}, "description": "Such as Monday"},
                     "day_start": {"type": "string", "description": "HH:MM"},
-                    "day_end": {"type": "string", "description": "HH:MM, up to 24:00"},
+                    "day_end": {"type": "string", "description": "HH:MM"},
                     "time_zone": {"type": "string", "description": "Such as Europe/Berlin"},
                     "limit": {"type": "integer", "description": "20 by default"},
                 }),
@@ -1161,24 +1168,25 @@ fn offers() -> Vec<Offer> {
             calendar::save_event,
             "save_event",
             "Save an event",
-            "Adds an event, or changes one when you give its \"event_id\". Only the fields you give change. It \
-             never invites or notifies anyone.",
+            "Adds an event, or changes only the given fields of \"event_id\". Never tells the guests.",
             fields(
                 json!({
                     "event_id": {"type": "string", "description": "From find_events"},
                     "title": {"type": "string", "description": "Title"},
                     "start": {"type": "string", "description": "YYYY-MM-DDTHH:MM, or YYYY-MM-DD for all day"},
-                    "end": {"type": "string", "description": "Same form as start. All day: the last day"},
-                    "time_zone": {"type": "string", "description": "Such as Europe/Berlin. This computer's by default"},
+                    "end": {"type": "string", "description": "Like start. All day: the last day"},
+                    "time_zone": {"type": "string", "description": "Such as Europe/Berlin"},
                     "place": {"type": "string", "description": "Place"},
                     "notes": {"type": "string", "description": "Notes"},
-                    "calendar": {"type": "string", "description": "Calendar name, for a new event"},
+                    "calendar": {"type": "string", "description": "For a new event"},
                     "repeat": {
                         "type": "string",
                         "enum": ["daily", "weekly", "monthly", "yearly"],
                         "description": "For a new event"
                     },
-                    "repeat_until": {"type": "string", "description": "Last day, YYYY-MM-DD"},
+                    "repeat_until": {"type": "string", "description": "YYYY-MM-DD"},
+                    "applies_to": which_dates(),
+                    "date": {"type": "string", "description": "As in find_events"},
                 }),
                 &[],
             ),
@@ -1188,8 +1196,15 @@ fn offers() -> Vec<Offer> {
             calendar::trash_event,
             "trash_event",
             "Move an event to the trash",
-            "Moves an event to the trash in Aster Calendar. For a repeating event, this includes every date.",
-            fields(json!({"event_id": {"type": "string", "description": "From find_events"}}), &["event_id"]),
+            "Moves an event to the trash. Removing only some dates can't be undone.",
+            fields(
+                json!({
+                    "event_id": {"type": "string", "description": "From find_events"},
+                    "applies_to": which_dates(),
+                    "date": {"type": "string", "description": "As in find_events"},
+                }),
+                &["event_id"],
+            ),
         ),
         changes(
             Action::ReadRules,
