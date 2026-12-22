@@ -859,3 +859,35 @@ async fn a_blocked_address_is_recognized_inside_punctuation() {
         assert!(!blocks.names_hidden(text), "{text}");
     }
 }
+
+#[tokio::test]
+async fn a_long_list_of_folders_continues() {
+    let desk = desk();
+    desk.ok("list_folders", json!({})).await;
+    desk.db
+        .with_conn(|conn| {
+            (0..600).try_for_each(|number| {
+                conn.execute(
+                    "INSERT INTO jmap_mailbox (id, name, parent_id, role, sort_order, folder_label)
+                     VALUES (?1, ?2, NULL, NULL, 100, ?1)",
+                    [format!("f{number}"), format!("{number} {}", "n".repeat(90))],
+                )
+                .map(|_| ())
+            })
+        })
+        .unwrap();
+    let mut start = 0;
+    let mut seen = 0;
+    loop {
+        let text = desk.ok("list_folders", json!({"start": start})).await;
+        assert!(text.len() < 40_000, "{}", text.len());
+        seen += text.matches("unread of").count();
+        let Some((_, next)) = text.split_once("\"start\": ") else {
+            break;
+        };
+        start = next.split('.').next().unwrap().parse::<usize>().unwrap();
+    }
+    assert_eq!(seen, 606);
+    let past = desk.refused("list_folders", json!({"start": 900})).await;
+    assert!(past.contains("There are 606 folders"), "{past}");
+}

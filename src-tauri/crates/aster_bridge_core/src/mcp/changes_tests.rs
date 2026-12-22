@@ -1183,18 +1183,33 @@ async fn tools_say_what_they_change() {
         assert_eq!(hints(name), (false, false), "{name}");
     }
     assert_eq!(hints("delete_forever"), (false, true));
-    assert_eq!(hints("save_contact"), (false, false));
+    assert_eq!(hints("save_contact"), (false, true));
     assert_eq!(hints("delete_contacts"), (false, true));
     assert_eq!(hints("find_events"), (true, false));
-    assert_eq!(hints("save_event"), (false, false));
+    assert_eq!(hints("save_event"), (false, true));
     assert_eq!(hints("trash_event"), (false, false));
     for (kind, one) in [("rules", "rule"), ("aliases", "alias")] {
         assert_eq!(hints(&format!("find_{kind}")), (true, false));
-        assert_eq!(hints(&format!("save_{one}")), (false, false));
+        assert_eq!(hints(&format!("save_{one}")), (false, true));
         assert_eq!(hints(&format!("delete_{one}")), (false, true));
     }
     assert_eq!(hints("find_contacts"), (true, false));
     assert_eq!(hints("check_request"), (true, false));
+    let not_the_same_twice: Vec<&str> =
+        tools.iter().filter(|tool| !tool.idempotent).map(|tool| tool.name.as_ref()).collect();
+    assert_eq!(
+        not_the_same_twice,
+        [
+            "save_draft",
+            "send_mail",
+            "send_draft",
+            "forward_message",
+            "save_attachment",
+            "save_contact",
+            "save_event",
+            "save_rule"
+        ]
+    );
 
     office.mode(Mode::ReadOnly);
     let tools = office

@@ -366,3 +366,18 @@ async fn erasing_contact_details_always_asks() {
     }
     assert!(office.asked_the_server("PUT /contacts/v1/c1").is_empty());
 }
+
+#[tokio::test]
+async fn long_notes_do_not_make_the_list_too_long() {
+    let office = office().await;
+    for number in 0..5 {
+        let mut contact = person(&format!("Person{number}"), &format!("p{number}@team.test"));
+        contact["notes"] = json!("\u{6f22}".repeat(9_000));
+        office.contact(&format!("c{number}"), contact);
+    }
+    let text = office.ok("find_contacts", json!({})).await;
+    assert!(text.len() < 40_000, "{}", text.len());
+    assert!(text.contains("Showing 1 of 5 contacts") && text.contains("\"start\": 1"));
+    let rest = office.ok("find_contacts", json!({"start": 4})).await;
+    assert!(rest.contains("Person4") && !rest.contains("For more"));
+}

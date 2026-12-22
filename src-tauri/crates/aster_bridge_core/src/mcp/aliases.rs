@@ -139,8 +139,8 @@ pub(super) fn find_aliases(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop
         };
         return Ok(tell(Action::ReadAliases, text.to_string(), 0));
     }
-    let shown: Vec<String> =
-        found.iter().skip(start).take(limit.min(MOST_ALIASES)).map(|alias| in_words(alias)).collect();
+    let shown =
+        text::fitting(found.iter().skip(start).take(limit.min(MOST_ALIASES)).map(|alias| in_words(alias)));
     if shown.is_empty() {
         return explain(format!("\"start\" is past the end. There are {} aliases.", found.len()));
     }

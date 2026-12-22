@@ -300,14 +300,15 @@ pub(super) fn find_contacts(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Sto
     if shown.is_empty() {
         return explain(format!("\"start\" is past the end. There are {} contacts.", found.len()));
     }
-    let list = if shown.len() <= MOST_IN_FULL {
-        shown.iter().map(|entry| in_full(entry)).collect::<Vec<_>>().join("\n\n")
+    let is_short = shown.len() > MOST_IN_FULL;
+    let (shown, gap) = if is_short {
+        (text::fitting(shown.iter().map(|entry| in_short(entry))), "\n")
     } else {
-        shown.iter().map(|entry| in_short(entry)).collect::<Vec<_>>().join("\n")
+        (text::fitting(shown.iter().map(|entry| in_full(entry))), "\n\n")
     };
-    let mut text = framed(LIST_OPENING, "contacts", &list);
+    let mut text = framed(LIST_OPENING, "contacts", &shown.join(gap));
     text.push_str(&continued(start, shown.len(), found.len(), "contacts"));
-    if shown.len() > MOST_IN_FULL {
+    if is_short {
         text.push_str("\nFor every detail of one contact, search for its ID.");
     }
     Ok(tell(Action::ReadContacts, text, shown.len()))

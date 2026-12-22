@@ -448,6 +448,7 @@ fn describe(tool: Tool) -> rmcp::model::Tool {
     let hints = ToolAnnotations::with_title(tool.title.clone())
         .read_only(tool.read_only)
         .destructive(tool.destructive)
+        .idempotent(tool.idempotent)
         .open_world(tool.open_world);
     let input = match tool.input {
         Value::Object(input) => input,

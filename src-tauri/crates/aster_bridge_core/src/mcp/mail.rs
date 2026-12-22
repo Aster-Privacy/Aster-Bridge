@@ -206,7 +206,8 @@ impl<'a> Mailbox<'a> {
     }
 }
 
-pub(super) fn list_folders(mailbox: &Mailbox<'_>, args: Args) -> Result<Answer, Stop> {
+pub(super) fn list_folders(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, Stop> {
+    let start = args.number("start", 0).map_err(Stop::Explain)?.unwrap_or(0);
     args.finish().map_err(Stop::Explain)?;
     let rows: Vec<(String, String, bool)> = mailbox.db.with_conn(|conn| {
         conn.prepare("SELECT aster_id, folder, (flags & 1) = 0 FROM message_cache")?
@@ -228,19 +229,31 @@ pub(super) fn list_folders(mailbox: &Mailbox<'_>, args: Args) -> Result<Answer, 
         }
     }
     let folders = mailbox.folders()?;
-    let lines: Vec<String> = folders
-        .iter()
-        .map(|folder| {
-            let (total, unread) = counts
-                .get(&folder.row.folder_label)
-                .copied()
-                .unwrap_or_default();
-            format!("{}: {unread} unread of {total}", folder.path)
-        })
-        .collect();
+    let lines = text::fitting(folders.iter().skip(start).map(|folder| {
+        let (total, unread) = counts
+            .get(&folder.row.folder_label)
+            .copied()
+            .unwrap_or_default();
+        format!("{}: {unread} unread of {total}", folder.path)
+    }));
+    if lines.is_empty() && start > 0 {
+        return Err(Stop::Explain(format!(
+            "\"start\" is past the end. There are {} folders.",
+            folders.len()
+        )));
+    }
+    let mut text = lines.join("\n");
+    let next = start + lines.len();
+    if next < folders.len() {
+        text.push_str(&format!(
+            "\nShowing {} of {} folders. For more, use \"start\": {next}.",
+            lines.len(),
+            folders.len()
+        ));
+    }
     Ok(Answer {
-        text: lines.join("\n"),
-        items: folders.len(),
+        text,
+        items: lines.len(),
     })
 }
 

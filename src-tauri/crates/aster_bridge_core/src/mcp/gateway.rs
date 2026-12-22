@@ -93,6 +93,8 @@ pub struct Tool {
     pub read_only: bool,
     pub destructive: bool,
     pub open_world: bool,
+    #[serde(default)]
+    pub idempotent: bool,
 }
 
 type Read = fn(&Mailbox<'_>, Args) -> Result<Answer, Stop>;
@@ -889,6 +891,7 @@ fn reads(
         read_only: true,
         destructive: false,
         open_world: false,
+        idempotent: true,
     };
     Offer {
         action,
@@ -913,9 +916,25 @@ fn changes(
         read_only: !action.is_change(),
         destructive: matches!(
             action,
-            Action::DeleteForever | Action::DeleteContact | Action::DeleteRule | Action::DeleteAlias
+            Action::DeleteForever
+                | Action::DeleteContact
+                | Action::DeleteRule
+                | Action::DeleteAlias
+                | Action::ChangeContact(_)
+                | Action::ChangeEvent(_)
+                | Action::ChangeRule(_)
+                | Action::ChangeAlias(_)
         ),
         open_world: matches!(action, Action::SendMail(..)),
+        idempotent: !matches!(
+            action,
+            Action::SaveDraft
+                | Action::SendMail(..)
+                | Action::SaveAttachment
+                | Action::ChangeContact(_)
+                | Action::ChangeEvent(_)
+                | Action::ChangeRule(_)
+        ),
     };
     Offer {
         action,
@@ -938,6 +957,7 @@ fn check_request() -> Tool {
         read_only: true,
         destructive: false,
         open_world: false,
+        idempotent: true,
     }
 }
 
@@ -966,7 +986,10 @@ fn offers() -> Vec<Offer> {
             mail::list_folders,
             "List folders",
             "Lists the mail folders with how many messages each one holds and how many are unread.",
-            fields(json!({}), &[]),
+            fields(
+                json!({"start": {"type": "integer", "minimum": 0, "description": "Where to continue a long list"}}),
+                &[],
+            ),
         ),
         reads(
             Action::SearchMail,

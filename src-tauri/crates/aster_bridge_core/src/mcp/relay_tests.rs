@@ -149,6 +149,8 @@ async fn an_ai_app_connects_and_reads_mail() {
             assert_eq!(tool["inputSchema"]["type"], "object");
             assert!(tool["annotations"]["readOnlyHint"].is_boolean());
             assert!(tool["annotations"]["destructiveHint"].is_boolean());
+            assert!(tool["annotations"]["idempotentHint"].is_boolean());
+            assert!(!tool["title"].as_str().unwrap().is_empty());
             assert!(tool["description"].is_string());
             let sends = ["send_mail", "send_draft", "forward_message"].iter().any(|name| tool["name"] == *name);
             assert_eq!(tool["annotations"]["openWorldHint"], sends, "{}", tool["name"]);

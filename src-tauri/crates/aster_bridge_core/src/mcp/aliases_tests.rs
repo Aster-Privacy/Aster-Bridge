@@ -164,3 +164,14 @@ async fn a_note_bridge_cannot_read_is_not_replaced_quietly() {
     assert!(shown.contains("Money") && shown.contains("can't be read"), "{shown}");
     assert!(Office::finish(call).await.failed);
 }
+
+#[tokio::test]
+async fn long_notes_do_not_make_the_list_too_long() {
+    let office = office().await;
+    for number in 0..100 {
+        office.alias(&format!("a{number}"), &format!("box{number}"), true, Some(&"n".repeat(500)));
+    }
+    let text = office.ok("find_aliases", json!({"limit": 200})).await;
+    assert!(text.len() < 40_000, "{}", text.len());
+    assert!(text.contains(" of 100 aliases. For more, use \"start\": "));
+}

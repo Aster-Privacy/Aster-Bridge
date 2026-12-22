@@ -589,3 +589,14 @@ async fn one_rule_adds_only_a_few_labels() {
     assert!(refusal.contains("up to 10"), "{refusal}");
     assert!(office.asked_the_server("POST /mail/v1/tags").is_empty());
 }
+
+#[tokio::test]
+async fn many_rules_do_not_make_the_list_too_long() {
+    let office = office().await;
+    for number in 0..300 {
+        office.rule(&format!("r{number}"), &"n".repeat(180), invoices(), json!([{"type": "delete"}]));
+    }
+    let text = office.ok("find_rules", json!({})).await;
+    assert!(text.len() < 40_000, "{}", text.len());
+    assert!(text.contains(" of 300 rules. For more, use \"start\": "));
+}

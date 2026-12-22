@@ -493,12 +493,12 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
         };
         return Ok(tell(Action::ReadCalendar, with_warnings(text, is_partial, desk.calendar.lost_some), 0));
     }
-    let shown: Vec<String> = rows
-        .iter()
-        .skip(start)
-        .take(limit)
-        .map(|row| in_short(row, zone, !words.is_empty()))
-        .collect();
+    let shown = text::fitting(
+        rows.iter()
+            .skip(start)
+            .take(limit)
+            .map(|row| in_short(row, zone, !words.is_empty())),
+    );
     let items = shown.len();
     let mut text = format!("{}\n{zone_line}", framed(OPENING, "events", &shown.join("\n")));
     let next = start + items;

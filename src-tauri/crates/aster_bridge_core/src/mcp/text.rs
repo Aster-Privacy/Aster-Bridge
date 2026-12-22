@@ -165,11 +165,29 @@ pub fn line(text: &str, max_chars: usize) -> String {
     cut
 }
 
+pub const MOST_LISTED: usize = 32_000;
+
 pub fn page(text: &str, start: usize, max_chars: usize) -> (String, Option<usize>) {
-    let mut chars = text.chars().skip(start);
-    let part: String = chars.by_ref().take(max_chars).collect();
-    let next = chars.next().map(|_| start + max_chars);
-    (part, next)
+    let mut part = String::new();
+    for (taken, ch) in text.chars().skip(start).enumerate() {
+        if taken == max_chars || part.len() + ch.len_utf8() > max_chars * 2 {
+            return (part, Some(start + taken));
+        }
+        part.push(ch);
+    }
+    (part, None)
+}
+
+pub fn fitting(parts: impl Iterator<Item = String>) -> Vec<String> {
+    let mut length = 0;
+    parts
+        .enumerate()
+        .take_while(|(index, part)| {
+            length += part.len();
+            *index == 0 || length <= MOST_LISTED
+        })
+        .map(|(_, part)| part)
+        .collect()
 }
 
 fn numbered_character(text: &str) -> Option<(Option<u32>, usize)> {

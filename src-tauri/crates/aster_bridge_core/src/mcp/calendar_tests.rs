@@ -545,3 +545,14 @@ async fn a_new_time_keeps_a_separate_end_time_zone() {
     assert_eq!(event["start_time_zone"], "America/New_York");
     assert_eq!(event["end_time_zone"], "America/Los_Angeles");
 }
+
+#[tokio::test]
+async fn long_titles_do_not_make_the_list_too_long() {
+    let diary = diary().await;
+    for number in 0..100 {
+        diary.add(&format!("{number} {}", "t".repeat(480)), "2026-01-10", json!({}));
+    }
+    let text = diary.ok("find_events", json!({"limit": 100})).await;
+    assert!(text.len() < 40_000, "{}", text.len());
+    assert!(text.contains(" of 100 events") && text.contains("\"start\": "));
+}
