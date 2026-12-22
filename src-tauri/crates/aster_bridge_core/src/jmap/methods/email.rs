@@ -347,17 +347,15 @@ pub async fn query(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodE
         None => 50,
     };
 
-    if let Some(filter) = args.get("filter") {
-        if let Some(bad) = unsupported_filter_field(filter) {
-            return Err(MethodError::new(
-                "unsupportedFilter",
-                format!("unknown filter property: {}", bad),
-            ));
-        }
+    let filter = args.get("filter").filter(|f| !f.is_null());
+    if let Some(filter) = filter {
+        validate_filter(filter, 0)?;
     }
 
-    let (where_sql, params) = build_filter(args.get("filter"), &id_to_label);
-    let sort_sql = format!("{}, m.aster_id", build_sort(args.get("sort")));
+    let (where_sql, where_params) = build_filter(filter, &id_to_label);
+    let mut params = where_params.clone();
+    let order_sql = build_sort(args.get("sort"), &mut params)?;
+    let sort_sql = format!("{}, m.aster_id", order_sql);
 
     let count_sql = format!("SELECT COUNT(*) FROM message_cache m WHERE 1=1 {}", where_sql);
     let total: i64 = ctx
@@ -365,7 +363,7 @@ pub async fn query(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodE
         .with_conn(|conn| {
             conn.query_row(
                 &count_sql,
-                rusqlite::params_from_iter(params.iter()),
+                rusqlite::params_from_iter(where_params.iter()),
                 |r| r.get(0),
             )
         })
@@ -432,29 +430,127 @@ pub async fn query(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodE
 }
 
 const KNOWN_FILTER_FIELDS: &[&str] = &[
-    "inMailbox", "inMailboxOtherThan", "subject", "from", "to", "body", "text",
-    "minSize", "maxSize", "before", "after",
+    "inMailbox",
+    "inMailboxOtherThan",
+    "before",
+    "after",
+    "minSize",
+    "maxSize",
+    "allInThreadHaveKeyword",
+    "someInThreadHaveKeyword",
+    "noneInThreadHaveKeyword",
+    "hasKeyword",
+    "notKeyword",
+    "hasAttachment",
+    "text",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "subject",
+    "body",
+    "header",
 ];
 
-fn unsupported_filter_field(f: &Value) -> Option<String> {
-    let Some(obj) = f.as_object() else { return None };
-    if obj.contains_key("operator") {
-        let Some(arr) = obj.get("conditions").and_then(|v| v.as_array()) else {
-            return None;
+// The headers the cache can answer a `header` filter for. The cache keeps
+// parsed fields, not the raw header block, so anything else is refused
+// rather than silently matching nothing.
+const SEARCHABLE_HEADERS: &[&str] = &[
+    "message-id",
+    "in-reply-to",
+    "references",
+    "subject",
+    "from",
+    "to",
+    "cc",
+    "bcc",
+    "reply-to",
+];
+
+fn unsupported_filter(description: impl Into<String>) -> MethodError {
+    MethodError::new("unsupportedFilter", description)
+}
+
+fn invalid_filter_property(property: &str, expected: &str) -> MethodError {
+    MethodError::invalid_args(format!("filter property {} must be {}", property, expected))
+}
+
+// Walks the whole filter before any SQL is built, so a filter the bridge
+// cannot honour is refused instead of quietly matching more than asked for.
+fn validate_filter(f: &Value, depth: usize) -> Result<(), MethodError> {
+    if depth > MAX_FILTER_DEPTH {
+        return Err(unsupported_filter("filter is nested too deeply"));
+    }
+    let Some(obj) = f.as_object() else {
+        return Err(MethodError::invalid_args("a filter must be an object"));
+    };
+    if let Some(operator) = obj.get("operator") {
+        if !matches!(operator.as_str(), Some("AND" | "OR" | "NOT")) {
+            return Err(MethodError::invalid_args("operator must be AND, OR or NOT"));
+        }
+        let Some(conditions) = obj.get("conditions").and_then(|v| v.as_array()) else {
+            return Err(MethodError::invalid_args("conditions must be a list of filters"));
         };
-        for c in arr {
-            if let Some(bad) = unsupported_filter_field(c) {
-                return Some(bad);
+        for condition in conditions {
+            validate_filter(condition, depth + 1)?;
+        }
+        return Ok(());
+    }
+    for (key, value) in obj {
+        if !KNOWN_FILTER_FIELDS.contains(&key.as_str()) {
+            return Err(unsupported_filter(format!("unknown filter property: {}", key)));
+        }
+        match key.as_str() {
+            "inMailboxOtherThan" => {
+                let all_ids = value
+                    .as_array()
+                    .is_some_and(|list| list.iter().all(|v| v.is_string()));
+                if !all_ids {
+                    return Err(invalid_filter_property(key, "a list of mailbox ids"));
+                }
+            }
+            "minSize" | "maxSize" => {
+                if value.as_i64().is_none() {
+                    return Err(invalid_filter_property(key, "an integer"));
+                }
+            }
+            "hasAttachment" => {
+                if !value.is_boolean() {
+                    return Err(invalid_filter_property(key, "a boolean"));
+                }
+            }
+            "header" => validate_header_filter(value)?,
+            _ => {
+                if !value.is_string() {
+                    return Err(invalid_filter_property(key, "a string"));
+                }
             }
         }
-        return None;
     }
-    for k in obj.keys() {
-        if !KNOWN_FILTER_FIELDS.contains(&k.as_str()) {
-            return Some(k.clone());
-        }
+    Ok(())
+}
+
+fn header_filter_parts(value: &Value) -> Option<(String, Option<String>)> {
+    let list = value.as_array()?;
+    let name = list.first()?.as_str()?.trim().to_ascii_lowercase();
+    match list.len() {
+        1 => Some((name, None)),
+        2 => Some((name, Some(list[1].as_str()?.to_string()))),
+        _ => None,
     }
-    None
+}
+
+fn validate_header_filter(value: &Value) -> Result<(), MethodError> {
+    let Some((name, _)) = header_filter_parts(value) else {
+        return Err(invalid_filter_property(
+            "header",
+            "a list of a header name and an optional value",
+        ));
+    };
+    if !SEARCHABLE_HEADERS.contains(&name.as_str()) {
+        return Err(unsupported_filter(format!("cannot search the {} header", name)));
+    }
+    Ok(())
 }
 
 fn build_filter(
@@ -551,7 +647,7 @@ fn build_condition(
         params.push(rusqlite::types::Value::Integer(min));
     }
     if let Some(max) = obj.get("maxSize").and_then(|v| v.as_i64()) {
-        parts.push(format!("m.size <= ?{}", params.len() + 1));
+        parts.push(format!("m.size < ?{}", params.len() + 1));
         params.push(rusqlite::types::Value::Integer(max));
     }
     if let Some(before) = obj.get("before").and_then(|v| v.as_str()) {
@@ -562,8 +658,136 @@ fn build_condition(
         parts.push(format!("julianday(m.date) >= julianday(?{})", params.len() + 1));
         params.push(rusqlite::types::Value::Text(after.to_string()));
     }
+    if let Some(keyword) = obj.get("hasKeyword").and_then(|v| v.as_str()) {
+        parts.push(keyword_clause("m", keyword, params));
+    }
+    if let Some(keyword) = obj.get("notKeyword").and_then(|v| v.as_str()) {
+        parts.push(format!("NOT {}", keyword_clause("m", keyword, params)));
+    }
+    if let Some(keyword) = obj.get("someInThreadHaveKeyword").and_then(|v| v.as_str()) {
+        parts.push(format!(
+            "EXISTS (SELECT 1 FROM message_cache th WHERE {} AND {})",
+            same_thread("th"),
+            keyword_clause("th", keyword, params)
+        ));
+    }
+    if let Some(keyword) = obj.get("noneInThreadHaveKeyword").and_then(|v| v.as_str()) {
+        parts.push(format!(
+            "NOT EXISTS (SELECT 1 FROM message_cache th WHERE {} AND {})",
+            same_thread("th"),
+            keyword_clause("th", keyword, params)
+        ));
+    }
+    if let Some(keyword) = obj.get("allInThreadHaveKeyword").and_then(|v| v.as_str()) {
+        parts.push(format!(
+            "NOT EXISTS (SELECT 1 FROM message_cache th WHERE {} AND NOT {})",
+            same_thread("th"),
+            keyword_clause("th", keyword, params)
+        ));
+    }
+    if let Some(wanted) = obj.get("hasAttachment").and_then(|v| v.as_bool()) {
+        let has = has_attachment_sql("m");
+        parts.push(if wanted { has } else { format!("NOT {}", has) });
+    }
+    if let Some(s) = obj.get("cc").and_then(|v| v.as_str()) {
+        push_text_clause(&mut parts, params, &meta_text_sql("m", "cc"), s);
+    }
+    if let Some(s) = obj.get("bcc").and_then(|v| v.as_str()) {
+        push_text_clause(&mut parts, params, &meta_text_sql("m", "bcc"), s);
+    }
+    if let Some((name, value)) = obj.get("header").and_then(header_filter_parts) {
+        if let Some(column) = header_column_sql(&name) {
+            match value {
+                Some(wanted) => push_text_clause(&mut parts, params, &column, &wanted),
+                None => parts.push(format!("COALESCE({}, '') != ''", column)),
+            }
+        }
+    }
 
     parts.join(" AND ")
+}
+
+// True when the message carries `keyword`: a system flag bit, a stored
+// keyword, or a custom tag that maps to that keyword. Keywords compare
+// without regard to case, and `alias` names the message_cache row to test.
+fn keyword_clause(
+    alias: &str,
+    keyword: &str,
+    params: &mut Vec<rusqlite::types::Value>,
+) -> String {
+    let keyword = keyword.to_ascii_lowercase();
+    let slot = params.len() + 1;
+    params.push(rusqlite::types::Value::Text(keyword.clone()));
+    let stored = format!(
+        "EXISTS (SELECT 1 FROM message_keywords k WHERE k.aster_id = {alias}.aster_id AND k.keyword = ?{slot}) \
+         OR EXISTS (SELECT 1 FROM message_tag g JOIN custom_tag ct ON ct.tag_token = g.tag_token \
+         WHERE g.aster_id = {alias}.aster_id AND ct.keyword = ?{slot})"
+    );
+    match keyword_bit(&keyword) {
+        0 => format!("({})", stored),
+        bit => format!("(({alias}.flags & {bit}) != 0 OR {stored})"),
+    }
+}
+
+// Messages in the same thread as `m`, matching how Thread/get groups them:
+// an unthreaded message is its own thread.
+fn same_thread(alias: &str) -> String {
+    format!(
+        "({alias}.thread_id = COALESCE(m.thread_id, m.aster_id) \
+         OR ({alias}.thread_id IS NULL AND {alias}.aster_id = COALESCE(m.thread_id, m.aster_id)))"
+    )
+}
+
+// Mirrors the hasAttachment property of Email/get.
+fn has_attachment_sql(alias: &str) -> String {
+    format!(
+        "(COALESCE({}, 0) > 0 OR EXISTS (SELECT 1 FROM message_attachment att WHERE att.aster_id = {alias}.aster_id))",
+        meta_sql(alias, "attachment_count")
+    )
+}
+
+fn meta_sql(alias: &str, key: &str) -> String {
+    format!(
+        "CASE WHEN {alias}.raw_headers IS NOT NULL AND json_valid({alias}.raw_headers) \
+         THEN json_extract({alias}.raw_headers, '$.{key}') END"
+    )
+}
+
+fn meta_text_sql(alias: &str, key: &str) -> String {
+    format!("CAST({} AS TEXT)", meta_sql(alias, key))
+}
+
+fn header_column_sql(name: &str) -> Option<String> {
+    Some(match name {
+        "message-id" => format!("COALESCE(m.message_id, {})", meta_text_sql("m", "message_id")),
+        "in-reply-to" => meta_text_sql("m", "in_reply_to"),
+        "references" => meta_text_sql("m", "references"),
+        "subject" => "m.subject".to_string(),
+        "from" => "m.sender".to_string(),
+        "to" => "m.recipients".to_string(),
+        "cc" => meta_text_sql("m", "cc"),
+        "bcc" => meta_text_sql("m", "bcc"),
+        "reply-to" => meta_text_sql("m", "reply_to"),
+        _ => return None,
+    })
+}
+
+// Case-insensitive match of every word of `raw` against a column that has no
+// full-text index (the Cc, Bcc and header fields).
+fn push_text_clause(
+    parts: &mut Vec<String>,
+    params: &mut Vec<rusqlite::types::Value>,
+    column_sql: &str,
+    raw: &str,
+) {
+    for word in raw.split_whitespace() {
+        parts.push(format!(
+            "instr(lower(COALESCE({}, '')), ?{}) > 0",
+            column_sql,
+            params.len() + 1
+        ));
+        params.push(rusqlite::types::Value::Text(word.to_lowercase()));
+    }
 }
 
 fn push_fts_clause(
@@ -617,32 +841,82 @@ fn sanitize_fts_term(input: &str) -> String {
     tokens.join(" ")
 }
 
-fn build_sort(sort: Option<&Value>) -> String {
+const SORT_COLLATION: &str = "i;ascii-casemap";
+
+// Builds the ORDER BY clause. Sort keys that test a keyword bind it as a
+// parameter after those already in `params`.
+fn build_sort(
+    sort: Option<&Value>,
+    params: &mut Vec<rusqlite::types::Value>,
+) -> Result<String, MethodError> {
     let default = " ORDER BY julianday(m.date) DESC".to_string();
-    let Some(arr) = sort.and_then(|v| v.as_array()) else {
-        return default;
+    let Some(sort) = sort.filter(|v| !v.is_null()) else {
+        return Ok(default);
+    };
+    let Some(arr) = sort.as_array() else {
+        return Err(MethodError::invalid_args("sort must be a list of comparators"));
     };
     if arr.is_empty() {
-        return default;
+        return Ok(default);
     }
     let mut parts = Vec::new();
     for item in arr {
-        let prop = item.get("property").and_then(|v| v.as_str()).unwrap_or("");
-        let ascending = item.get("isAscending").and_then(|v| v.as_bool()).unwrap_or(true);
-        let col = match prop {
-            "receivedAt" | "sentAt" => "julianday(m.date)",
-            "from" => "m.sender",
-            "subject" => "m.subject",
-            "size" => "m.size",
-            _ => continue,
+        let Some(prop) = item.get("property").and_then(|v| v.as_str()) else {
+            return Err(MethodError::invalid_args("a sort comparator needs a property"));
         };
-        parts.push(format!("{} {}", col, if ascending { "ASC" } else { "DESC" }));
+        let ascending = match item.get("isAscending") {
+            None | Some(Value::Null) => true,
+            Some(Value::Bool(b)) => *b,
+            Some(_) => return Err(MethodError::invalid_args("isAscending must be a boolean")),
+        };
+        if let Some(collation) = item.get("collation").and_then(|v| v.as_str()) {
+            if !collation.eq_ignore_ascii_case(SORT_COLLATION) {
+                return Err(MethodError::new(
+                    "unsupportedSort",
+                    format!("unsupported collation: {}", collation),
+                ));
+            }
+        }
+        let direction = if ascending { "ASC" } else { "DESC" };
+        let column = match prop {
+            "receivedAt" | "sentAt" => "julianday(m.date)".to_string(),
+            "from" => "m.sender COLLATE NOCASE".to_string(),
+            "to" => "m.recipients COLLATE NOCASE".to_string(),
+            "cc" => format!("{} COLLATE NOCASE", meta_text_sql("m", "cc")),
+            "subject" => "m.subject COLLATE NOCASE".to_string(),
+            "size" => "m.size".to_string(),
+            "hasKeyword" | "someInThreadHaveKeyword" | "allInThreadHaveKeyword" => {
+                let Some(keyword) = item.get("keyword").and_then(|v| v.as_str()) else {
+                    return Err(MethodError::invalid_args(format!(
+                        "sorting by {} needs a keyword",
+                        prop
+                    )));
+                };
+                let test = match prop {
+                    "hasKeyword" => keyword_clause("m", keyword, params),
+                    "someInThreadHaveKeyword" => format!(
+                        "EXISTS (SELECT 1 FROM message_cache th WHERE {} AND {})",
+                        same_thread("th"),
+                        keyword_clause("th", keyword, params)
+                    ),
+                    _ => format!(
+                        "NOT EXISTS (SELECT 1 FROM message_cache th WHERE {} AND NOT {})",
+                        same_thread("th"),
+                        keyword_clause("th", keyword, params)
+                    ),
+                };
+                format!("(CASE WHEN {} THEN 1 ELSE 0 END)", test)
+            }
+            other => {
+                return Err(MethodError::new(
+                    "unsupportedSort",
+                    format!("unsupported sort property: {}", other),
+                ))
+            }
+        };
+        parts.push(format!("{} {}", column, direction));
     }
-    if parts.is_empty() {
-        default
-    } else {
-        format!(" ORDER BY {}", parts.join(", "))
-    }
+    Ok(format!(" ORDER BY {}", parts.join(", ")))
 }
 
 pub async fn query_changes(_ctx: &Arc<JmapContext>, _args: Value) -> Result<Value, MethodError> {
@@ -2017,11 +2291,44 @@ mod tests {
     }
 
     #[test]
-    fn unsupported_filter_field_walks_conditions() {
+    fn validate_filter_walks_conditions() {
         let f = json!({"operator": "AND", "conditions": [{"subject": "x"}, {"weird": 1}]});
-        assert_eq!(unsupported_filter_field(&f), Some("weird".to_string()));
+        assert_eq!(validate_filter(&f, 0).unwrap_err().kind, "unsupportedFilter");
         let ok = json!({"operator": "AND", "conditions": [{"subject": "x"}]});
-        assert_eq!(unsupported_filter_field(&ok), None);
+        assert!(validate_filter(&ok, 0).is_ok());
+    }
+
+    #[test]
+    fn validate_filter_refuses_malformed_filters() {
+        for bad in [
+            json!("subject"),
+            json!({"operator": "XOR", "conditions": []}),
+            json!({"operator": "AND"}),
+            json!({"operator": "AND", "conditions": {"subject": "x"}}),
+            json!({"minSize": "10"}),
+            json!({"hasAttachment": "yes"}),
+            json!({"inMailboxOtherThan": "mbx_inbox"}),
+            json!({"hasKeyword": 5}),
+            json!({"header": []}),
+            json!({"header": ["a", "b", "c"]}),
+            json!({"header": [1]}),
+        ] {
+            assert_eq!(
+                validate_filter(&bad, 0).unwrap_err().kind,
+                "invalidArguments",
+                "{}",
+                bad
+            );
+        }
+    }
+
+    #[test]
+    fn validate_filter_refuses_filters_nested_too_deeply() {
+        let mut f = json!({"subject": "x"});
+        for _ in 0..=MAX_FILTER_DEPTH {
+            f = json!({"operator": "NOT", "conditions": [f]});
+        }
+        assert_eq!(validate_filter(&f, 0).unwrap_err().kind, "unsupportedFilter");
     }
 
     #[test]
@@ -2038,11 +2345,310 @@ mod tests {
 
     #[test]
     fn build_sort_default_and_custom() {
-        assert_eq!(build_sort(None), " ORDER BY julianday(m.date) DESC");
-        let asc = build_sort(Some(&json!([{"property": "subject", "isAscending": true}])));
-        assert_eq!(asc, " ORDER BY m.subject ASC");
-        let unknown = build_sort(Some(&json!([{"property": "bogus"}])));
-        assert_eq!(unknown, " ORDER BY julianday(m.date) DESC");
+        let mut params = Vec::new();
+        assert_eq!(build_sort(None, &mut params).unwrap(), " ORDER BY julianday(m.date) DESC");
+        let asc = build_sort(
+            Some(&json!([{"property": "subject", "isAscending": true}])),
+            &mut params,
+        )
+        .unwrap();
+        assert_eq!(asc, " ORDER BY m.subject COLLATE NOCASE ASC");
+        assert!(params.is_empty());
+    }
+
+    #[test]
+    fn build_sort_refuses_what_it_cannot_do() {
+        let mut params = Vec::new();
+        let unknown = build_sort(Some(&json!([{"property": "bogus"}])), &mut params).unwrap_err();
+        assert_eq!(unknown.kind, "unsupportedSort");
+        let collation = build_sort(
+            Some(&json!([{"property": "subject", "collation": "i;unicode-casemap"}])),
+            &mut params,
+        )
+        .unwrap_err();
+        assert_eq!(collation.kind, "unsupportedSort");
+        let no_keyword = build_sort(Some(&json!([{"property": "hasKeyword"}])), &mut params).unwrap_err();
+        assert_eq!(no_keyword.kind, "invalidArguments");
+        let bad_direction = build_sort(
+            Some(&json!([{"property": "size", "isAscending": "no"}])),
+            &mut params,
+        )
+        .unwrap_err();
+        assert_eq!(bad_direction.kind, "invalidArguments");
+        let not_a_list = build_sort(Some(&json!({"property": "size"})), &mut params).unwrap_err();
+        assert_eq!(not_a_list.kind, "invalidArguments");
+    }
+
+    fn query_ids(res: &Value) -> Vec<String> {
+        res["ids"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|v| v.as_str().unwrap().to_string())
+            .collect()
+    }
+
+    fn sorted_ids(res: &Value) -> Vec<String> {
+        let mut ids = query_ids(res);
+        ids.sort();
+        ids
+    }
+
+    fn insert_in_thread(ctx: &Arc<JmapContext>, id: &str, thread: &str, flags: i64, day: u32) {
+        let mut m = cached(id, "inbox");
+        m.thread_id = Some(thread.to_string());
+        m.flags = flags;
+        m.date = Some(format!("2026-05-{:02}T10:00:00Z", day));
+        insert_msg(ctx, &m);
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "UPDATE message_cache SET thread_id = ?2 WHERE aster_id = ?1",
+                    rusqlite::params![id, thread],
+                )
+            })
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn query_filters_by_keyword() {
+        let (ctx, _d) = test_ctx();
+        insert_in_thread(&ctx, "starred", "t1", 1 | 4, 1);
+        insert_in_thread(&ctx, "unread", "t2", 0, 2);
+        insert_in_thread(&ctx, "read", "t3", 1, 3);
+
+        let res = ok(query(&ctx, json!({"filter": {"hasKeyword": "$flagged"}})).await);
+        assert_eq!(query_ids(&res), vec!["starred"]);
+        assert_eq!(res["total"], json!(1));
+
+        let res = ok(query(&ctx, json!({"filter": {"hasKeyword": "$seen"}})).await);
+        assert_eq!(sorted_ids(&res), vec!["read", "starred"]);
+
+        let res = ok(query(&ctx, json!({"filter": {"notKeyword": "$seen"}})).await);
+        assert_eq!(query_ids(&res), vec!["unread"]);
+
+        let res = ok(query(&ctx, json!({"filter": {"hasKeyword": "$Flagged"}})).await);
+        assert_eq!(query_ids(&res), vec!["starred"]);
+
+        let res = ok(query(
+            &ctx,
+            json!({"filter": {"operator": "AND", "conditions": [
+                {"hasKeyword": "$seen"}, {"notKeyword": "$flagged"}
+            ]}}),
+        )
+        .await);
+        assert_eq!(query_ids(&res), vec!["read"]);
+    }
+
+    #[tokio::test]
+    async fn query_filters_by_stored_and_tag_keywords() {
+        let (ctx, _d) = test_ctx();
+        insert_in_thread(&ctx, "stored", "t1", 0, 1);
+        insert_in_thread(&ctx, "tagged", "t2", 0, 2);
+        insert_in_thread(&ctx, "plain", "t3", 0, 3);
+        ctx.db.set_message_keywords("stored", &["receipts".to_string()]).unwrap();
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO custom_tag (tag_token, server_id, name, keyword) VALUES ('tok', 'srv', 'Receipts', 'receipts')",
+                    [],
+                )?;
+                conn.execute("INSERT INTO message_tag (aster_id, tag_token) VALUES ('tagged', 'tok')", [])
+            })
+            .unwrap();
+
+        let res = ok(query(&ctx, json!({"filter": {"hasKeyword": "receipts"}})).await);
+        assert_eq!(sorted_ids(&res), vec!["stored", "tagged"]);
+        let res = ok(query(&ctx, json!({"filter": {"notKeyword": "receipts"}})).await);
+        assert_eq!(query_ids(&res), vec!["plain"]);
+    }
+
+    #[tokio::test]
+    async fn query_filters_by_keywords_across_a_thread() {
+        let (ctx, _d) = test_ctx();
+        insert_in_thread(&ctx, "mixed-a", "mixed", 4, 1);
+        insert_in_thread(&ctx, "mixed-b", "mixed", 0, 2);
+        insert_in_thread(&ctx, "all-a", "all", 4, 3);
+        insert_in_thread(&ctx, "all-b", "all", 4, 4);
+        insert_in_thread(&ctx, "none", "none", 0, 5);
+
+        let res = ok(query(&ctx, json!({"filter": {"someInThreadHaveKeyword": "$flagged"}})).await);
+        assert_eq!(sorted_ids(&res), vec!["all-a", "all-b", "mixed-a", "mixed-b"]);
+        let res = ok(query(&ctx, json!({"filter": {"allInThreadHaveKeyword": "$flagged"}})).await);
+        assert_eq!(sorted_ids(&res), vec!["all-a", "all-b"]);
+        let res = ok(query(&ctx, json!({"filter": {"noneInThreadHaveKeyword": "$flagged"}})).await);
+        assert_eq!(query_ids(&res), vec!["none"]);
+    }
+
+    #[tokio::test]
+    async fn query_filters_by_attachment() {
+        let (ctx, _d) = test_ctx();
+        let mut with = cached("with", "inbox");
+        with.raw_headers = Some(json!({"attachment_count": 2}).to_string());
+        let mut without = cached("without", "inbox");
+        without.raw_headers = Some(json!({"attachment_count": 0}).to_string());
+        let mut broken = cached("broken", "inbox");
+        broken.raw_headers = Some("not json".to_string());
+        let mut stored = cached("stored", "inbox");
+        stored.raw_headers = Some(json!({}).to_string());
+        for m in [&with, &without, &broken, &stored] {
+            insert_msg(&ctx, m);
+        }
+        ctx.db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO message_attachment (aster_id, seq, name, content_type, is_inline, size, data) VALUES ('stored', 0, 'a.pdf', 'application/pdf', 0, 1, x'00')",
+                    [],
+                )
+            })
+            .unwrap();
+
+        let res = ok(query(&ctx, json!({"filter": {"hasAttachment": true}})).await);
+        assert_eq!(sorted_ids(&res), vec!["stored", "with"]);
+        let res = ok(query(&ctx, json!({"filter": {"hasAttachment": false}})).await);
+        assert_eq!(sorted_ids(&res), vec!["broken", "without"]);
+    }
+
+    #[tokio::test]
+    async fn query_filters_by_cc_bcc_and_headers() {
+        let (ctx, _d) = test_ctx();
+        let mut copied = cached("copied", "inbox");
+        copied.raw_headers = Some(
+            json!({
+                "message_id": "<copied@example.com>",
+                "in_reply_to": "<parent@example.com>",
+                "cc": "Dana Ross <dana@example.com>",
+                "bcc": "audit@example.com",
+            })
+            .to_string(),
+        );
+        let mut plain = cached("plain", "inbox");
+        plain.raw_headers = Some(json!({"message_id": "<plain@example.com>"}).to_string());
+        insert_msg(&ctx, &copied);
+        insert_msg(&ctx, &plain);
+
+        let ids = |filter: Value| {
+            let ctx = ctx.clone();
+            async move { sorted_ids(&ok(query(&ctx, json!({"filter": filter})).await)) }
+        };
+        assert_eq!(ids(json!({"cc": "DANA"})).await, vec!["copied"]);
+        assert_eq!(ids(json!({"cc": "dana ross"})).await, vec!["copied"]);
+        assert_eq!(ids(json!({"cc": "audit"})).await, Vec::<String>::new());
+        assert_eq!(ids(json!({"bcc": "audit@example.com"})).await, vec!["copied"]);
+        assert_eq!(ids(json!({"header": ["Message-ID", "plain@example.com"]})).await, vec!["plain"]);
+        assert_eq!(ids(json!({"header": ["In-Reply-To"]})).await, vec!["copied"]);
+        assert_eq!(
+            ids(json!({"header": ["in-reply-to", "parent@example.com"]})).await,
+            vec!["copied"]
+        );
+        assert_eq!(
+            err_kind(query(&ctx, json!({"filter": {"header": ["X-Spam-Score"]}})).await),
+            "unsupportedFilter"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_max_size_is_exclusive() {
+        let (ctx, _d) = test_ctx();
+        for (id, size) in [("ten", 10), ("twenty", 20), ("thirty", 30)] {
+            let mut m = cached(id, "inbox");
+            m.body_text = Some("x".repeat(size));
+            m.size = size as i64;
+            insert_msg(&ctx, &m);
+        }
+        let res = ok(query(&ctx, json!({"filter": {"maxSize": 20}})).await);
+        assert_eq!(query_ids(&res), vec!["ten"]);
+        let res = ok(query(&ctx, json!({"filter": {"minSize": 20}})).await);
+        assert_eq!(sorted_ids(&res), vec!["thirty", "twenty"]);
+    }
+
+    #[tokio::test]
+    async fn query_accepts_a_null_filter_and_refuses_bad_ones() {
+        let (ctx, _d) = test_ctx();
+        insert_msg(&ctx, &cached("a", "inbox"));
+        let res = ok(query(&ctx, json!({"filter": null})).await);
+        assert_eq!(query_ids(&res), vec!["a"]);
+        assert_eq!(
+            err_kind(query(&ctx, json!({"filter": {"operator": "XOR", "conditions": []}})).await),
+            "invalidArguments"
+        );
+        assert_eq!(
+            err_kind(query(&ctx, json!({"filter": {"minSize": "big"}})).await),
+            "invalidArguments"
+        );
+        assert_eq!(
+            err_kind(query(&ctx, json!({"sort": [{"property": "bogus"}]})).await),
+            "unsupportedSort"
+        );
+    }
+
+    #[tokio::test]
+    async fn query_sorts_by_keyword_and_numbers_parameters_correctly() {
+        let (ctx, _d) = test_ctx();
+        insert_in_thread(&ctx, "old-flagged", "t1", 1 | 4, 1);
+        insert_in_thread(&ctx, "mid", "t2", 1, 2);
+        insert_in_thread(&ctx, "new-flagged", "t3", 1 | 4, 3);
+        insert_in_thread(&ctx, "draft", "t4", 16, 4);
+
+        let sort = json!([
+            {"property": "hasKeyword", "keyword": "$flagged", "isAscending": false},
+            {"property": "receivedAt", "isAscending": false}
+        ]);
+        let res = ok(query(
+            &ctx,
+            json!({"filter": {"notKeyword": "$draft"}, "sort": sort}),
+        )
+        .await);
+        assert_eq!(query_ids(&res), vec!["new-flagged", "old-flagged", "mid"]);
+        assert_eq!(res["total"], json!(3));
+
+        let paged = ok(query(
+            &ctx,
+            json!({"filter": {"notKeyword": "$draft"}, "sort": sort, "position": 1, "limit": 1}),
+        )
+        .await);
+        assert_eq!(query_ids(&paged), vec!["old-flagged"]);
+
+        let anchored = ok(query(
+            &ctx,
+            json!({"filter": {"notKeyword": "$draft"}, "sort": sort, "anchor": "mid", "limit": 5}),
+        )
+        .await);
+        assert_eq!(anchored["position"], json!(2));
+        assert_eq!(query_ids(&anchored), vec!["mid"]);
+    }
+
+    #[tokio::test]
+    async fn query_sorts_by_thread_keyword_like_the_rfc_example() {
+        let (ctx, _d) = test_ctx();
+        insert_in_thread(&ctx, "plain", "t1", 0, 3);
+        insert_in_thread(&ctx, "flagged-thread-old", "t2", 4, 1);
+        insert_in_thread(&ctx, "flagged-thread-new", "t2", 0, 2);
+
+        let res = ok(query(
+            &ctx,
+            json!({"sort": [
+                {"property": "someInThreadHaveKeyword", "keyword": "$flagged", "isAscending": false},
+                {"property": "receivedAt", "isAscending": false}
+            ]}),
+        )
+        .await);
+        assert_eq!(
+            query_ids(&res),
+            vec!["flagged-thread-new", "flagged-thread-old", "plain"]
+        );
+    }
+
+    #[tokio::test]
+    async fn query_sorts_by_recipients() {
+        let (ctx, _d) = test_ctx();
+        for (id, to) in [("b", "Bea <bea@example.com>"), ("a", "adam@example.com"), ("c", "Cy <cy@example.com>")] {
+            let mut m = cached(id, "inbox");
+            m.recipients = Some(to.to_string());
+            insert_msg(&ctx, &m);
+        }
+        let res = ok(query(&ctx, json!({"sort": [{"property": "to"}]})).await);
+        assert_eq!(query_ids(&res), vec!["a", "b", "c"]);
     }
 
     #[tokio::test]
