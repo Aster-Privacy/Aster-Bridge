@@ -1777,9 +1777,6 @@ impl Database {
         .unwrap_or(false)
     }
 
-    /// Records `aster_id` as the server's own copy of a mail the account sent
-    /// (listed as received mail, never cached), and hands the Message-ID it
-    /// carries to the Sent copy of the same mail when that is already known.
     pub fn note_server_echo(
         &self,
         aster_id: &str,
@@ -1828,8 +1825,6 @@ impl Database {
         })
     }
 
-    /// Called for a Sent copy as it is cached: if the server's echo of that
-    /// mail was seen first, the Sent copy takes the Message-ID the echo carries.
     pub fn adopt_server_echo_for(&self, sent_aster_id: &str) -> Result<bool, String> {
         self.with_conn(|conn| {
             let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
@@ -2133,7 +2128,6 @@ fn store_thread_keys_on(conn: &Connection, aster_id: &str, keys: &[String]) -> r
 const ECHO_WINDOW_SECONDS: i64 = 120;
 const ECHO_CANDIDATE_LIMIT: i64 = 200;
 
-/// What identifies one outgoing mail across the two records the server keeps of it.
 struct SendFacts {
     subject: String,
     recipients: Vec<String>,
@@ -2153,7 +2147,6 @@ impl SendFacts {
         Some(Self { subject, recipients, at })
     }
 
-    /// Seconds apart when both describe the same send, `None` when they do not.
     fn gap_to(&self, other: &SendFacts) -> Option<i64> {
         if self.subject != other.subject || self.recipients != other.recipients {
             return None;
@@ -2383,9 +2376,6 @@ fn mailbox_counts_on(conn: &Connection) -> rusqlite::Result<HashMap<String, [u32
     rows.collect()
 }
 
-/// Mailbox counts are part of the Mailbox object, so a mailbox whose counts
-/// moved since the last bump is logged as updated, and Mailbox/changes can
-/// tell a client which ones to refetch.
 fn log_mailbox_count_changes_on(conn: &Connection, state: i64) -> rusqlite::Result<()> {
     let current = mailbox_counts_on(conn)?;
     let previous: HashMap<String, [u32; 4]> = conn
@@ -4187,8 +4177,6 @@ impl Database {
         })
     }
 
-    /// Message totals per folder label: (total, unread, threads, unread threads),
-    /// counted the way RFC 8621 section 2 defines the Mailbox count properties.
     pub fn mailbox_counts_by_folder(&self) -> Result<HashMap<String, [u32; 4]>, String> {
         self.with_conn(mailbox_counts_on)
     }
@@ -4228,10 +4216,6 @@ impl Database {
         self.jmap_changes_since_limited(ty, since, 500)
     }
 
-    /// Changes after `since`, at most `max_changes` of them, always cut between
-    /// states. The returned state is the last one that was fully included, so a
-    /// follow-up call from it never skips the rest of a batch. A single state
-    /// that alone holds more than `max_changes` entries is returned whole.
     pub fn jmap_changes_since_limited(
         &self,
         ty: &str,
@@ -4334,10 +4318,6 @@ impl Database {
         self.with_conn(|conn| Ok(conn.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])? > 0))
     }
 
-    /// Like `jmap_changes_since`, but returns at most `limit` changes unless
-    /// the changes of a single state are more than that. A state is a unit: a
-    /// sync batch is logged under one state, so cutting inside it would skip
-    /// the rest of the batch for a client that continues from the new state.
     pub fn jmap_changes_since_whole_states(
         &self,
         ty: &str,

@@ -67,8 +67,6 @@ fn reply_header(meta: &serde_json::Value, key: &str, label: &str, out: &mut Stri
     }
 }
 
-/// The notice that goes in front of the body, and whether the body is then
-/// still HTML. Both match what the IMAP rendering of the same message does.
 fn text_notice(m: &CachedMessage) -> (String, bool) {
     let meta = meta_of(m);
     let notice = crate::message_render::trust_notice(&meta);
@@ -125,8 +123,6 @@ fn synthesized_header(m: &CachedMessage) -> String {
     out
 }
 
-/// The header block of the message, up to and including the blank line that
-/// ends it, exactly as `build_rfc5322` puts it in the downloaded message.
 pub fn header_block(m: &CachedMessage, attachments: &[CachedAttachment]) -> String {
     if let Some(block) = legacy_header_block(m) {
         return format!("{}\r\n", block);
@@ -137,16 +133,11 @@ pub fn header_block(m: &CachedMessage, attachments: &[CachedAttachment]) -> Stri
     synthesized_header(m)
 }
 
-/// What the single text body of a message that has no attachments is
-/// downloaded as: the content and whether it is HTML.
 pub fn text_part(m: &CachedMessage) -> (String, bool) {
     let (notice, is_html) = text_notice(m);
     (format!("{}{}", notice, m.body_text.as_deref().unwrap_or_default()), is_html)
 }
 
-/// The number of octets `build_rfc5322` produces, which is the `size` of the
-/// message. With attachments it is the size the rendering reports, which
-/// counts attachments the bridge has not downloaded yet by their listed size.
 pub fn message_size(m: &CachedMessage, attachments: &[CachedAttachment]) -> usize {
     if attachments.is_empty() {
         build_rfc5322(m, &[]).len()

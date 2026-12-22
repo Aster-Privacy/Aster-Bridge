@@ -73,8 +73,6 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
     }))
 }
 
-/// The id of a message-id header as a client sees it, without angle
-/// brackets. The bridge stores the header both with and without them.
 fn message_id_values(stored: &str) -> Value {
     let mut ids = crate::smtp::reply_thread::message_ids(stored);
     let bare = stored.trim();
@@ -469,9 +467,6 @@ const KNOWN_FILTER_FIELDS: &[&str] = &[
     "header",
 ];
 
-// The headers the cache can answer a `header` filter for. The cache keeps
-// parsed fields, not the raw header block, so anything else is refused
-// rather than silently matching nothing.
 const SEARCHABLE_HEADERS: &[&str] = &[
     "message-id",
     "in-reply-to",
@@ -492,8 +487,6 @@ fn invalid_filter_property(property: &str, expected: &str) -> MethodError {
     MethodError::invalid_args(format!("filter property {} must be {}", property, expected))
 }
 
-// Walks the whole filter before any SQL is built, so a filter the bridge
-// cannot honour is refused instead of quietly matching more than asked for.
 fn validate_filter(f: &Value, depth: usize) -> Result<(), MethodError> {
     if depth > MAX_FILTER_DEPTH {
         return Err(unsupported_filter("filter is nested too deeply"));
@@ -724,9 +717,6 @@ fn build_condition(
     parts.join(" AND ")
 }
 
-// True when the message carries `keyword`: a system flag bit, a stored
-// keyword, or a custom tag that maps to that keyword. Keywords compare
-// without regard to case, and `alias` names the message_cache row to test.
 fn keyword_clause(
     alias: &str,
     keyword: &str,
@@ -746,8 +736,6 @@ fn keyword_clause(
     }
 }
 
-// Messages in the same thread as `m`, matching how Thread/get groups them:
-// an unthreaded message is its own thread.
 fn same_thread(alias: &str) -> String {
     format!(
         "({alias}.thread_id = COALESCE(m.thread_id, m.aster_id) \
@@ -755,7 +743,6 @@ fn same_thread(alias: &str) -> String {
     )
 }
 
-// Mirrors the hasAttachment property of Email/get.
 fn has_attachment_sql(alias: &str) -> String {
     format!(
         "(COALESCE({}, 0) > 0 OR EXISTS (SELECT 1 FROM message_attachment att WHERE att.aster_id = {alias}.aster_id))",
@@ -789,8 +776,6 @@ fn header_column_sql(name: &str) -> Option<String> {
     })
 }
 
-// Case-insensitive match of every word of `raw` against a column that has no
-// full-text index (the Cc, Bcc and header fields).
 fn push_text_clause(
     parts: &mut Vec<String>,
     params: &mut Vec<rusqlite::types::Value>,
@@ -858,7 +843,6 @@ fn sanitize_fts_term(input: &str) -> String {
     tokens.join(" ")
 }
 
-/// The sort properties `build_sort` honours, advertised as emailQuerySortOptions.
 pub const QUERY_SORT_PROPERTIES: &[&str] = &[
     "receivedAt",
     "sentAt",
@@ -881,8 +865,6 @@ pub fn sort_is_honoured(property: &str) -> bool {
 
 const SORT_COLLATION: &str = "i;ascii-casemap";
 
-// Builds the ORDER BY clause. Sort keys that test a keyword bind it as a
-// parameter after those already in `params`.
 fn build_sort(
     sort: Option<&Value>,
     params: &mut Vec<rusqlite::types::Value>,

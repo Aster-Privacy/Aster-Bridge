@@ -188,9 +188,6 @@ pub fn parse_attachment_blob_id(blob_id: &str) -> Option<(&str, i64)> {
     Some((aster_id, seq.parse().ok()?))
 }
 
-/// The blob id of the text body of a message, which is what the body part
-/// that `Email/get` lists refers to. The blob id of the message itself is the
-/// whole message.
 pub fn body_blob_id(aster_id: &str) -> String {
     format!("{}_body", aster_id)
 }

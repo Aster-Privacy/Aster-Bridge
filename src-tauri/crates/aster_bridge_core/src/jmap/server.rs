@@ -230,7 +230,6 @@ mod e2e_tests {
             .to_string()
     }
 
-    /// Adds the account id every method requires to each call that has none.
     async fn with_account(base: &str, auth: &str, mut body: serde_json::Value) -> serde_json::Value {
         let account = account_of(base, auth).await;
         for call in body["methodCalls"].as_array_mut().unwrap() {

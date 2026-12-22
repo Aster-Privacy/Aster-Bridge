@@ -2014,11 +2014,6 @@ fn embed_images_in_body(
     }
 }
 
-/// The server keeps its own record of every mail an account sends and lists it
-/// as received mail: from the account itself, to whoever the mail went to, and
-/// carrying the Message-ID the mail went out under. It is the same message as
-/// the one in Sent, so it is not cached; the Sent copy takes its Message-ID.
-/// Mail the account also addressed to itself is real incoming mail and stays.
 fn is_server_echo_of_own_send(db: &Database, folder: &str, prepared: &PreparedMessage) -> bool {
     if folder != "inbox" {
         return false;

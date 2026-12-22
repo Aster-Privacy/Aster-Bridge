@@ -40,7 +40,6 @@ fn utc_now() -> String {
     chrono::Utc::now().format(UTC_DATE_FORMAT).to_string()
 }
 
-// RFC 8620 5.1: `properties` limits what a /get returns, `id` is always kept.
 pub(crate) fn requested_properties(
     args: &Value,
     known: &[&str],
@@ -174,7 +173,6 @@ fn id_list(filter: &Value, key: &str) -> Result<Vec<String>, MethodError> {
         .ok_or_else(|| MethodError::invalid_args(format!("{} must be a list of ids", key)))
 }
 
-// RFC 8621 7.3 filters. A condition holds when every property it names holds.
 fn submission_matches(row: &crate::db::JmapSubmissionRow, filter: &Value) -> Result<bool, MethodError> {
     let Some(map) = filter.as_object() else {
         return Err(MethodError::invalid_args("a filter must be an object"));
@@ -286,7 +284,6 @@ pub async fn query(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodE
         .jmap_submission_list()
         .map_err(|e| MethodError::new("serverError", e))?;
     if let Some(filter) = args.get("filter").filter(|f| !f.is_null()) {
-        // Surface a bad filter even when there is nothing to test it against.
         let probe = crate::db::JmapSubmissionRow {
             id: String::new(),
             email_id: String::new(),
@@ -726,9 +723,6 @@ fn apply_envelope(body: &mut Value, rcpt_to: &[String]) -> Result<(), Value> {
     Ok(())
 }
 
-// RFC 8621 7: only these can be given on create. The server sets the rest, and
-// a delayed send is not offered (maxDelayedSend is 0), so a sendAt in the
-// future is refused instead of being sent at once.
 fn create_properties_error(sub: &Value) -> Option<Value> {
     let invalid = |properties: Vec<String>, description: &str| {
         Some(json!({
@@ -765,7 +759,6 @@ fn create_properties_error(sub: &Value) -> Option<Value> {
     }
 }
 
-// RFC 8621 7.5 forbiddenFrom: the From address is not one the user may send as.
 fn forbidden_from(sender: Option<&str>, own: &[String]) -> bool {
     let address = bare_address(sender.unwrap_or_default());
     address.contains('@') && !own.iter().any(|mine| mine.eq_ignore_ascii_case(address))
@@ -1218,8 +1211,6 @@ fn record_change(ctx: &Arc<JmapContext>, id: &str, op: &str) {
     }
 }
 
-// RFC 8621 7.5: undoStatus can only go from pending to canceled, and a message
-// is handed over for delivery at once here, so a submission never stays pending.
 fn update_error(ctx: &Arc<JmapContext>, id: &str, patch: &Value) -> Value {
     if !matches!(ctx.db.jmap_submission_get(id), Ok(Some(_))) {
         return json!({"type": "notFound"});

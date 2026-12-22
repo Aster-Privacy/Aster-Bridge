@@ -7,9 +7,6 @@
 //
 use std::collections::{HashMap, HashSet};
 
-/// A single string that stands for every type state at once (RFC 8620 section
-/// 7.1 `pushState`, also the `id` of an event stream event). Every state
-/// counter only goes up, so the sum is equal exactly when no state moved.
 pub fn push_state(states: &HashMap<String, String>) -> String {
     let sum: u128 = states
         .values()
@@ -19,7 +16,6 @@ pub fn push_state(states: &HashMap<String, String>) -> String {
     sum.to_string()
 }
 
-/// The data types a client wants to hear about.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeFilter {
     All,
@@ -27,8 +23,6 @@ pub enum TypeFilter {
 }
 
 impl TypeFilter {
-    /// The `types` query parameter of the event source URL: `*` or a comma
-    /// separated list of type names. A missing or empty value means all types.
     pub fn from_query(raw: &str) -> Self {
         let names: HashSet<String> = raw
             .split(',')
@@ -50,9 +44,6 @@ impl TypeFilter {
     }
 }
 
-/// The type states a connection has already told its client about, so that a
-/// push carries only the types whose state moved and names the state the
-/// client is now at.
 pub struct StateTracker {
     known: HashMap<String, String>,
 }
@@ -66,8 +57,6 @@ impl StateTracker {
         push_state(&self.known)
     }
 
-    /// Take in a change and return the entries whose state differs from the
-    /// one already known.
     pub fn observe(&mut self, changed: HashMap<String, String>) -> HashMap<String, String> {
         let mut moved = HashMap::new();
         for (ty, state) in changed {
@@ -79,7 +68,6 @@ impl StateTracker {
         moved
     }
 
-    /// After missed broadcasts: adopt the current states and return what moved.
     pub fn resync(&mut self, current: HashMap<String, String>) -> HashMap<String, String> {
         self.observe(current)
     }

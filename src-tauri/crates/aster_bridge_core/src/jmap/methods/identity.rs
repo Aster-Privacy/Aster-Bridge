@@ -122,9 +122,6 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
     }))
 }
 
-// Identities come from the account (its address, aliases and custom domains)
-// and nothing in the Bridge records a change to them, so the state only moves
-// with this counter. An older state cannot be diffed.
 pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
     let since = args
@@ -153,8 +150,6 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
     }))
 }
 
-// RFC 8621 6.3: the Bridge cannot write identities (name, signatures and the
-// rest are managed in the account), so every change is refused with forbidden.
 pub async fn set(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
     let state = ctx.db.jmap_state_get("Identity").unwrap_or(0).to_string();

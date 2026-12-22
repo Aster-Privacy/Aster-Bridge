@@ -36,8 +36,6 @@ fn core_capability() -> serde_json::Value {
     })
 }
 
-// RFC 8621 section 1.3: the server-level mail and submission capabilities are
-// empty objects, and these limits belong to the account.
 fn mail_account_capability() -> serde_json::Value {
     json!({
         "maxMailboxesPerEmail": 1,
@@ -56,9 +54,6 @@ fn submission_account_capability() -> serde_json::Value {
     })
 }
 
-// Everything in the Session that does not depend on which host the client used
-// to reach the server. The request authority is left out on purpose: the same
-// Session must carry the same state for a client on loopback and one on the LAN.
 fn stable_session_content(account_id: &str, email: &str) -> serde_json::Value {
     json!({
         "capabilities": {
@@ -86,9 +81,6 @@ fn stable_session_content(account_id: &str, email: &str) -> serde_json::Value {
     })
 }
 
-/// The Session `state` and the `sessionState` of every API response (RFC 8620
-/// section 2 and 3.4). It changes only when the Session content changes, never
-/// when mail arrives.
 pub fn compute_session_state(account_id: &str, email: &str) -> String {
     use sha2::{Digest, Sha256};
     let canonical = stable_session_content(account_id, email).to_string();

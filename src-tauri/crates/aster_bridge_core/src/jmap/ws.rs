@@ -17,8 +17,6 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, Mutex};
 
-/// Push is off until the client sends `WebSocketPushEnable` (RFC 8887
-/// section 4.3.4). `types` is `None` for "all data types".
 #[derive(Default)]
 struct PushFilter {
     enabled: bool,
@@ -245,9 +243,6 @@ async fn recv_loop(
     }
 }
 
-/// A request-level error as a WebSocket message (RFC 8887 section 4.3.4): the
-/// problem details plus `@type` and the client's `requestId`, `null` when the
-/// message gave none.
 fn request_error(error: &DispatchError, request_id: Option<&str>) -> Value {
     let mut envelope = error.problem();
     envelope["@type"] = json!("RequestError");

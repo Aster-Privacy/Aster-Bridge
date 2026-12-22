@@ -93,8 +93,6 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
     base.eq_ignore_ascii_case("application/json")
 }
 
-/// A request-level error (RFC 8620 section 3.6.1). Each one is a 400 with a
-/// problem-details body.
 pub enum DispatchError {
     NotJson(String),
     NotRequest(String),
@@ -307,7 +305,6 @@ fn required_capability(method: &str) -> Option<&'static str> {
     }
 }
 
-/// Every method here takes a required `accountId` argument.
 const ACCOUNT_METHODS: &[&str] = &[
     "Mailbox/get",
     "Mailbox/query",

@@ -50,8 +50,6 @@ pub fn folder_counts(db: &Database, folder: &str) -> (u32, u32) {
 
 const MAILBOX_PREFS_KEY: &str = "jmap_mailbox_prefs";
 
-/// What a client chose for a mailbox's sortOrder and isSubscribed. The bridge
-/// keeps these itself, since Aster has no such settings.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct MailboxPrefs {
     pub sort_order: Option<i32>,

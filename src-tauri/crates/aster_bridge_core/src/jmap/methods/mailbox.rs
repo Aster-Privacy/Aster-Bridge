@@ -89,7 +89,6 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
     }))
 }
 
-/// The per-mailbox values that do not live in the mailbox rows themselves.
 struct MailboxView {
     counts: HashMap<String, [u32; 4]>,
     prefs: HashMap<String, store::MailboxPrefs>,
@@ -555,15 +554,12 @@ fn check_name(name: &str) -> Result<(), Value> {
     crate::folders::validate_name(name.trim()).map_err(|msg| invalid_property("name", msg))
 }
 
-/// The sortOrder and isSubscribed a client asked for; the bridge stores them itself.
 #[derive(Debug, Default)]
 struct PrefsPatch {
     sort_order: Option<i32>,
     is_subscribed: Option<bool>,
 }
 
-/// Checks the property names and types of a create or patch. `role` may only be
-/// null, or the mailbox's own role (`current_role`), since roles are fixed.
 fn check_properties(
     props: &serde_json::Map<String, Value>,
     current_role: Option<&str>,
@@ -731,8 +727,6 @@ async fn destroy_mailbox(
                 outcome,
             ));
         }
-        // A message lives in exactly one Aster folder, so removing it from this
-        // mailbox means destroying it. Stop at the first failure and keep the folder.
         let message_ids: Vec<String> = ctx
             .db
             .with_conn(|conn| {
@@ -765,8 +759,6 @@ async fn destroy_mailbox(
     }
 }
 
-/// The properties the server fills in for a new mailbox: the stored name when it
-/// differs from what was submitted, the sort order, counts, rights and subscription.
 fn created_mailbox(db: &crate::db::Database, id: &str, submitted_name: &str) -> Value {
     let rows = store::all_mailboxes(db);
     let Some(row) = rows.iter().find(|r| r.id == id) else {
@@ -798,7 +790,6 @@ fn optional_map(map: serde_json::Map<String, Value>) -> Value {
     }
 }
 
-/// Orders creations so a mailbox comes after the one its `#creationId` parent names.
 fn creation_order(creates: &serde_json::Map<String, Value>) -> Vec<&String> {
     let parent_of = |props: &Value| {
         props
@@ -828,8 +819,6 @@ fn creation_order(creates: &serde_json::Map<String, Value>) -> Vec<&String> {
     ordered
 }
 
-/// Stores a client's sortOrder and isSubscribed choice; true when the mailbox's
-/// visible values changed.
 fn apply_prefs(
     db: &crate::db::Database,
     prefs: &mut HashMap<String, store::MailboxPrefs>,

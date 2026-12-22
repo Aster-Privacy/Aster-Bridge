@@ -5,10 +5,6 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-//! The parts of the RFC 8621 section 4.1 Email object that do not depend on
-//! how the bridge stores a message: the arguments of Email/get, the header
-//! field properties and their parsed forms, and how the text bodies and
-//! attachments are told apart in a body structure.
 use mail_parser::{Address, HeaderName, HeaderValue, MessageParser};
 use serde_json::{json, Value};
 
@@ -21,7 +17,6 @@ pub const EMAIL_PROPERTIES: &[&str] = &[
     "headers",
 ];
 
-/// What Email/get returns when `properties` is omitted (RFC 8621 section 4.2).
 pub const DEFAULT_PROPERTIES: &[&str] = &[
     "id", "blobId", "threadId", "mailboxIds", "keywords", "size", "receivedAt", "messageId",
     "inReplyTo", "references", "sender", "from", "to", "cc", "bcc", "replyTo", "subject", "sentAt",
@@ -86,7 +81,6 @@ fn form_allowed(lower_name: &str, form: Form) -> bool {
     }
 }
 
-/// Parses a `header:Name[:asForm][:all]` property name.
 pub fn parse_header_property(prop: &str) -> Result<HeaderProp, String> {
     let rest = prop
         .strip_prefix("header:")
@@ -126,8 +120,6 @@ pub fn parse_header_property(prop: &str) -> Result<HeaderProp, String> {
     Ok(HeaderProp { name: name.to_string(), form, all })
 }
 
-/// Splits a header block into its fields. A value is the raw text after the
-/// colon, folding included, without the terminating line break.
 pub fn parse_header_block(block: &str) -> HeaderList {
     let mut fields: HeaderList = Vec::new();
     for line in block.split("\r\n").flat_map(|l| l.split('\n')) {
@@ -250,7 +242,6 @@ fn form_value(name: &str, raw: &str, form: Form) -> Value {
     }
 }
 
-/// The value of a `header:` property, from the fields of one entity.
 pub fn header_property_value(fields: &HeaderList, prop: &HeaderProp) -> Value {
     let mut values = fields
         .iter()
@@ -297,7 +288,6 @@ impl GetOptions {
         self.fetch_text || self.fetch_html || self.fetch_all
     }
 
-    /// Whether the headers of the individual body parts are asked for.
     pub fn wants_part_headers(&self) -> bool {
         self.body_properties
             .iter()
@@ -330,8 +320,6 @@ fn flag(args: &Value, key: &str) -> Result<bool, MethodError> {
     }
 }
 
-/// Reads the arguments of Email/get. The ids come back as `None` when the
-/// client asked for every email, and each id appears once.
 pub fn parse_get_args(args: &Value) -> Result<(Option<Vec<String>>, GetOptions), MethodError> {
     let ids = match args.get("ids") {
         Some(Value::Null) => None,
@@ -389,7 +377,6 @@ pub fn parse_get_args(args: &Value) -> Result<(Option<Vec<String>>, GetOptions),
     ))
 }
 
-/// One EmailBodyPart.
 #[derive(Debug, Clone, Default)]
 pub struct Part {
     pub part_id: Option<String>,
@@ -409,8 +396,6 @@ impl Part {
         self.content_type.starts_with("multipart/")
     }
 
-    /// The part as the client asked to see it. Only a body structure keeps
-    /// the sub parts of a multipart.
     pub fn project(&self, body_properties: &Option<Vec<String>>, with_sub_parts: bool) -> Value {
         let mut out = serde_json::Map::new();
         let default: Vec<String>;
@@ -461,8 +446,6 @@ fn is_inline_media_type(t: &str) -> bool {
     t.starts_with("image/") || t.starts_with("audio/") || t.starts_with("video/")
 }
 
-/// Splits a body structure into the parts to show as the body and the
-/// attachments, with the algorithm RFC 8621 section 4.1.4 suggests.
 pub fn derive_bodies(root: &Part) -> Bodies<'_> {
     let mut bodies = Bodies { text: Vec::new(), html: Vec::new(), attachments: Vec::new() };
     parse_structure(std::slice::from_ref(root), "mixed", false, true, true, &mut bodies);
@@ -536,13 +519,10 @@ fn parse_structure<'a>(
     }
 }
 
-/// Lines end in a single LF in a body value (RFC 8621 section 4.1.4).
 pub fn normalize_line_ends(text: &str) -> String {
     text.replace("\r\n", "\n")
 }
 
-/// Cuts a body value to at most `max` octets on a character boundary, and
-/// not inside a tag when it is HTML.
 pub fn truncate_value(value: &str, max: usize, is_html: bool) -> (String, bool) {
     if max == 0 || value.len() <= max {
         return (value.to_string(), false);
@@ -562,7 +542,6 @@ pub fn truncate_value(value: &str, max: usize, is_html: bool) -> (String, bool) 
     (value[..end].to_string(), true)
 }
 
-/// The `Date` form of a stored timestamp, in UTC.
 pub fn utc_date(stored: &str) -> Option<String> {
     let parsed = chrono::DateTime::parse_from_rfc3339(stored)
         .ok()

@@ -40,9 +40,6 @@ pub struct SseParams {
     pub ping: Option<String>,
 }
 
-/// The ping interval the server will use (RFC 8620 section 7.3): none when
-/// the client asks for 0, otherwise the request kept between the minimum and
-/// maximum the server allows. A missing or unreadable value gets the default.
 fn ping_interval(raw: Option<&str>) -> Option<Duration> {
     let secs = raw
         .map(str::trim)
@@ -118,8 +115,6 @@ fn state_stream(
         let current = snapshot_all_states(&db);
         let mut tracker = StateTracker::new(current.clone());
 
-        // A client that names the last event it saw only needs to hear
-        // again when the state has moved since then.
         let known_to_client = config.last_event_id.as_deref() == Some(tracker.push_state().as_str());
         if !known_to_client {
             let mut initial = current;
@@ -361,7 +356,6 @@ mod tests {
         tx.send(changed(&[("Email", "1")])).unwrap();
         let _ = text(&mut s).await;
 
-        // 6s + 6s since the start, but only 6s since the last event: no ping yet.
         tokio::time::sleep(Duration::from_secs(6)).await;
         assert!(nothing_within(&mut s, 1).await, "a ping came before its interval had passed");
 

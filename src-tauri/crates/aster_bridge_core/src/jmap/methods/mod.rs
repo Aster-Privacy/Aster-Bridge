@@ -13,8 +13,5 @@ pub mod snippet;
 pub mod submission;
 pub mod thread;
 
-/// Advertised as maxObjectsInGet in the Session; every /get method refuses more ids.
 pub const MAX_OBJECTS_IN_GET: usize = 500;
-/// Advertised as maxObjectsInSet in the Session; /set methods and Email/import
-/// refuse more objects in one call.
 pub const MAX_OBJECTS_IN_SET: usize = 500;
