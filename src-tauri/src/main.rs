@@ -520,6 +520,52 @@ async fn clear_signed_out_storage(db: &db::Database, data_dir: &std::path::Path)
     cleared
 }
 
+fn finish_earlier_sign_out(
+    db: &db::Database,
+    data_dir: &std::path::Path,
+    device_linked: bool,
+) -> Result<(), String> {
+    match db.finish_pending_clear(data_dir, device_linked) {
+        Ok(true) => {
+            tracing::info!("finished clearing user data left by an earlier sign-out");
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) => {
+            tracing::error!("stored user data is still waiting to be cleared: {}", e);
+            Err("user_data_not_cleared".to_string())
+        }
+    }
+}
+
+#[test]
+fn a_new_sign_in_starts_only_after_an_earlier_sign_out_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+    db.set_sync_state("cursor", "earlier").unwrap();
+    let note = dir.path().join("user_data_clear_pending");
+    std::fs::write(&note, b"").unwrap();
+
+    db.with_conn(|conn| conn.execute_batch("ALTER TABLE outbox RENAME TO outbox_aside;"))
+        .unwrap();
+    assert_eq!(
+        finish_earlier_sign_out(&db, dir.path(), false),
+        Err("user_data_not_cleared".to_string())
+    );
+    assert!(note.exists());
+
+    db.with_conn(|conn| conn.execute_batch("ALTER TABLE outbox_aside RENAME TO outbox;"))
+        .unwrap();
+    assert_eq!(finish_earlier_sign_out(&db, dir.path(), false), Ok(()));
+    assert!(!note.exists());
+    assert!(db.get_sync_state("cursor").unwrap().is_none());
+
+    db.set_sync_state("cursor", "current").unwrap();
+    assert_eq!(finish_earlier_sign_out(&db, dir.path(), true), Ok(()));
+    assert_eq!(finish_earlier_sign_out(&db, dir.path(), false), Ok(()));
+    assert_eq!(db.get_sync_state("cursor").unwrap().as_deref(), Some("current"));
+}
+
 #[tokio::test]
 async fn desktop_sign_out_preserves_account_history_and_clears_session_data() {
     let dir = tempfile::tempdir().unwrap();
@@ -699,6 +745,11 @@ async fn get_setup_code(state: State<'_, AppState>) -> Result<SetupCodeResponse,
     let mut guard = state.0.lock().await;
     guard_status::SIGN_IN_GENERATION.advance();
     guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
+    finish_earlier_sign_out(
+        &guard.db,
+        &guard.config.data_dir,
+        guard.identity.device_id.is_some(),
+    )?;
     let code = ops::request_device_code(
         &guard.client,
         &guard.identity,
@@ -2518,12 +2569,6 @@ fn main() {
             }
         };
 
-        match db.finish_pending_clear(&cfg.data_dir) {
-            Ok(true) => tracing::info!("finished clearing user data left by an earlier sign-out"),
-            Ok(false) => {}
-            Err(e) => tracing::error!("stored user data is still waiting to be cleared: {}", e),
-        }
-
         let mut identity_attempt: u32 = 0;
         let identity = loop {
             identity_attempt = identity_attempt.saturating_add(1);
@@ -2550,6 +2595,8 @@ fn main() {
                 },
             }
         };
+
+        let _ = finish_earlier_sign_out(&db, &cfg.data_dir, identity.device_id.is_some());
 
         let client = Arc::new(api_client::ApiClient::new());
         let shared_db = Arc::new(db);

@@ -149,6 +149,11 @@ pub fn forget_envelope_v2_state() {
     with_state(|s| s.forget());
 }
 
+#[cfg(test)]
+pub(crate) fn unadmitted_write_key() -> Option<Zeroizing<[u8; 32]>> {
+    with_state(|s| s.write_key.clone())
+}
+
 pub fn envelope_v2_write_key() -> Option<Zeroizing<[u8; 32]>> {
     STATE
         .read()

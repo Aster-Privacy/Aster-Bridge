@@ -697,6 +697,7 @@ impl BridgeRuntime {
             client,
             passwords,
         } = deps;
+        crate::auth::session::use_session_write_key(&session).await;
 
         let (stop_signal_tx, mut stop_signal_rx) = mpsc::unbounded_channel::<StopReason>();
         let mut handles: Vec<(Service, JoinHandle<()>)> = Vec::new();
