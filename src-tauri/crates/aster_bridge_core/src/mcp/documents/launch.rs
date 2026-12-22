@@ -25,12 +25,11 @@ use std::sync::{Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use super::{child, Problem, Reply, CHILD_ARGUMENT, MOST_BYTES, MOST_TEXT};
+use super::{child, Budget, Problem, Reply, CHILD_ARGUMENT, MOST_BYTES, MOST_TEXT};
 
 const LONGEST: Duration = Duration::from_secs(10);
-const LONGEST_WAIT: Duration = Duration::from_secs(30);
 const MOST_AT_ONCE: usize = 2;
-const MOST_REPLY: u64 = 12 << 20;
+const MOST_REPLY: u64 = 24 << 20;
 #[cfg(windows)]
 const NO_WINDOW: u32 = 0x0800_0000;
 
@@ -91,15 +90,29 @@ fn child_command() -> Option<Command> {
     Some(command)
 }
 
-pub(super) fn ask(data: &[u8]) -> Reply {
+pub(super) fn ask(data: &[u8], budget: &mut Budget) -> Reply {
     if data.len() > MOST_BYTES {
         return Err(Problem::TooBig);
     }
+    budget.begin_document()?;
     if cfg!(test) {
         return child::parse(data.to_vec());
     }
-    let _turn = TURNS.take(LONGEST_WAIT).ok_or(Problem::Busy)?;
-    ask_with(child_command().ok_or(Problem::Failed)?, data, LONGEST)
+    ask_in_turn(&TURNS, child_command, data, budget)
+}
+
+pub(in super::super) fn ask_in_turn(
+    turns: &Turns,
+    command: impl FnOnce() -> Option<Command>,
+    data: &[u8],
+    budget: &Budget,
+) -> Reply {
+    let _turn = turns.take(budget.left()?).ok_or(Problem::OutOfTime)?;
+    let reply = ask_with(command().ok_or(Problem::Failed)?, data, budget.left()?.min(LONGEST));
+    match reply {
+        Err(Problem::Failed) => budget.left().and(Err(Problem::Failed)),
+        _ => reply,
+    }
 }
 
 pub(in super::super) fn ask_with(mut command: Command, data: &[u8], longest: Duration) -> Reply {
@@ -137,7 +150,7 @@ fn understood(answer: &[u8]) -> Reply {
         return Err(Problem::Failed);
     }
     let reply: Reply = serde_json::from_slice(answer).map_err(|_| Problem::Failed)?;
-    reply.and_then(|contents| match contents.text.len() <= MOST_TEXT {
+    reply.and_then(|contents| match contents.text.len().max(contents.unseen.len()) <= MOST_TEXT {
         true => Ok(contents),
         false => Err(Problem::Failed),
     })

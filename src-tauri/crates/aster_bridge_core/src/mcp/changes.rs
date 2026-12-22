@@ -21,6 +21,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::Duration;
 
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -31,7 +32,7 @@ use super::calendar::{self, Diary, SavedEvent, TrashedEvent};
 use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
-use super::documents::{Contents, Problem};
+use super::documents::{Budget, Contents, Problem, LONGEST_CALL};
 use super::files;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::people::{self, addresses_of, Own};
@@ -863,23 +864,38 @@ pub(super) async fn carry_out(
     plan: &Plan,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Answer, Stop> {
+    carry_out_within(ctx, contacts, events, plan, may_go_on, LONGEST_CALL).await
+}
+
+pub(super) async fn carry_out_within(
+    ctx: &Arc<JmapContext>,
+    contacts: &ContactsStore,
+    events: &CalendarStore,
+    plan: &Plan,
+    may_go_on: &(dyn Fn() -> bool + Send + Sync),
+    longest: Duration,
+) -> Result<Answer, Stop> {
     match &plan.job {
         Job::Draft(letter) => save(ctx, letter).await,
         Job::Send(letter) => send(ctx, letter, &[], may_go_on).await,
         Job::Forward { app_id, letter, files } => {
-            let files = files_to_send(ctx, app_id, files, may_go_on).await?;
+            let files = files_to_send(ctx, app_id, files, may_go_on, longest).await?;
             send(ctx, letter, &files, may_go_on).await
         }
         Job::SendDraft { app_id, id, from, version, files } => {
             same_files(ctx, id, files).await?;
-            files_to_send(ctx, app_id, files, may_go_on).await?;
+            files_to_send(ctx, app_id, files, may_go_on, longest).await?;
             send_saved(ctx, id, from, version, may_go_on).await
         }
         Job::Update { ids, patch } => update(ctx, ids, patch, may_go_on).await,
         Job::Label { ids, add, remove } => label(ctx, ids, add, remove, may_go_on).await,
         Job::Delete { ids } => delete(ctx, ids, may_go_on).await,
-        Job::ReadFile { app_id, file, start } => read_file(ctx, app_id, file, *start, may_go_on).await,
-        Job::SaveFiles { app_id, files, folder } => save_files(ctx, app_id, files, folder, may_go_on).await,
+        Job::ReadFile { app_id, file, start } => {
+            read_file(ctx, app_id, file, *start, may_go_on, longest).await
+        },
+        Job::SaveFiles { app_id, files, folder } => {
+            save_files(ctx, app_id, files, folder, may_go_on, longest).await
+        },
         Job::SaveContact(saved) => contacts::save(contacts, saved).await,
         Job::DeleteContacts(list) => contacts::delete(contacts, list, may_go_on).await,
         Job::SaveEvent(event) => calendar::save(events, event).await,
@@ -957,30 +973,57 @@ async fn files_named(ctx: &Arc<JmapContext>, wanted: &[FileRef]) -> Result<Vec<C
     Ok(found)
 }
 
-fn any_text(file: &CachedAttachment, is_hidden: impl Fn(&str) -> bool) -> bool {
-    files::all_text(&file.name, &file.content_type, &file.data)
-        .is_none_or(|found| found.iter().any(|text| is_hidden(text)))
-}
-
-fn holds_code(blocks: &BlockSet, file: &CachedAttachment) -> bool {
-    blocks.hides_codes() && any_text(file, |text| blocks::looks_like_code("", text))
-}
-
-fn names_sender(blocks: &BlockSet, file: &CachedAttachment) -> bool {
+fn is_hidden(
+    blocks: &BlockSet,
+    file: &CachedAttachment,
+    hides_senders: bool,
+    budget: &mut Budget,
+) -> Result<bool, Problem> {
+    let hides_codes = blocks.hides_codes();
+    if !hides_codes && !hides_senders {
+        return Ok(false);
+    }
     let raw = || files::decoded(&file.content_type, &file.data);
-    blocks.hides_any_sender()
-        && (any_text(file, |text| blocks.names_hidden(text))
-            || raw().is_some_and(|text| blocks.names_hidden(&text)))
-}
-
-fn is_hidden(blocks: &BlockSet, file: &CachedAttachment) -> bool {
-    let (hides_codes, hides_senders) = (blocks.hides_codes(), blocks.hides_any_sender());
-    let is_hidden_text = |text: &str| {
+    if hides_senders && raw().is_some_and(|text| blocks.names_hidden(&text)) {
+        return Ok(true);
+    }
+    let found = files::all_text(&file.name, &file.content_type, &file.data, budget)?;
+    Ok(found.iter().any(|text| {
         hides_codes && blocks::looks_like_code("", text) || hides_senders && blocks.names_hidden(text)
-    };
-    let raw = || files::decoded(&file.content_type, &file.data);
-    (hides_codes || hides_senders) && any_text(file, is_hidden_text)
-        || hides_senders && raw().is_some_and(|text| blocks.names_hidden(&text))
+    }))
+}
+
+fn unchecked<T>(name: &str, outcome: &str) -> Result<T, Stop> {
+    explain(format!("{name} couldn't be checked, so {outcome}. The user can open it in their mail app."))
+}
+
+fn check_files(
+    found: &[CachedAttachment],
+    blocks: &BlockSet,
+    longest: Duration,
+    done: &str,
+    hint: &str,
+) -> Result<(), Stop> {
+    let mut budget = Budget::within(longest);
+    for file in found {
+        let name = text::line(&file.name, 100);
+        match is_hidden(blocks, file, blocks.hides_any_sender(), &mut budget) {
+            Ok(false) => {}
+            Ok(true) => {
+                return Err(Stop::Blocked(format!(
+                    "Nothing was {done}, because the user blocked mail that is in {name}.{hint}"
+                )));
+            }
+            Err(Problem::OutOfTime) => {
+                return explain(format!(
+                    "The files took too long to check, so nothing was {done} or changed. Try again with fewer \
+                     files.{hint}"
+                ));
+            }
+            Err(_) => return unchecked(&name, &format!("nothing was {done} or changed")),
+        }
+    }
+    Ok(())
 }
 
 fn unread_document(name: &str, problem: Problem) -> String {
@@ -992,8 +1035,8 @@ fn unread_document(name: &str, problem: Problem) -> String {
         Problem::Damaged => "is damaged, so it wasn't read",
         Problem::TooBig => "is too big to read here",
         Problem::Failed => "couldn't be read",
-        Problem::Busy => {
-            return format!("{name} wasn't read, because Aster Bridge is reading other files. Try again in a minute.");
+        Problem::OutOfTime => {
+            return format!("{name} took too long to read, so it isn't shown. Nothing changed. Try again in a minute.");
         }
     };
     format!("{name} {reason}. To put it in the user's Downloads folder, use save_attachment.")
@@ -1040,6 +1083,7 @@ async fn read_file(
     wanted: &FileRef,
     start: usize,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
+    longest: Duration,
 ) -> Result<Answer, Stop> {
     let wanted = std::slice::from_ref(wanted);
     let (found, blocks) = allowed_files(ctx, app_id, wanted, may_go_on).await?;
@@ -1049,16 +1093,25 @@ async fn read_file(
         };
         let name = text::line(&file.name, 100);
         let is_mail = files::is_mail(&file.name, &file.content_type);
-        let document = files::document(&file.name, &file.content_type, &file.data);
+        let mut budget = Budget::within(longest);
+        let document = files::document(&file.name, &file.content_type, &file.data, &mut budget);
         let is_blocked = match &document {
-            Some(Ok(contents)) => blocks.hides_codes() && blocks::looks_like_code("", &contents.text),
-            Some(Err(_)) => false,
-            None => holds_code(&blocks, file) || is_mail && names_sender(&blocks, file),
+            Some(Ok(contents)) => Ok(blocks.hides_codes() && blocks::looks_like_code("", &contents.text)),
+            Some(Err(_)) => Ok(false),
+            None => is_hidden(&blocks, file, is_mail && blocks.hides_any_sender(), &mut budget),
+        };
+        let is_blocked = match is_blocked {
+            Ok(is_blocked) => is_blocked,
+            Err(Problem::OutOfTime) => return explain(unread_document(&name, Problem::OutOfTime)),
+            Err(_) => return unchecked(&name, "it isn't shown. Nothing changed"),
         };
         if is_blocked {
             return Err(Stop::Blocked(format!("The user blocked mail that is in {name}.")));
         }
         let (read, notes) = match document {
+            Some(Ok(contents)) if contents.text.is_empty() => {
+                return explain(unread_document(&name, Problem::NoText));
+            }
             Some(Ok(contents)) => (Some(contents.text.clone()), document_notes(&contents)),
             Some(Err(problem)) => return explain(unread_document(&name, problem)),
             None => (files::readable(&file.name, &file.content_type, &file.data), String::new()),
@@ -1090,17 +1143,12 @@ async fn save_files(
     wanted: &[FileRef],
     folder: &Path,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
+    longest: Duration,
 ) -> Result<Answer, Stop> {
     let (found, blocks) = allowed_files(ctx, app_id, wanted, may_go_on).await?;
     let folder = folder.to_path_buf();
     working(move || {
-        if let Some(file) = found.iter().find(|file| is_hidden(&blocks, file)) {
-            return Err(Stop::Blocked(format!(
-                "Nothing was saved, because the user blocked mail that is in {}. To save another attachment, \
-                 set \"file\".",
-                text::line(&file.name, 100)
-            )));
-        }
+        check_files(&found, &blocks, longest, "saved", " To save another attachment, set \"file\".")?;
         let mut lines = vec![format!("Saved in {}:", folder.display())];
         let mut saved = 0;
         for file in &found {
@@ -1153,18 +1201,14 @@ async fn files_to_send(
     app_id: &str,
     wanted: &[FileRef],
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
+    longest: Duration,
 ) -> Result<Vec<Attached>, Stop> {
     if wanted.is_empty() {
         return Ok(Vec::new());
     }
     let (found, blocks) = allowed_files(ctx, app_id, wanted, may_go_on).await?;
     working(move || {
-        if let Some(file) = found.iter().find(|file| is_hidden(&blocks, file)) {
-            return Err(Stop::Blocked(format!(
-                "Nothing was sent, because the user blocked mail that is in {}.",
-                text::line(&file.name, 100)
-            )));
-        }
+        check_files(&found, &blocks, longest, "sent", "")?;
         Ok(found
             .into_iter()
             .map(|file| Attached {

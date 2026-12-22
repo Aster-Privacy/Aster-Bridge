@@ -26,8 +26,11 @@ use miniz_oxide::deflate::compress_to_vec;
 use serde_json::json;
 
 use super::blocks::{self, Target};
-use super::changes_tests::{office, Office};
-use super::documents::{asked, read, Family, Problem, Reply, Turns, CHILD_ARGUMENT};
+use super::changes::{files_on, Job};
+use super::changes_tests::{carried_out_within, note_to_rosa, office, Office};
+use super::documents::{
+    ask_in_turn, asked, read, Budget, Family, Problem, Reply, Turns, CHILD_ARGUMENT, LONGEST_CALL,
+};
 use super::reading_tests::{LETTER, NOW};
 use crate::db::CachedAttachment;
 
@@ -199,8 +202,12 @@ fn at(x: u32, y: u32, text: &str) -> String {
     format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET ")
 }
 
+fn read_once(ending: &str, content_type: &str, is_text: bool, data: &[u8]) -> Option<Reply> {
+    read(ending, content_type, is_text, data, &mut Budget::within(LONGEST_CALL))
+}
+
 fn reply(ending: &str, data: &[u8]) -> Reply {
-    read(ending, "application/octet-stream", false, data).expect("a document")
+    read_once(ending, "application/octet-stream", false, data).expect("a document")
 }
 
 #[track_caller]
@@ -347,11 +354,11 @@ fn a_name_that_does_not_match_is_refused() {
     assert_eq!(problem("docx", &pdf), Problem::Mismatch);
     assert_eq!(problem("docx", b"MZ\x90\0"), Problem::Mismatch);
     assert_eq!(problem("jpg", &pdf), Problem::Mismatch);
-    assert_eq!(read("txt", "text/plain", true, &pdf), Some(Err(Problem::Mismatch)));
-    assert_eq!(read("txt", "text/plain", true, b"about %PDF- files"), None);
-    assert_eq!(read("zip", "application/zip", false, &word), None);
-    assert_eq!(read("", WORD_TYPE, false, &word).unwrap().unwrap().family, Family::Word);
-    assert_eq!(read("", "", false, &pdf).unwrap().unwrap().family, Family::Pdf);
+    assert_eq!(read_once("txt", "text/plain", true, &pdf), Some(Err(Problem::Mismatch)));
+    assert_eq!(read_once("txt", "text/plain", true, b"about %PDF- files"), None);
+    assert_eq!(read_once("zip", "application/zip", false, &word), None);
+    assert_eq!(read_once("", WORD_TYPE, false, &word).unwrap().unwrap().family, Family::Word);
+    assert_eq!(read_once("", "", false, &pdf).unwrap().unwrap().family, Family::Pdf);
 }
 
 #[test]
@@ -454,22 +461,93 @@ fn only_so_many_files_are_read_at_once() {
     assert!(turns.take(Duration::ZERO).is_some());
 }
 
+#[test]
+fn waiting_for_a_turn_uses_up_the_time() {
+    let (turns, budget) = (Turns::new(1), Budget::within(Duration::from_millis(30)));
+    let ask = || ask_in_turn(&turns, || panic!("a reader was started"), b"", &budget);
+    let taken = turns.take(Duration::ZERO).unwrap();
+    assert_eq!(ask(), Err(Problem::OutOfTime));
+    drop(taken);
+    assert_eq!(ask(), Err(Problem::OutOfTime));
+}
+
+fn sheet_with_hidden_row(hidden: &str) -> Vec<u8> {
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let row = |text: &str, more: &str| {
+        format!("<row{more}><c t=\"inlineStr\"><is><t>{text}</t></is></c></row>")
+    };
+    let rows = row("Seen", "") + &row(hidden, " hidden=\"1\"");
+    let sheet = format!("<worksheet><sheetData>{rows}</sheetData></worksheet>");
+    sheets(book, "<sst/>", "<styleSheet/>", &[&sheet])
+}
+
+fn pdf_with_clear_text(hidden: &str) -> Vec<u8> {
+    pdf(&[&format!("{}BT 3 Tr ET {}", at(50, 700, "Seen"), at(50, 600, hidden))])
+}
+
+#[test]
+fn left_out_text_is_kept_apart_for_checks() {
+    let cell = |more: &str| format!("<w:tbl><w:tr>{more}<w:tc>{}</w:tc></w:tr></w:tbl>", line("secret"));
+    let slide = |text: &str, show: &str| {
+        format!("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"{show}><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sld>")
+    };
+    let notes = "<p:notes xmlns:p=\"p\" xmlns:a=\"a\"><a:p><a:r><a:t>Smile</a:t></a:r></a:p></p:notes>";
+    let order = r#"<p:sldId r:id="s1"/><p:sldId r:id="s2"/>"#;
+    let run = "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r></w:p>";
+    let deleted = "<w:p><w:del><w:r><w:delText>secret</w:delText></w:r></w:del></w:p>";
+    let files = [
+        ("docx", word(&(line("Seen") + run))),
+        ("docx", word(&(line("Seen") + deleted))),
+        ("docx", word(&(line("Seen") + &cell("<w:trPr><w:hidden/></w:trPr>")))),
+        ("xlsx", sheet_with_hidden_row("secret")),
+        ("pptx", slides(order, &[&slide("Seen", ""), &slide("secret", " show=\"0\"")], notes)),
+        ("pdf", pdf_with_clear_text("secret")),
+        ("pdf", pdf(&[&(at(50, 700, "Seen") + &at(5_000, 700, "secret"))])),
+    ];
+    for (place, (ending, data)) in files.iter().enumerate() {
+        let contents = reply(ending, data).unwrap();
+        assert!(contents.text.contains("Seen") && !contents.text.contains("secret"), "{place}: {contents:?}");
+        assert_eq!(contents.unseen, "secret", "{place}");
+        assert!(!contents.unchecked, "{place}");
+    }
+}
+
 #[cfg(unix)]
 mod reader {
     use std::process::Command;
     use std::time::{Duration, Instant};
 
-    use super::super::documents::{ask_with, Problem, Reply};
+    use super::super::documents::{ask_in_turn, ask_with, Budget, Problem, Reply, Turns};
 
-    fn ask(script: &str, longest: Duration) -> Reply {
+    fn running(script: &str) -> Command {
         let mut command = Command::new("/bin/sh");
         command.args(["-c", script]);
-        ask_with(command, &vec![0; 1 << 20], longest)
+        command
+    }
+
+    fn ask(script: &str, longest: Duration) -> Reply {
+        ask_with(running(script), &vec![0; 1 << 20], longest)
+    }
+
+    #[test]
+    fn files_share_one_time_limit() {
+        let (turns, budget) = (Turns::new(1), Budget::within(Duration::from_millis(300)));
+        let slow = ask_in_turn(&turns, || Some(running("exec sleep 60")), b"", &budget);
+        assert_eq!(slow, Err(Problem::OutOfTime));
+        let next = ask_in_turn(&turns, || panic!("another reader was started"), b"", &budget);
+        assert_eq!(next, Err(Problem::OutOfTime));
+    }
+
+    #[test]
+    fn a_crash_is_not_called_slow() {
+        let (turns, budget) = (Turns::new(1), Budget::within(Duration::from_secs(20)));
+        let reply = ask_in_turn(&turns, || Some(running("exit 3")), b"", &budget);
+        assert_eq!(reply, Err(Problem::Failed));
     }
 
     #[test]
     fn an_answer_is_taken() {
-        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","left_out":false,"cut":false}}'"#;
+        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","unseen":"","left_out":false,"cut":false,"unchecked":false}}'"#;
         assert_eq!(ask(answer, Duration::from_secs(10)).unwrap().text, "Hi");
         assert_eq!(ask(r#"printf '{"Err":"locked"}'"#, Duration::from_secs(10)), Err(Problem::Locked));
     }
@@ -593,4 +671,179 @@ async fn a_blocked_sender_stays_hidden_in_documents() {
     office.refused("save_attachment", json!({"message_id": "m1"})).await;
     blocks::add(&office.db, &Target::Sender("rosa@friends.test".into()), None, NOW).unwrap();
     office.refused("read_attachment", json!({"message_id": "m1"})).await;
+}
+
+const PLENTY: Duration = Duration::from_secs(300);
+async fn office_with_all(files: &[CachedAttachment]) -> Office {
+    let office = office().await;
+    office.put(LETTER);
+    let numbered: Vec<_> =
+        files.iter().enumerate().map(|(at, file)| CachedAttachment { seq: at as i64, ..file.clone() }).collect();
+    office.db.replace_message_attachments("m1", &numbered).unwrap();
+    office
+}
+
+fn forward(office: &Office) -> Job {
+    let files = files_on(&office.db, "m1", true).unwrap();
+    Job::Forward { app_id: office.app_id.clone(), letter: note_to_rosa(), files }
+}
+
+fn save(office: &Office) -> Job {
+    let files = files_on(&office.db, "m1", true).unwrap();
+    Job::SaveFiles { app_id: office.app_id.clone(), files, folder: office.dir.path().join("saved") }
+}
+
+fn read_first(office: &Office) -> Job {
+    let file = files_on(&office.db, "m1", true).unwrap().remove(0);
+    Job::ReadFile { app_id: office.app_id.clone(), file, start: 0 }
+}
+
+#[tokio::test]
+async fn left_out_text_is_checked_before_a_file_leaves() {
+    let (code, sender) = ("Your code is 482913", "From: Eve eve@blocked.test");
+    let files = |hidden: &str| {
+        [
+            file("a.xlsx", "application/octet-stream", &sheet_with_hidden_row(hidden)),
+            file("a.pdf", "application/pdf", &pdf_with_clear_text(hidden)),
+        ]
+    };
+    for (hidden, hides_codes) in [(code, true), (sender, false)] {
+        for file in files(hidden) {
+            let office = office_with(file).await;
+            carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
+            assert_eq!(office.sent().len(), 1);
+            match hides_codes {
+                true => blocks::set_hides_codes(&office.db, true).unwrap(),
+                false => {
+                    blocks::add(&office.db, &Target::Sender("eve@blocked.test".into()), None, NOW).unwrap();
+                }
+            }
+            for job in [forward(&office), save(&office)] {
+                let refusal = carried_out_within(&office, job, true, PLENTY).await.unwrap_err();
+                assert!(refusal.starts_with("Blocked") && !refusal.contains("482913"), "{refusal}");
+            }
+            assert_eq!(office.sent().len(), 1);
+            assert!(!office.dir.path().join("saved").exists());
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_leaves_when_the_time_runs_out() {
+    let document = file("a.docx", WORD_TYPE, &word(&line("Hello")));
+    let office = office_with_all(&[document.clone(), document]).await;
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    for job in [read_first(&office), forward(&office), save(&office)] {
+        let refusal = carried_out_within(&office, job, true, Duration::ZERO).await.unwrap_err();
+        assert!(refusal.starts_with("Explain") && refusal.contains("took too long"), "{refusal}");
+        assert!(!refusal.contains("block") && !refusal.contains("Hello"), "{refusal}");
+    }
+    assert!(office.sent().is_empty());
+    assert!(!office.dir.path().join("saved").exists());
+}
+
+#[tokio::test]
+async fn files_share_one_document_limit() {
+    let document = file("a.docx", WORD_TYPE, &word(&line("Hello")));
+    let mut files = vec![document.clone(); 10];
+    files.extend(vec![file("a.txt", "text/plain", b"Hello"); 3]);
+    let office = office_with_all(&files).await;
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
+    files.push(document);
+    let office = office_with_all(&files).await;
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    for job in [forward(&office), save(&office)] {
+        let refusal = carried_out_within(&office, job, true, PLENTY).await.unwrap_err();
+        assert!(refusal.starts_with("Explain") && refusal.contains("couldn't be checked"), "{refusal}");
+    }
+    assert!(office.sent().is_empty());
+    assert!(!office.dir.path().join("saved").exists());
+}
+
+const CODE: &str = "Your code is 482913";
+
+fn long_line() -> String {
+    "word ".repeat(405_000)
+}
+
+fn long_word_file() -> Vec<u8> {
+    word(&(line(&long_line()) + &line(CODE)))
+}
+
+fn slides_with_hidden(hidden: &str) -> Vec<u8> {
+    let slide = |text: &str, show: &str| {
+        format!("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"{show}><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sld>")
+    };
+    let notes = "<p:notes xmlns:p=\"p\" xmlns:a=\"a\"><a:p><a:r><a:t>Smile</a:t></a:r></a:p></p:notes>";
+    let order = r#"<p:sldId r:id="s1"/><p:sldId r:id="s2"/>"#;
+    slides(order, &[&slide("Seen", ""), &slide(hidden, " show=\"0\"")], notes)
+}
+
+fn word_with_long_deletion() -> Vec<u8> {
+    let deleted = |text: &str| format!("<w:p><w:del><w:r><w:delText>{text}</w:delText></w:r></w:del></w:p>");
+    word(&(line("Seen") + &deleted(&long_line()) + &deleted(CODE)))
+}
+
+#[test]
+fn text_that_was_not_checked_is_noted() {
+    let far: String = (0..51).map(|row| at(5_000, 700 - row * 12, &"abcdefghij".repeat(1_000))).collect();
+    let long_cell = "word ".repeat(7_000) + CODE;
+    let chunk = line("Seen") + r#"<w:altChunk r:id="c"/>"#;
+    let files = [
+        ("a long file", "docx", long_word_file()),
+        ("long deleted text", "docx", word_with_long_deletion()),
+        ("a long hidden slide", "pptx", slides_with_hidden(&(long_line() + CODE))),
+        ("a broken hidden slide", "pptx", slides_with_hidden(&format!("</wrong>{CODE}"))),
+        ("a long cell", "xlsx", sheet_with_hidden_row(&long_cell)),
+        ("another file inside", "docx", word(&chunk)),
+        ("far too many letters off the page", "pdf", pdf(&[&(at(50, 700, "Seen") + &far)])),
+    ];
+    let missed: Vec<_> =
+        files.iter().filter(|(_, ending, data)| !reply(ending, data).unwrap().unchecked).map(|file| file.0).collect();
+    assert!(missed.is_empty(), "{missed:?}");
+}
+
+#[track_caller]
+fn assert_kept(office: &Office, outcome: Result<String, String>, case: &str) {
+    let refusal = outcome.expect_err(case);
+    assert!(refusal.starts_with("Explain") && refusal.contains("couldn't be checked"), "{case}: {refusal}");
+    assert!(!refusal.contains("482913"), "{case}: {refusal}");
+    assert_eq!(office.sent().len(), 1, "{case}");
+    assert!(!office.dir.path().join("saved").exists(), "{case}");
+}
+
+async fn assert_stays_when_not_checked(name: &str, data: &[u8]) {
+    let office = office_with(file(name, "application/octet-stream", data)).await;
+    carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
+    assert_eq!(office.sent().len(), 1);
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    for job in [forward(&office), save(&office)] {
+        let outcome = carried_out_within(&office, job, true, PLENTY).await;
+        assert_kept(&office, outcome, name);
+    }
+}
+
+#[tokio::test]
+async fn a_code_past_the_shown_limit_does_not_leave() {
+    assert_stays_when_not_checked("long.docx", &long_word_file()).await;
+}
+
+#[tokio::test]
+async fn a_code_past_the_hidden_limit_does_not_leave() {
+    assert_stays_when_not_checked("deleted.docx", &word_with_long_deletion()).await;
+    assert_stays_when_not_checked("slides.pptx", &slides_with_hidden(&(long_line() + CODE))).await;
+}
+
+#[tokio::test]
+async fn a_hidden_part_that_cannot_be_read_does_not_leave() {
+    assert_stays_when_not_checked("broken.pptx", &slides_with_hidden(&format!("</wrong>{CODE}"))).await;
+}
+
+#[tokio::test]
+async fn a_long_file_is_still_read_while_codes_are_hidden() {
+    let office = office_with(file("long.docx", WORD_TYPE, &long_word_file())).await;
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    let shown = carried_out_within(&office, read_first(&office), true, PLENTY).await.unwrap();
+    assert!(shown.contains("word word") && shown.contains("Only the first part"));
 }

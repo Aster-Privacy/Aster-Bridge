@@ -174,9 +174,13 @@ impl<'a> Xml<'a> {
     }
 
     pub(super) fn skip(&mut self, levels_up: usize) -> Result<(), Problem> {
+        self.pass(levels_up, |_| {})
+    }
+
+    pub(super) fn pass(&mut self, levels_up: usize, mut each: impl FnMut(&Piece)) -> Result<(), Problem> {
         let outside = self.path.len().saturating_sub(levels_up + 1);
         while self.path.len() > outside {
-            self.next()?;
+            each(&self.next()?);
         }
         Ok(())
     }

@@ -19,7 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashMap, HashSet};
 
-use super::office::{links, text_part, Flow, Output};
+use super::office::{hide_piece, links, text_part, Flow, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
 use super::{Family, Problem, Reply};
@@ -120,15 +120,16 @@ impl Story<'_, '_> {
 
     fn push(&mut self, text: &str) {
         if self.hides_text() {
-            self.flow.output.left_out |= !text.trim().is_empty();
+            self.flow.output.hide(text);
         } else {
             self.flow.push(text);
         }
     }
 
     fn leave_out(&mut self, levels_up: usize) -> Result<(), Problem> {
-        self.flow.output.left_out = true;
-        self.xml.skip(levels_up)
+        let output = &mut *self.flow.output;
+        output.left_out = true;
+        self.xml.pass(levels_up, |piece| hide_piece(piece, output))
     }
 
     fn open(&mut self, tag: &Tag) -> Result<(), Problem> {
@@ -154,7 +155,10 @@ impl Story<'_, '_> {
             "del" if self.xml.is_in(&["trPr"]) => self.flow.hide_row(),
             "del" | "moveFrom" if !self.xml.is_in(&["rPr"]) => self.leave_out(0)?,
             "docPr" if tag.own("hidden").is_some_and(|hidden| is_on(Some(hidden))) => self.leave_out(1)?,
-            "altChunk" => self.flow.output.left_out = true,
+            "altChunk" => {
+                self.flow.output.left_out = true;
+                self.flow.output.is_unchecked = true;
+            }
             "hidden" if self.xml.is_in(&["trPr"]) && is_on(tag.value("val")) => self.flow.hide_row(),
             "txbxContent" => self.flow.end_line(),
             "tr" => self.flow.open_row(),
