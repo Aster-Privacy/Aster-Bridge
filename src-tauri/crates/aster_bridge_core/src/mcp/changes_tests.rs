@@ -748,6 +748,8 @@ async fn read_only_and_abilities_refuse_before_anything_happens() {
         ("send_mail", hello()),
         ("save_draft", hello()),
         ("trash_mail", json!({"message_ids": ["m1"]})),
+        ("report_spam", json!({"message_ids": ["m1"]})),
+        ("not_spam", json!({"message_ids": ["m1"]})),
         ("delete_forever", json!({"message_ids": ["m1"]})),
     ] {
         let text = office.refused(tool, args).await;
@@ -870,6 +872,8 @@ async fn blocked_mail_is_refused_by_every_change() {
         ("label_mail", json!({"message_ids": ids, "add": ["Trips"]})),
         ("mark_mail", json!({"message_ids": ids, "read": true})),
         ("trash_mail", json!({"message_ids": ids})),
+        ("report_spam", json!({"message_ids": ids})),
+        ("not_spam", json!({"message_ids": ids})),
         ("delete_forever", json!({"message_ids": ids})),
         ("forward_message", json!({"message_id": "m1", "to": ["lee@else.test"]})),
         ("send_mail", json!({"reply_to": "m1", "body": "Hi"})),
@@ -894,6 +898,63 @@ async fn mail_cannot_be_moved_into_a_blocked_folder() {
         .await;
     assert!(text.contains("There is no folder named \"Archive\""), "{text}");
     assert_eq!(office.folder_of("m1"), "inbox");
+}
+
+#[tokio::test]
+async fn spam_is_reported_and_brought_back_in_batches_without_a_prompt() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "m2", folder: "trash", ..LETTER });
+    let both = json!({"message_ids": ["m1", "m2"]});
+
+    office.ok("report_spam", both.clone()).await;
+    assert_eq!((office.folder_of("m1"), office.folder_of("m2")), ("spam".into(), "spam".into()));
+    office.ok("not_spam", both).await;
+    assert_eq!((office.folder_of("m1"), office.folder_of("m2")), ("inbox".into(), "inbox".into()));
+
+    assert!(office.waiting().await.is_empty());
+    assert_eq!(
+        office.outcomes(),
+        [
+            ("report_spam".to_string(), 2, Outcome::Done),
+            ("not_spam".to_string(), 2, Outcome::Done)
+        ]
+    );
+    let calls = office.backend.calls.lock().unwrap();
+    assert!(!calls.is_empty());
+    assert!(calls.iter().all(|(made, _)| made.contains("/messages/")), "{calls:?}");
+}
+
+#[tokio::test]
+async fn only_received_mail_is_spam_and_only_spam_is_brought_back() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "d1", folder: "drafts", ..LETTER });
+    office.put(Letter { id: "s1", folder: "sent", ..LETTER });
+    office.put(Letter { id: "j1", folder: "spam", ..LETTER });
+    for id in ["d1", "s1"] {
+        let text = office.refused("report_spam", json!({"message_ids": ["m1", id]})).await;
+        assert!(text.contains(id) && text.contains("Nothing changed"), "{text}");
+    }
+    let text = office.refused("not_spam", json!({"message_ids": ["j1", "m1"]})).await;
+    assert!(text.contains("m1") && text.contains("Nothing changed"), "{text}");
+    assert_eq!(office.folder_of("m1"), "inbox");
+    assert_eq!(office.folder_of("j1"), "spam");
+    assert!(office.backend.calls.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn spam_tools_stay_out_of_blocked_folders() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "j1", folder: "spam", ..LETTER });
+    blocks::add(&office.db, &Target::Folder("spam".to_string()), None, NOW).unwrap();
+    let text = office.refused("report_spam", json!({"message_ids": ["m1"]})).await;
+    assert!(text.contains("There is no folder named \"Spam\""), "{text}");
+    let text = office.refused("not_spam", json!({"message_ids": ["j1"]})).await;
+    assert!(text.contains("no message with the ID \"j1\""), "{text}");
+    assert_eq!(office.folder_of("m1"), "inbox");
+    assert_eq!(office.folder_of("j1"), "spam");
 }
 
 #[tokio::test]
@@ -1185,7 +1246,7 @@ async fn tools_say_what_they_change() {
             .unwrap_or_else(|| panic!("{name} is missing"));
         (tool.read_only, tool.destructive)
     };
-    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail"] {
+    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail", "report_spam", "not_spam"] {
         assert_eq!(hints(name), (false, false), "{name}");
     }
     assert_eq!(hints("delete_forever"), (false, true));

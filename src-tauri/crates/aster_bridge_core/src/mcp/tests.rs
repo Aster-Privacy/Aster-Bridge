@@ -76,7 +76,7 @@ const READS: [Action; 9] = [
     Action::ReadAliases,
 ];
 
-const UNDOABLE_CHANGES: [Action; 13] = [
+const UNDOABLE_CHANGES: [Action; 15] = [
     Action::SaveDraft,
     Action::MoveMail,
     Action::LabelMail,
@@ -90,6 +90,8 @@ const UNDOABLE_CHANGES: [Action; 13] = [
     Action::ChangeAlias(AliasEffect::Adjusts),
     Action::ChangeFolder,
     Action::ChangeLabel,
+    Action::ReportSpam,
+    Action::NotSpam,
 ];
 
 const SENDS_TO_KNOWN: [Action; 1] = [

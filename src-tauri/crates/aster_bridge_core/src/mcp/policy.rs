@@ -109,6 +109,8 @@ pub enum Action {
     ChangeFolder,
     DeleteFolder,
     ChangeLabel,
+    ReportSpam,
+    NotSpam,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -230,6 +232,8 @@ impl Action {
             Action::ChangeFolder => "change_folder",
             Action::DeleteFolder => "delete_folder",
             Action::ChangeLabel => "change_label",
+            Action::ReportSpam => "report_spam",
+            Action::NotSpam => "not_spam",
         }
     }
 
@@ -247,7 +251,9 @@ impl Action {
             | Action::DeleteForever
             | Action::ChangeFolder
             | Action::DeleteFolder
-            | Action::ChangeLabel => Ability::Organize,
+            | Action::ChangeLabel
+            | Action::ReportSpam
+            | Action::NotSpam => Ability::Organize,
             Action::ReadAttachment | Action::SaveAttachment => Ability::Attachments,
             Action::ReadContacts
             | Action::ChangeContact(_)

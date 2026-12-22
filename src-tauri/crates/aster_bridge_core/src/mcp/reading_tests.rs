@@ -756,6 +756,8 @@ async fn every_tool_describes_itself() {
             "delete_folder",
             "create_label",
             "change_label",
+            "report_spam",
+            "not_spam",
             "check_request"
         ]
     );

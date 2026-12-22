@@ -633,6 +633,50 @@ pub(super) fn trash_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
     })
 }
 
+pub(super) fn report_spam(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
+    let ids = message_ids(&mut args)?;
+    finished(args)?;
+    let spam = one_folder(desk, "Spam")?;
+    let received = |message: &CachedMessage| !matches!(message.folder.as_str(), "drafts" | "sent");
+    if let Some(other) = seen_by_app(desk, &ids)?.into_iter().find(|message| !received(message)) {
+        return explain(format!(
+            "Message \"{}\" is a draft or a sent email, so it can't be reported as spam. Nothing changed.",
+            other.aster_id
+        ));
+    }
+    Ok(Plan {
+        action: Action::ReportSpam,
+        items: ids.len(),
+        preview: quiet(format!("Report {} as spam", count(ids.len()))),
+        job: Job::Update {
+            ids,
+            patch: json!({"mailboxIds": {spam.row.id.as_str(): true}}),
+        },
+    })
+}
+
+pub(super) fn not_spam(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
+    let ids = message_ids(&mut args)?;
+    finished(args)?;
+    let messages = seen_by_app(desk, &ids)?;
+    let inbox = one_folder(desk, "Inbox")?;
+    if let Some(other) = messages.iter().find(|message| message.folder != "spam") {
+        return explain(format!(
+            "Message \"{}\" isn't in Spam. Nothing changed. To move it, use move_mail.",
+            other.aster_id
+        ));
+    }
+    Ok(Plan {
+        action: Action::NotSpam,
+        items: ids.len(),
+        preview: quiet(format!("Move {} from Spam to Inbox", count(ids.len()))),
+        job: Job::Update {
+            ids,
+            patch: json!({"mailboxIds": {inbox.row.id.as_str(): true}}),
+        },
+    })
+}
+
 pub(super) fn mark_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let ids = message_ids(&mut args)?;
     let read = args.flag("read").map_err(Stop::Explain)?;

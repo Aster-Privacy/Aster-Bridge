@@ -1340,5 +1340,27 @@ fn offers() -> Vec<Offer> {
                 &["label"],
             ),
         ),
+        changes(
+            Action::ReportSpam,
+            changes::report_spam,
+            "report_spam",
+            "Report spam",
+            "Moves received messages to Spam. It doesn't block the sender.",
+            fields(
+                json!({"message_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "description": "IDs from search_mail"}}),
+                &["message_ids"],
+            ),
+        ),
+        changes(
+            Action::NotSpam,
+            changes::not_spam,
+            "not_spam",
+            "Mark as not spam",
+            "Moves messages from Spam back to the inbox.",
+            fields(
+                json!({"message_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "description": "IDs from search_mail"}}),
+                &["message_ids"],
+            ),
+        ),
     ]
 }
