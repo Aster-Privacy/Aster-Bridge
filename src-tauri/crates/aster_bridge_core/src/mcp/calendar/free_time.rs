@@ -132,7 +132,7 @@ fn has_times(event: &super::Event) -> bool {
 
 fn busy_spans(desk: &Desk<'_>, opens: i64, closes: i64, zone: Tz) -> (Vec<Span>, bool) {
     let mut busy = Vec::new();
-    let mut is_unsure = desk.calendar.lost_some || desk.calendar.skipped_some;
+    let mut is_unsure = desk.calendar.is_incomplete();
     for entry in &desk.calendar.events {
         if is_hidden(desk, entry) {
             is_unsure = true;

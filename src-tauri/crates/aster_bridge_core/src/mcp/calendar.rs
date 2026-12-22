@@ -110,6 +110,10 @@ struct Row<'a> {
 }
 
 impl Diary {
+    fn is_incomplete(&self) -> bool {
+        self.lost_some || self.skipped_some
+    }
+
     pub async fn load(store: &CalendarStore) -> Result<Self, String> {
         let opened = async {
             let ring = store.ready().await?;
@@ -508,7 +512,7 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
             count => format!("No more events. There are {count} from {range}."),
         };
         let text = format!("{text}\n{zone_line}");
-        return Ok(tell(Action::ReadCalendar, with_warnings(text, is_partial, desk.calendar.lost_some), 0));
+        return Ok(tell(Action::ReadCalendar, with_warnings(text, is_partial, desk.calendar.is_incomplete()), 0));
     }
     let shown = text::fitting(
         rows.iter()
@@ -525,14 +529,14 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
             rows.len()
         ));
     }
-    Ok(tell(Action::ReadCalendar, with_warnings(text, is_partial, desk.calendar.lost_some), items))
+    Ok(tell(Action::ReadCalendar, with_warnings(text, is_partial, desk.calendar.is_incomplete()), items))
 }
 
-fn with_warnings(mut text: String, is_partial: bool, lost_some: bool) -> String {
+fn with_warnings(mut text: String, is_partial: bool, is_incomplete: bool) -> String {
     if is_partial {
         text.push_str("\nSome dates of repeating events may be missing. Try a shorter range.");
     }
-    if lost_some {
+    if is_incomplete {
         text.push_str("\nSome events couldn't be opened, so they aren't listed.");
     }
     text
