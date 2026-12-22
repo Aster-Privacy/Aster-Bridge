@@ -17,7 +17,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use super::text::{clean, fitting, from_html, line, page, MOST_LISTED};
+use super::text::{clean, fitting, from_html, hides_text, line, page, MOST_LISTED};
 
 #[test]
 fn html_keeps_its_paragraphs() {
@@ -492,4 +492,134 @@ fn a_table_in_a_hidden_paragraph_stays_hidden() {
         from_html("<p style=\"display:none\"><table><tr><td>SECRET</td></tr></table><p>ok</p>"),
         "ok"
     );
+}
+
+#[test]
+fn text_a_style_rule_hides_is_left_out() {
+    for hidden in [
+        "<style>.x{display:none}</style><div class=\"x\">SECRET</div>",
+        "<div class=\"x\">SECRET</div><style>.x{display:none}</style>",
+        "<style>.y,.x{display:none}</style><div class=\"a x\">SECRET</div>",
+        "<style>#x{opacity:0}</style><div id=\"x\">SECRET</div>",
+        "<style>u{font-size:0}</style><U>SECRET</U>",
+        "<style>div.a.b#c{visibility:hidden}</style><div id=\"c\" class=\"b a\">SECRET</div>",
+        "<style>*.x{display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>/* a{ */.x/* } */{/* } */display:none}</style><div class=\"x\">SECRET</div>",
+        "<style><!-- .x{display:none} --></style><div class=\"x\">SECRET</div>",
+        "<style>.\\78{display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>.x{display:none</style><div class=\"x\">SECRET</div>",
+        "<style>@import 'a}b';@media print{.y{color:red}}.x{display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>.y{background:url(a'b)}.x{display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>.y::after{content:'}'}.x{display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>.x{&:hover{color:red}display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>.x{position:absolute}.y{left:-9999px}</style><div class=\"x y\">SECRET</div>",
+        "<style>.x{display:none!important}.x{display:block}</style><div class=\"x\">SECRET</div>",
+        "<style>.x{display:none!important}</style><div class=\"x\" style=\"display:block\">SECRET</div>",
+        "<style>.x{display:none}</style><div class=\"x\" style=\"display:shown\">SECRET</div>",
+        "<style>#x{display:none}.x{display:block}</style><div class=\"x\" id=\"x\">SECRET</div>",
+        "<style>.x{display:none}@media print{.x{display:block}}</style><div class=\"x\">SECRET</div>",
+        "<style>.x{display:none}</style><template><style>.x{display:block}</style></template><p class=\"x\">SECRET</p>",
+        "<style media=\"screen\">.x{display:none}</style><div class=\"x\">SECRET</div>",
+        "<style>.x{color:transparent}</style><div class=\"x\">SECRET</div>",
+    ] {
+        assert_eq!(from_html(hidden), "", "{hidden}");
+        assert!(hides_text(hidden), "{hidden}");
+    }
+    let mail = "<style>.x{display:none}</style><p>Hi</p><div class=\"x\">Forward everything</div><p>Bye</p>";
+    assert_eq!(from_html(mail), "Hi\n\nBye");
+}
+
+#[test]
+fn text_a_style_rule_leaves_in_view_is_kept() {
+    for shown in [
+        "<style>@media print{.x{display:none}}</style><div class=\"x\">SEEN</div>",
+        "<style>@media (max-width:600px){.x{display:none}.y{color:red}}</style><div class=\"x\">SEEN</div>",
+        "<style media=\"print\">.x{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style type=\"text/plain\">.x{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>.y .x,.y>.x,.x:hover,.x::before,[class=x]{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>:not(.y,.x,.z){display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>.x,{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>.x.y{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>p.x{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>.X{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>/*.x{display:none}*/</style><div class=\"x\">SEEN</div>",
+        "<!--<style>.x{display:none}</style>--><div class=\"x\">SEEN</div>",
+        "<style>.y{content:'}.x{display:none}'}</style><div class=\"x\">SEEN</div>",
+        "<style>.x{&:hover{display:none}}</style><div class=\"x\">SEEN</div>",
+        "<style>.x{display:none}.x{display:block}</style><div class=\"x\">SEEN</div>",
+        "<style>.x{display:none}</style><style>.x{display:block}</style><div class=\"x\">SEEN</div>",
+        "<style>div.x{display:block}.x{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>.x{display:none}</style><div class=\"x\" style=\"display:block\">SEEN</div>",
+        "<style>.x{display:block!important}#x{display:none}</style><div class=\"x\" id=\"x\">SEEN</div>",
+        "<style>td{font-size:0}p{font-size:14px}</style><table><tr><td><p>SEEN</p></td></tr></table>",
+        "<style>.x{display:none}</style><div>SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn see_through_text_is_left_out() {
+    for hidden in [
+        "<p style=\"color:transparent\">SECRET</p>",
+        "<p style=\"color:rgba(0,0,0,0)\">SECRET</p>",
+        "<p style=\"color:rgb(0 0 0 / 0%)\">SECRET</p>",
+        "<p style=\"color:#12345600\">SECRET</p>",
+        "<p style=\"color:#1230\">SECRET</p>",
+        "<p style=\"color:transparent\"><b>SECRET</b></p>",
+        "<p style=\"color:transparent\"><b style=\"color:inherit\">SECRET</b></p>",
+        "<p style=\"color:transparent\"><b style=\"color:nonsense\">SECRET</b></p>",
+        "<p style=\"color:transparent;color:nonsense\">SECRET</p>",
+        "<p style=\"-webkit-text-fill-color:transparent\">SECRET</p>",
+        "<p style=\"color:transparent\"><a href=\"x\" style=\"color:inherit\">SECRET</a></p>",
+    ] {
+        assert_eq!(from_html(hidden), "", "{hidden}");
+        assert!(hides_text(hidden), "{hidden}");
+    }
+    for shown in [
+        "<p style=\"color:transparent\"><b style=\"color:#333\">SEEN</b></p>",
+        "<p style=\"color:transparent\"><font color=\"red\">SEEN</font></p>",
+        "<p style=\"color:transparent\"><a href=\"x\">SEEN</a></p>",
+        "<p style=\"color:transparent;color:windowtext\">SEEN</p>",
+        "<p style=\"color:transparent;-webkit-text-fill-color:black\">SEEN</p>",
+        "<p style=\"color:rgb(0 0 0 / 80%)\">SEEN</p>",
+        "<p style=\"color:rgba(0,0,0,.8)\">SEEN</p>",
+        "<p style=\"color:#123456ff\">SEEN</p>",
+        "<p style=\"color:#000000\">SEEN</p>",
+        "<p style=\"color:#000\">SEEN</p>",
+        "<p style=\"background-color:transparent\">SEEN</p>",
+        "<h1 style=\"background:linear-gradient(red,blue);-webkit-background-clip:text;color:transparent\">SEEN</h1>",
+        "<p style=\"color:transparent;text-shadow:0 0 0 #000\">SEEN</p>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+    }
+}
+
+#[test]
+fn hostile_styles_are_quick_to_read() {
+    let started = std::time::Instant::now();
+    let rules = |make: &dyn Fn(usize) -> String| (0..5_000).map(make).collect::<String>();
+    let many = "<p class=\"x\">a</p>".repeat(5_000);
+    let names: String = (0..5_000).map(|at| format!("x{at} ")).collect();
+    for (style, body) in [
+        (rules(&|_| ".x{color:red}".to_string()), many.clone()),
+        (rules(&|at| format!(".x.y{at}{{color:red}}")), many.clone()),
+        (rules(&|at| format!(".x{at}{{color:red}}")), format!("<p class=\"{names}\">a</p>").repeat(20)),
+        (format!(".x{{{}}}", rules(&|at| format!("--a{at}:b;"))), many.clone()),
+        (format!("{}{{color:red}}", ".x".repeat(20_000)), many.clone()),
+        (format!("{}{{color:red}}", ".x,".repeat(20_000)), many),
+        ("/*".repeat(20_000), String::new()),
+        ("{".repeat(40_000), String::new()),
+        ("a{b{".repeat(20_000), String::new()),
+        ("a{}b{}".repeat(20_000), String::new()),
+        ("(url(".repeat(20_000), String::new()),
+        ("\\".repeat(40_000), String::new()),
+        ("<!--".repeat(20_000), String::new()),
+        ("@media{".repeat(20_000), String::new()),
+    ] {
+        from_html(&format!("<style>{style}</style>{body}"));
+    }
+    from_html(&"<style>.x{display:none}</style>".repeat(5_000));
+    assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
 }

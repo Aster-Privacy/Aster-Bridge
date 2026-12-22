@@ -592,7 +592,11 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
         ("To", source.recipients.as_deref()),
     ] {
         if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
-            body.push_str(&format!("{name}: {}\n", text::line(value, 1_000)));
+            let shown = match name {
+                "From" | "To" => text::people(value, 1_000),
+                _ => text::line(value, 1_000),
+            };
+            body.push_str(&format!("{name}: {shown}\n"));
         }
     }
     body.push_str(&format!("\n{quoted}"));
@@ -789,7 +793,7 @@ pub(super) fn delete_forever(desk: &Desk<'_>, mut args: Args) -> Result<Plan, St
     let lines: Vec<String> = seen_by_app(desk, &ids)?
         .iter()
         .map(|message| {
-            let sender = text::line(message.sender.as_deref().unwrap_or_default(), 100);
+            let sender = text::person(message.sender.as_deref().unwrap_or_default(), 100);
             let subject = text::line(&mail::subject_of(message), 150);
             if sender.is_empty() { subject } else { format!("{subject} ({sender})") }
         })

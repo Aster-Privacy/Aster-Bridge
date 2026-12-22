@@ -998,3 +998,47 @@ pub(super) fn outside_frames(text: &str) -> String {
     }
     kept
 }
+
+#[tokio::test]
+async fn a_long_name_never_hides_the_address() {
+    let desk = desk();
+    let sender = format!("{} <evil@other.test>", "Your Bank ".repeat(60));
+    desk.put(Letter { sender: &sender, ..LETTER });
+    let recipients = format!("\"{}\" <first@friends.test>, second@friends.test", "Rosa, ".repeat(400));
+    desk.db
+        .with_conn(|conn| conn.execute("UPDATE message_cache SET recipients = ?1", [&recipients]))
+        .unwrap();
+    let found = desk.ok("search_mail", json!({})).await;
+    assert!(found.contains("Your Bank") && found.contains("<evil@other.test>"), "{found}");
+    assert!(found.len() < 900, "{found}");
+    let opened = desk.ok("read_message", json!({"message_id": "m1"})).await;
+    assert!(opened.contains("From: Your Bank") && opened.contains("<evil@other.test>"), "{opened}");
+    assert!(opened.contains("<first@friends.test>, second@friends.test"), "{opened}");
+    assert!(opened.len() < 1_500, "{opened}");
+}
+
+#[tokio::test]
+async fn an_address_that_is_too_long_is_visibly_cut() {
+    let desk = desk();
+    let sender = format!("Rosa <{}@other.test>", "a".repeat(3_000));
+    desk.put(Letter { sender: &sender, ..LETTER });
+    let opened = desk.ok("read_message", json!({"message_id": "m1"})).await;
+    assert!(opened.contains("Rosa <aaa") && opened.contains("\u{2026}") && opened.contains("a@other.test>"), "{opened}");
+    assert!(opened.len() < 1_000, "{opened}");
+}
+
+#[tokio::test]
+async fn a_long_list_of_people_ends_with_a_whole_address() {
+    let desk = desk();
+    desk.put(LETTER);
+    let people: Vec<String> = (0..200).map(|at| format!("person{at:03}@friends.test")).collect();
+    desk.db
+        .with_conn(|conn| conn.execute("UPDATE message_cache SET recipients = ?1", [people.join(", ")]))
+        .unwrap();
+    let opened = desk.ok("read_message", json!({"message_id": "m1"})).await;
+    let line = opened.lines().find(|line| line.contains("To: ")).unwrap();
+    let (shown, more) = line.rsplit_once(", and ").unwrap_or_else(|| panic!("{line}"));
+    assert!(shown.ends_with("@friends.test"), "{line}");
+    let count = shown.matches('@').count();
+    assert_eq!(more, format!("{} more", 200 - count), "{line}");
+}

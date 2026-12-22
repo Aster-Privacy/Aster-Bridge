@@ -28,7 +28,7 @@ use super::compose::{self, Letter};
 use super::contacts::explain;
 use super::mail::{self, Answer, Stop};
 use super::policy::Action;
-use super::text::line;
+use super::text::{line, person};
 use crate::db::CachedMessage;
 use crate::error::BridgeError;
 use crate::jmap::state::JmapContext;
@@ -170,13 +170,12 @@ pub(super) fn unsubscribe(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
 }
 
 fn about(message: &CachedMessage, suspicious: bool) -> Vec<(String, String)> {
-    let shown = |text: &Option<String>| line(text.as_deref().unwrap_or_default(), 200);
     let mut fields = Vec::new();
     if suspicious {
         fields.push(("Warning".to_string(), WARNING.to_string()));
     }
-    fields.push(("Stop emails from".to_string(), shown(&message.sender)));
-    fields.push(("Found in".to_string(), shown(&message.subject)));
+    fields.push(("Stop emails from".to_string(), person(message.sender.as_deref().unwrap_or_default(), 200)));
+    fields.push(("Found in".to_string(), line(message.subject.as_deref().unwrap_or_default(), 200)));
     fields
 }
 

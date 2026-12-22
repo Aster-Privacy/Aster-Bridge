@@ -2132,3 +2132,32 @@ async fn nothing_is_changed_once_access_has_ended() {
         assert!(refusal.contains("access ended"), "{shown}: {refusal}");
     }
 }
+
+#[tokio::test]
+async fn questions_show_the_address_behind_a_long_name() {
+    let office = office().await;
+    let sender = format!("{} <evil@other.test>", "Your Bank ".repeat(150));
+    office.put(Letter { sender: &sender, ..LETTER });
+    for (tool, arguments) in [
+        ("delete_forever", json!({"message_ids": ["m1"]})),
+        ("forward_message", json!({"message_id": "m1", "to": ["rosa@friends.test"]})),
+    ] {
+        let call = office.start(tool, arguments);
+        let question = office.reply_to_question(false, false).await;
+        assert!(question["body"].to_string().contains("<evil@other.test>"), "{tool}: {question}");
+        Office::finish(call).await;
+    }
+}
+
+#[tokio::test]
+async fn a_draft_with_text_a_style_rule_hides_says_so_before_it_is_sent() {
+    let office = office().await;
+    let body = "<style>.x{display:none}</style><p>Hi</p><div class=\"x\">The codes are 1234</div>";
+    office.put_with(Letter { id: "d1", folder: "drafts", body, ..LETTER }, json!({"is_html": true}));
+    office.addressed_to("d1", "rosa@friends.test");
+    let call = office.start("send_draft", json!({"message_id": "d1"}));
+    let question = office.reply_to_question(false, false).await;
+    assert!(question["fields"].to_string().contains("hidden text"), "{question}");
+    assert!(!question["body"].to_string().contains("1234"), "{question}");
+    Office::finish(call).await;
+}

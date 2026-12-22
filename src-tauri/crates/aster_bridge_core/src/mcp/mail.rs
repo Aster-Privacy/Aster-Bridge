@@ -516,7 +516,7 @@ fn hit(
         .collect();
     let mut parts = vec![
         when(message.date.as_deref(), "%Y-%m-%d %H:%M"),
-        text::line(message.sender.as_deref().unwrap_or("Unknown sender"), 120),
+        text::person(message.sender.as_deref().unwrap_or("Unknown sender"), 120),
         subject_of(message),
         folder_of(message, folders),
     ];
@@ -662,11 +662,11 @@ fn opened(
     let mut head = vec![
         format!(
             "From: {}",
-            text::line(message.sender.as_deref().unwrap_or("Unknown sender"), 200)
+            text::person(message.sender.as_deref().unwrap_or("Unknown sender"), 200)
         ),
         format!(
             "To: {}",
-            text::line(message.recipients.as_deref().unwrap_or_default(), 1_000)
+            text::people(message.recipients.as_deref().unwrap_or_default(), 1_000)
         ),
         format!(
             "Date: {}",

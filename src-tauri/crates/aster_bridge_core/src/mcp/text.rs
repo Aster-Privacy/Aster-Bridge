@@ -21,6 +21,8 @@ use std::collections::HashMap;
 
 use mail_parser::decoders::html::add_html_token;
 
+use super::styles::Styles;
+use crate::address::split_address_list;
 use crate::auth::app_passwords::is_hidden_format_char;
 use crate::jmap::preview::{entity_len, find_closing_tag, tag_end, tag_name};
 
@@ -165,6 +167,60 @@ pub fn line(text: &str, max_chars: usize) -> String {
     cut
 }
 
+const SHORTEST_NAME: usize = 20;
+const LONGEST_ADDRESS: usize = 254;
+const LONGEST_PERSON: usize = 100;
+
+fn cut_in_the_middle(address: &str) -> String {
+    let count = address.chars().count();
+    if count <= LONGEST_ADDRESS {
+        return address.to_string();
+    }
+    let half = LONGEST_ADDRESS / 2;
+    let start: String = address.chars().take(half).collect();
+    let end: String = address.chars().skip(count - half).collect();
+    format!("{start}…{end}")
+}
+
+pub fn person(text: &str, max_chars: usize) -> String {
+    let flat = line(text, usize::MAX);
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    if let Some((name, address)) = flat.strip_suffix('>').and_then(|rest| rest.rsplit_once('<')) {
+        let address = cut_in_the_middle(address.trim());
+        let room = max_chars.saturating_sub(address.chars().count() + 3).max(SHORTEST_NAME);
+        return format!("{} <{address}>", line(name, room)).trim_start().to_string();
+    }
+    if flat.contains('@') && !flat.contains(' ') {
+        return cut_in_the_middle(&flat);
+    }
+    line(&flat, max_chars)
+}
+
+pub fn people(list: &str, max_chars: usize) -> String {
+    let flat = line(list, usize::MAX);
+    if flat.chars().count() <= max_chars {
+        return flat;
+    }
+    let everyone = split_address_list(&flat);
+    let mut length = 0;
+    let shown: Vec<String> = everyone
+        .iter()
+        .map(|one| person(one, LONGEST_PERSON))
+        .enumerate()
+        .take_while(|(index, one)| {
+            length += one.chars().count() + 2;
+            *index == 0 || length <= max_chars
+        })
+        .map(|(_, one)| one)
+        .collect();
+    match everyone.len() - shown.len() {
+        0 => shown.join(", "),
+        more => format!("{}, and {more} more", shown.join(", ")),
+    }
+}
+
 pub const MOST_LISTED: usize = 32_000;
 
 pub fn page(text: &str, start: usize, max_chars: usize) -> (String, Option<usize>) {
@@ -265,7 +321,7 @@ fn attributes(tag: &str) -> HashMap<String, String> {
     }
 }
 
-fn after_escape(rest: &str) -> (Option<char>, &str) {
+pub(super) fn after_escape(rest: &str) -> (Option<char>, &str) {
     let digits = rest.chars().take(6).take_while(char::is_ascii_hexdigit).count();
     if digits == 0 {
         let mut chars = rest.chars();
@@ -276,7 +332,7 @@ fn after_escape(rest: &str) -> (Option<char>, &str) {
     (named, after.strip_prefix(|ch: char| ch.is_ascii_whitespace()).unwrap_or(after))
 }
 
-fn after_quoted(mut rest: &str, end: char) -> &str {
+pub(super) fn after_quoted(mut rest: &str, end: char) -> &str {
     while let Some(ch) = rest.chars().next() {
         rest = &rest[ch.len_utf8()..];
         match ch {
@@ -341,23 +397,29 @@ fn style_parts(style: &str) -> Vec<String> {
     parts
 }
 
-struct Declared {
+#[derive(Clone)]
+pub(super) struct Declared {
     value: String,
     important: bool,
-    valid: bool,
+    pub(super) valid: bool,
 }
 
-fn declarations(style: &str) -> HashMap<String, String> {
-    let mut found: HashMap<String, Declared> = HashMap::new();
+pub(super) type Declarations = HashMap<String, Declared>;
+
+pub(super) fn declare(found: &mut Declarations, name: &str, new: &Declared) {
+    let replaces = found
+        .get(name)
+        .is_none_or(|before| new.valid && (new.important || !before.important || !before.valid));
+    if replaces {
+        found.insert(name.to_string(), new.clone());
+    }
+}
+
+pub(super) fn declarations(style: &str) -> Declarations {
+    let mut found = Declarations::new();
     let mut declare = |name: &str, value: &str, important: bool| {
-        let valid = is_valid(name, value);
-        let replaces = found
-            .get(name)
-            .is_none_or(|before| valid && (important || !before.important || !before.valid));
-        if replaces {
-            let value = value.to_string();
-            found.insert(name.to_string(), Declared { value, important, valid });
-        }
+        let new = Declared { value: value.to_string(), important, valid: is_valid(name, value) };
+        declare(&mut found, name, &new);
     };
     for declaration in style_parts(style) {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -384,9 +446,6 @@ fn declarations(style: &str) -> HashMap<String, String> {
         }
     }
     found
-        .into_iter()
-        .map(|(name, declared)| (name, declared.value))
-        .collect()
 }
 
 fn usual_name(name: &str) -> &str {
@@ -589,6 +648,7 @@ fn is_valid(name: &str, value: &str) -> bool {
         "clip" => value == "auto" || value.starts_with("rect("),
         "clip-path" => value == "none" || value.ends_with("-box") || !functions(value).is_empty(),
         "transform" => value == "none" || !functions(value).is_empty(),
+        "color" | "-webkit-text-fill-color" => is_color(value),
         _ => true,
     }
 }
@@ -653,6 +713,31 @@ fn is_unreadable(size: &str) -> bool {
 
 fn is_see_through(opacity: &str) -> bool {
     measure(opacity).is_some_and(|(number, unit)| number <= if unit == "%" { 5.0 } else { 0.05 })
+}
+
+fn is_color(value: &str) -> bool {
+    match value.strip_prefix('#') {
+        Some(digits) => matches!(digits.len(), 3 | 4 | 6 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit()),
+        None => COLORS.contains(&value) || functions(value).first().is_some_and(|(name, _)| COLOR_WAYS.contains(name)),
+    }
+}
+
+fn is_clear(color: &str) -> bool {
+    if let Some(digits) = color.strip_prefix('#') {
+        return match digits.len() {
+            4 => digits.ends_with('0'),
+            8 => digits.get(6..).and_then(|part| u8::from_str_radix(part, 16).ok()).is_some_and(|part| part <= 12),
+            _ => false,
+        };
+    }
+    let is_mixed = |name: &str| matches!(name, "color-mix" | "light-dark" | "var");
+    color == "transparent"
+        || functions(color).first().is_some_and(|(name, inside)| {
+            let parts = words(inside);
+            let last = parts.last().filter(|_| parts.len() == 4 && !inside.contains('/'));
+            let strength = inside.rsplit_once('/').map(|(_, strength)| strength).or(last.copied());
+            !is_mixed(name) && strength.is_some_and(|strength| is_see_through(strength.trim()))
+        })
 }
 
 fn pixels(value: &str) -> Option<f64> {
@@ -795,6 +880,36 @@ const DISPLAYS: &[&str] = &[
     "table-column-group", "table-footer-group", "table-header-group", "table-row", "table-row-group", "-webkit-box",
     "-webkit-inline-box", "-webkit-flex", "-webkit-inline-flex",
 ];
+const COLOR_WAYS: &[&str] = &[
+    "color", "color-mix", "hsl", "hsla", "hwb", "lab", "lch", "light-dark", "oklab", "oklch", "rgb", "rgba",
+];
+const COLORS: &[&str] = &[
+    "aliceblue", "antiquewhite", "aqua", "aquamarine", "azure", "beige", "bisque", "black", "blanchedalmond",
+    "blue", "blueviolet", "brown", "burlywood", "cadetblue", "chartreuse", "chocolate", "coral", "cornflowerblue",
+    "cornsilk", "crimson", "cyan", "darkblue", "darkcyan", "darkgoldenrod", "darkgray", "darkgreen", "darkgrey",
+    "darkkhaki", "darkmagenta", "darkolivegreen", "darkorange", "darkorchid", "darkred", "darksalmon",
+    "darkseagreen", "darkslateblue", "darkslategray", "darkslategrey", "darkturquoise", "darkviolet", "deeppink",
+    "deepskyblue", "dimgray", "dimgrey", "dodgerblue", "firebrick", "floralwhite", "forestgreen", "fuchsia",
+    "gainsboro", "ghostwhite", "gold", "goldenrod", "gray", "green", "greenyellow", "grey", "honeydew", "hotpink",
+    "indianred", "indigo", "ivory", "khaki", "lavender", "lavenderblush", "lawngreen", "lemonchiffon", "lightblue",
+    "lightcoral", "lightcyan", "lightgoldenrodyellow", "lightgray", "lightgreen", "lightgrey", "lightpink",
+    "lightsalmon", "lightseagreen", "lightskyblue", "lightslategray", "lightslategrey", "lightsteelblue",
+    "lightyellow", "lime", "limegreen", "linen", "magenta", "maroon", "mediumaquamarine", "mediumblue",
+    "mediumorchid", "mediumpurple", "mediumseagreen", "mediumslateblue", "mediumspringgreen", "mediumturquoise",
+    "mediumvioletred", "midnightblue", "mintcream", "mistyrose", "moccasin", "navajowhite", "navy", "oldlace",
+    "olive", "olivedrab", "orange", "orangered", "orchid", "palegoldenrod", "palegreen", "paleturquoise",
+    "palevioletred", "papayawhip", "peachpuff", "peru", "pink", "plum", "powderblue", "purple", "rebeccapurple",
+    "red", "rosybrown", "royalblue", "saddlebrown", "salmon", "sandybrown", "seagreen", "seashell", "sienna",
+    "silver", "skyblue", "slateblue", "slategray", "slategrey", "snow", "springgreen", "steelblue", "tan", "teal",
+    "thistle", "tomato", "turquoise", "violet", "wheat", "white", "whitesmoke", "yellow", "yellowgreen",
+    "currentcolor", "transparent", "accentcolor", "accentcolortext", "activetext", "buttonborder", "buttonface",
+    "buttontext", "canvas", "canvastext", "field", "fieldtext", "graytext", "highlight", "highlighttext",
+    "linktext", "mark", "marktext", "selecteditem", "selecteditemtext", "visitedtext", "activeborder",
+    "activecaption", "appworkspace", "background", "buttonhighlight", "buttonshadow", "captiontext",
+    "inactiveborder", "inactivecaption", "inactivecaptiontext", "infobackground", "infotext", "menu", "menutext",
+    "scrollbar", "threeddarkshadow", "threedface", "threedhighlight", "threedlightshadow", "threedshadow", "window",
+    "windowframe", "windowtext",
+];
 const LABEL_ROOM: usize = 256;
 const DEEPEST_QUOTE: usize = 4;
 
@@ -804,23 +919,56 @@ struct Look {
     invisible: bool,
     tiny: bool,
     preformatted: bool,
+    clear: bool,
+    clear_fill: Option<bool>,
+    painted: bool,
 }
 
 impl Look {
     fn is_hidden(self) -> bool {
-        self.removed || self.invisible || self.tiny
+        self.removed || self.invisible || self.tiny || self.is_see_through()
     }
 
-    fn inside(mut self, name: &str, attributes: &HashMap<String, String>) -> Self {
+    fn is_see_through(self) -> bool {
+        !self.painted && self.clear_fill.unwrap_or(self.clear)
+    }
+
+    fn colored(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
+        let valid = |name: &str| style.get(name).filter(|declared| declared.valid);
+        let value = |name: &str| valid(name).map(|declared| declared.value.as_str()).unwrap_or_default();
+        let has_own_color = matches!(name, "button" | "mark" | "select" | "textarea")
+            || name == "a" && attributes.contains_key("href")
+            || name == "font" && attributes.contains_key("color");
+        self.clear = match value("color") {
+            "inherit" | "unset" | "currentcolor" => self.clear,
+            "" | "revert" | "revert-layer" => self.clear && !has_own_color,
+            color => is_clear(color),
+        };
+        self.clear_fill = match value("-webkit-text-fill-color") {
+            "" | "inherit" | "unset" | "revert" | "revert-layer" => self.clear_fill,
+            "initial" | "currentcolor" => None,
+            color => Some(is_clear(color)),
+        };
+        let is_set = |name: &str| !matches!(value(name), "" | "none" | "transparent" | "initial" | "inherit" | "unset");
+        let is_clipped_to_text = ["background-clip", "-webkit-background-clip", "background"]
+            .iter()
+            .any(|name| words(value(name)).contains(&"text"));
+        let has_background = ["background", "background-image", "background-color"].iter().any(|name| is_set(name));
+        self.painted |= is_clipped_to_text && has_background
+            || ["text-shadow", "-webkit-text-stroke"].iter().any(|name| is_set(name) && !value(name).contains("transparent"));
+        self
+    }
+
+    fn inside(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
+        self = self.colored(name, attributes, style);
         self.removed |= matches!(name, "audio" | "canvas" | "datalist" | "template" | "video")
             || name == "dialog" && !attributes.contains_key("open")
             || ["hidden", "popover"].iter().any(|name| attributes.contains_key(*name));
         self.preformatted |= name == "pre";
-        let Some(style) = attributes.get("style") else {
+        if style.is_empty() {
             return self;
-        };
-        let style = declarations(style);
-        let value = |name: &str| style.get(name).map(String::as_str).unwrap_or_default();
+        }
+        let value = |name: &str| style.get(name).map(|declared| declared.value.as_str()).unwrap_or_default();
         self.preformatted |= matches!(value("white-space"), "pre" | "pre-wrap" | "break-spaces");
         let grows_with_text = matches!(name, "table" | "td" | "th");
         let has_no_room = ["height", "max-height"].iter().any(|name| has_no_length(value(name)))
@@ -884,9 +1032,19 @@ struct Reader {
     open: Vec<Element>,
     places: HashMap<String, Vec<usize>>,
     hides_text: bool,
+    styles: Styles,
+    sheets: Vec<String>,
 }
 
 impl Reader {
+    fn style_of(&mut self, name: &str, attributes: &HashMap<String, String>) -> Declarations {
+        let mut style = self.styles.on(name, attributes);
+        for (name, declared) in attributes.get("style").map(|own| declarations(own)).unwrap_or_default() {
+            declare(&mut style, &name, &declared);
+        }
+        style
+    }
+
     fn look(&self) -> Look {
         self.open
             .last()
@@ -953,6 +1111,7 @@ impl Reader {
                 self.text(&shown);
                 self.close(&name, WALLS);
             }
+            "style" if self.place("template").is_none() && is_for_screens(tag) => self.sheets.push(inside.to_string()),
             "iframe" | "noembed" | "noframes" => self.hides_text |= !inside.trim().is_empty(),
             _ => {}
         }
@@ -1072,7 +1231,8 @@ impl Reader {
             Some(paragraph) => paragraph,
             None => self.look(),
         };
-        let look = around.inside(&name, &attributes);
+        let style = self.style_of(&name, &attributes);
+        let look = around.inside(&name, &attributes, &style);
         if name == "li" && !look.is_hidden() {
             self.bullet = true;
         }
@@ -1083,6 +1243,14 @@ impl Reader {
             .map(|url| (self.out.len(), url));
         self.push(Element { name, look, link });
     }
+}
+
+fn is_for_screens(tag: &str) -> bool {
+    let attributes = attributes(tag);
+    let is_one_of = |name: &str, known: &[&str]| {
+        attributes.get(name).is_none_or(|value| known.contains(&value.trim().to_ascii_lowercase().as_str()))
+    };
+    is_one_of("type", &["", "text/css"]) && is_one_of("media", &["", "all", "screen", "only screen"])
 }
 
 fn breaks_around(name: &str) -> usize {
@@ -1129,7 +1297,16 @@ pub fn hides_text(html: &str) -> bool {
 }
 
 fn read(html: &str) -> Reader {
-    let mut reader = Reader::default();
+    let reader = read_with(html, Styles::default());
+    let styles = Styles::of(&reader.sheets);
+    if styles.is_empty() {
+        return reader;
+    }
+    read_with(html, styles)
+}
+
+fn read_with(html: &str, styles: Styles) -> Reader {
+    let mut reader = Reader { styles, ..Reader::default() };
     let mut rest = html;
     while let Some(at) = rest.find('<') {
         reader.text(&rest[..at]);
