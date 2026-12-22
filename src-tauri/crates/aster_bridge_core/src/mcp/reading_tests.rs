@@ -751,6 +751,10 @@ async fn every_tool_describes_itself() {
             "find_aliases",
             "save_alias",
             "delete_alias",
+            "schedule_mail",
+            "list_scheduled",
+            "change_scheduled_time",
+            "cancel_scheduled",
             "check_request"
         ]
     );

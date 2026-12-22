@@ -160,10 +160,10 @@ pub fn pace(db: &Database, app_id: &str, action: Action, now: i64) -> Result<Pac
     let sends: i64 = db.with_conn(|conn| {
         conn.query_row(
             "SELECT COUNT(*) FROM mcp_activity
-             WHERE at > ?1 AND app_id = ?2 AND outcome = 'done' AND action = 'send_mail'
+             WHERE at > ?1 AND app_id = ?2 AND outcome = 'done' AND action IN ('send_mail', 'schedule_mail')
                AND seq > COALESCE((SELECT MAX(seq) FROM mcp_activity
                                    WHERE app_id = ?2 AND outcome = 'approved'
-                                     AND action = 'send_mail'), 0)",
+                                     AND action IN ('send_mail', 'schedule_mail')), 0)",
             params![now.saturating_sub(BURST_SECONDS), app_id],
             |row| row.get(0),
         )

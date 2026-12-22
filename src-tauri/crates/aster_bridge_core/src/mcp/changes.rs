@@ -38,6 +38,7 @@ use super::policy::{Action, MailContent, Recipients};
 use super::quotes;
 use super::requests::Preview;
 use super::rules::{self, SavedRule};
+use super::scheduled::{self, Booking};
 use super::text;
 use crate::address::{meta_address_text, split_address_list};
 use crate::calendar::store::CalendarStore;
@@ -80,6 +81,8 @@ pub(super) enum Job {
     DeleteRule { id: String, name: String },
     SaveAlias(SavedAlias),
     DeleteAlias { id: String, address: String },
+    Schedule(Booking),
+    CancelScheduled { app_id: String, id: String },
     Tell { text: String, items: usize },
 }
 
@@ -124,7 +127,7 @@ pub(super) struct Desk<'a> {
 
 pub(super) type Prepare = fn(&Desk<'_>, Args) -> Result<Plan, Stop>;
 
-fn explain<T>(text: impl Into<String>) -> Result<T, Stop> {
+pub(super) fn explain<T>(text: impl Into<String>) -> Result<T, Stop> {
     Err(Stop::Explain(text.into()))
 }
 
@@ -252,7 +255,7 @@ fn add_missing(list: &mut Vec<String>, more: Vec<String>, but: &[String]) {
     }
 }
 
-fn written(desk: &Desk<'_>, args: &mut Args) -> Result<Letter, Stop> {
+pub(super) fn written(desk: &Desk<'_>, args: &mut Args) -> Result<Letter, Stop> {
     let mut to = people(args, "to")?;
     let mut cc = people(args, "cc")?;
     let bcc = people(args, "bcc")?;
@@ -354,7 +357,7 @@ fn preview(desk: &Desk<'_>, shown: Shown<'_>) -> Result<Preview, Stop> {
     })
 }
 
-fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<String>) -> Result<Preview, Stop> {
+pub(super) fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<String>) -> Result<Preview, Stop> {
     let shown = Shown {
         title,
         from: &letter.from,
@@ -368,7 +371,7 @@ fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<S
     preview(desk, shown)
 }
 
-fn standing(desk: &Desk<'_>, addresses: &[String]) -> Result<Recipients, Stop> {
+pub(super) fn standing(desk: &Desk<'_>, addresses: &[String]) -> Result<Recipients, Stop> {
     Ok(super::people::standing(desk.db, desk.app_id, desk.own, addresses)?)
 }
 
@@ -887,6 +890,8 @@ pub(super) async fn carry_out(
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,
         Job::SaveAlias(alias) => aliases::save(ctx, alias).await,
         Job::DeleteAlias { id, address } => aliases::delete(ctx, id, address).await,
+        Job::Schedule(booking) => scheduled::book(&ctx.db, booking, may_go_on),
+        Job::CancelScheduled { app_id, id } => scheduled::cancel(&ctx.db, app_id, id),
         Job::Tell { text, items } => Ok(Answer { text: text.clone(), items: *items }),
     }
 }
@@ -1168,7 +1173,7 @@ async fn send(
     Ok(Answer { text, items: 1 })
 }
 
-fn send_problem(error: &BridgeError) -> String {
+pub(super) fn send_problem(error: &BridgeError) -> String {
     match error {
         BridgeError::PlanUpgradeRequired(_) => "Your plan doesn't include this. The email wasn't sent.".into(),
         BridgeError::MessageTooLarge(reason) | BridgeError::RecipientKey(reason) => {

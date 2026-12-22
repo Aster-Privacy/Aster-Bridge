@@ -106,6 +106,9 @@ pub enum Action {
     ReadAliases,
     ChangeAlias(AliasEffect),
     DeleteAlias,
+    ScheduleMail(Recipients, MailContent),
+    ListScheduled,
+    CancelScheduled,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -224,6 +227,9 @@ impl Action {
             Action::ReadAliases => "read_aliases",
             Action::ChangeAlias(_) => "change_alias",
             Action::DeleteAlias => "delete_alias",
+            Action::ScheduleMail(..) => "schedule_mail",
+            Action::ListScheduled => "list_scheduled",
+            Action::CancelScheduled => "cancel_scheduled",
         }
     }
 
@@ -233,7 +239,11 @@ impl Action {
             | Action::SearchMail
             | Action::ReadMessage
             | Action::ReadConversation => Ability::ReadMail,
-            Action::SaveDraft | Action::SendMail(..) => Ability::WriteMail,
+            Action::SaveDraft
+            | Action::SendMail(..)
+            | Action::ScheduleMail(..)
+            | Action::ListScheduled
+            | Action::CancelScheduled => Ability::WriteMail,
             Action::MoveMail
             | Action::LabelMail
             | Action::MarkMail
@@ -267,12 +277,13 @@ impl Action {
                 | Action::ReadCalendar
                 | Action::ReadRules
                 | Action::ReadAliases
+                | Action::ListScheduled
         )
     }
 
     pub fn sends_to(self) -> Option<Recipients> {
         match self {
-            Action::SendMail(recipients, _) => Some(recipients),
+            Action::SendMail(recipients, _) | Action::ScheduleMail(recipients, _) => Some(recipients),
             _ => None,
         }
     }
@@ -281,6 +292,7 @@ impl Action {
         matches!(
             self,
             Action::SendMail(..)
+                | Action::ScheduleMail(..)
                 | Action::ChangeContact(_)
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)
@@ -300,8 +312,11 @@ impl Action {
             Action::ChangeAlias(AliasEffect::TurnsOff) => Some(AskReason::StopsMail),
             Action::ChangeRule(RuleEffect::TouchesBlocked) => Some(AskReason::OpensBlocked),
             Action::SendMail(_, MailContent::Forwarded | MailContent::WithFiles)
+            | Action::ScheduleMail(_, MailContent::Forwarded | MailContent::WithFiles)
             | Action::ChangeRule(RuleEffect::ForwardsOrDeletes) => Some(AskReason::LeavesAccount),
-            Action::SendMail(Recipients::SomeNew, _) => Some(AskReason::NewRecipient),
+            Action::SendMail(Recipients::SomeNew, _) | Action::ScheduleMail(Recipients::SomeNew, _) => {
+                Some(AskReason::NewRecipient)
+            }
             _ => None,
         }
     }

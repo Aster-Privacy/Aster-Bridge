@@ -1,0 +1,429 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+//
+use std::time::Duration;
+
+use serde_json::{json, Value};
+
+use super::activity::Outcome;
+use super::apps;
+use super::changes_tests::{office, Office};
+use super::policy::{Ability, Access, Mode};
+use super::reading_tests::{LETTER, NOW};
+use super::scheduled;
+
+const DUE: i64 = 1_766_044_800;
+
+fn later() -> Value {
+    json!({
+        "to": ["rosa@friends.test"],
+        "subject": "Friday",
+        "body": "See you at noon.",
+        "send_at": "2025-12-18T09:00",
+        "time_zone": "Europe/Berlin",
+    })
+}
+
+fn with(mut args: Value, name: &str, value: Value) -> Value {
+    args[name] = value;
+    args
+}
+
+fn id_in(text: &str) -> String {
+    let (_, rest) = text.split_once('[').expect("no ID");
+    rest.split_once(']').unwrap().0.to_string()
+}
+
+async fn approved(office: &Office, args: Value) -> String {
+    let call = office.start("schedule_mail", args);
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert!(!reply.failed, "{}", reply.text);
+    id_in(&reply.text)
+}
+
+async fn tick(office: &Office, now: i64) {
+    scheduled::send_due(&office.ctx, now, &|| true).await;
+}
+
+async fn list(office: &Office) -> String {
+    office.ok("list_scheduled", json!({})).await
+}
+
+fn notices(office: &Office) -> usize {
+    office.asked_the_server("/emails").len()
+}
+
+#[tokio::test]
+async fn an_approved_email_goes_out_once_when_it_is_due() {
+    let office = office().await;
+    let call = office.start("schedule_mail", later());
+    let question = office.reply_to_question(true, false).await;
+    let fields = question["fields"].to_string();
+    assert_eq!(question["title"], "Schedule an email");
+    assert_eq!(question["body"], "See you at noon.");
+    assert!(fields.contains("rosa@friends.test"), "{fields}");
+    assert!(fields.contains("Thursday, December 18, 2025 at 09:00 (Europe/Berlin)"), "{fields}");
+    assert!(fields.contains("while Aster Bridge is running"), "{fields}");
+    let reply = Office::finish(call).await;
+    assert!(reply.text.contains("while Aster Bridge is running"), "{}", reply.text);
+    assert!(office.sent().is_empty());
+    tick(&office, DUE - 1).await;
+    assert!(office.sent().is_empty());
+    tick(&office, DUE).await;
+    tick(&office, DUE + 15).await;
+    let sent = office.sent();
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["to"], json!(["rosa@friends.test"]));
+    assert_eq!(sent[0]["subject"], "Friday");
+    assert!(list(&office).await.contains("Sent"));
+    assert_eq!(notices(&office), 0);
+    let log = office.outcomes();
+    assert!(log.contains(&("schedule_mail".to_string(), 1, Outcome::Approved)), "{log:?}");
+    assert!(log.contains(&("send_mail".to_string(), 1, Outcome::Done)), "{log:?}");
+}
+
+#[tokio::test]
+async fn a_no_schedules_nothing() {
+    let office = office().await;
+    let call = office.start("schedule_mail", later());
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+}
+
+#[tokio::test]
+async fn automatic_mode_asks_only_about_new_people() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    office.ok("schedule_mail", later()).await;
+    assert!(office.waiting().await.is_empty());
+    approved(&office, with(later(), "to", json!(["new@else.test"]))).await;
+    tick(&office, DUE).await;
+    assert_eq!(office.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn times_that_cannot_work_are_refused() {
+    let office = office().await;
+    for (time, zone, expected) in [
+        ("2025-12-17T10:00", "Europe/Berlin", "already passed"),
+        ("2026-12-17T10:00", "Europe/Berlin", "90 days"),
+        ("2025-12-18", "Europe/Berlin", "send_at"),
+        ("tomorrow", "Europe/Berlin", "send_at"),
+        ("2025-12-18T09:00", "Mars/Base", "time zone"),
+        ("2026-03-08T02:30", "America/New_York", "doesn't exist"),
+    ] {
+        let args = with(with(later(), "send_at", json!(time)), "time_zone", json!(zone));
+        let text = office.refused("schedule_mail", args).await;
+        assert!(text.contains(expected), "{time}: {text}");
+    }
+    assert!(office.waiting().await.is_empty());
+}
+
+#[test]
+fn a_time_that_happens_twice_needs_an_offset() {
+    let zone = chrono_tz::Europe::Berlin;
+    let now = 1_792_800_000;
+    let twice = scheduled::due_at("2026-10-25T02:30", zone, now).unwrap_err();
+    assert!(twice.contains("happens twice"), "{twice}");
+    let first = scheduled::due_at("2026-10-25T02:30+02:00", zone, now).unwrap();
+    let second = scheduled::due_at("2026-10-25T02:30+01:00", zone, now).unwrap();
+    assert_eq!(second - first, 3600);
+}
+
+#[test]
+fn a_local_time_keeps_its_hour_across_a_clock_change() {
+    let zone = chrono_tz::Europe::Berlin;
+    let before = scheduled::due_at("2026-03-28T09:00", zone, 1_774_600_000).unwrap();
+    let after = scheduled::due_at("2026-03-29T09:00", zone, 1_774_600_000).unwrap();
+    assert_eq!(after - before, 23 * 3600);
+}
+
+#[tokio::test]
+async fn the_same_email_is_not_scheduled_twice() {
+    let office = office().await;
+    let id = approved(&office, later()).await;
+    let text = office.refused("schedule_mail", later()).await;
+    assert!(text.contains("already scheduled") && text.contains(&id), "{text}");
+}
+
+#[tokio::test]
+async fn only_so_many_can_wait() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    approved_rows(&office, 50);
+    let text = office.refused("schedule_mail", later()).await;
+    assert!(text.contains("50"), "{text}");
+}
+
+fn approved_rows(office: &Office, count: usize) {
+    for number in 0..count {
+        office
+            .db
+            .with_conn(|conn| {
+                conn.execute(
+                    "INSERT INTO mcp_scheduled
+                        (id, app_id, letter, raw, zone, due_at, approved, named_hidden, state)
+                     VALUES (?1, ?2, ?3, x'', 'UTC', ?4, 1, 0, 'waiting')",
+                    rusqlite::params![
+                        format!("row{number}"),
+                        office.app_id,
+                        json!({"from": "maya@aster.test", "to": ["rosa@friends.test"], "cc": [], "bcc": [],
+                               "subject": number.to_string(), "body": "Hi", "answers": null})
+                        .to_string(),
+                        DUE
+                    ],
+                )
+            })
+            .unwrap();
+    }
+}
+
+#[tokio::test]
+async fn canceling_never_asks_and_stops_the_email() {
+    let office = office().await;
+    let id = approved(&office, later()).await;
+    let text = office.ok("cancel_scheduled", json!({"scheduled_id": id})).await;
+    assert!(text.contains("Canceled"), "{text}");
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+    assert_eq!(notices(&office), 0);
+    office.refused("cancel_scheduled", json!({"scheduled_id": id})).await;
+    office.refused("cancel_scheduled", json!({"scheduled_id": "nope"})).await;
+}
+
+#[tokio::test]
+async fn a_new_time_is_approved_again() {
+    let office = office().await;
+    let id = approved(&office, later()).await;
+    let args = json!({"scheduled_id": id, "send_at": "2025-12-18T10:00", "time_zone": "Europe/Berlin"});
+    let call = office.start("change_scheduled_time", args.clone());
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+    let call = office.start("change_scheduled_time", args);
+    let question = office.reply_to_question(true, false).await;
+    assert_eq!(question["body"], "See you at noon.");
+    assert!(question["fields"].to_string().contains("10:00 (Europe/Berlin)"), "{question}");
+    assert!(!Office::finish(call).await.failed);
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+    tick(&office, DUE + 3600).await;
+    assert_eq!(office.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn an_email_canceled_while_its_new_time_is_approved_stays_canceled() {
+    let office = office().await;
+    let id = approved(&office, later()).await;
+    let args = json!({"scheduled_id": id, "send_at": "2025-12-18T10:00", "time_zone": "Europe/Berlin"});
+    let call = office.start("change_scheduled_time", args);
+    office.question().await;
+    office.ok("cancel_scheduled", json!({"scheduled_id": id})).await;
+    office.reply_to_question(true, false).await;
+    assert!(Office::finish(call).await.failed);
+    tick(&office, DUE + 3600).await;
+    assert!(office.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_few_minutes_late_is_sent_and_later_is_not() {
+    let office = office().await;
+    approved(&office, later()).await;
+    tick(&office, DUE + 9 * 60).await;
+    assert_eq!(office.sent().len(), 1);
+    approved(&office, with(later(), "subject", json!("Second"))).await;
+    tick(&office, DUE + 11 * 60).await;
+    assert_eq!(office.sent().len(), 1);
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && text.contains("wasn't running"), "{text}");
+    assert_eq!(notices(&office), 1);
+}
+
+#[tokio::test]
+async fn an_email_is_not_sent_once_its_permission_is_gone() {
+    type Change = fn(&Office);
+    let changes: [(&str, Change); 6] = [
+        ("read only", |office| office.mode(Mode::ReadOnly)),
+        ("ability", |office| {
+            let mut access = Access::new(Mode::AskFirst);
+            access.abilities.remove(&Ability::WriteMail);
+            apps::set_access(&office.db, &office.app_id, &access).unwrap();
+        }),
+        ("turned off", |office| apps::set_turned_on(&office.db, false).unwrap()),
+        ("disconnected", |office| {
+            apps::disconnect(&office.db, &office.app_id).unwrap();
+        }),
+        ("blocked", |office| office.block_sender("rosa@friends.test")),
+        ("plan", |office| office.plan_ends()),
+    ];
+    for (name, change) in changes {
+        let office = office().await;
+        approved(&office, later()).await;
+        change(&office);
+        tick(&office, DUE).await;
+        assert!(office.sent().is_empty(), "{name}");
+        assert_eq!(notices(&office), 1, "{name}");
+        office.mode(Mode::AskFirst);
+        tick(&office, DUE + 15).await;
+        assert!(office.sent().is_empty(), "{name} came back");
+    }
+}
+
+#[tokio::test]
+async fn going_back_to_asking_stops_mail_nobody_approved() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    office.ok("schedule_mail", later()).await;
+    office.mode(Mode::AskFirst);
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+    assert!(list(&office).await.contains("approv"));
+}
+
+#[tokio::test]
+async fn a_reply_to_mail_that_is_blocked_later_is_not_sent_or_listed() {
+    let office = office().await;
+    office.put(LETTER);
+    let mut args = later();
+    args.as_object_mut().unwrap().remove("to");
+    args.as_object_mut().unwrap().remove("subject");
+    approved(&office, with(args, "reply_to", json!("m1"))).await;
+    office.block_sender("rosa@friends.test");
+    let text = list(&office).await;
+    assert!(!text.contains("rosa") && !text.contains("Lunch"), "{text}");
+    assert!(text.contains("1 more"), "{text}");
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+}
+
+#[tokio::test]
+async fn an_unclear_answer_is_tried_again_as_the_same_email() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.sends_answer(503);
+    tick(&office, DUE).await;
+    assert!(office.db.outbox_list_pending().unwrap().is_empty());
+    office.sends_answer(0);
+    tick(&office, DUE + 15).await;
+    tick(&office, DUE + 30).await;
+    let sent = office.sent();
+    assert_eq!(sent.len(), 2);
+    assert!(sent[0]["client_send_id"].is_string());
+    assert_eq!(sent[0]["client_send_id"], sent[1]["client_send_id"]);
+}
+
+#[tokio::test]
+async fn an_email_that_was_never_confirmed_says_so() {
+    let office = office().await;
+    let id = approved(&office, later()).await;
+    office.sends_answer(503);
+    tick(&office, DUE).await;
+    let text = office.refused("cancel_scheduled", json!({"scheduled_id": id})).await;
+    assert!(text.contains("being sent"), "{text}");
+    tick(&office, DUE + 11 * 60).await;
+    assert_eq!(office.sent().len(), 1);
+    let text = list(&office).await;
+    assert!(text.contains("couldn't confirm") && text.contains("Sent"), "{text}");
+    assert!(!text.contains("Not sent"), "{text}");
+}
+
+#[tokio::test]
+async fn a_restart_in_the_middle_of_sending_does_not_send_twice() {
+    let office = office().await;
+    let id = approved(&office, later()).await;
+    office.sends_answer(503);
+    tick(&office, DUE).await;
+    office.sends_answer(0);
+    let headers = json!({"message_id": format!("<{id}@aster.test>")});
+    office.put_with(
+        super::reading_tests::Letter { id: "copy", folder: "sent", subject: "Friday", ..LETTER },
+        headers,
+    );
+    tick(&office, DUE + 15).await;
+    assert_eq!(office.sent().len(), 1);
+    assert!(list(&office).await.contains("] Sent"));
+}
+
+#[tokio::test]
+async fn a_refused_email_is_reported_and_not_tried_again() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.sends_answer(400);
+    tick(&office, DUE).await;
+    office.sends_answer(0);
+    tick(&office, DUE + 15).await;
+    assert_eq!(office.sent().len(), 1);
+    assert!(list(&office).await.contains("Not sent"));
+}
+
+#[tokio::test]
+async fn nothing_goes_out_while_bridge_is_stopping() {
+    let office = office().await;
+    approved(&office, later()).await;
+    scheduled::send_due(&office.ctx, DUE, &|| false).await;
+    assert!(office.sent().is_empty());
+    assert!(list(&office).await.contains("Waiting"));
+}
+
+#[tokio::test]
+async fn the_text_is_removed_once_an_email_is_finished() {
+    let office = office().await;
+    approved(&office, later()).await;
+    tick(&office, DUE).await;
+    let kept: (String, Vec<u8>) = office
+        .db
+        .with_conn(|conn| {
+            conn.query_row("SELECT letter, raw FROM mcp_scheduled", [], |row| {
+                Ok((row.get(0)?, row.get(1)?))
+            })
+        })
+        .unwrap();
+    assert!(!kept.0.contains("noon"));
+    assert!(!String::from_utf8(kept.1).unwrap().contains("Content-Transfer-Encoding: base64\r\n\r\n"));
+    tick(&office, DUE + 8 * 86_400).await;
+    assert!(list(&office).await.contains("no scheduled"));
+}
+
+#[tokio::test]
+async fn the_loop_sends_what_is_due_and_stops_with_bridge() {
+    let office = office().await;
+    approved(&office, later()).await;
+    let past = chrono::Utc::now().timestamp() - 5;
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE mcp_scheduled SET due_at = ?1", [past]))
+        .unwrap();
+    let task = tokio::spawn(scheduled::keep_sending(office.ctx.clone(), office.stop.subscribe()));
+    for _ in 0..6000 {
+        if !office.sent().is_empty() {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(office.sent().len(), 1, "{}", list(&office).await);
+    office.stop.send(Some(crate::runtime::StopReason::UserRequested)).unwrap();
+    tokio::time::timeout(Duration::from_secs(5), task).await.unwrap().unwrap();
+    assert!(NOW < past);
+}

@@ -35,7 +35,7 @@ use super::aliases::{self, Alias};
 use super::args::Args;
 use super::blocks::{self, Block, BlockSet};
 use super::calendar::{self, Diary};
-use super::changes::{self, Desk, Plan, Prepare};
+use super::changes::{self, Desk, Job, Plan, Prepare};
 use super::contacts;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
@@ -43,6 +43,7 @@ use super::people::{self, Own};
 use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
 use super::rules;
+use super::scheduled;
 use super::text;
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
@@ -554,9 +555,12 @@ impl Gateway {
         &self,
         change: &Change,
         app: App,
-        plan: Plan,
+        mut plan: Plan,
         approved: Option<(Arc<Plan>, bool)>,
     ) -> Reply {
+        if let Job::Schedule(booking) = &mut plan.job {
+            booking.approved = approved.is_some();
+        }
         if let Err(reply) = self.ensure_running() {
             return reply;
         }
@@ -570,7 +574,7 @@ impl Gateway {
         let done = changes::carry_out(&self.ctx, &self.contacts, &self.calendar, &plan, &may_go_on).await;
         let (reply, items, outcome) = match done {
             Ok(answer) => {
-                if plan.action.sends_to().is_some() {
+                if matches!(plan.action, Action::SendMail(..)) {
                     self.requests.note_sent(&app.id, change.key);
                 }
                 if let Some((shown, true)) = &approved {
@@ -608,20 +612,7 @@ impl Gateway {
     }
 
     async fn own(&self) -> Own {
-        let session = self.ctx.session.read().await;
-        let mut addresses = vec![session.email.to_string()];
-        for identity in &session.send_identities {
-            let known = addresses
-                .iter()
-                .any(|one| one.eq_ignore_ascii_case(&identity.address));
-            if identity.enabled && !identity.sending_disabled && !known {
-                addresses.push(identity.address.to_string());
-            }
-        }
-        Own {
-            default: session.default_sender_address(),
-            addresses,
-        }
+        own_of(&self.ctx).await
     }
 
     async fn note_after(&self, app: App, action: Action, items: usize, outcome: Outcome, clock: Clock) {
@@ -804,7 +795,7 @@ fn changes(
             action,
             Action::DeleteForever | Action::DeleteContact | Action::DeleteRule | Action::DeleteAlias
         ),
-        open_world: matches!(action, Action::SendMail(..)),
+        open_world: matches!(action, Action::SendMail(..) | Action::ScheduleMail(..)),
     };
     Offer {
         action,
@@ -830,6 +821,23 @@ fn check_request() -> Tool {
     }
 }
 
+pub(super) async fn own_of(ctx: &JmapContext) -> Own {
+    let session = ctx.session.read().await;
+    let mut addresses = vec![session.email.to_string()];
+    for identity in &session.send_identities {
+        let known = addresses
+            .iter()
+            .any(|one| one.eq_ignore_ascii_case(&identity.address));
+        if identity.enabled && !identity.sending_disabled && !known {
+            addresses.push(identity.address.to_string());
+        }
+    }
+    Own {
+        default: session.default_sender_address(),
+        addresses,
+    }
+}
+
 fn offers() -> Vec<Offer> {
     let message_id =
         json!({"type": "string", "description": "The ID in square brackets from search_mail."});
@@ -848,6 +856,10 @@ fn offers() -> Vec<Offer> {
     let from = json!({"type": "string", "description": "Which of the user's own addresses to send from. Without it, Aster Bridge picks the right one."});
     let reply_to = json!({"type": "string", "description": "The ID of the message this answers, from search_mail."});
     let reply_all = json!({"type": "boolean", "description": "true to answer everyone on the original message."});
+    let scheduled_id = json!({"type": "string", "description": "The ID in square brackets from list_scheduled."});
+    let send_at = json!({"type": "string", "description": "When to send it, as YYYY-MM-DDTHH:MM. Up to 90 days ahead."});
+    let time_zone = json!({"type": "string", "description": "The time zone of send_at, such as Europe/Berlin."});
+    let schedule = Action::ScheduleMail(Recipients::AlwaysAllowed, MailContent::Written);
     let send = Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written);
     vec![
         reads(
@@ -1264,6 +1276,56 @@ fn offers() -> Vec<Offer> {
                 json!({"alias": {"type": "string", "description": "The alias address or its ID"}}),
                 &["alias"],
             ),
+        ),
+        changes(
+            schedule,
+            scheduled::schedule_mail,
+            "schedule_mail",
+            "Schedule an email",
+            "Sends an email or a reply later, without attachments. It goes out only while Aster Bridge is running, \
+             so tell the user that. Aster Bridge can ask the user to approve it now.",
+            fields(
+                json!({
+                    "to": people("Who the email is for."),
+                    "cc": people("Who gets a copy."),
+                    "bcc": people("Who gets a hidden copy."),
+                    "subject": subject,
+                    "body": body,
+                    "from": from,
+                    "reply_to": reply_to,
+                    "reply_all": reply_all,
+                    "send_at": send_at,
+                    "time_zone": time_zone,
+                }),
+                &["body", "send_at"],
+            ),
+        ),
+        changes(
+            Action::ListScheduled,
+            scheduled::list_scheduled,
+            "list_scheduled",
+            "List scheduled emails",
+            "Lists the emails this app scheduled that are waiting, and what happened to those from the last 7 days.",
+            fields(json!({}), &[]),
+        ),
+        changes(
+            schedule,
+            scheduled::change_scheduled_time,
+            "change_scheduled_time",
+            "Change when an email is sent",
+            "Changes the time of a waiting email. To change its text or recipients, cancel it and schedule a new one.",
+            fields(
+                json!({"scheduled_id": scheduled_id, "send_at": send_at, "time_zone": time_zone}),
+                &["scheduled_id", "send_at"],
+            ),
+        ),
+        changes(
+            Action::CancelScheduled,
+            scheduled::cancel_scheduled,
+            "cancel_scheduled",
+            "Cancel a scheduled email",
+            "Cancels an email that is still waiting, so it isn't sent.",
+            fields(json!({"scheduled_id": scheduled_id}), &["scheduled_id"]),
         ),
     ]
 }

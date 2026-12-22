@@ -39,6 +39,7 @@ mod quotes;
 pub mod relay;
 mod rules;
 pub mod requests;
+pub(crate) mod scheduled;
 pub mod setup;
 pub mod text;
 
@@ -72,6 +73,8 @@ mod relay_tests;
 mod requests_tests;
 #[cfg(test)]
 mod rules_tests;
+#[cfg(test)]
+mod scheduled_tests;
 #[cfg(test)]
 mod setup_tests;
 #[cfg(test)]
@@ -118,6 +121,20 @@ pub const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_app (
  CREATE TABLE IF NOT EXISTS mcp_setting (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+ );
+ CREATE TABLE IF NOT EXISTS mcp_scheduled (
+    id TEXT PRIMARY KEY,
+    app_id TEXT NOT NULL,
+    letter TEXT NOT NULL,
+    raw BLOB NOT NULL,
+    due_at INTEGER NOT NULL,
+    zone TEXT NOT NULL,
+    approved INTEGER NOT NULL,
+    named_hidden INTEGER NOT NULL,
+    state TEXT NOT NULL,
+    reason TEXT NOT NULL DEFAULT '',
+    finished_at INTEGER,
+    notice_at INTEGER
  );";
 
 pub(crate) fn setting(conn: &Connection, key: &str) -> rusqlite::Result<Option<String>> {

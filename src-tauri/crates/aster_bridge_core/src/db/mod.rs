@@ -888,6 +888,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "mcp_allowed",
     "mcp_activity",
     "mcp_setting",
+    "mcp_scheduled",
     "sqlite_sequence",
 ];
 
@@ -4428,7 +4429,7 @@ impl Database {
                  DELETE FROM mcp_block;
                  DELETE FROM mcp_allowed;
                  DELETE FROM mcp_activity;
-                 DELETE FROM mcp_setting;",
+                 DELETE FROM mcp_setting; DELETE FROM mcp_scheduled;",
             )?;
             conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
             Ok(())

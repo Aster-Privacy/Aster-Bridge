@@ -341,6 +341,12 @@ fn action_name(event: &Value) -> &'static str {
         "change_alias" => "Change an alias",
         "delete_alias" if happened => "Deleted an alias forever",
         "delete_alias" => "Delete an alias forever",
+        "schedule_mail" if happened => "Scheduled an email",
+        "schedule_mail" => "Schedule an email",
+        "list_scheduled" if happened => "Looked at scheduled emails",
+        "list_scheduled" => "Look at scheduled emails",
+        "cancel_scheduled" if happened => "Canceled a scheduled email",
+        "cancel_scheduled" => "Cancel a scheduled email",
         _ if happened => "Used your mail",
         _ => "Use your mail",
     }
@@ -635,11 +641,12 @@ mod tests {
     use crate::cli::{ColorChoice, ThemeChoice};
     use serde_json::json;
 
-    const ACTIONS: [&str; 25] = [
+    const ACTIONS: [&str; 28] = [
         "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
         "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment",
         "read_contacts", "change_contact", "delete_contact", "delete_rule", "read_calendar", "change_event",
         "trash_event", "read_rules", "change_rule", "read_aliases", "change_alias", "delete_alias",
+        "schedule_mail", "list_scheduled", "cancel_scheduled",
     ];
 
     fn name(action: &str, outcome: &str) -> &'static str {

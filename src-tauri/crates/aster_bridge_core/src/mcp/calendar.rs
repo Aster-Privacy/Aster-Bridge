@@ -595,7 +595,7 @@ fn new_when(start: Moment, end: Option<Moment>, zone: Tz, length: Option<When>) 
     }
 }
 
-fn chosen_zone(args: &mut Args) -> Result<Option<Tz>, Stop> {
+pub(super) fn chosen_zone(args: &mut Args) -> Result<Option<Tz>, Stop> {
     let Some(name) = args.text("time_zone").map_err(Stop::Explain)? else {
         return Ok(None);
     };

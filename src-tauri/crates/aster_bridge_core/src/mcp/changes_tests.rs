@@ -60,6 +60,7 @@ pub(super) struct Backend {
     aliases: Mutex<Vec<Value>>,
     refusal: Mutex<Option<(u16, Value)>>,
     slow: AtomicBool,
+    plan_ended: AtomicBool,
 }
 
 const CONTACTS_KEY: [u8; 32] = [3; 32];
@@ -192,6 +193,20 @@ async fn answer(
             StatusCode::OK,
             Json(json!({"id": "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11", "version": 1, "success": true})),
         );
+    }
+    if path.ends_with("/core/v1/billing/plan") {
+        let has_access = !backend.plan_ended.load(Ordering::SeqCst);
+        return (StatusCode::OK, Json(json!({"plan_code": "star", "has_bridge_access": has_access})));
+    }
+    if path.ends_with("/email_import/jobs") {
+        let body = match method == Method::GET {
+            true => json!({"jobs": []}),
+            false => json!({"id": "job1"}),
+        };
+        return (StatusCode::OK, Json(body));
+    }
+    if path.contains("/email_import/jobs/") {
+        return (StatusCode::OK, Json(json!({"stored_count": 0, "duplicate_count": 1, "success": true})));
     }
     if path.ends_with("/mail/v1/tags") {
         return (StatusCode::OK, Json(json!({"id": "srv-tag", "success": true})));
@@ -443,6 +458,14 @@ impl Office {
 
     pub(super) fn contacts_fail(&self) {
         self.backend.contacts_fail.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn plan_ends(&self) {
+        self.backend.plan_ended.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn sends_answer(&self, status: u16) {
+        self.backend.send_status.store(status, Ordering::SeqCst);
     }
 
     pub(super) fn sent(&self) -> Vec<Value> {
