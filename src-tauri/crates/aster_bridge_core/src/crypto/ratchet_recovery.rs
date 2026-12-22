@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::address_identity::AddressKeyring;
 use crate::crypto::inbound::decode_pq_decap_key;
-use crate::crypto::key_commitment::message_commitment_holds;
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::one_time_prekeys::PrekeySeal;
 use crate::crypto::ratchet::{
     b64_decode, ecdh_p256, hkdf_sha256, jwk_d_bytes, ml_kem768_decapsulate, serialize_bound_header_ad,
@@ -421,7 +421,7 @@ pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option
         || !(1..=5).contains(&handshake_version)
         || (version < 2 && (handshake_version > 1 || super::mail_legacy_retirement::is_mail_legacy_retired()))
         || (handshake_version == 5 && version < u64::from(RATCHET_HEADER_VERSION_BOUND))
-        || !message_commitment_holds(message_key, recipient.get("kc"), version, handshake_version)
+        || !key_commitment_holds(message_key, recipient.get("kc"))
     {
         return None;
     }
@@ -1108,7 +1108,17 @@ mod tests {
         assert!(decrypt_with_message_key(&malformed, &key).is_none());
         let mut null = sealed.clone();
         null["kc"] = Value::Null;
-        assert!(decrypt_with_message_key(&null, &key).is_none());
+        assert_eq!(decrypt_with_message_key(&null, &key).as_deref(), Some("committed"));
+        assert_eq!(decrypt_with_message_key(&sealed, &key).as_deref(), Some("committed"));
+    }
+
+    #[test]
+    fn message_key_decrypt_opens_version_five_messages_without_a_commitment() {
+        let key = [9u8; 32];
+        let mut sealed = sealed_recipient(&key, Some(3), "from a phone");
+        sealed["x3dh_v"] = json!(5);
+        assert_eq!(decrypt_with_message_key(&sealed, &key).as_deref(), Some("from a phone"));
+        sealed["kc"] = json!(b64(&[3u8; 32]));
         assert!(decrypt_with_message_key(&sealed, &key).is_none());
     }
 

@@ -33,7 +33,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::crypto::key_commitment::message_commitment_holds;
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::vault::VaultContents;
 
 type MlKemDecapKey = <MlKem768 as KemCore>::DecapsulationKey;
@@ -577,12 +577,7 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     message_key.copy_from_slice(&chain_out[32..64]);
     chain_out.zeroize();
 
-    if !message_commitment_holds(
-        &message_key,
-        msg.key_commitment.as_ref(),
-        u64::from(msg.header_version.unwrap_or(1)),
-        u64::from(msg.x3dh_version.unwrap_or(1)),
-    ) {
+    if !key_commitment_holds(&message_key, msg.key_commitment.as_ref()) {
         message_key.zeroize();
         return Err("ratchet key commitment mismatch".to_string());
     }
