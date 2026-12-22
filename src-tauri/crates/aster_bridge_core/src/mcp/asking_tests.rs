@@ -22,7 +22,7 @@ use serde_json::{json, Value};
 
 use super::activity;
 use super::apps;
-use super::changes_tests::{office, Office};
+use super::changes_tests::{office, Office, DRAFT};
 use super::door::Door;
 use super::gateway::catalog;
 use super::keys;
@@ -69,6 +69,16 @@ impl Room {
     async fn sent_after_a_while(&self) -> usize {
         tokio::time::sleep(std::time::Duration::from_millis(200)).await;
         self.office.sent().len()
+    }
+
+    async fn sent_in_the_end(&self) -> usize {
+        for _ in 0..100 {
+            if !self.office.sent().is_empty() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        self.sent_after_a_while().await
     }
 }
 
@@ -508,4 +518,64 @@ async fn automatic_apps_are_not_asked_about_known_people() {
     let mut client = room.client().await;
     let (text, failed) = client.call("send_mail", letter()).await;
     assert!(!failed, "{text}");
+}
+
+#[tokio::test]
+async fn many_copies_of_a_waiting_call_leave_room_for_others() {
+    let room = room().await;
+    let mut busy = room.client().await;
+    let mut other = room.client().await;
+    for _ in 0..70 {
+        busy.begin("send_mail", letter()).await;
+    }
+    let mut question = busy.receive().await;
+    while question["method"] != "elicitation/create" {
+        question = busy.receive().await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let (text, failed) = other.call("list_folders", json!({})).await;
+    assert!(!failed, "{text}");
+    busy.reply(&question, says("Yes")).await;
+    assert_eq!(room.sent_in_the_end().await, 1);
+}
+
+#[tokio::test]
+async fn a_short_loss_of_contact_keeps_the_question_open() {
+    let mut room = room().await;
+    let mut client = room.client().await;
+    client.begin("send_mail", letter()).await;
+    let question = client.receive().await;
+    room.door = None;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    client.reply(&question, says("Yes")).await;
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    room.door = Some(Door::open(room.dir.path(), room.office.gateway.clone()).await.unwrap());
+    assert_eq!(room.sent_in_the_end().await, 1);
+}
+
+#[tokio::test]
+async fn a_question_that_lost_bridge_does_not_claim_an_answer() {
+    let mut room = room().await;
+    let mut client = room.client().await;
+    client.begin("send_mail", letter()).await;
+    client.receive().await;
+    room.office.stop.send(Some(StopReason::UserRequested)).unwrap();
+    room.door = None;
+    let mut ended = client.receive().await;
+    while ended["method"] != "notifications/cancelled" {
+        ended = client.receive().await;
+    }
+    assert_eq!(ended["params"]["reason"], "This question is no longer open.");
+}
+
+#[tokio::test]
+async fn always_is_not_offered_when_files_ask_every_time() {
+    let room = room().await;
+    room.office.ok("save_draft", letter()).await;
+    room.office.attach(DRAFT, "plan.txt");
+    let mut client = room.client().await;
+    client.begin("send_draft", json!({"message_id": DRAFT})).await;
+    let question = client.receive().await;
+    assert_eq!(question["method"], "elicitation/create", "{question}");
+    assert_eq!(choices(&question), ["No", "Yes"]);
 }

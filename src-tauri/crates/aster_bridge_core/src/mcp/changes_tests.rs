@@ -1405,7 +1405,7 @@ async fn tools_say_what_they_change() {
     assert_eq!(hints("delete_contacts"), (false, true));
     assert_eq!(hints("find_events"), (true, false));
     assert_eq!(hints("save_event"), (false, true));
-    assert_eq!(hints("trash_event"), (false, false));
+    assert_eq!(hints("trash_event"), (false, true));
     for (kind, one) in [("rules", "rule"), ("aliases", "alias")] {
         assert_eq!(hints(&format!("find_{kind}")), (true, false));
         assert_eq!(hints(&format!("save_{one}")), (false, true));
@@ -1496,7 +1496,7 @@ async fn a_reply_leaves_from_the_address_the_app_named() {
     Office::finish(call).await;
 }
 
-const DRAFT: &str = "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11";
+pub(super) const DRAFT: &str = "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11";
 
 #[tokio::test]
 async fn a_draft_whose_answer_never_arrives_is_not_sent_twice() {

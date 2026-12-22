@@ -1055,6 +1055,7 @@ fn changes(
                 | Action::DeleteRule
                 | Action::DeleteAlias
                 | Action::DeleteFolder
+                | Action::TrashEvent
                 | Action::ChangeContact(_)
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)

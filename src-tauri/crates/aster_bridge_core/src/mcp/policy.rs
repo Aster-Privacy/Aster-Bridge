@@ -353,7 +353,7 @@ impl Action {
     }
 
     pub fn can_be_always_allowed(self) -> bool {
-        matches!(self, Action::SendMail(_, MailContent::Written | MailContent::WithFiles))
+        matches!(self, Action::SendMail(_, MailContent::Written))
     }
 
     fn risk(self) -> Option<AskReason> {
