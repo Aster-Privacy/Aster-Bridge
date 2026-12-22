@@ -1382,8 +1382,8 @@ fn offers() -> Vec<Offer> {
         ),
         invites(changes(
             send,
-            calendar::answer_invitation,
-            "answer_invitation",
+            calendar::respond_to_invitation,
+            "respond_to_invitation",
             "Answer an invitation",
             "Answers the invitation on an email. Aster saves the answer in the calendar and emails it to the \
              organizer. Use this only when the user chose the answer.",

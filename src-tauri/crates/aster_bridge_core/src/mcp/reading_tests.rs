@@ -746,7 +746,7 @@ async fn every_tool_describes_itself() {
             "find_free_time",
             "save_event",
             "trash_event",
-            "answer_invitation",
+            "respond_to_invitation",
             "send_invitation",
             "cancel_invitation",
             "find_rules",

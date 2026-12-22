@@ -312,7 +312,7 @@ fn answered_entry(
     Ok((saved_as(entry, &members)?, note))
 }
 
-pub(in crate::mcp) fn answer_invitation(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
+pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let id = args.required("message_id").map_err(Stop::Explain)?;
     let choice = chosen_response(&mut args)?;
     finished(args)?;
@@ -365,8 +365,8 @@ pub(in crate::mcp) fn answer_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
         content = MailContent::WithFiles;
     }
     let trouble = match first.is_some() {
-        true => "The answer is saved in the calendar, but the organizer wasn't told. To try again, use answer_invitation the same way.",
-        false => "The organizer wasn't told. To try again, use answer_invitation the same way.",
+        true => "The answer is saved in the calendar, but the organizer wasn't told. To try again, use respond_to_invitation the same way.",
+        false => "The organizer wasn't told. To try again, use respond_to_invitation the same way.",
     };
     let recipients = standing(desk, &reply.to)?;
     let guest = Guest { email: who.me.clone(), response: who.response.to_string() };

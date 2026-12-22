@@ -39,7 +39,7 @@ mod invitations;
 
 pub(super) use dates::{revise, RevisedEvent};
 pub(super) use free_time::find_free_time;
-pub(super) use invitations::{answer_invitation, cancel_invitation, deliver, send_invitation, Mailing};
+pub(super) use invitations::{respond_to_invitation, cancel_invitation, deliver, send_invitation, Mailing};
 
 const DEFAULT_EVENTS: usize = 25;
 const MOST_EVENTS: usize = 100;

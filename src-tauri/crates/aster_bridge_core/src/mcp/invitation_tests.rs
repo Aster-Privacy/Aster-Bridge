@@ -136,7 +136,7 @@ fn party(people: &[(&str, &str)]) -> Value {
 #[tokio::test]
 async fn an_answer_asks_first_and_shows_what_is_sent() {
     let diary = invited_diary().await;
-    let call = diary.start("answer_invitation", answer("accepted"));
+    let call = diary.start("respond_to_invitation", answer("accepted"));
     let question = diary.reply_to_question(true, false).await.to_string();
     for part in [
         "maya@aster.test", ROSA, "Review", "Mon 2025-12-22 09:00 to 10:00", "UTC", "Harbor Hall", "Going",
@@ -170,7 +170,7 @@ async fn an_answer_asks_first_and_shows_what_is_sent() {
 async fn declining_what_is_not_in_the_calendar_only_tells_the_organizer() {
     let diary = invited_diary().await;
     trust(&diary, &[ROSA]);
-    diary.ok("answer_invitation", answer("declined")).await;
+    diary.ok("respond_to_invitation", answer("declined")).await;
     assert!(diary.stored().is_empty());
     assert!(files_in(&diary)[0].2.contains("PARTSTAT=DECLINED"));
 }
@@ -187,7 +187,7 @@ async fn an_answer_keeps_the_details_the_user_added() {
     );
     invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW).replace("SEQUENCE:2", "SEQUENCE:1"));
     trust(&diary, &[ROSA]);
-    diary.ok("answer_invitation", answer("tentative")).await;
+    diary.ok("respond_to_invitation", answer("tentative")).await;
     let saved = diary.named("My review");
     assert_eq!(answer_of(&saved, "maya@aster.test"), "tentative");
     assert_eq!((&saved["description"], &saved["reminder_minutes"]), (&json!("My salary notes"), &json!(10)));
@@ -206,7 +206,7 @@ async fn a_newer_invitation_updates_the_event_and_keeps_private_settings() {
     );
     invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW));
     trust(&diary, &[ROSA]);
-    diary.ok("answer_invitation", answer("accepted")).await;
+    diary.ok("respond_to_invitation", answer("accepted")).await;
     let saved = diary.named("Review");
     assert_eq!(saved["starts_at"], "2025-12-22T09:00:00.000Z");
     assert_eq!((&saved["tags"], &saved["reminder_minutes"]), (&json!(["work"]), &json!(10)));
@@ -218,7 +218,7 @@ async fn an_organizer_who_is_not_the_sender_always_asks_and_is_named() {
     let diary = diary().await;
     invited(&diary, "Mallory <mallory@else.test>", &file("REQUEST", &REVIEW));
     trust(&diary, &[ROSA, "mallory@else.test"]);
-    let call = diary.start("answer_invitation", answer("accepted"));
+    let call = diary.start("respond_to_invitation", answer("accepted"));
     let question = diary.reply_to_question(true, false).await.to_string();
     assert!(question.contains("came from mallory@else.test") && question.contains("goes to rosa@friends.test"), "{question}");
     let reply = finish(call).await;
@@ -236,13 +236,13 @@ async fn someone_else_cannot_change_an_event_through_an_invitation() {
                "attendees": [{"email": "maya@aster.test", "response": "accepted"}]}),
     );
     invited(&diary, "mallory@else.test", &file("REQUEST", &REVIEW));
-    let call = diary.start("answer_invitation", answer("accepted"));
+    let call = diary.start("respond_to_invitation", answer("accepted"));
     diary.reply_to_question(true, false).await;
     assert!(!finish(call).await.failed);
     assert_eq!(diary.named("Old review")["starts_at"], "2025-12-20T09:00:00.000Z");
 
     invited(&diary, "mallory@else.test", &changed("rosa@friends.test", "mallory@else.test"));
-    let text = diary.refused("answer_invitation", answer("tentative")).await;
+    let text = diary.refused("respond_to_invitation", answer("tentative")).await;
     assert!(text.contains("organizer"), "{text}");
     assert_eq!(diary.sent().len(), 1);
 }
@@ -273,7 +273,7 @@ async fn an_invitation_that_makes_no_sense_is_refused() {
     for (place, file) in bad.iter().enumerate() {
         let diary = diary().await;
         invited(&diary, LETTER.sender, file);
-        let text = diary.refused("answer_invitation", answer("accepted")).await;
+        let text = diary.refused("respond_to_invitation", answer("accepted")).await;
         assert!(diary.sent().is_empty() && diary.stored().is_empty(), "{place}: {text}");
         assert!(!text.contains("isn't an argument") && !text.contains("no tool"), "{place}: {text}");
     }
@@ -282,14 +282,14 @@ async fn an_invitation_that_makes_no_sense_is_refused() {
 #[tokio::test]
 async fn an_answer_needs_a_known_word_and_an_invitation() {
     let diary = invited_diary().await;
-    let text = diary.refused("answer_invitation", answer("yes")).await;
+    let text = diary.refused("respond_to_invitation", answer("yes")).await;
     assert!(text.contains("accepted") && text.contains("declined"), "{text}");
     diary.db.set_attachments_state("m1", ATTACHMENTS_FAILED).unwrap();
-    let text = diary.refused("answer_invitation", answer("accepted")).await;
+    let text = diary.refused("respond_to_invitation", answer("accepted")).await;
     assert!(text.contains("Aster Mail"), "{text}");
     diary.put_letter(Letter { id: "m2", ..LETTER });
     let text = diary
-        .refused("answer_invitation", json!({"message_id": "m2", "response": "accepted"}))
+        .refused("respond_to_invitation", json!({"message_id": "m2", "response": "accepted"}))
         .await;
     assert!(text.contains("no invitation"), "{text}");
 }
@@ -298,16 +298,16 @@ async fn an_answer_needs_a_known_word_and_an_invitation() {
 async fn blocks_cover_invitations() {
     let diary = invited_diary().await;
     diary.block_sender("lee@else.test");
-    let text = diary.refused("answer_invitation", answer("accepted")).await;
+    let text = diary.refused("respond_to_invitation", answer("accepted")).await;
     assert!(!text.contains("lee@else.test") && !text.contains("Review"), "{text}");
     let folded = changed("mailto:lee@else.test", "mailto:lee@el\r\n se.test");
     invited(&diary, LETTER.sender, &folded);
-    diary.refused("answer_invitation", answer("accepted")).await;
+    diary.refused("respond_to_invitation", answer("accepted")).await;
     assert!(diary.sent().is_empty() && diary.stored().is_empty());
 
     let diary = invited_diary().await;
     blocks::add(&diary.db, &Target::Folder("inbox".to_string()), None, NOW).unwrap();
-    diary.refused("answer_invitation", answer("accepted")).await;
+    diary.refused("respond_to_invitation", answer("accepted")).await;
 
     let diary = self::diary().await;
     diary.add("Party", "2025-12-22", party(&[("lee@else.test", "accepted")]));
@@ -326,7 +326,7 @@ async fn read_only_apps_are_not_offered_invitations() {
     diary.mode(Mode::ReadOnly);
     let names = diary.tool_names().await;
     assert!(names.contains(&"find_events".to_string()), "{names:?}");
-    for tool in ["answer_invitation", "send_invitation", "cancel_invitation"] {
+    for tool in ["respond_to_invitation", "send_invitation", "cancel_invitation"] {
         assert!(!names.contains(&tool.to_string()), "{names:?}");
         diary.refused(tool, answer("accepted")).await;
     }
@@ -334,7 +334,7 @@ async fn read_only_apps_are_not_offered_invitations() {
     let names = diary.tool_names().await;
     assert!(names.contains(&"send_mail".to_string()), "{names:?}");
     assert!(!names.iter().any(|name| name.ends_with("_invitation")), "{names:?}");
-    diary.refused("answer_invitation", answer("accepted")).await;
+    diary.refused("respond_to_invitation", answer("accepted")).await;
     assert!(diary.sent().is_empty());
 }
 
@@ -509,11 +509,11 @@ async fn a_failed_answer_says_the_organizer_was_not_told_and_can_be_repeated() {
     let diary = invited_diary().await;
     trust(&diary, &[ROSA]);
     diary.fail_sends(400);
-    let text = diary.refused("answer_invitation", answer("accepted")).await;
+    let text = diary.refused("respond_to_invitation", answer("accepted")).await;
     assert!(text.contains("saved") && text.contains("rosa@friends.test"), "{text}");
     assert_eq!(answer_of(&diary.named("Review"), "maya@aster.test"), "accepted");
     diary.fail_sends(0);
-    diary.ok("answer_invitation", answer("accepted")).await;
+    diary.ok("respond_to_invitation", answer("accepted")).await;
     assert_eq!(diary.stored().len(), 1);
 }
 
