@@ -1620,10 +1620,24 @@ mod tests {
         assert!(open_with(&r, None, b"wrong", &keys).is_err());
         assert!(open_with(&r, None, b"wrong", &[]).is_err());
 
-        let (nonce, _, ct, meta) = sealed_attachment("plain.png");
+        let (nonce, plain, ct, meta) = sealed_attachment("plain.png");
         let r = row(0, &ct, &nonce, meta.as_bytes(), &[0u8; 12]);
-        assert!(open_with(&r, None, b"pass", &keys).is_err());
-        assert!(open_with(&r, None, b"pass", &[]).is_err());
+        for storage_keys in [&keys[..], &[]] {
+            let open = |allowed| {
+                decrypt_attachment_with_storage_keys(
+                    &r,
+                    None,
+                    b"pass",
+                    None,
+                    &[],
+                    &ring(storage_keys),
+                    None,
+                    allowed,
+                )
+            };
+            assert!(open(false).is_err());
+            assert_eq!(open(true).unwrap().data, plain);
+        }
 
         let key = random_key();
         let data_nonce = random_nonce();
