@@ -191,3 +191,26 @@ async fn a_refusal_from_the_server_is_passed_on() {
     let text = office.refused("block_mail_from", ads()).await;
     assert!(text.contains("Nothing was changed") && text.contains(ADS), "{text}");
 }
+
+#[tokio::test]
+async fn a_block_whose_reply_is_lost_is_not_reported_as_no_change() {
+    let office = office().await;
+    office.replies_get_lost();
+    let text = office.refused("block_mail_from", ads()).await;
+    assert_eq!(office.blocked_senders().len(), 1);
+    assert!(text.contains("Aster couldn't confirm these changes. Check them before you try again."), "{text}");
+    assert!(text.contains(ADS) && !text.contains("Nothing was changed"), "{text}");
+    assert_eq!(office.outcomes().last().unwrap().2, Outcome::Failed);
+}
+
+#[tokio::test]
+async fn an_unblock_refused_after_its_first_entry_is_not_reported_as_no_change() {
+    let office = office().await;
+    office.blocked_sender(ADS_TOKEN, None, false);
+    office.blocked_sender("made+with/an-older-key=", Some(ADS_HASH), false);
+    office.server_refuses_after_one_change();
+    let text = office.refused("unblock_mail_from", ads()).await;
+    assert_eq!(office.blocked_senders().len(), 1);
+    assert!(text.contains("Aster couldn't confirm these changes. Check them before you try again."), "{text}");
+    assert!(!text.contains("Nothing was changed"), "{text}");
+}

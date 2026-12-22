@@ -1503,7 +1503,7 @@ async fn one_by_one(
     change: impl Fn(&str) -> (&'static str, Value),
 ) -> Result<Answer, Stop> {
     let account_id = account(ctx).await;
-    let mut problems = Vec::new();
+    let mut problems = Problems::default();
     let mut tried = 0;
     for group in ids.chunks(UPDATES_AT_ONCE) {
         if !may_go_on() {
@@ -1515,11 +1515,13 @@ async fn one_by_one(
             async move { email::set(ctx, args, &mut HashMap::new()).await }
         });
         for (id, result) in group.iter().zip(futures_util::future::join_all(calls).await) {
-            problems.extend(problem_in(id, result, key));
+            if let Some((is_refusal, reason)) = problem_in(result, id, key) {
+                problems.add(is_refusal, format!("[{id}] {reason}"));
+            }
         }
         tried += group.len();
     }
-    report(ids.len(), tried, done, &problems)
+    report(ids.len(), tried, done, problems)
 }
 
 async fn update(
@@ -1533,35 +1535,68 @@ async fn update(
 }
 
 fn problem_in(
-    id: &str,
     result: Result<Value, crate::jmap::dispatcher::MethodError>,
+    id: &str,
     key: &str,
-) -> Option<String> {
+) -> Option<(bool, String)> {
     let Ok(result) = result else {
-        return Some(format!("[{id}] Aster couldn't be reached."));
+        return Some((false, "Aster couldn't be reached.".to_string()));
     };
     let problem = result[key].get(id)?;
     let reason = problem["description"].as_str().unwrap_or("Aster didn't accept the change.");
-    Some(format!("[{id}] {}", text::line(reason, 200)))
+    Some((problem["type"] != "serverFail", text::line(reason, 200)))
 }
 
-fn report(asked: usize, tried: usize, done: &str, problems: &[String]) -> Result<Answer, Stop> {
-    let items = tried - problems.len();
-    let mut lines = problems.to_vec();
+const UNCONFIRMED: &str = "Aster couldn't confirm these changes. Check them before you try again.";
+
+#[derive(Default)]
+pub(super) struct Problems {
+    refused: Vec<String>,
+    unconfirmed: Vec<String>,
+}
+
+impl Problems {
+    pub(super) fn add(&mut self, is_refusal: bool, line: String) {
+        match is_refusal {
+            true => self.refused.push(line),
+            false => self.unconfirmed.push(line),
+        }
+    }
+
+    fn count(&self) -> usize {
+        self.refused.len() + self.unconfirmed.len()
+    }
+
+    pub(super) fn answer(&self, done: String, items: usize) -> Result<Answer, Stop> {
+        let mut parts = Vec::new();
+        if items > 0 {
+            parts.push(done);
+        }
+        if !self.unconfirmed.is_empty() {
+            parts.push(format!("{UNCONFIRMED}\n{}", self.unconfirmed.join("\n")));
+        }
+        if !self.refused.is_empty() {
+            let heading = if parts.is_empty() { "Nothing was changed." } else { "These weren't changed:" };
+            parts.push(format!("{heading}\n{}", self.refused.join("\n")));
+        }
+        let text = parts.join("\n");
+        if items == 0 {
+            return explain(text);
+        }
+        Ok(Answer { text, items })
+    }
+}
+
+fn report(asked: usize, tried: usize, done: &str, mut problems: Problems) -> Result<Answer, Stop> {
+    let items = tried - problems.count();
     if tried < asked {
-        lines.push(format!("This app's access ended or changed before the last {}.", count(asked - tried)));
+        problems.add(true, format!("This app's access ended or changed before the last {}.", count(asked - tried)));
     }
-    if lines.is_empty() {
-        return Ok(Answer { text: format!("{done} {}.", count(items)), items });
-    }
-    let list = lines.join("\n");
-    if items == 0 {
-        return explain(format!("Nothing was changed.\n{list}"));
-    }
-    Ok(Answer {
-        text: format!("{done} {items} of {asked} emails. These weren't changed:\n{list}"),
-        items,
-    })
+    let changed = match items == asked {
+        true => count(items),
+        false => format!("{items} of {asked} emails"),
+    };
+    problems.answer(format!("{done} {changed}."), items)
 }
 
 async fn label(

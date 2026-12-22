@@ -60,6 +60,8 @@ pub(super) struct Backend {
     aliases: Mutex<Vec<Value>>,
     blocked_senders: Mutex<Vec<Value>>,
     refusal: Mutex<Option<(u16, Value)>>,
+    fails_at: Mutex<Option<(&'static str, u16)>>,
+    replies_lost: AtomicBool,
     slow: AtomicBool,
     unreachable: Mutex<String>,
     vacation: Mutex<Value>,
@@ -131,6 +133,9 @@ impl Backend {
             Method::GET => (StatusCode::OK, Json(json!({"blocked_senders": *records, "total": records.len()}))),
             Method::POST => {
                 records.push(body);
+                if self.replies_lost.load(Ordering::SeqCst) {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"error": "no"})));
+                }
                 (StatusCode::OK, Json(json!({"success": true})))
             }
             _ => {
@@ -138,6 +143,9 @@ impl Backend {
                 let token = percent_encoding::percent_decode_str(asked).decode_utf8().unwrap();
                 let before = records.len();
                 records.retain(|record| record["sender_token"] != *token);
+                if let Some(then) = self.after_change.lock().unwrap().take() {
+                    then();
+                }
                 (StatusCode::OK, Json(json!({"success": records.len() < before})))
             }
         }
@@ -267,6 +275,9 @@ async fn answer(
     }
     if path.ends_with("/mail/v1/tags") {
         return (StatusCode::OK, Json(json!({"id": "srv-tag", "success": true})));
+    }
+    if let Some((_, status)) = backend.fails_at.lock().unwrap().filter(|(end, _)| path.ends_with(end)) {
+        return (StatusCode::from_u16(status).unwrap(), Json(json!({"error": "no"})));
     }
     if path.contains("/messages/") || path.contains("/drafts/") {
         if let Some(then) = backend.after_change.lock().unwrap().take() {
@@ -525,6 +536,20 @@ impl Office {
 
     pub(super) fn server_refuses(&self, status: u16, body: Value) {
         *self.backend.refusal.lock().unwrap() = Some((status, body));
+    }
+
+    pub(super) fn server_fails_at(&self, end: &'static str, status: u16) {
+        *self.backend.fails_at.lock().unwrap() = Some((end, status));
+    }
+
+    pub(super) fn replies_get_lost(&self) {
+        self.backend.replies_lost.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn server_refuses_after_one_change(&self) {
+        let backend = self.backend.clone();
+        let refuse = move || *backend.refusal.lock().unwrap() = Some((400, json!({"error": "not allowed"})));
+        *self.backend.after_change.lock().unwrap() = Some(Box::new(refuse));
     }
 
     pub(super) fn changes_take_a_while(&self) {
@@ -1822,4 +1847,46 @@ async fn always_allow_covers_only_the_people_the_question_named() {
     assert!(!Office::finish(call).await.failed);
     let allowed = people::always_allowed(&office.db, &office.app_id).unwrap();
     assert_eq!(allowed, ["lee@else.test"]);
+}
+
+const UNCONFIRMED: &str = "Aster couldn't confirm these changes. Check them before you try again.";
+
+#[tokio::test]
+async fn a_move_that_stops_halfway_is_not_reported_as_no_change() {
+    let office = office().await;
+    office.put(LETTER);
+    office.ok("create_folder", json!({"name": "Taxes"})).await;
+    office.server_fails_at("/metadata", 500);
+    let text = office.refused("move_mail", json!({"message_ids": ["m1"], "folder": "Taxes"})).await;
+    assert_eq!(office.asked_the_server("POST /bridge/v1/messages/bulk/labels").len(), 1);
+    assert!(text.starts_with(UNCONFIRMED) && text.contains("[m1]"), "{text}");
+    assert!(!text.contains("Nothing was changed") && !text.contains("weren't changed"), "{text}");
+    assert_eq!(office.outcomes().last().unwrap().2, Outcome::Failed);
+}
+
+#[tokio::test]
+async fn a_label_refused_after_another_was_saved_is_not_reported_as_no_change() {
+    let office = office().await;
+    office.put(LETTER);
+    office.ok("label_mail", json!({"message_ids": ["m1"], "add": ["Trips"]})).await;
+    office.server_fails_at("/bulk/tags/remove", 429);
+    let swap = json!({"message_ids": ["m1"], "add": ["Work"], "remove": ["Trips"]});
+    let text = office.refused("label_mail", swap).await;
+    assert!(text.starts_with(UNCONFIRMED) && !text.contains("Nothing was changed"), "{text}");
+
+    let text = office.refused("label_mail", json!({"message_ids": ["m1"], "remove": ["Trips"]})).await;
+    assert!(text.starts_with("Nothing was changed.") && !text.contains(UNCONFIRMED), "{text}");
+}
+
+#[tokio::test]
+async fn confirmed_and_unconfirmed_changes_are_told_apart() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "m2", folder: "archive", ..LETTER });
+    office.server_fails_at("/metadata", 500);
+    let text = office
+        .ok("move_mail", json!({"message_ids": ["m1", "m2"], "folder": "Archive"}))
+        .await;
+    assert!(text.contains("1 of 2 emails") && text.contains(UNCONFIRMED), "{text}");
+    assert!(text.contains("[m1]") && !text.contains("[m2]") && !text.contains("weren't changed"), "{text}");
 }
