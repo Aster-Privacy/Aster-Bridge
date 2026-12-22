@@ -109,6 +109,9 @@ pub enum Action {
     ScheduleMail(Recipients, MailContent),
     ListScheduled,
     CancelScheduled,
+    ReadVacation,
+    SetVacation,
+    StopVacation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -230,6 +233,9 @@ impl Action {
             Action::ScheduleMail(..) => "schedule_mail",
             Action::ListScheduled => "list_scheduled",
             Action::CancelScheduled => "cancel_scheduled",
+            Action::ReadVacation => "read_vacation",
+            Action::SetVacation => "set_vacation",
+            Action::StopVacation => "stop_vacation",
         }
     }
 
@@ -243,7 +249,10 @@ impl Action {
             | Action::SendMail(..)
             | Action::ScheduleMail(..)
             | Action::ListScheduled
-            | Action::CancelScheduled => Ability::WriteMail,
+            | Action::CancelScheduled
+            | Action::ReadVacation
+            | Action::SetVacation
+            | Action::StopVacation => Ability::WriteMail,
             Action::MoveMail
             | Action::LabelMail
             | Action::MarkMail
@@ -278,6 +287,7 @@ impl Action {
                 | Action::ReadRules
                 | Action::ReadAliases
                 | Action::ListScheduled
+                | Action::ReadVacation
         )
     }
 
@@ -297,6 +307,7 @@ impl Action {
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeAlias(_)
+                | Action::SetVacation
         )
     }
 
@@ -313,7 +324,8 @@ impl Action {
             Action::ChangeRule(RuleEffect::TouchesBlocked) => Some(AskReason::OpensBlocked),
             Action::SendMail(_, MailContent::Forwarded | MailContent::WithFiles)
             | Action::ScheduleMail(_, MailContent::Forwarded | MailContent::WithFiles)
-            | Action::ChangeRule(RuleEffect::ForwardsOrDeletes) => Some(AskReason::LeavesAccount),
+            | Action::ChangeRule(RuleEffect::ForwardsOrDeletes)
+            | Action::SetVacation => Some(AskReason::LeavesAccount),
             Action::SendMail(Recipients::SomeNew, _) | Action::ScheduleMail(Recipients::SomeNew, _) => {
                 Some(AskReason::NewRecipient)
             }

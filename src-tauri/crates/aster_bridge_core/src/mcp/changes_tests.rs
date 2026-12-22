@@ -58,6 +58,7 @@ pub(super) struct Backend {
     contacts_fail: AtomicBool,
     rules: Mutex<Vec<Value>>,
     aliases: Mutex<Vec<Value>>,
+    vacation: Mutex<Value>,
     refusal: Mutex<Option<(u16, Value)>>,
     slow: AtomicBool,
     plan_ended: AtomicBool,
@@ -125,6 +126,9 @@ impl Backend {
         {
             return (StatusCode::from_u16(status).unwrap(), Json(body));
         }
+        if path.contains("/vacation_reply") {
+            return self.away(method, body);
+        }
         let (list, name) = match path.contains("/mail-rules") {
             true => (&self.rules, "rules"),
             false => (&self.aliases, "aliases"),
@@ -156,6 +160,19 @@ impl Backend {
             _ => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),
         }
     }
+
+    fn away(&self, method: &Method, body: Value) -> (StatusCode, Json<Value>) {
+        let mut saved = self.vacation.lock().unwrap();
+        match method.as_str() {
+            "POST" => *saved = body,
+            "PATCH" if saved.is_null() => {
+                return (StatusCode::NOT_FOUND, Json(json!({"error": "not found"})));
+            }
+            "PATCH" => saved["is_enabled"] = body["is_enabled"].clone(),
+            _ => {}
+        }
+        (StatusCode::OK, Json(saved.clone()))
+    }
 }
 
 async fn answer(
@@ -177,7 +194,7 @@ async fn answer(
     if method == Method::PATCH && backend.slow.load(Ordering::SeqCst) {
         tokio::time::sleep(Duration::from_millis(500)).await;
     }
-    if path.contains("/mail/v1/mail-rules") || path.contains("/addresses/v1/aliases") {
+    if path.contains("/mail/v1/mail-rules") || path.contains("/addresses/v1/aliases") || path.contains("/vacation_reply") {
         return backend.settings(&method, &path, body);
     }
     if path.ends_with("/bridge/v1/send") {
@@ -446,6 +463,10 @@ impl Office {
             nonce.as_str().unwrap(),
         )
         .unwrap()
+    }
+
+    pub(super) fn has_vacation_reply(&self, reply: Value) {
+        *self.backend.vacation.lock().unwrap() = reply;
     }
 
     pub(super) fn server_refuses(&self, status: u16, body: Value) {

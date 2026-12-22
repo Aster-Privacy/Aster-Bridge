@@ -45,6 +45,7 @@ use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
 use super::rules;
 use super::scheduled;
 use super::text;
+use super::vacation::{self, Reply as VacationReply};
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -411,6 +412,7 @@ impl Gateway {
         let diary = self.calendar_for(change, approved.is_some()).await;
         let rules = self.rules_for(change).await;
         let aliases = self.aliases_for(change).await;
+        let vacation = self.vacation_for(change).await;
         let sent_lately = self.requests.sent_lately(&change.app.id, change.key);
         let change = change.clone();
         let downloads = self.downloads.clone();
@@ -443,6 +445,7 @@ impl Gateway {
                 .map_err(Stop::Explain)
                 .and_then(|args| {
                     let blocks = BlockSet::load(db, &app.id)?;
+                    let vacation = vacation.map_err(Stop::Explain)?;
                     let desk = Desk {
                         mailbox: Mailbox::open(db, &blocks),
                         blocks: &blocks,
@@ -450,6 +453,7 @@ impl Gateway {
                         calendar: &diary.map_err(Stop::Explain)?,
                         rules: &rules.map_err(Stop::Explain)?,
                         aliases: &aliases.map_err(Stop::Explain)?,
+                        vacation: vacation.as_ref(),
                         now,
                         db,
                         app_id: &app.id,
@@ -534,6 +538,20 @@ impl Gateway {
         aliases::load(&self.ctx).await.map_err(|error| {
             tracing::warn!("loading the aliases for an AI app failed: {error}");
             "Aster couldn't load the aliases. Try again in a moment.".to_string()
+        })
+    }
+
+    async fn vacation_for(&self, change: &Change) -> Result<Option<VacationReply>, String> {
+        let needed = matches!(
+            change.action,
+            Action::ReadVacation | Action::SetVacation | Action::StopVacation
+        );
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(None);
+        }
+        vacation::load(&self.ctx).await.map_err(|error| {
+            tracing::warn!("loading the vacation reply for an AI app failed: {error}");
+            "Aster couldn't load the vacation reply. Try again in a moment.".to_string()
         })
     }
 
@@ -795,7 +813,7 @@ fn changes(
             action,
             Action::DeleteForever | Action::DeleteContact | Action::DeleteRule | Action::DeleteAlias
         ),
-        open_world: matches!(action, Action::SendMail(..) | Action::ScheduleMail(..)),
+        open_world: matches!(action, Action::SendMail(..) | Action::ScheduleMail(..) | Action::SetVacation),
     };
     Offer {
         action,
@@ -1326,6 +1344,40 @@ fn offers() -> Vec<Offer> {
             "Cancel a scheduled email",
             "Cancels an email that is still waiting, so it isn't sent.",
             fields(json!({"scheduled_id": scheduled_id}), &["scheduled_id"]),
+        ),
+        changes(
+            Action::ReadVacation,
+            vacation::find_vacation_reply,
+            "find_vacation_reply",
+            "Read the vacation reply",
+            "Shows the user's automatic vacation reply, its dates, and whether it's on.",
+            fields(json!({}), &[]),
+        ),
+        changes(
+            Action::SetVacation,
+            vacation::set_vacation_reply,
+            "set_vacation_reply",
+            "Turn on a vacation reply",
+            "Turns on an automatic answer to everyone who emails the user. Aster Bridge always asks the user first. \
+             Anything left out keeps its saved value, except the dates.",
+            fields(
+                json!({
+                    "subject": {"type": "string", "description": "The subject of the automatic answer."},
+                    "body": {"type": "string", "description": "The text of the automatic answer, as plain text."},
+                    "start_date": {"type": "string", "description": "The first day, as YYYY-MM-DD in UTC. Without it, it starts now."},
+                    "end_date": {"type": "string", "description": "The last day, as YYYY-MM-DD in UTC. Without it, it stays on until it's turned off."},
+                    "only_outside_aster": {"type": "boolean", "description": "true to answer only people who don't use Aster."},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::StopVacation,
+            vacation::turn_off_vacation_reply,
+            "turn_off_vacation_reply",
+            "Turn off the vacation reply",
+            "Stops the automatic vacation reply. Its text stays saved.",
+            fields(json!({}), &[]),
         ),
     ]
 }

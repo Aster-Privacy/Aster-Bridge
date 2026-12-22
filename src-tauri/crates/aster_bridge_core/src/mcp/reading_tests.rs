@@ -755,6 +755,9 @@ async fn every_tool_describes_itself() {
             "list_scheduled",
             "change_scheduled_time",
             "cancel_scheduled",
+            "find_vacation_reply",
+            "set_vacation_reply",
+            "turn_off_vacation_reply",
             "check_request"
         ]
     );

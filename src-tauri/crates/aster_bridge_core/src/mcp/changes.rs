@@ -40,6 +40,7 @@ use super::requests::Preview;
 use super::rules::{self, SavedRule};
 use super::scheduled::{self, Booking};
 use super::text;
+use super::vacation::{self, Reply};
 use crate::address::{meta_address_text, split_address_list};
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -81,6 +82,8 @@ pub(super) enum Job {
     DeleteRule { id: String, name: String },
     SaveAlias(SavedAlias),
     DeleteAlias { id: String, address: String },
+    SetVacation(Reply),
+    StopVacation,
     Schedule(Booking),
     CancelScheduled { app_id: String, id: String },
     Tell { text: String, items: usize },
@@ -118,6 +121,7 @@ pub(super) struct Desk<'a> {
     pub calendar: &'a Diary,
     pub rules: &'a [Value],
     pub aliases: &'a [Alias],
+    pub vacation: Option<&'a Reply>,
     pub now: i64,
     pub db: &'a Database,
     pub app_id: &'a str,
@@ -897,6 +901,8 @@ pub(super) async fn carry_out(
         Job::DeleteAlias { id, address } => aliases::delete(ctx, id, address).await,
         Job::Schedule(booking) => scheduled::book(&ctx.db, booking, may_go_on),
         Job::CancelScheduled { app_id, id } => scheduled::cancel(&ctx.db, app_id, id),
+        Job::SetVacation(reply) => vacation::set(ctx, reply, may_go_on).await,
+        Job::StopVacation => vacation::stop(ctx).await,
         Job::Tell { text, items } => Ok(Answer { text: text.clone(), items: *items }),
     }
 }

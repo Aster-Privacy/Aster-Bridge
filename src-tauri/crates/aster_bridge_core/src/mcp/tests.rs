@@ -64,7 +64,7 @@ fn all_abilities(mode: Mode) -> Access {
     }
 }
 
-const READS: [Action; 10] = [
+const READS: [Action; 11] = [
     Action::ListFolders,
     Action::SearchMail,
     Action::ReadMessage,
@@ -75,9 +75,10 @@ const READS: [Action; 10] = [
     Action::ReadRules,
     Action::ReadAliases,
     Action::ListScheduled,
+    Action::ReadVacation,
 ];
 
-const UNDOABLE_CHANGES: [Action; 12] = [
+const UNDOABLE_CHANGES: [Action; 13] = [
     Action::SaveDraft,
     Action::MoveMail,
     Action::LabelMail,
@@ -90,6 +91,7 @@ const UNDOABLE_CHANGES: [Action; 12] = [
     Action::ChangeRule(RuleEffect::SortsMail),
     Action::ChangeAlias(AliasEffect::Adjusts),
     Action::CancelScheduled,
+    Action::StopVacation,
 ];
 
 const SENDS_TO_KNOWN: [Action; 2] = [
@@ -102,7 +104,8 @@ const SENDS_TO_ALLOWED: [Action; 2] = [
     Action::ScheduleMail(Recipients::AlwaysAllowed, MailContent::Written),
 ];
 
-const RISKY_CHANGES: [(Action, AskReason); 17] = [
+const RISKY_CHANGES: [(Action, AskReason); 18] = [
+    (Action::SetVacation, AskReason::LeavesAccount),
     (
         Action::ScheduleMail(Recipients::SomeNew, MailContent::Written),
         AskReason::NewRecipient,

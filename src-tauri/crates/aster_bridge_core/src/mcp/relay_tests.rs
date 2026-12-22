@@ -127,6 +127,7 @@ async fn an_ai_app_connects_and_reads_mail() {
                 "forward_message",
                 "schedule_mail",
                 "change_scheduled_time",
+                "set_vacation_reply",
             ]
             .iter()
             .any(|name| tool["name"] == *name);

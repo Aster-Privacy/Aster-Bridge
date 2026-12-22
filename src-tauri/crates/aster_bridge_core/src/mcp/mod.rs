@@ -40,6 +40,7 @@ pub mod relay;
 mod rules;
 pub mod requests;
 pub(crate) mod scheduled;
+mod vacation;
 pub mod setup;
 pub mod text;
 
@@ -75,6 +76,8 @@ mod requests_tests;
 mod rules_tests;
 #[cfg(test)]
 mod scheduled_tests;
+#[cfg(test)]
+mod vacation_tests;
 #[cfg(test)]
 mod setup_tests;
 #[cfg(test)]
