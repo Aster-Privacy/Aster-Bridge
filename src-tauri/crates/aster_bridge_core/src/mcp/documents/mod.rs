@@ -34,7 +34,9 @@ mod zip;
 pub(super) use budget::{Budget, LONGEST_CALL};
 pub use child::{asked, serve, CHILD_ARGUMENT};
 #[cfg(test)]
-pub(super) use launch::{ask_in_turn, ask_with, Turns};
+pub(super) use launch::{ask_in_turn, Turns};
+#[cfg(all(test, unix))]
+pub(super) use launch::ask_with;
 
 const MOST_BYTES: usize = 32 << 20;
 const MOST_TEXT: usize = 2_000_000;
