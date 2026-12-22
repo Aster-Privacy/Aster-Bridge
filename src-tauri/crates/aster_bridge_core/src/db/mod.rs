@@ -4153,6 +4153,59 @@ impl Database {
         self.with_conn(|conn| Ok(conn.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])? > 0))
     }
 
+    /// Like `jmap_changes_since`, but returns at most `limit` changes unless
+    /// the changes of a single state are more than that. A state is a unit: a
+    /// sync batch is logged under one state, so cutting inside it would skip
+    /// the rest of the batch for a client that continues from the new state.
+    pub fn jmap_changes_since_whole_states(
+        &self,
+        ty: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
+        let limit = limit.clamp(1, 500);
+        let (_, _, too_old, _) = self.jmap_changes_since(ty, since)?;
+        if too_old {
+            return Ok((Vec::new(), since, true, false));
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT object_id, op, state FROM jmap_change_log
+                 WHERE type = ?1 AND state > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let mut rows = stmt
+                .query_map(rusqlite::params![ty, since, limit as i64 + 1], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let has_more = rows.len() > limit;
+            if has_more {
+                let first_dropped = rows[limit].2;
+                rows.truncate(limit);
+                if rows.last().is_some_and(|r| r.2 == first_dropped) {
+                    let keep = rows.iter().take_while(|r| r.2 != first_dropped).count();
+                    if keep > 0 {
+                        rows.truncate(keep);
+                    } else {
+                        let mut all = conn.prepare(
+                            "SELECT object_id, op, state FROM jmap_change_log
+                             WHERE type = ?1 AND state = ?2 ORDER BY seq ASC",
+                        )?;
+                        rows = all
+                            .query_map(rusqlite::params![ty, first_dropped], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                    }
+                }
+            }
+            let new_state = rows.last().map(|(_, _, s)| *s).unwrap_or(since);
+            let entries = rows.into_iter().map(|(id, op, _)| (id, op)).collect();
+            Ok((entries, new_state, false, has_more))
+        })
+    }
+
     pub fn jmap_blob_put(
         &self,
         blob_id: &str,

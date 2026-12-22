@@ -143,6 +143,14 @@ pub async fn download(
         return respond(body, "message/rfc822", &name);
     }
 
+    if let Some(aster_id) = parse_body_blob_id(&blob_id) {
+        if let Ok(Some(m)) = state.ctx.db.get_cached_message(aster_id) {
+            let (text, is_html) = mime::text_part(&m);
+            let content_type = if is_html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
+            return respond(text.into_bytes(), content_type, &name);
+        }
+    }
+
     problem(StatusCode::NOT_FOUND, "blob not found")
 }
 
@@ -178,6 +186,17 @@ pub fn parse_attachment_blob_id(blob_id: &str) -> Option<(&str, i64)> {
         return None;
     }
     Some((aster_id, seq.parse().ok()?))
+}
+
+/// The blob id of the text body of a message, which is what the body part
+/// that `Email/get` lists refers to. The blob id of the message itself is the
+/// whole message.
+pub fn body_blob_id(aster_id: &str) -> String {
+    format!("{}_body", aster_id)
+}
+
+pub fn parse_body_blob_id(blob_id: &str) -> Option<&str> {
+    blob_id.strip_suffix("_body").filter(|id| !id.is_empty())
 }
 
 fn build_blob_response(data: Vec<u8>, content_type: &str, name: &str) -> Response {
@@ -274,6 +293,15 @@ fn sha256_hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_body_of_a_message_has_a_blob_id_of_its_own() {
+        assert_eq!(body_blob_id("msg-1"), "msg-1_body");
+        assert_eq!(parse_body_blob_id("msg-1_body"), Some("msg-1"));
+        assert_eq!(parse_body_blob_id("msg-1"), None);
+        assert_eq!(parse_body_blob_id("_body"), None);
+        assert_eq!(parse_attachment_blob_id("msg-1_body"), None);
+    }
 
     #[test]
     fn a_blob_response_cannot_run_as_a_page_on_the_local_origin() {

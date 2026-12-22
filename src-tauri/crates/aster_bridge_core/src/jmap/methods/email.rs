@@ -13,23 +13,19 @@ use serde_json::{json, Value};
 
 use crate::db::{CachedAttachment, CachedMessage};
 use crate::jmap::dispatcher::MethodError;
+use crate::jmap::email_model::{
+    derive_bodies, header_property_value, headers_value, normalize_line_ends, parse_get_args,
+    parse_header_block, truncate_value, utc_date, GetOptions, HeaderList, Part, DEFAULT_PROPERTIES,
+};
 use crate::jmap::state::JmapContext;
 use crate::jmap::store;
 
 pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
-    let ids_field = args.get("ids");
-    let want: Vec<String> = if ids_field.map(|v| v.is_null()).unwrap_or(false) {
-        ctx.db.list_all_message_ids().unwrap_or_default()
-    } else {
-        ids_field
-            .and_then(|v| v.as_array())
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                    .collect::<Vec<_>>()
-            })
-            .unwrap_or_default()
+    let (ids, options) = parse_get_args(&args)?;
+    let want: Vec<String> = match ids {
+        None => ctx.db.list_all_message_ids().unwrap_or_default(),
+        Some(ids) => ids,
     };
     if want.len() > super::MAX_OBJECTS_IN_GET {
         return Err(MethodError::new(
@@ -37,35 +33,16 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
             format!("ids exceeds maxObjectsInGet ({})", super::MAX_OBJECTS_IN_GET),
         ));
     }
-    let properties = args
-        .get("properties")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect::<Vec<_>>()
-        });
-    let fetch_text = args
-        .get("fetchTextBodyValues")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false)
-        || properties
-            .as_ref()
-            .map(|p| p.iter().any(|s| s == "bodyValues" || s == "textBody" || s == "htmlBody"))
-            .unwrap_or(false);
 
     let label_to_id = store::label_to_mailbox_id_map(&ctx.db);
     let mut list = Vec::new();
     let mut not_found = Vec::new();
 
-    let wants = |name: &str| {
-        properties
-            .as_ref()
-            .map(|p| p.iter().any(|s| s == name))
-            .unwrap_or(true)
-    };
-    let with_body = fetch_text || wants("preview");
-    let mut messages = ctx.db.get_cached_messages(&want, with_body).unwrap_or_default();
+    let with_body = options.fetches_values()
+        || ["preview", "size", "bodyStructure", "textBody", "htmlBody", "attachments"]
+            .iter()
+            .any(|name| options.wants(name));
+    let messages = ctx.db.get_cached_messages(&want, with_body).unwrap_or_default();
     let stored: Vec<String> = messages
         .values()
         .filter(|m| crate::db::attachment_parts_known(m.attachments_state))
@@ -75,24 +52,13 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
         .db
         .get_attachment_meta_for_messages(&stored)
         .unwrap_or_default();
-    if !with_body && (wants("size") || wants("bodyStructure") || wants("attachments")) {
-        let size_requested = wants("size");
-        let needing_body: Vec<String> = attachment_meta
-            .iter()
-            .filter(|(_, parts)| size_requested || crate::message_render::has_inline_candidate(parts))
-            .map(|(id, _)| id.clone())
-            .collect();
-        if !needing_body.is_empty() {
-            messages.extend(ctx.db.get_cached_messages(&needing_body, true).unwrap_or_default());
-        }
-    }
 
     for id in &want {
         match messages.get(id) {
             Some(m) => {
                 let attachments = attachment_meta.get(id).map(Vec::as_slice).unwrap_or(&[]);
                 let stored_keywords = ctx.db.message_keywords(id).unwrap_or_default();
-                list.push(serialize_email(m, &label_to_id, &properties, fetch_text, attachments, &stored_keywords))
+                list.push(serialize_email(m, &label_to_id, &options, attachments, &stored_keywords))
             }
             None => not_found.push(id.clone()),
         }
@@ -107,11 +73,32 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
     }))
 }
 
+/// The id of a message-id header as a client sees it, without angle
+/// brackets. The bridge stores the header both with and without them.
+fn message_id_values(stored: &str) -> Value {
+    let mut ids = crate::smtp::reply_thread::message_ids(stored);
+    let bare = stored.trim();
+    if ids.is_empty() && !bare.is_empty() && !bare.contains(|c: char| c.is_whitespace() || c == '<' || c == '>') {
+        ids.push(bare.to_string());
+    }
+    if ids.is_empty() {
+        Value::Null
+    } else {
+        json!(ids)
+    }
+}
+
+fn collect_parts<'a>(part: &'a Part, out: &mut Vec<&'a Part>) {
+    out.push(part);
+    for sub in &part.sub_parts {
+        collect_parts(sub, out);
+    }
+}
+
 fn serialize_email(
     m: &CachedMessage,
     label_to_id: &HashMap<String, String>,
-    properties: &Option<Vec<String>>,
-    fetch_text: bool,
+    options: &GetOptions,
     attachments: &[CachedAttachment],
     stored_keywords: &[String],
 ) -> Value {
@@ -125,6 +112,7 @@ fn serialize_email(
     if m.flags & 4 != 0 { keywords.insert("$flagged".to_string(), json!(true)); }
     if m.flags & 8 != 0 { keywords.insert("$deleted".to_string(), json!(true)); }
     if m.flags & 16 != 0 { keywords.insert("$draft".to_string(), json!(true)); }
+    if m.flags & 32 != 0 { keywords.insert("$forwarded".to_string(), json!(true)); }
     for keyword in stored_keywords {
         keywords.entry(keyword.clone()).or_insert(json!(true));
     }
@@ -141,104 +129,130 @@ fn serialize_email(
     } else {
         m.body_text.as_ref().map_or(m.size, |body| body.len() as i64) + notice.len() as i64
     };
-    let message_id = meta.get("message_id").and_then(|v| v.as_str()).map(|s| s.to_string());
+    let message_id = meta.get("message_id").and_then(|v| v.as_str()).map(message_id_values);
     let attachment_count = meta
         .get("attachment_count")
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
 
-    let received_at = m
-        .date
-        .as_deref()
-        .map(|d| {
-            if chrono::DateTime::parse_from_rfc3339(d).is_ok() {
-                d.to_string()
-            } else if let Some(p) = crate::imap::server::parse_datetime_lenient(d) {
-                p.to_rfc3339()
-            } else {
-                chrono::Utc::now().to_rfc3339()
-            }
-        })
-        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339());
+    let stored_date = m.date.as_deref().and_then(utc_date);
+    let received_at = stored_date
+        .clone()
+        .unwrap_or_else(|| chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true));
 
     let from = parse_from(&m.sender);
     let to = parse_address_list(&m.recipients);
     let subject = m.subject.clone().unwrap_or_default();
 
-    let body_part_id = "1";
-    let body_part = json!({
-        "partId": body_part_id,
-        "blobId": m.aster_id,
-        "size": body_size,
-        "type": if is_html { "text/html" } else { "text/plain" },
-        "charset": "utf-8"
-    });
+    let header_props = options.header_props();
+    let part_headers = options.wants_part_headers();
+    let top_headers = if options.wants("headers") || !header_props.is_empty() || part_headers {
+        parse_header_block(&crate::jmap::mime::header_block(m, attachments))
+    } else {
+        Vec::new()
+    };
+    let rendered = (part_headers && !attachments.is_empty())
+        .then(|| crate::message_render::render_layout(m, attachments));
+    let headers_of = |section: &str| -> HeaderList {
+        rendered
+            .as_ref()
+            .and_then(|r| r.part_header(section))
+            .map(parse_header_block)
+            .unwrap_or_default()
+    };
+
+    let referenced = crate::message_render::inline_parts(attachments, is_html, m.body_text.as_deref());
+    let attachment_part = |section: String, a: &CachedAttachment| {
+        let inline = referenced.contains(&a.seq);
+        Part {
+            headers: headers_of(&section),
+            part_id: Some(section),
+            blob_id: Some(crate::jmap::blob::attachment_blob_id(&m.aster_id, a.seq)),
+            size: a.size,
+            name: Some(a.name.clone()),
+            content_type: a.content_type.clone(),
+            charset: a.content_type.starts_with("text/").then(|| "us-ascii".to_string()),
+            disposition: Some(if inline { "inline" } else { "attachment" }.to_string()),
+            cid: a
+                .content_id
+                .as_deref()
+                .map(|c| c.trim_start_matches('<').trim_end_matches('>').to_string()),
+            sub_parts: Vec::new(),
+        }
+    };
+    let text_part = |section: &str, headers: HeaderList| Part {
+        part_id: Some(section.to_string()),
+        blob_id: Some(crate::jmap::blob::body_blob_id(&m.aster_id)),
+        size: body_size,
+        headers,
+        content_type: if is_html { "text/html" } else { "text/plain" }.to_string(),
+        charset: Some("utf-8".to_string()),
+        ..Part::default()
+    };
+    let (inline_parts, regular_parts): (Vec<_>, Vec<_>) =
+        attachments.iter().partition(|a| referenced.contains(&a.seq));
+    let multipart = |content_type: &str, headers: HeaderList, sub_parts: Vec<Part>| Part {
+        headers,
+        content_type: content_type.to_string(),
+        sub_parts,
+        ..Part::default()
+    };
+    let body_structure = if attachments.is_empty() {
+        text_part("1", top_headers.clone())
+    } else if inline_parts.is_empty() {
+        let mut parts = vec![text_part("1", headers_of("1"))];
+        parts.extend(regular_parts.iter().enumerate().map(|(i, a)| attachment_part(format!("{}", i + 2), a)));
+        multipart("multipart/mixed", top_headers.clone(), parts)
+    } else if regular_parts.is_empty() {
+        let mut parts = vec![text_part("1", headers_of("1"))];
+        parts.extend(inline_parts.iter().enumerate().map(|(i, a)| attachment_part(format!("{}", i + 2), a)));
+        multipart("multipart/related", top_headers.clone(), parts)
+    } else {
+        let mut related = vec![text_part("1.1", headers_of("1.1"))];
+        related.extend(inline_parts.iter().enumerate().map(|(i, a)| attachment_part(format!("1.{}", i + 2), a)));
+        let mut parts = vec![multipart("multipart/related", headers_of("1"), related)];
+        parts.extend(regular_parts.iter().enumerate().map(|(i, a)| attachment_part(format!("{}", i + 2), a)));
+        multipart("multipart/mixed", top_headers.clone(), parts)
+    };
+    let message_size = crate::jmap::mime::message_size(m, attachments);
+    let bodies = derive_bodies(&body_structure);
 
     let mut body_values = serde_json::Map::new();
-    if fetch_text {
+    if options.fetches_values() {
         if let Some(body) = &m.body_text {
-            body_values.insert(
-                body_part_id.to_string(),
-                json!({
-                    "value": format!("{notice}{body}"),
-                    "isEncodingProblem": false,
-                    "isTruncated": false,
-                }),
-            );
+            let listed = |part: &Part, list: &[&Part]| list.iter().any(|p| p.part_id == part.part_id);
+            let mut all_parts = Vec::new();
+            collect_parts(&body_structure, &mut all_parts);
+            for part in all_parts.iter().filter(|p| p.content_type.starts_with("text/")) {
+                let wanted = options.fetch_all
+                    || (options.fetch_text && listed(part, &bodies.text))
+                    || (options.fetch_html && listed(part, &bodies.html));
+                if !wanted {
+                    continue;
+                }
+                let full = normalize_line_ends(&format!("{notice}{body}"));
+                let (value, truncated) = truncate_value(&full, options.max_body_value_bytes, is_html);
+                body_values.insert(
+                    part.part_id.clone().unwrap_or_default(),
+                    json!({"value": value, "isEncodingProblem": false, "isTruncated": truncated}),
+                );
+            }
         }
     }
 
-    let html_body = if is_html { vec![body_part.clone()] } else { vec![] };
-    let text_body = if !is_html { vec![body_part.clone()] } else { vec![] };
-    let referenced = crate::message_render::inline_parts(attachments, is_html, m.body_text.as_deref());
-    let attachment_parts: Vec<Value> = attachments
-        .iter()
-        .enumerate()
-        .map(|(i, a)| {
-            let inline = referenced.contains(&a.seq);
-            json!({
-                "partId": format!("{}", i + 2),
-                "blobId": crate::jmap::blob::attachment_blob_id(&m.aster_id, a.seq),
-                "size": a.size,
-                "name": a.name,
-                "type": a.content_type,
-                "charset": Value::Null,
-                "disposition": if inline { "inline" } else { "attachment" },
-                "cid": a.content_id.as_deref().map(|c| c.trim_start_matches('<').trim_end_matches('>')),
-            })
-        })
-        .collect();
-    let (message_size, body_structure) = if attachment_parts.is_empty() {
-        (json!(body_size), body_part.clone())
-    } else {
-        let mut sub_parts = vec![body_part.clone()];
-        sub_parts.extend(attachment_parts.iter().cloned());
-        (
-            json!(crate::message_render::rendered_size(m, attachments)),
-            json!({
-                "partId": Value::Null,
-                "blobId": Value::Null,
-                "type": "multipart/mixed",
-                "subParts": sub_parts,
-            }),
-        )
+    let project = |parts: &[&Part]| -> Value {
+        Value::Array(parts.iter().map(|p| p.project(&options.body_properties, false)).collect())
     };
 
-    let include_body_values = fetch_text
-        || properties
-            .as_ref()
-            .map(|p| p.iter().any(|s| s == "bodyValues"))
-            .unwrap_or(false);
-
-    let mut full_map = serde_json::Map::new();
-    full_map.insert("id".to_string(), json!(m.aster_id));
-    full_map.insert("blobId".to_string(), json!(m.aster_id));
-    full_map.insert("threadId".to_string(), json!(m.thread_id.as_deref().unwrap_or(&m.aster_id)));
-    full_map.insert("mailboxIds".to_string(), Value::Object(mailbox_ids));
-    full_map.insert("keywords".to_string(), Value::Object(keywords));
-    full_map.insert("size".to_string(), message_size);
-    full_map.insert("receivedAt".to_string(), json!(received_at));
-    full_map.insert("messageId".to_string(), json!(message_id.map(|m| vec![m])));
+    let mut full = serde_json::Map::new();
+    full.insert("id".to_string(), json!(m.aster_id));
+    full.insert("blobId".to_string(), json!(m.aster_id));
+    full.insert("threadId".to_string(), json!(m.thread_id.as_deref().unwrap_or(&m.aster_id)));
+    full.insert("mailboxIds".to_string(), Value::Object(mailbox_ids));
+    full.insert("keywords".to_string(), Value::Object(keywords));
+    full.insert("size".to_string(), json!(message_size));
+    full.insert("receivedAt".to_string(), json!(received_at));
+    full.insert("messageId".to_string(), message_id.unwrap_or(Value::Null));
     let message_id_list = |key: &str| -> Value {
         let ids = meta
             .get(key)
@@ -251,50 +265,53 @@ fn serialize_email(
             json!(ids)
         }
     };
-    full_map.insert("inReplyTo".to_string(), message_id_list("in_reply_to"));
-    full_map.insert("references".to_string(), message_id_list("references"));
-    full_map.insert("sender".to_string(), from.clone());
-    full_map.insert("from".to_string(), from);
-    full_map.insert("to".to_string(), to);
-    full_map.insert("cc".to_string(), meta_addresses(&meta, "cc"));
-    full_map.insert("bcc".to_string(), meta_addresses(&meta, "bcc"));
-    full_map.insert("replyTo".to_string(), meta_addresses(&meta, "reply_to"));
-    full_map.insert("subject".to_string(), json!(subject));
-    full_map.insert("sentAt".to_string(), json!(received_at));
-    full_map.insert("hasAttachment".to_string(), json!(attachment_count > 0 || !attachments.is_empty()));
+    full.insert("inReplyTo".to_string(), message_id_list("in_reply_to"));
+    full.insert("references".to_string(), message_id_list("references"));
+    full.insert("sender".to_string(), Value::Null);
+    full.insert("from".to_string(), from);
+    full.insert("to".to_string(), to);
+    full.insert("cc".to_string(), meta_addresses(&meta, "cc"));
+    full.insert("bcc".to_string(), meta_addresses(&meta, "bcc"));
+    full.insert("replyTo".to_string(), meta_addresses(&meta, "reply_to"));
+    full.insert("subject".to_string(), json!(subject));
+    full.insert("sentAt".to_string(), json!(stored_date));
+    full.insert("hasAttachment".to_string(), json!(attachment_count > 0 || !attachments.is_empty()));
     let preview = if notice.is_empty() {
         preview_of(m.body_text.as_deref(), is_html)
     } else {
         preview_of(Some(&notice), false)
     };
-    full_map.insert("preview".to_string(), json!(preview));
-    if include_body_values {
-        full_map.insert("bodyValues".to_string(), Value::Object(body_values));
+    full.insert("preview".to_string(), json!(preview));
+    full.insert("bodyValues".to_string(), Value::Object(body_values));
+    full.insert("textBody".to_string(), project(&bodies.text));
+    full.insert("htmlBody".to_string(), project(&bodies.html));
+    full.insert("attachments".to_string(), project(&bodies.attachments));
+    if options.wants("bodyStructure") {
+        full.insert("bodyStructure".to_string(), body_structure.project(&options.body_properties, true));
     }
-    full_map.insert("textBody".to_string(), json!(text_body));
-    full_map.insert("htmlBody".to_string(), json!(html_body));
-    full_map.insert("attachments".to_string(), Value::Array(attachment_parts));
-    full_map.insert("bodyStructure".to_string(), body_structure);
-    let full = Value::Object(full_map);
+    if options.wants("headers") {
+        full.insert("headers".to_string(), headers_value(&top_headers));
+    }
+    for (name, prop) in &header_props {
+        full.insert(name.clone(), header_property_value(&top_headers, prop));
+    }
 
-    if let Some(props) = properties {
-        if let Value::Object(map) = &full {
+    match &options.properties {
+        None => {
+            full.retain(|key, _| DEFAULT_PROPERTIES.contains(&key.as_str()));
+            Value::Object(full)
+        }
+        Some(props) => {
             let mut filtered = serde_json::Map::new();
-            filtered.insert("id".to_string(), map.get("id").cloned().unwrap_or(Value::Null));
+            filtered.insert("id".to_string(), full.get("id").cloned().unwrap_or(Value::Null));
             for p in props {
-                if p.eq_ignore_ascii_case("header:X-Aster-Sender-Verified")
-                    || p.eq_ignore_ascii_case("header:X-Aster-Sender-Verified:asText")
-                {
-                    let status = crate::message_render::sender_unverified(&meta).then_some("no");
-                    filtered.insert(p.clone(), json!(status));
-                } else if let Some(v) = map.get(p) {
+                if let Some(v) = full.get(p) {
                     filtered.insert(p.clone(), v.clone());
                 }
             }
-            return Value::Object(filtered);
+            Value::Object(filtered)
         }
     }
-    full
 }
 
 fn parse_from(s: &Option<String>) -> Value {
@@ -954,9 +971,16 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
+    let max_changes = match args.get("maxChanges") {
+        None | Some(Value::Null) => 500,
+        Some(v) => match v.as_u64() {
+            Some(n) if n > 0 => n.min(500) as usize,
+            _ => return Err(MethodError::invalid_args("maxChanges must be a positive integer")),
+        },
+    };
     let (entries, _partial_state, too_old, has_more) = ctx
         .db
-        .jmap_changes_since("Email", since)
+        .jmap_changes_since_whole_states("Email", since, max_changes)
         .map_err(|e| MethodError::new("serverError", e))?;
     if too_old {
         return Err(MethodError::new(
@@ -1586,6 +1610,24 @@ mod tests {
         (ctx, dir)
     }
 
+    fn flatten_parts(part: &Value, out: &mut Vec<Value>) {
+        out.push(part.clone());
+        for sub in part["subParts"].as_array().into_iter().flatten() {
+            flatten_parts(sub, out);
+        }
+    }
+
+    fn text_values() -> GetOptions {
+        GetOptions { fetch_text: true, ..GetOptions::default() }
+    }
+
+    fn selecting(props: &[&str]) -> GetOptions {
+        GetOptions {
+            properties: Some(props.iter().map(|p| p.to_string()).collect()),
+            ..GetOptions::default()
+        }
+    }
+
     fn ok(r: Result<Value, MethodError>) -> Value {
         match r {
             Ok(v) => v,
@@ -1815,7 +1857,7 @@ mod tests {
             .unwrap();
         ctx.db.set_attachments_state("st1", ATTACHMENTS_STORED).unwrap();
 
-        let structural = json!({"ids": ["st1"], "properties": ["bodyValues", "textBody", "htmlBody", "attachments", "bodyStructure", "hasAttachment", "size"]});
+        let structural = json!({"ids": ["st1"], "fetchTextBodyValues": true, "properties": ["bodyValues", "textBody", "htmlBody", "attachments", "bodyStructure", "hasAttachment", "size"]});
         let before = ok(get(&ctx, structural.clone()).await);
         let with_preview = ok(get(&ctx, json!({"ids": ["st1"], "properties": ["preview"]})).await);
         let after = ok(get(&ctx, structural).await);
@@ -1834,7 +1876,7 @@ mod tests {
         let m = cached("e1", "inbox");
         let mut label_to_id = HashMap::new();
         label_to_id.insert("inbox".to_string(), "mbx_inbox".to_string());
-        let v = serialize_email(&m, &label_to_id, &None, false, &[], &[]);
+        let v = serialize_email(&m, &label_to_id, &GetOptions::default(), &[], &[]);
         assert_eq!(v.get("id"), Some(&json!("e1")));
         assert_eq!(v.get("blobId"), Some(&json!("e1")));
         assert_eq!(v.get("threadId"), Some(&json!("thread-1")));
@@ -1864,8 +1906,9 @@ mod tests {
         m.body_text = Some("<p>see</p><img src=\"cid:shown@x\">".to_string());
         m.raw_headers = Some(json!({"is_html": true}).to_string());
         let parts = [photo_part(0, "<shown@x>"), photo_part(1, "<never-mentioned@x>")];
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &parts, &[]);
-        let sub_parts = v.pointer("/bodyStructure/subParts").and_then(|p| p.as_array()).unwrap();
+        let v = serialize_email(&m, &HashMap::new(), &selecting(&["bodyStructure"]), &parts, &[]);
+        let mut sub_parts = Vec::new();
+        flatten_parts(&v["bodyStructure"], &mut sub_parts);
         let disposition = |name: &str| {
             sub_parts
                 .iter()
@@ -1883,9 +1926,10 @@ mod tests {
         m.body_text = Some("<div>On Fri, someone wrote:</div>".to_string());
         m.raw_headers = Some(json!({"is_html": true}).to_string());
         let parts = [photo_part(0, "<a@x>"), photo_part(1, "<b@x>")];
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &parts, &[]);
-        let sub_parts = v.pointer("/bodyStructure/subParts").and_then(|p| p.as_array()).unwrap();
-        let named: Vec<_> = sub_parts.iter().filter(|p| p.get("name").is_some()).collect();
+        let v = serialize_email(&m, &HashMap::new(), &selecting(&["bodyStructure"]), &parts, &[]);
+        let mut sub_parts = Vec::new();
+        flatten_parts(&v["bodyStructure"], &mut sub_parts);
+        let named: Vec<_> = sub_parts.iter().filter(|p| !p["name"].is_null()).collect();
         assert_eq!(named.len(), 2);
         assert!(named.iter().all(|p| p["disposition"] == json!("attachment")));
     }
@@ -1897,7 +1941,7 @@ mod tests {
         let parts = [photo_part(0, "<shown@x>")];
         for meta in [json!({"is_html": false}), json!({"is_html": true, "sender_unverified": true})] {
             m.raw_headers = Some(meta.to_string());
-            let v = serialize_email(&m, &HashMap::new(), &None, true, &parts, &[]);
+            let v = serialize_email(&m, &HashMap::new(), &text_values(), &parts, &[]);
             assert_eq!(v["attachments"][0]["disposition"], "attachment");
             assert_eq!(v["textBody"][0]["type"], "text/plain");
         }
@@ -1914,7 +1958,7 @@ mod tests {
             })
             .to_string(),
         );
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
         assert_eq!(v.get("inReplyTo"), Some(&json!(["b@x.test"])));
         assert_eq!(v.get("references"), Some(&json!(["a@x.test", "b@x.test"])));
     }
@@ -1922,7 +1966,7 @@ mod tests {
     #[test]
     fn serialize_email_has_no_reply_ids_for_a_message_that_answers_nothing() {
         let m = cached("e4", "inbox");
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
         assert_eq!(v.get("inReplyTo"), Some(&Value::Null));
         assert_eq!(v.get("references"), Some(&Value::Null));
     }
@@ -1931,15 +1975,14 @@ mod tests {
     fn serialize_email_threadid_falls_back_to_id() {
         let mut m = cached("e2", "inbox");
         m.thread_id = None;
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
         assert_eq!(v.get("threadId"), Some(&json!("e2")));
     }
 
     #[test]
     fn serialize_email_property_selection() {
         let m = cached("e3", "inbox");
-        let props = Some(vec!["subject".to_string()]);
-        let v = serialize_email(&m, &HashMap::new(), &props, false, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &selecting(&["subject"]), &[], &[]);
         let obj = v.as_object().unwrap();
         assert!(obj.contains_key("id"));
         assert!(obj.contains_key("subject"));
@@ -1951,7 +1994,7 @@ mod tests {
     fn serialize_email_keywords_from_flags() {
         let mut m = cached("e4", "inbox");
         m.flags = 1 | 4 | 16;
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
         assert_eq!(v.pointer("/keywords/$seen"), Some(&json!(true)));
         assert_eq!(v.pointer("/keywords/$flagged"), Some(&json!(true)));
         assert_eq!(v.pointer("/keywords/$draft"), Some(&json!(true)));
@@ -1962,16 +2005,16 @@ mod tests {
     fn serialize_email_html_body_when_html() {
         let mut m = cached("e5", "inbox");
         m.raw_headers = Some(json!({"is_html": true}).to_string());
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
-        assert!(v.get("htmlBody").unwrap().as_array().unwrap().len() == 1);
-        assert!(v.get("textBody").unwrap().as_array().unwrap().is_empty());
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["htmlBody"][0]["type"], "text/html");
+        assert_eq!(v["textBody"], v["htmlBody"]);
     }
 
     #[test]
     fn serialize_email_reports_attachments_when_the_envelope_had_them() {
         let mut m = cached("e5a", "inbox");
         m.raw_headers = Some(json!({"is_html": false, "attachment_count": 2}).to_string());
-        let v = serialize_email(&m, &HashMap::new(), &None, false, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
         assert_eq!(v.get("hasAttachment"), Some(&json!(true)));
     }
 
@@ -1980,12 +2023,12 @@ mod tests {
         let mut m = cached("e5b", "inbox");
         m.raw_headers = Some(json!({"is_html": false, "attachment_count": 0}).to_string());
         assert_eq!(
-            serialize_email(&m, &HashMap::new(), &None, false, &[], &[]).get("hasAttachment"),
+            serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]).get("hasAttachment"),
             Some(&json!(false))
         );
         let legacy = cached("e5c", "inbox");
         assert_eq!(
-            serialize_email(&legacy, &HashMap::new(), &None, false, &[], &[]).get("hasAttachment"),
+            serialize_email(&legacy, &HashMap::new(), &GetOptions::default(), &[], &[]).get("hasAttachment"),
             Some(&json!(false))
         );
     }
@@ -1993,7 +2036,7 @@ mod tests {
     #[test]
     fn serialize_email_fetch_text_populates_body_values() {
         let m = cached("e6", "inbox");
-        let v = serialize_email(&m, &HashMap::new(), &None, true, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &text_values(), &[], &[]);
         assert_eq!(
             v.pointer("/bodyValues/1/value"),
             Some(&json!("this is the body text here"))
@@ -2005,20 +2048,23 @@ mod tests {
         let mut m = cached("e9", "inbox");
         m.raw_headers = Some(json!({"is_html": true, "sender_unverified": true}).to_string());
         m.body_text = Some("<p>hello</p>".to_string());
-        let v = serialize_email(&m, &HashMap::new(), &None, true, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &text_values(), &[], &[]);
         let value = v.pointer("/bodyValues/1/value").unwrap().as_str().unwrap();
         assert!(value.starts_with(crate::message_render::SENDER_UNVERIFIED_NOTE));
         assert!(value.contains("hello"));
         assert_eq!(v["textBody"][0]["type"], "text/plain");
-        assert_eq!(v["htmlBody"], json!([]));
-        assert_eq!(v["textBody"][0]["size"], value.len());
+        assert_eq!(v["htmlBody"][0]["type"], "text/plain");
+        assert_eq!(
+            v["textBody"][0]["size"],
+            crate::message_render::SENDER_UNVERIFIED_NOTE.len() + 4 + "<p>hello</p>".len()
+        );
         assert!(v["preview"].as_str().unwrap().starts_with("[Aster Bridge"));
         let field = "header:X-Aster-Sender-Verified:asText";
-        let props = Some(vec![field.to_string()]);
-        let marked = serialize_email(&m, &HashMap::new(), &props, false, &[], &[]);
+        let props = selecting(&[field]);
+        let marked = serialize_email(&m, &HashMap::new(), &props, &[], &[]);
         assert_eq!(marked[field], "no");
         m.raw_headers = None;
-        let ordinary = serialize_email(&m, &HashMap::new(), &props, false, &[], &[]);
+        let ordinary = serialize_email(&m, &HashMap::new(), &props, &[], &[]);
         assert_eq!(ordinary.get(field), Some(&Value::Null));
     }
 
@@ -2026,20 +2072,22 @@ mod tests {
     fn serialize_email_marks_unverified_sender_in_body_values() {
         let mut m = cached("e7", "inbox");
         m.raw_headers = Some(json!({"is_html": false, "sender_unverified": true}).to_string());
-        let v = serialize_email(&m, &HashMap::new(), &None, true, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &text_values(), &[], &[]);
         let value = v.pointer("/bodyValues/1/value").and_then(|v| v.as_str()).unwrap();
         assert!(value.starts_with(crate::message_render::SENDER_UNVERIFIED_NOTE));
-        assert!(value.ends_with("\r\n\r\nthis is the body text here"));
+        assert!(value.ends_with("\n\nthis is the body text here"));
+        assert!(!value.contains('\r'));
     }
 
     #[test]
     fn serialize_email_marks_a_message_stored_without_encryption() {
         let mut m = cached("e8", "inbox");
         m.raw_headers = Some(json!({"is_html": false, "not_end_to_end_encrypted": true}).to_string());
-        let v = serialize_email(&m, &HashMap::new(), &None, true, &[], &[]);
+        let v = serialize_email(&m, &HashMap::new(), &text_values(), &[], &[]);
         let value = v.pointer("/bodyValues/1/value").and_then(|v| v.as_str()).unwrap();
         assert!(value.starts_with(crate::message_render::NOT_END_TO_END_ENCRYPTED_NOTE));
-        assert!(value.ends_with("\r\n\r\nthis is the body text here"));
+        assert!(value.ends_with("\n\nthis is the body text here"));
+        assert!(!value.contains('\r'));
     }
 
     #[tokio::test]
@@ -2093,18 +2141,12 @@ mod tests {
 
     async fn get_one_by_one(ctx: &Arc<JmapContext>, args: Value) -> Value {
         let mut res = ok(get(ctx, args.clone()).await);
-        let properties = args.get("properties").and_then(|v| v.as_array()).map(|a| {
-            a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect::<Vec<_>>()
-        });
-        let fetch_text = args.get("fetchTextBodyValues").and_then(|v| v.as_bool()).unwrap_or(false)
-            || properties
-                .as_ref()
-                .map(|p| p.iter().any(|s| s == "bodyValues" || s == "textBody" || s == "htmlBody"))
-                .unwrap_or(false);
+        let options = parse_get_args(&args).unwrap().1;
         let label_to_id = store::label_to_mailbox_id_map(&ctx.db);
         let mut list = Vec::new();
         let mut not_found = Vec::new();
-        for id in args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()) {
+        let mut seen = std::collections::HashSet::new();
+        for id in args["ids"].as_array().unwrap().iter().map(|v| v.as_str().unwrap()).filter(|id| seen.insert(*id)) {
             match ctx.db.get_cached_message(id) {
                 Ok(Some(m)) => {
                     let attachments = if m.attachments_state == ATTACHMENTS_STORED {
@@ -2113,7 +2155,7 @@ mod tests {
                         Vec::new()
                     };
                     let stored_keywords = ctx.db.message_keywords(&m.aster_id).unwrap_or_default();
-                    list.push(serialize_email(&m, &label_to_id, &properties, fetch_text, &attachments, &stored_keywords))
+                    list.push(serialize_email(&m, &label_to_id, &options, &attachments, &stored_keywords))
                 }
                 _ => not_found.push(json!(id)),
             }
@@ -2197,11 +2239,11 @@ mod tests {
         ctx.db.set_attachments_state("s1", ATTACHMENTS_STORED).unwrap();
         for properties in [json!(["bodyStructure"]), json!(["attachments"]), json!(["bodyStructure", "hasAttachment"])] {
             let res = ok(get(&ctx, json!({"ids": ["s1"], "properties": properties})).await);
-            let parts = res["list"][0]
-                .pointer("/bodyStructure/subParts")
-                .or_else(|| res["list"][0].pointer("/attachments"))
-                .and_then(|p| p.as_array())
-                .unwrap_or_else(|| panic!("no parts for {}: {}", properties, res));
+            let mut parts = Vec::new();
+            match res["list"][0].get("bodyStructure") {
+                Some(structure) => flatten_parts(structure, &mut parts),
+                None => parts = res["list"][0]["attachments"].as_array().cloned().unwrap_or_default(),
+            }
             let disposition = |name: &str| parts.iter().find(|p| p["name"] == json!(name)).map(|p| p["disposition"].clone());
             assert_eq!(disposition("shown.jpeg"), Some(json!("inline")), "{}", properties);
             assert_eq!(disposition("extra.jpeg"), Some(json!("attachment")), "{}", properties);
@@ -2747,6 +2789,281 @@ mod tests {
         assert!(created.contains(&json!("a")));
         assert!(created.contains(&json!("b")));
         assert!(res["updated"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn changes_honour_max_changes_without_splitting_a_state() {
+        let (ctx, _d) = test_ctx();
+        ctx.db.jmap_change_log_append("Email", 1, "a", "created").unwrap();
+        ctx.db.jmap_change_log_append("Email", 2, "b", "created").unwrap();
+        ctx.db.jmap_change_log_append("Email", 2, "c", "created").unwrap();
+        ctx.db.jmap_change_log_append("Email", 3, "d", "created").unwrap();
+        ctx.db.jmap_state_bump("Email").unwrap();
+
+        let first = ok(changes(&ctx, json!({"sinceState": "0", "maxChanges": 2})).await);
+        assert_eq!(first["created"], json!(["a"]));
+        assert_eq!(first["hasMoreChanges"], json!(true));
+        assert_eq!(first["newState"], json!("1"));
+
+        let second = ok(changes(&ctx, json!({"sinceState": "1", "maxChanges": 2})).await);
+        let mut created: Vec<_> = second["created"].as_array().unwrap().iter().map(|v| v.as_str().unwrap().to_string()).collect();
+        created.sort();
+        assert_eq!(created, ["b", "c"]);
+        assert_eq!(second["hasMoreChanges"], json!(true));
+        assert_eq!(second["newState"], json!("2"));
+
+        let third = ok(changes(&ctx, json!({"sinceState": "2", "maxChanges": 2})).await);
+        assert_eq!(third["created"], json!(["d"]));
+        assert_eq!(third["hasMoreChanges"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn changes_reject_a_max_changes_that_is_not_positive() {
+        let (ctx, _d) = test_ctx();
+        for bad in [json!(0), json!(-1), json!("5"), json!(1.5)] {
+            let err = err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": bad})).await);
+            assert_eq!(err, "invalidArguments");
+        }
+    }
+
+    #[test]
+    fn message_ids_are_reported_without_angle_brackets() {
+        assert_eq!(message_id_values("<one@example.test>"), json!(["one@example.test"]));
+        assert_eq!(message_id_values("one@example.test"), json!(["one@example.test"]));
+        assert_eq!(message_id_values(" <one@example.test> "), json!(["one@example.test"]));
+        assert_eq!(message_id_values(""), Value::Null);
+        assert_eq!(message_id_values("two words"), Value::Null);
+        let mut m = cached("mid", "inbox");
+        m.raw_headers = Some(json!({"message_id": "<c@x.test>"}).to_string());
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["messageId"], json!(["c@x.test"]));
+        m.raw_headers = Some(json!({"message_id": null}).to_string());
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["messageId"], Value::Null);
+    }
+
+    #[test]
+    fn keywords_include_forwarded() {
+        let mut m = cached("fw", "inbox");
+        m.flags = 1 | 32;
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["keywords"], json!({"$seen": true, "$forwarded": true}));
+    }
+
+    #[test]
+    fn sender_is_only_the_sender_header_and_dates_are_utc() {
+        let mut m = cached("dt", "inbox");
+        m.date = Some("2026-05-21T12:00:00+02:00".to_string());
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["sender"], Value::Null);
+        assert_eq!(v["from"][0]["email"], "alice@example.com");
+        assert_eq!(v["receivedAt"], "2026-05-21T10:00:00Z");
+        assert_eq!(v["sentAt"], "2026-05-21T10:00:00Z");
+        m.date = Some("Thu, 21 May 2026 10:00:00 +0000".to_string());
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["receivedAt"], "2026-05-21T10:00:00Z");
+        m.date = None;
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["sentAt"], Value::Null);
+        assert!(v["receivedAt"].as_str().unwrap().ends_with('Z'));
+    }
+
+    #[tokio::test]
+    async fn get_lists_an_id_once_and_rejects_bad_arguments() {
+        let (ctx, _d) = test_ctx();
+        insert_msg(&ctx, &cached("d1", "inbox"));
+        let res = ok(get(&ctx, json!({"ids": ["d1", "d1", "gone", "gone"], "properties": ["subject"]})).await);
+        assert_eq!(res["list"].as_array().unwrap().len(), 1);
+        assert_eq!(res["notFound"], json!(["gone"]));
+        for bad in [
+            json!({}),
+            json!({"ids": "d1"}),
+            json!({"ids": ["d1"], "properties": ["subject", "nope"]}),
+            json!({"ids": ["d1"], "properties": ["header:From:asDate"]}),
+            json!({"ids": ["d1"], "bodyProperties": ["nope"]}),
+            json!({"ids": ["d1"], "fetchAllBodyValues": 1}),
+            json!({"ids": ["d1"], "maxBodyValueBytes": "9"}),
+        ] {
+            assert_eq!(err_kind(get(&ctx, bad.clone()).await), "invalidArguments", "{}", bad);
+        }
+    }
+
+    #[tokio::test]
+    async fn get_without_properties_returns_the_default_set() {
+        let (ctx, _d) = test_ctx();
+        insert_msg(&ctx, &cached("p1", "inbox"));
+        let res = ok(get(&ctx, json!({"ids": ["p1"]})).await);
+        let mut keys: Vec<&str> = res["list"][0].as_object().unwrap().keys().map(String::as_str).collect();
+        keys.sort_unstable();
+        let mut expected = crate::jmap::email_model::DEFAULT_PROPERTIES.to_vec();
+        expected.sort_unstable();
+        assert_eq!(keys, expected);
+        assert_eq!(res["list"][0]["bodyValues"], json!({}));
+    }
+
+    #[tokio::test]
+    async fn body_values_follow_the_fetch_arguments() {
+        let (ctx, _d) = test_ctx();
+        insert_msg(&ctx, &cached("v1", "inbox"));
+        let values = |args: Value| {
+            let ctx = ctx.clone();
+            async move {
+                let mut args = args;
+                args["ids"] = json!(["v1"]);
+                ok(get(&ctx, args).await)["list"][0]["bodyValues"].clone()
+            }
+        };
+        assert_eq!(values(json!({"properties": ["bodyValues", "textBody"]})).await, json!({}));
+        for flag in ["fetchTextBodyValues", "fetchHTMLBodyValues", "fetchAllBodyValues"] {
+            let got = values(json!({"properties": ["bodyValues"], flag: true})).await;
+            assert_eq!(
+                got,
+                json!({"1": {"value": "this is the body text here", "isEncodingProblem": false, "isTruncated": false}}),
+                "{}",
+                flag
+            );
+        }
+        let cut = values(json!({"fetchTextBodyValues": true, "maxBodyValueBytes": 7})).await;
+        assert_eq!(cut["1"]["value"], "this is");
+        assert_eq!(cut["1"]["isTruncated"], true);
+        let whole = values(json!({"fetchTextBodyValues": true, "maxBodyValueBytes": 26})).await;
+        assert_eq!(whole["1"]["isTruncated"], false);
+    }
+
+    #[test]
+    fn a_plain_body_is_listed_as_both_text_and_html_body() {
+        let m = cached("tb", "inbox");
+        let v = serialize_email(&m, &HashMap::new(), &GetOptions::default(), &[], &[]);
+        assert_eq!(v["textBody"], v["htmlBody"]);
+        assert_eq!(v["textBody"][0]["type"], "text/plain");
+        assert_eq!(v["textBody"][0]["partId"], "1");
+        assert_eq!(v["textBody"][0]["blobId"], "tb_body");
+        assert_eq!(v["blobId"], "tb");
+        assert_eq!(v["attachments"], json!([]));
+        for property in ["language", "location", "name", "disposition", "cid"] {
+            assert_eq!(v["textBody"][0].get(property), Some(&Value::Null), "{}", property);
+        }
+    }
+
+    #[test]
+    fn body_properties_choose_what_each_part_shows() {
+        let m = cached("bp", "inbox");
+        let mut options = selecting(&["textBody", "bodyStructure"]);
+        options.body_properties = Some(vec!["partId".to_string(), "type".to_string()]);
+        let v = serialize_email(&m, &HashMap::new(), &options, &[], &[]);
+        assert_eq!(v["textBody"], json!([{"partId": "1", "type": "text/plain"}]));
+        assert_eq!(v["bodyStructure"], json!({"partId": "1", "type": "text/plain"}));
+    }
+
+    fn pdf(seq: i64) -> CachedAttachment {
+        CachedAttachment {
+            seq,
+            name: format!("report{}.pdf", seq),
+            content_type: "application/pdf".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: 2048,
+            data: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn the_body_structure_mirrors_the_downloaded_message() {
+        let mut m = cached("bs", "inbox");
+        m.body_text = Some("<p>see</p><img src=\"cid:shown@x\">".to_string());
+        m.raw_headers = Some(json!({"is_html": true, "attachment_count": 2}).to_string());
+        let options = selecting(&["bodyStructure", "textBody", "htmlBody", "attachments", "hasAttachment"]);
+
+        let parts = [photo_part(0, "<shown@x>"), pdf(1)];
+        let v = serialize_email(&m, &HashMap::new(), &options, &parts, &[]);
+        let root = &v["bodyStructure"];
+        assert_eq!(root["type"], "multipart/mixed");
+        assert_eq!(root["partId"], Value::Null);
+        assert_eq!(root["blobId"], Value::Null);
+        assert_eq!(root["subParts"][0]["type"], "multipart/related");
+        assert_eq!(root["subParts"][0]["subParts"][0]["partId"], "1.1");
+        assert_eq!(root["subParts"][0]["subParts"][1]["disposition"], "inline");
+        assert_eq!(root["subParts"][1]["name"], "report1.pdf");
+        assert_eq!(v["htmlBody"][0]["partId"], "1.1");
+        assert_eq!(v["textBody"][0]["partId"], "1.1");
+        let attached: Vec<_> = v["attachments"].as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
+        assert_eq!(attached, [json!("IMG_0.jpeg"), json!("report1.pdf")]);
+        assert_eq!(v["hasAttachment"], true);
+
+        let rendered = crate::message_render::render_layout(&m, &parts);
+        assert!(rendered.header().contains("multipart/mixed"));
+        assert!(rendered.part_header("1").unwrap().contains("multipart/related"));
+
+        let only_files = serialize_email(&m, &HashMap::new(), &options, &[pdf(0)], &[]);
+        assert_eq!(only_files["bodyStructure"]["type"], "multipart/mixed");
+        assert_eq!(only_files["bodyStructure"]["subParts"][1]["partId"], "2");
+        let only_inline = serialize_email(&m, &HashMap::new(), &options, &[photo_part(0, "<shown@x>")], &[]);
+        assert_eq!(only_inline["bodyStructure"]["type"], "multipart/related");
+        assert_eq!(only_inline["bodyStructure"]["subParts"][1]["partId"], "2");
+    }
+
+    #[test]
+    fn the_size_is_that_of_the_downloaded_message() {
+        let mut m = cached("sz", "inbox");
+        m.raw_headers = Some(json!({"message_id": "<z@x.test>", "cc": "Dee <dee@example.test>", "in_reply_to": "<y@x.test>"}).to_string());
+        let v = serialize_email(&m, &HashMap::new(), &selecting(&["size"]), &[], &[]);
+        assert_eq!(v["size"], crate::jmap::mime::build_rfc5322(&m, &[]).len());
+        let parts = [pdf(0)];
+        let v = serialize_email(&m, &HashMap::new(), &selecting(&["size"]), &parts, &[]);
+        assert_eq!(v["size"], crate::message_render::rendered_size(&m, &parts));
+    }
+
+    #[test]
+    fn header_properties_read_the_headers_of_the_message() {
+        let mut m = cached("hd", "inbox");
+        m.subject = Some("Lunch".to_string());
+        m.raw_headers = Some(
+            json!({
+                "message_id": "<z@x.test>",
+                "in_reply_to": "<y@x.test>",
+                "cc": "Dee <dee@example.test>",
+                "reply_to": "list@example.test",
+            })
+            .to_string(),
+        );
+        let options = selecting(&[
+            "header:Subject",
+            "header:subject:asText",
+            "header:Message-ID:asMessageIds",
+            "header:In-Reply-To:asMessageIds:all",
+            "header:Cc:asAddresses",
+            "header:Reply-To:asGroupedAddresses",
+            "header:Date:asDate",
+            "header:X-Missing",
+            "header:X-Missing:all",
+            "headers",
+        ]);
+        let v = serialize_email(&m, &HashMap::new(), &options, &[], &[]);
+        assert_eq!(v["header:Subject"], " Lunch");
+        assert_eq!(v["header:subject:asText"], "Lunch");
+        assert_eq!(v["header:Message-ID:asMessageIds"], json!(["z@x.test"]));
+        assert_eq!(v["header:In-Reply-To:asMessageIds:all"], json!([["y@x.test"]]));
+        assert_eq!(v["header:Cc:asAddresses"], json!([{"name": "Dee", "email": "dee@example.test"}]));
+        assert_eq!(v["header:Reply-To:asGroupedAddresses"], json!([{"name": null, "addresses": [{"name": null, "email": "list@example.test"}]}]));
+        assert_eq!(v["header:Date:asDate"], "2026-05-21T10:00:00Z");
+        assert_eq!(v["header:X-Missing"], Value::Null);
+        assert_eq!(v["header:X-Missing:all"], json!([]));
+        let names: Vec<_> = v["headers"].as_array().unwrap().iter().map(|h| h["name"].as_str().unwrap().to_string()).collect();
+        assert!(names.starts_with(&["Date".to_string(), "From".to_string(), "To".to_string()]));
+        assert!(names.contains(&"Cc".to_string()) && names.contains(&"In-Reply-To".to_string()));
+    }
+
+    #[test]
+    fn part_headers_come_from_the_rendered_message() {
+        let mut m = cached("ph", "inbox");
+        m.raw_headers = Some(json!({"is_html": false, "attachment_count": 1}).to_string());
+        let mut options = selecting(&["bodyStructure"]);
+        options.body_properties = Some(vec!["partId".to_string(), "header:Content-Type:asText".to_string()]);
+        let v = serialize_email(&m, &HashMap::new(), &options, &[pdf(0)], &[]);
+        let sub_parts = v["bodyStructure"]["subParts"].as_array().unwrap();
+        assert_eq!(sub_parts[0]["header:Content-Type:asText"], "text/plain; charset=utf-8");
+        assert!(sub_parts[1]["header:Content-Type:asText"].as_str().unwrap().starts_with("application/pdf"));
+        assert!(v["bodyStructure"]["header:Content-Type:asText"].as_str().unwrap().starts_with("multipart/mixed"));
     }
 
     type CapturedCalls = Arc<tokio::sync::Mutex<Vec<(String, String, Value)>>>;

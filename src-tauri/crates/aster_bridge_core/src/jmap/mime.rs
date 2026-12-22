@@ -45,35 +45,59 @@ fn sanitize_header_block(raw: &str) -> String {
     out
 }
 
-pub fn build_rfc5322(m: &CachedMessage, attachments: &[CachedAttachment]) -> Vec<u8> {
-    let mut out = String::new();
+fn legacy_header_block(m: &CachedMessage) -> Option<String> {
+    m.raw_headers
+        .as_deref()
+        .filter(|h| looks_like_headers(h))
+        .map(sanitize_header_block)
+}
 
-    if let Some(h) = &m.raw_headers {
-        if looks_like_headers(h) {
-            out.push_str(&sanitize_header_block(h));
-            out.push_str("\r\n");
-            if let Some(b) = &m.body_text {
-                out.push_str(b);
-            }
-            return out.into_bytes();
+fn meta_of(m: &CachedMessage) -> serde_json::Value {
+    m.raw_headers
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(serde_json::Value::Null)
+}
+
+fn reply_header(meta: &serde_json::Value, key: &str, label: &str, out: &mut String) {
+    if let Some(v) = meta.get(key).and_then(|v| v.as_str()).map(sanitize_header_value) {
+        if !v.is_empty() {
+            out.push_str(&format!("{}: {}\r\n", label, v));
         }
     }
+}
 
-    if !attachments.is_empty() {
-        return crate::message_render::render_text(m, attachments).into_bytes();
-    }
+/// The notice that goes in front of the body, and whether the body is then
+/// still HTML. Both match what the IMAP rendering of the same message does.
+fn text_notice(m: &CachedMessage) -> (String, bool) {
+    let meta = meta_of(m);
+    let notice = crate::message_render::trust_notice(&meta);
+    let is_html = notice.is_empty() && parse_is_html(&m.raw_headers);
+    (notice, is_html)
+}
 
-    let is_html = parse_is_html(&m.raw_headers);
+fn synthesized_header(m: &CachedMessage) -> String {
+    let mut out = String::new();
+    let (_, is_html) = text_notice(m);
+    let meta = meta_of(m);
     let mid = parse_message_id(&m.raw_headers);
 
     if let Some(s) = &m.date {
-        out.push_str(&format!("Date: {}\r\n", sanitize_header_value(s)));
+        out.push_str(&format!(
+            "Date: {}\r\n",
+            sanitize_header_value(&crate::imap::server::date_header_rfc2822(s))
+        ));
     }
     if let Some(s) = &m.sender {
         out.push_str(&format!("From: {}\r\n", sanitize_header_value(s)));
     }
     if let Some(s) = &m.recipients {
         out.push_str(&format!("To: {}\r\n", sanitize_header_value(s)));
+    }
+    for (key, label) in [("cc", "Cc"), ("bcc", "Bcc"), ("reply_to", "Reply-To")] {
+        if let Some(v) = crate::address::meta_address_text(&meta, key).map(|v| sanitize_header_value(&v)) {
+            out.push_str(&format!("{}: {}\r\n", label, v));
+        }
     }
     if let Some(s) = &m.subject {
         out.push_str(&format!("Subject: {}\r\n", sanitize_header_value(s)));
@@ -85,7 +109,12 @@ pub fn build_rfc5322(m: &CachedMessage, attachments: &[CachedAttachment]) -> Vec
             out.push_str(&format!("Message-ID: <{}>\r\n", bare));
         }
     }
+    reply_header(&meta, "in_reply_to", "In-Reply-To", &mut out);
+    reply_header(&meta, "references", "References", &mut out);
     out.push_str("MIME-Version: 1.0\r\n");
+    if crate::message_render::sender_unverified(&meta) {
+        out.push_str("X-Aster-Sender-Verified: no\r\n");
+    }
     if is_html {
         out.push_str("Content-Type: text/html; charset=utf-8\r\n");
     } else {
@@ -93,8 +122,56 @@ pub fn build_rfc5322(m: &CachedMessage, attachments: &[CachedAttachment]) -> Vec
     }
     out.push_str("Content-Transfer-Encoding: 8bit\r\n");
     out.push_str("\r\n");
-    if let Some(b) = &m.body_text {
-        out.push_str(b);
+    out
+}
+
+/// The header block of the message, up to and including the blank line that
+/// ends it, exactly as `build_rfc5322` puts it in the downloaded message.
+pub fn header_block(m: &CachedMessage, attachments: &[CachedAttachment]) -> String {
+    if let Some(block) = legacy_header_block(m) {
+        return format!("{}\r\n", block);
+    }
+    if !attachments.is_empty() {
+        return crate::message_render::render_layout(m, attachments).header().to_string();
+    }
+    synthesized_header(m)
+}
+
+/// What the single text body of a message that has no attachments is
+/// downloaded as: the content and whether it is HTML.
+pub fn text_part(m: &CachedMessage) -> (String, bool) {
+    let (notice, is_html) = text_notice(m);
+    (format!("{}{}", notice, m.body_text.as_deref().unwrap_or_default()), is_html)
+}
+
+/// The number of octets `build_rfc5322` produces, which is the `size` of the
+/// message. With attachments it is the size the rendering reports, which
+/// counts attachments the bridge has not downloaded yet by their listed size.
+pub fn message_size(m: &CachedMessage, attachments: &[CachedAttachment]) -> usize {
+    if attachments.is_empty() {
+        build_rfc5322(m, &[]).len()
+    } else {
+        crate::message_render::rendered_size(m, attachments)
+    }
+}
+
+pub fn build_rfc5322(m: &CachedMessage, attachments: &[CachedAttachment]) -> Vec<u8> {
+    if let Some(block) = legacy_header_block(m) {
+        let mut out = block;
+        out.push_str("\r\n");
+        if let Some(b) = &m.body_text {
+            out.push_str(b);
+        }
+        return out.into_bytes();
+    }
+
+    if !attachments.is_empty() {
+        return crate::message_render::render_text(m, attachments).into_bytes();
+    }
+
+    let mut out = synthesized_header(m);
+    if m.body_text.is_some() {
+        out.push_str(&text_part(m).0);
     }
     out.into_bytes()
 }
@@ -190,6 +267,52 @@ mod tests {
         assert!(out.contains("MIME-Version: 1.0\r\n"));
         assert!(out.contains("Content-Type: text/plain; charset=utf-8\r\n"));
         assert!(out.contains("\r\n\r\nbody content"));
+    }
+
+    #[test]
+    fn build_rfc5322_keeps_the_copies_replies_and_references() {
+        let mut m = base_msg();
+        m.raw_headers = Some(
+            "{\"message_id\": \"mid-9@host\", \"cc\": \"Dee <d@c.com>\", \"reply_to\": \"r@c.com\", \"in_reply_to\": \"<p@host>\", \"references\": \"<q@host> <p@host>\"}"
+                .to_string(),
+        );
+        let out = String::from_utf8(build_rfc5322(&m, &[])).unwrap();
+        assert!(out.contains("Cc: Dee <d@c.com>\r\n"));
+        assert!(out.contains("Reply-To: r@c.com\r\n"));
+        assert!(out.contains("In-Reply-To: <p@host>\r\n"));
+        assert!(out.contains("References: <q@host> <p@host>\r\n"));
+    }
+
+    #[test]
+    fn build_rfc5322_puts_the_trust_notice_in_front_of_the_body() {
+        let mut m = base_msg();
+        m.raw_headers = Some("{\"is_html\": true, \"sender_unverified\": true}".to_string());
+        let out = String::from_utf8(build_rfc5322(&m, &[])).unwrap();
+        assert!(out.contains("X-Aster-Sender-Verified: no\r\n"));
+        assert!(out.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(out.contains(&format!("\r\n\r\n{}\r\n\r\nbody content", crate::message_render::SENDER_UNVERIFIED_NOTE)));
+    }
+
+    #[test]
+    fn the_header_block_and_text_part_match_the_downloaded_message() {
+        let mut m = base_msg();
+        m.raw_headers = Some("{\"is_html\": true, \"message_id\": \"mid-9@host\"}".to_string());
+        let whole = String::from_utf8(build_rfc5322(&m, &[])).unwrap();
+        let header = header_block(&m, &[]);
+        assert!(header.ends_with("\r\n\r\n"));
+        assert_eq!(whole, format!("{}{}", header, text_part(&m).0));
+        assert!(text_part(&m).1);
+        assert_eq!(message_size(&m, &[]), whole.len());
+        m.raw_headers = Some("From: raw@x.com\nSubject: Raw Subject\n".to_string());
+        assert_eq!(header_block(&m, &[]), "From: raw@x.com\r\nSubject: Raw Subject\r\n\r\n");
+    }
+
+    #[test]
+    fn build_rfc5322_writes_the_date_as_an_rfc_5322_date() {
+        let mut m = base_msg();
+        m.date = Some("2026-05-21T10:00:00Z".to_string());
+        let out = String::from_utf8(build_rfc5322(&m, &[])).unwrap();
+        assert!(out.starts_with("Date: Thu, 21 May 2026 10:00:00 +0000\r\n"), "{}", out);
     }
 
     #[test]
