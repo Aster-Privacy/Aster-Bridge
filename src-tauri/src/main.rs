@@ -141,7 +141,7 @@ struct BridgeStatusResponse {
     import_progress: Option<imap::append::ImportProgress>,
     port_conflict: Option<PortConflict>,
     insecure_sign_in: Option<sign_in_notice::InsecureSignIn>,
-    unverified_recipient_keys: i64,
+    unverified_recipient_keys: Vec<String>,
     update_required: bool,
     activates_at: Option<String>,
     activation_pending: bool,
@@ -264,7 +264,7 @@ async fn get_bridge_status(state: State<'_, AppState>) -> Result<BridgeStatusRes
         import_progress: imap::append::current_import_progress(),
         port_conflict: guard.port_conflict.clone(),
         insecure_sign_in: sign_in_notice::last_insecure(),
-        unverified_recipient_keys: guard.db.recipient_pin_unverified_notice_count().unwrap_or(0),
+        unverified_recipient_keys: guard.db.recipient_pin_unverified_notice_marks().unwrap_or_default(),
         update_required: aster_bridge_core::account_state::current()
             == aster_bridge_core::account_state::AccountState::UpdateRequired,
         activates_at: guard_status::held_activation(&guard.config.data_dir, connected),
@@ -2047,9 +2047,12 @@ fn dismiss_insecure_sign_in(seq: u64) {
 }
 
 #[tauri::command]
-async fn dismiss_unverified_recipient_keys(state: State<'_, AppState>) -> Result<(), String> {
+async fn dismiss_unverified_recipient_keys(
+    state: State<'_, AppState>,
+    shown: Vec<String>,
+) -> Result<(), String> {
     let db = state.0.lock().await.db.clone();
-    db.recipient_pin_dismiss_unverified_notice()
+    db.recipient_pin_dismiss_unverified_notice(&shown)
 }
 
 #[tauri::command]

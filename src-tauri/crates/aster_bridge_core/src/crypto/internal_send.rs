@@ -3722,14 +3722,14 @@ secret body
             ..Default::default()
         };
         db.recipient_pin_put(&pin_id, &server_minted).unwrap();
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 0);
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
         let sealed = seal().await.unwrap();
         assert_eq!(sealed["is_e2e_encrypted"], json!(true));
         let demoted = read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap();
         assert!(!demoted.address_rooted && !demoted.flagged);
         assert_eq!(demoted.root_evidence, ROOT_EVIDENCE_FIRST_CONTACT);
         assert_eq!(demoted.unverified_notice, UNVERIFIED_NOTICE_PENDING);
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 1);
+        assert_eq!(db.recipient_pin_unverified_notice_marks().unwrap().len(), 1);
         seal().await.unwrap();
         assert_eq!(read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap(), demoted);
 

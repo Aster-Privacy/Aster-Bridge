@@ -177,6 +177,30 @@ pub const UNVERIFIED_NOTICE_NONE: i64 = 0;
 pub const UNVERIFIED_NOTICE_PENDING: i64 = 1;
 pub const UNVERIFIED_NOTICE_SHOWN: i64 = 2;
 
+const NOTICE_MARK_DOMAIN: &[u8] = b"aster-bridge-key-notice-v1";
+
+pub fn notice_mark(
+    pin_id: &str,
+    identity_fingerprint: &str,
+    owner_fingerprint: &str,
+    pq_fingerprint: &str,
+    pending_identity: &str,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(NOTICE_MARK_DOMAIN);
+    for part in [
+        pin_id,
+        identity_fingerprint,
+        owner_fingerprint,
+        pq_fingerprint,
+        pending_identity,
+    ] {
+        hasher.update([0u8]);
+        hasher.update(part.as_bytes());
+    }
+    hex(&hasher.finalize())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PqTarget {
     pub public_key: Vec<u8>,
