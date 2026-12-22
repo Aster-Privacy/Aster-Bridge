@@ -392,7 +392,10 @@ impl ContactsStore {
             return Ok(PutOutcome::PreconditionFailed);
         }
 
-        let mut payload = super::vcard::vcard_to_contact(vcard);
+        let mut payload = super::vcard::vcard_to_contact_update(
+            vcard,
+            existing.as_ref().map(|entry| entry.vcard.as_str()),
+        );
         payload.insert(DAV_UID_FIELD.to_string(), Value::from(uid));
 
         let keys = self.keys().await?;
@@ -818,6 +821,107 @@ END:VCARD
         let keyring = store.keyring().await.unwrap();
         assert!(keyring.current.same_key(&b));
         assert!(keyring.previous.iter().any(|k| k.same_key(&a)));
+    }
+
+    async fn saved_after_put(pronouns: &str, line: &str) -> Value {
+        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
+        use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, FakeServer};
+        use axum::routing::get;
+
+        let raw_key = [3u8; 32];
+        let keys = ContactsKeys::from_raw(&raw_key);
+        let sealed = keys
+            .encrypt_data(&serde_json::json!({
+                "first_name": "Ada",
+                "last_name": "",
+                "emails": ["ada@example.com"],
+                "pronouns": pronouns,
+            }))
+            .unwrap();
+        let row = Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "id": "c1",
+            "contact_token": "token",
+            "encrypted_data": sealed.encrypted_data,
+            "data_nonce": sealed.data_nonce,
+            "integrity_hash": sealed.integrity_hash,
+            "data_version": CONTACT_DATA_VERSION,
+            "created_at": "2026-11-06T00:00:00Z",
+            "updated_at": "2026-11-06T00:00:00Z",
+        })));
+        let (list_row, get_row, put_row) = (row.clone(), row.clone(), row.clone());
+        let app = FakeServer::new(seal_vault(&vault_json("", raw_key, &[])), None)
+            .router()
+            .route(
+                "/contacts/v1",
+                get(move || {
+                    let row = list_row.clone();
+                    async move {
+                        let item = row.lock().unwrap().clone();
+                        axum::Json(serde_json::json!({ "items": [item], "has_more": false }))
+                    }
+                }),
+            )
+            .route(
+                "/contacts/v1/c1",
+                get(move || {
+                    let row = get_row.clone();
+                    async move { axum::Json(row.lock().unwrap().clone()) }
+                })
+                .put(move |axum::Json(body): axum::Json<Value>| {
+                    let row = put_row.clone();
+                    async move {
+                        let mut row = row.lock().unwrap();
+                        for field in ["encrypted_data", "data_nonce", "integrity_hash"] {
+                            row[field] = body[field].clone();
+                        }
+                        axum::Json(serde_json::json!({ "success": true }))
+                    }
+                }),
+            );
+        let base = spawn(app).await;
+        let store = ContactsStore::new(
+            Arc::new(ApiClient::new_with_base_url(&base)),
+            Arc::new(RwLock::new(session_with(Some(raw_key), None))),
+        );
+
+        let vcard = format!(
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ada\r\nORG:Acme\r\n{line}END:VCARD\r\n"
+        );
+        let outcome = store.put("c1", &vcard, &Preconditions::default()).await.unwrap();
+        assert!(matches!(outcome, PutOutcome::Stored(_, false)));
+
+        let row = row.lock().unwrap().clone();
+        let saved = keys
+            .decrypt_data(
+                row["encrypted_data"].as_str().unwrap(),
+                row["data_nonce"].as_str().unwrap(),
+            )
+            .unwrap();
+        assert_eq!(saved["company"], Value::from("Acme"));
+        saved
+    }
+
+    #[tokio::test]
+    async fn longer_saved_pronouns_survive_an_edit_to_another_field() {
+        let pronouns = "a".repeat(260);
+        let saved = saved_after_put(&pronouns, &format!("X-ASTER-PRONOUNS:{pronouns}\r\n")).await;
+        assert_eq!(saved["pronouns"], Value::from(pronouns));
+    }
+
+    #[tokio::test]
+    async fn saved_pronouns_survive_a_card_without_the_field() {
+        let saved = saved_after_put("they/them", "").await;
+        assert_eq!(saved["pronouns"], Value::from("they/them"));
+    }
+
+    #[tokio::test]
+    async fn an_edited_or_blank_pronouns_field_replaces_the_saved_value() {
+        let edited = "X-ASTER-PRONOUNS:they/them\r\nPRONOUNS:she/her\r\n";
+        let saved = saved_after_put("they/them", edited).await;
+        assert_eq!(saved["pronouns"], Value::from("she/her"));
+
+        let saved = saved_after_put("they/them", "X-ASTER-PRONOUNS:\r\n").await;
+        assert!(saved.get("pronouns").is_none());
     }
 
     #[test]
