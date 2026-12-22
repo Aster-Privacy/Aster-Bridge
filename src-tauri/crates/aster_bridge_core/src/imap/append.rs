@@ -200,6 +200,8 @@ fn received_day(ts: &DateTime<Utc>) -> String {
     format!("{}T12:00:00.000Z", ts.format("%Y-%m-%d"))
 }
 
+const ACCOUNT_KEYED_HASHES: i32 = 1;
+
 fn import_dedupe_hash(identity_key: &str, domain: &str, value: &str) -> String {
     let material = Zeroizing::new(format!("{}{}", identity_key, IMPORT_DEDUPE_KEY_VERSION));
     let key = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(material.as_bytes())));
@@ -1059,6 +1061,7 @@ async fn import_message(
                 &token,
                 &job_id,
                 &StoreImportedEmailsBody {
+                    hash_scheme: ACCOUNT_KEYED_HASHES,
                     emails: vec![ImportedEmail {
                         message_id_hash: &message.message_id_hash,
                         encrypted_envelope: &encrypted_envelope,

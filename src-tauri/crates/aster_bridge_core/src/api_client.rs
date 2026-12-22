@@ -476,6 +476,7 @@ pub struct ImportedEmail<'a> {
 #[derive(Debug, Serialize)]
 pub struct StoreImportedEmailsBody<'a> {
     pub emails: Vec<ImportedEmail<'a>>,
+    pub hash_scheme: i32,
 }
 
 #[derive(Debug, Deserialize)]
