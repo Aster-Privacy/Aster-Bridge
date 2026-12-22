@@ -33,6 +33,7 @@ mod webkit_sandbox;
 
 use aster_bridge_core::{api_client, auth, cert_trust, config, crypto, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
 
+use aster_bridge_core::mcp::documents;
 use aster_bridge_core::mcp::requests::Waiting;
 use aster_bridge_core::mcp::setup::{known_apps, KnownApp, Places};
 
@@ -2429,6 +2430,9 @@ impl aster_bridge_core::events::BridgeEvents for TauriEvents {
 }
 
 fn main() {
+    if documents::asked(std::env::args_os()) {
+        documents::serve();
+    }
     match ai_apps::relay_from(std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned())) {
         ai_apps::Relayed::No => {}
         ai_apps::Relayed::Yes(connection) => {

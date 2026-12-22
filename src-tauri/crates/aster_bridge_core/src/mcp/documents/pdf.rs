@@ -1,0 +1,245 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::collections::VecDeque;
+
+use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
+use hayro_interpret::hayro_cmap::{BfString, WritingMode};
+use hayro_interpret::hayro_syntax::page::Page;
+use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf};
+use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use hayro_interpret::{
+    interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, Paint, SoftMask, TransformExt,
+};
+
+use super::office::Output;
+use super::{Family, Problem, Reply};
+
+const MOST_PAGES: usize = 2_000;
+const MOST_LETTERS: usize = 500_000;
+const UNITS: f64 = 1000.0;
+const SMALLEST: f64 = 0.5;
+const USUAL_WIDTH: f64 = 0.5;
+const NEW_LINE: f64 = 0.5;
+const NEW_PART: f64 = 1.9;
+const WORD_GAP: f64 = 0.15;
+const COLUMN_GAP: f64 = 2.0;
+const DRAWN_AGAIN: usize = 300;
+const SAME_PLACE: f64 = 0.05;
+
+struct Letter {
+    text: String,
+    start: Point,
+    end: Point,
+    ahead: Vec2,
+    size: f64,
+}
+
+#[derive(Default)]
+struct Letters {
+    all: Vec<Letter>,
+    recent: VecDeque<(Point, u32)>,
+}
+
+struct Sight {
+    bounds: Rect,
+    seen: Letters,
+    unseen: Letters,
+    opacities: Vec<f32>,
+    left_out: bool,
+    has_picture: bool,
+    is_full: bool,
+}
+
+impl Letters {
+    fn is_drawn_again(&mut self, start: Point, code: u32, size: f64) -> bool {
+        let is_known = self
+            .recent
+            .iter()
+            .any(|(at, other)| *other == code && at.distance(start) < size * SAME_PLACE);
+        if self.recent.len() == DRAWN_AGAIN {
+            self.recent.pop_front();
+        }
+        self.recent.push_back((start, code));
+        is_known
+    }
+
+    fn write(&self, output: &mut Output) {
+        let mut before: Option<&Letter> = None;
+        for letter in &self.all {
+            if let Some(before) = before {
+                let gap = gap_between(before, letter);
+                if gap.starts_with('\n') {
+                    output.end_line();
+                }
+                if gap == "\n\n" {
+                    output.end_line();
+                }
+                let has_space = before.text.ends_with(char::is_whitespace) || letter.text.trim().is_empty();
+                if !gap.starts_with('\n') && !has_space {
+                    output.push(gap);
+                }
+            }
+            output.push(&letter.text);
+            before = Some(letter);
+        }
+        output.end_line();
+    }
+}
+
+fn gap_between(before: &Letter, letter: &Letter) -> &'static str {
+    let size = before.size.max(letter.size);
+    let step = letter.start - before.end;
+    let along = step.dot(before.ahead) / size;
+    let across = step.cross(before.ahead).abs() / size;
+    let is_turned = before.ahead.dot(letter.ahead) < 0.9;
+    match () {
+        _ if across > NEW_PART => "\n\n",
+        _ if across > NEW_LINE || is_turned => "\n",
+        _ if along > COLUMN_GAP => "\t",
+        _ if !(-1.0..=WORD_GAP).contains(&along) => " ",
+        _ => "",
+    }
+}
+
+fn text_of(glyph: &PositionedGlyph<'_>) -> Option<String> {
+    let text = match glyph.as_unicode()? {
+        BfString::Char(ch) => ch.to_string(),
+        BfString::String(text) => text,
+    };
+    Some(text.chars().filter(|ch| !ch.is_control() || *ch == '\t').collect())
+}
+
+fn width_of(glyph: &PositionedGlyph<'_>) -> f64 {
+    let width = match &**glyph {
+        Glyph::Outline(glyph) => glyph.advance_width(),
+        Glyph::Type3(glyph) => glyph.advance_width(),
+    };
+    width.map_or(USUAL_WIDTH, |width| f64::from(width) / UNITS)
+}
+
+fn is_clear(paint: &Paint<'_>) -> bool {
+    matches!(paint, Paint::Color(color) if color.to_rgba().to_rgba8()[3] == 0)
+}
+
+impl Sight {
+    fn see(&mut self, glyph: &PositionedGlyph<'_>, place: Affine, mode: WritingMode, is_seen: bool) {
+        let Some(text) = text_of(glyph).filter(|text| !text.is_empty()) else {
+            self.left_out = true;
+            return;
+        };
+        let start = place * Point::ORIGIN;
+        let up = place * Point::new(0.0, UNITS) - start;
+        let right = place * Point::new(UNITS, 0.0) - start;
+        let size = up.hypot();
+        let (ahead, length) = match mode {
+            WritingMode::Horizontal => (right, right.hypot() * width_of(glyph)),
+            WritingMode::Vertical => (-up, size),
+        };
+        let is_blank = text.trim().is_empty();
+        if !size.is_finite() || size < SMALLEST || ahead.hypot() == 0.0 || !self.bounds.contains(start) {
+            self.left_out |= !is_blank;
+            return;
+        }
+        let ahead = ahead.normalize();
+        let letters = if is_seen { &mut self.seen } else { &mut self.unseen };
+        if letters.all.len() == MOST_LETTERS {
+            self.is_full = true;
+            return;
+        }
+        if !letters.is_drawn_again(start, glyph.char_code(), size) {
+            letters.all.push(Letter { text, start, end: start + ahead * length, ahead, size });
+        }
+    }
+}
+
+impl<'a> Device<'a> for Sight {
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+
+    fn push_clip_path(&mut self, _: &ClipPath) {}
+
+    fn push_transparency_group(&mut self, opacity: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {
+        self.opacities.push(opacity);
+    }
+
+    fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
+        if is_clear(&props.paint) || self.opacities.iter().any(|opacity| *opacity <= 0.0) {
+            self.left_out = true;
+            return;
+        }
+        let is_seen = !matches!(mode, DrawMode::Invisible);
+        for glyph in run.glyphs() {
+            self.see(glyph, props.transform * glyph.transform(), run.writing_mode(), is_seen);
+        }
+    }
+
+    fn draw_image(&mut self, _: Image<'a, '_>, _: ImageDrawProps<'a>) {
+        self.has_picture = true;
+    }
+
+    fn pop_clip(&mut self) {}
+
+    fn pop_transparency_group(&mut self) {
+        self.opacities.pop();
+    }
+}
+
+fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>, output: &mut Output) {
+    let (width, height) = page.render_dimensions();
+    let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+    let start = page.initial_transform(true).to_kurbo();
+    let mut context = Context::new(start, bounds, cache, pdf.xref(), InterpreterSettings::default());
+    let mut sight = Sight {
+        bounds,
+        seen: Letters::default(),
+        unseen: Letters::default(),
+        opacities: Vec::new(),
+        left_out: false,
+        has_picture: false,
+        is_full: false,
+    };
+    interpret_page(page, &mut context, &mut sight);
+    let has_text = |letters: &Letters| letters.all.iter().any(|letter| !letter.text.trim().is_empty());
+    let (is_seen, is_unseen) = (has_text(&sight.seen), has_text(&sight.unseen));
+    output.left_out |= sight.left_out || is_seen && is_unseen || !is_seen && !is_unseen && sight.has_picture;
+    output.is_cut |= sight.is_full;
+    match is_seen {
+        true => sight.seen.write(output),
+        false => sight.unseen.write(output),
+    }
+}
+
+pub(super) fn read(data: Vec<u8>) -> Reply {
+    let pdf = Pdf::new(data).map_err(|error| match error {
+        LoadPdfError::Decryption(_) => Problem::Locked,
+        LoadPdfError::Invalid => Problem::Damaged,
+    })?;
+    let cache = InterpreterCache::new();
+    let mut output = Output::default();
+    for (at, page) in pdf.pages().iter().enumerate() {
+        if at == MOST_PAGES || output.is_cut {
+            output.is_cut = true;
+            break;
+        }
+        output.head(format!("Page {}:", at + 1));
+        read_page(&pdf, page, &cache, &mut output);
+    }
+    output.finish(Family::Pdf)
+}

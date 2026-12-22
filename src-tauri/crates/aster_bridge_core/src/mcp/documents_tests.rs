@@ -1,0 +1,596 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::ffi::OsString;
+use std::time::Duration;
+
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use miniz_oxide::deflate::compress_to_vec;
+use serde_json::json;
+
+use super::blocks::{self, Target};
+use super::changes_tests::{office, Office};
+use super::documents::{asked, read, Family, Problem, Reply, Turns, CHILD_ARGUMENT};
+use super::reading_tests::{LETTER, NOW};
+use crate::db::CachedAttachment;
+
+const WORD_TYPE: &str = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+const LINKS: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+const OLE_START: &[u8] = &[0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1];
+const DEFLATED: u16 = 8;
+const LOCKED: u16 = 1;
+
+struct Entry {
+    name: String,
+    flags: u16,
+    size: u32,
+    packed: Vec<u8>,
+}
+
+fn entry(name: &str, data: &[u8]) -> Entry {
+    Entry { name: name.to_string(), flags: 0, size: data.len() as u32, packed: compress_to_vec(data, 6) }
+}
+
+fn zip(entries: &[Entry]) -> Vec<u8> {
+    let (mut all, mut index) = (Vec::new(), Vec::new());
+    for entry in entries {
+        let at = all.len() as u32;
+        let mut about = Vec::new();
+        about.extend(20u16.to_le_bytes());
+        about.extend(entry.flags.to_le_bytes());
+        about.extend(DEFLATED.to_le_bytes());
+        about.extend([0; 8]);
+        about.extend((entry.packed.len() as u32).to_le_bytes());
+        about.extend(entry.size.to_le_bytes());
+        about.extend((entry.name.len() as u16).to_le_bytes());
+        about.extend([0; 2]);
+        all.extend(b"PK\x03\x04");
+        all.extend(&about);
+        all.extend(entry.name.as_bytes());
+        all.extend(&entry.packed);
+        index.extend(b"PK\x01\x02\x14\0");
+        index.extend(&about);
+        index.extend([0; 10]);
+        index.extend(at.to_le_bytes());
+        index.extend(entry.name.as_bytes());
+    }
+    let start = all.len() as u32;
+    all.extend(&index);
+    all.extend(b"PK\x05\x06\0\0\0\0");
+    all.extend((entries.len() as u16).to_le_bytes());
+    all.extend((entries.len() as u16).to_le_bytes());
+    all.extend((index.len() as u32).to_le_bytes());
+    all.extend(start.to_le_bytes());
+    all.extend([0; 2]);
+    all
+}
+
+fn package(parts: &[(&str, &str)]) -> Vec<u8> {
+    let entries: Vec<_> = parts.iter().map(|(name, text)| entry(name, text.as_bytes())).collect();
+    zip(&entries)
+}
+
+fn links(all: &[(&str, &str, &str)]) -> String {
+    let each: String = all
+        .iter()
+        .map(|(id, kind, target)| format!(r#"<Relationship Id="{id}" Type="{LINKS}/{kind}" Target="{target}"/>"#))
+        .collect();
+    format!("<?xml version=\"1.0\"?><Relationships>{each}</Relationships>")
+}
+
+fn word_with(document: &str, extra: &[(&str, &str, &str)]) -> Vec<u8> {
+    let root = links(&[("r1", "officeDocument", "word/document.xml")]);
+    let names: Vec<_> = extra.iter().map(|(kind, _, _)| format!("i{kind}")).collect();
+    let more: Vec<_> = extra.iter().zip(&names).map(|((kind, name, _), id)| (id.as_str(), *kind, *name)).collect();
+    let more = links(&more);
+    let paths: Vec<_> = extra.iter().map(|(_, name, _)| format!("word/{name}")).collect();
+    let mut parts = vec![
+        ("_rels/.rels", root.as_str()),
+        ("word/document.xml", document),
+        ("word/_rels/document.xml.rels", more.as_str()),
+    ];
+    parts.extend(paths.iter().zip(extra).map(|(path, (_, _, text))| (path.as_str(), *text)));
+    package(&parts)
+}
+
+fn word_xml(body: &str) -> String {
+    format!(r#"<w:document xmlns:w="w"><w:body>{body}</w:body></w:document>"#)
+}
+
+fn word(body: &str) -> Vec<u8> {
+    word_with(&word_xml(body), &[])
+}
+
+fn line(text: &str) -> String {
+    format!("<w:p><w:r><w:t>{text}</w:t></w:r></w:p>")
+}
+
+fn sheets(book: &str, strings: &str, styles: &str, all: &[&str]) -> Vec<u8> {
+    let root = links(&[("r1", "officeDocument", "xl/workbook.xml")]);
+    let names: Vec<_> = (1..=all.len()).map(|at| (format!("s{at}"), format!("worksheets/sheet{at}.xml"))).collect();
+    let mut found: Vec<_> = names.iter().map(|(id, name)| (id.as_str(), "worksheet", name.as_str())).collect();
+    found.push(("t", "sharedStrings", "sharedStrings.xml"));
+    found.push(("y", "styles", "styles.xml"));
+    let found = links(&found);
+    let paths: Vec<_> = names.iter().map(|(_, name)| format!("xl/{name}")).collect();
+    let mut parts = vec![
+        ("_rels/.rels", root.as_str()),
+        ("xl/workbook.xml", book),
+        ("xl/_rels/workbook.xml.rels", found.as_str()),
+        ("xl/sharedStrings.xml", strings),
+        ("xl/styles.xml", styles),
+    ];
+    parts.extend(paths.iter().zip(all).map(|(path, text)| (path.as_str(), *text)));
+    package(&parts)
+}
+
+fn slides(order: &str, all: &[&str], notes: &str) -> Vec<u8> {
+    let root = links(&[("r1", "officeDocument", "ppt/presentation.xml")]);
+    let names: Vec<_> = (1..=all.len()).map(|at| (format!("s{at}"), format!("slides/slide{at}.xml"))).collect();
+    let found: Vec<_> = names.iter().map(|(id, name)| (id.as_str(), "slide", name.as_str())).collect();
+    let found = links(&found);
+    let main = format!(r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst>{order}</p:sldIdLst></p:presentation>"#);
+    let paths: Vec<_> = names.iter().map(|(_, name)| format!("ppt/{name}")).collect();
+    let note_link = links(&[("n", "notesSlide", "../notesSlides/notesSlide1.xml")]);
+    let mut parts = vec![
+        ("_rels/.rels", root.as_str()),
+        ("ppt/presentation.xml", main.as_str()),
+        ("ppt/_rels/presentation.xml.rels", found.as_str()),
+        ("ppt/slides/_rels/slide1.xml.rels", note_link.as_str()),
+        ("ppt/notesSlides/notesSlide1.xml", notes),
+    ];
+    parts.extend(paths.iter().zip(all).map(|(path, text)| (path.as_str(), *text)));
+    package(&parts)
+}
+
+fn pdf_with(pages: &[&str], trailer: &str) -> Vec<u8> {
+    let kids: String = (0..pages.len()).map(|at| format!("{} 0 R ", 4 + at * 2)).collect();
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!("<< /Type /Pages /Count {} /Kids [ {kids}] >>", pages.len()),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+    ];
+    for (at, page) in pages.iter().enumerate() {
+        objects.push(format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents {} 0 R \
+             /Resources << /Font << /F1 3 0 R >> >> >>",
+            5 + at * 2
+        ));
+        objects.push(format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()));
+    }
+    let mut all = "%PDF-1.4\n".to_string();
+    let mut places = Vec::new();
+    for (at, object) in objects.iter().enumerate() {
+        places.push(all.len());
+        all.push_str(&format!("{} 0 obj\n{object}\nendobj\n", at + 1));
+    }
+    let start = all.len();
+    all.push_str(&format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1));
+    for place in places {
+        all.push_str(&format!("{place:010} 00000 n \n"));
+    }
+    let count = objects.len() + 1;
+    all.push_str(&format!("trailer\n<< /Size {count} /Root 1 0 R {trailer} >>\nstartxref\n{start}\n%%EOF"));
+    all.into_bytes()
+}
+
+fn pdf(pages: &[&str]) -> Vec<u8> {
+    pdf_with(pages, "")
+}
+
+fn at(x: u32, y: u32, text: &str) -> String {
+    format!("BT /F1 12 Tf {x} {y} Td ({text}) Tj ET ")
+}
+
+fn reply(ending: &str, data: &[u8]) -> Reply {
+    read(ending, "application/octet-stream", false, data).expect("a document")
+}
+
+#[track_caller]
+fn text(ending: &str, data: &[u8]) -> (String, bool) {
+    let contents = reply(ending, data).unwrap();
+    assert!(!contents.cut);
+    (contents.text, contents.left_out)
+}
+
+#[track_caller]
+fn problem(ending: &str, data: &[u8]) -> Problem {
+    reply(ending, data).unwrap_err()
+}
+
+#[test]
+fn a_word_file_is_read_in_order() {
+    let row = |cells: &str| format!("<w:tbl><w:tr>{cells}</w:tr></w:tbl>");
+    let cell = |text: &str| format!("<w:tc>{}</w:tc>", line(text));
+    let body = format!("{}{}{}", line("Hello &amp; welcome &#33;"), row(&(cell("Tea") + &cell("4"))), line("Bye"));
+    assert_eq!(text("docx", &word(&body)), ("Hello & welcome !\nTea\t4\nBye".to_string(), false));
+}
+
+#[test]
+fn word_headers_notes_and_comments_are_labeled() {
+    let part = |root: &str, text: &str| format!("<w:{root} xmlns:w=\"w\">{}</w:{root}>", line(text));
+    let (header, notes, comments) = (part("hdr", "Top"), part("footnotes", "Small print"), part("comments", "Nice"));
+    let data = word_with(
+        &word_xml(&line("Body")),
+        &[
+            ("header", "header1.xml", &header),
+            ("footnotes", "footnotes.xml", &notes),
+            ("comments", "comments.xml", &comments),
+        ],
+    );
+    let (text, _) = text("docx", &data);
+    assert_eq!(text, "Body\n\nHeader:\nTop\n\nFootnotes:\nSmall print\n\nComments:\nNice");
+}
+
+#[test]
+fn hidden_and_deleted_word_text_is_left_out() {
+    let hidden = [
+        "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r></w:p>",
+        "<w:p><w:r><w:rPr><w:rStyle w:val=\"Gone\"/></w:rPr><w:t>secret</w:t></w:r></w:p>",
+        "<w:p><w:pPr><w:pStyle w:val=\"Child\"/></w:pPr><w:r><w:t>secret</w:t></w:r></w:p>",
+        "<w:p><w:del><w:r><w:t>secret</w:t></w:r></w:del></w:p>",
+        "<w:p><w:moveFrom><w:r><w:t>secret</w:t></w:r></w:moveFrom></w:p>",
+        "<w:tbl><w:tr><w:trPr><w:hidden/></w:trPr><w:tc><w:p><w:r><w:t>secret</w:t></w:r></w:p></w:tc></w:tr></w:tbl>",
+    ];
+    let styles = "<w:styles xmlns:w=\"w\"><w:style w:styleId=\"Gone\"><w:rPr><w:vanish/></w:rPr></w:style>\
+                  <w:style w:styleId=\"Child\"><w:basedOn w:val=\"Gone\"/></w:style></w:styles>";
+    for body in hidden {
+        let data = word_with(&word_xml(&(line("Seen") + body)), &[("styles", "styles.xml", styles)]);
+        assert_eq!(text("docx", &data), ("Seen".to_string(), true), "{body}");
+    }
+    let shown = "<w:p><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t>Seen</w:t></w:r></w:p>";
+    assert_eq!(text("docx", &word(shown)), ("Seen".to_string(), false));
+}
+
+#[test]
+fn a_workbook_is_read_without_hidden_parts() {
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/><sheet name="Old" state="hidden" r:id="s2"/><sheet name="Older" state="veryHidden" r:id="s2"/></sheets></workbook>"#;
+    let strings = "<sst><si><t>Item</t></si><si><r><t>Green </t></r><r><t>tea</t></r></si></sst>";
+    let styles = r#"<styleSheet><cellXfs><xf numFmtId="0"/><xf numFmtId="14"/></cellXfs></styleSheet>"#;
+    let first = r#"<worksheet><cols><col min="4" max="4" hidden="1"/></cols><sheetData>
+        <row r="1"><c r="A1" t="s"><v>0</v></c><c r="C1" t="inlineStr"><is><t>Price</t></is></c><c r="D1"><v>99</v></c></row>
+        <row r="2"><c r="A2" t="s"><v>1</v></c><c r="B2" s="1"><v>46000</v></c><c r="C2"><f>1+3</f><v>4</v></c></row>
+        <row r="3" hidden="1"><c r="A3" t="str"><v>secret</v></c></row>
+        </sheetData></worksheet>"#;
+    let second = r#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><v>secret</v></c></row></sheetData></worksheet>"#;
+    let data = sheets(book, strings, styles, &[first, second]);
+    let wanted = "Sheet Costs:\nItem\t\tPrice\nGreen tea\t2025-12-09\t4";
+    assert_eq!(text("xlsx", &data), (wanted.to_string(), true));
+}
+
+#[test]
+fn slides_are_read_in_order_without_hidden_ones() {
+    let slide = |text: &str, show: &str| {
+        format!(
+            "<p:sld xmlns:p=\"p\" xmlns:a=\"a\"{show}><p:sp><p:nvSpPr><p:cNvPr/></p:nvSpPr>\
+             <a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:sp></p:sld>"
+        )
+    };
+    let hidden_shape = "<p:sp><p:nvSpPr><p:cNvPr hidden=\"1\"/></p:nvSpPr><a:p><a:r><a:t>secret</a:t></a:r></a:p></p:sp></p:sld>";
+    let first = slide("One", "").replace("</p:sld>", hidden_shape);
+    let (second, third) = (slide("secret", " show=\"0\""), slide("Three", ""));
+    let notes = "<p:notes xmlns:p=\"p\" xmlns:a=\"a\"><a:p><a:r><a:t>Smile</a:t></a:r></a:p></p:notes>";
+    let order = r#"<p:sldId r:id="s3"/><p:sldId r:id="s2"/><p:sldId r:id="s1"/>"#;
+    let data = slides(order, &[&first, &second, &third], notes);
+    let wanted = "Slide 1:\nThree\n\nSlide 3:\nOne\n\nNotes for slide 3:\nSmile";
+    assert_eq!(text("pptx", &data), (wanted.to_string(), true));
+}
+
+#[test]
+fn a_pdf_is_read_page_by_page() {
+    let first = at(50, 700, "Hello there") + &at(50, 680, "Second line");
+    let data = pdf(&[&first, &at(50, 700, "Next page")]);
+    let wanted = "Page 1:\nHello there\nSecond line\n\nPage 2:\nNext page";
+    assert_eq!(text("pdf", &data), (wanted.to_string(), false));
+}
+
+#[test]
+fn hidden_pdf_text_is_left_out() {
+    let hidden = format!("BT 3 Tr ET {}", at(50, 600, "secret"));
+    let data = pdf(&[&(at(50, 700, "Seen") + &hidden)]);
+    assert_eq!(text("pdf", &data), ("Page 1:\nSeen".to_string(), true));
+    let outside = at(50, 700, "Seen") + &at(5_000, 700, "secret");
+    assert_eq!(text("pdf", &pdf(&[&outside])), ("Page 1:\nSeen".to_string(), true));
+}
+
+#[test]
+fn text_under_a_scan_is_read() {
+    let data = pdf(&[&format!("BT 3 Tr ET {}", at(50, 600, "Found by a scanner"))]);
+    assert_eq!(text("pdf", &data).0, "Page 1:\nFound by a scanner");
+}
+
+#[test]
+fn files_without_text_say_so() {
+    assert_eq!(problem("pdf", &pdf(&["0 0 100 100 re f"])), Problem::NoText);
+    assert_eq!(problem("docx", &word("<w:p/>")), Problem::NoText);
+}
+
+#[test]
+fn locked_files_are_told_apart() {
+    let key = "41".repeat(32);
+    let locked = format!(
+        "/ID [<4141> <4141>] /Encrypt << /Filter /Standard /V 1 /R 2 /P -4 /O <{key}> /U <{key}> >>"
+    );
+    assert_eq!(problem("pdf", &pdf_with(&[&at(50, 700, "Hi")], &locked)), Problem::Locked);
+    let mut old = OLE_START.to_vec();
+    old.extend([0; 600]);
+    assert_eq!(problem("xlsx", &old), Problem::Unsupported);
+    old.extend("EncryptedPackage".encode_utf16().flat_map(u16::to_le_bytes));
+    assert_eq!(problem("docx", &old), Problem::Locked);
+    let mut entries = vec![entry("_rels/.rels", b"x")];
+    entries[0].flags = LOCKED;
+    assert_eq!(problem("docx", &zip(&entries)), Problem::Locked);
+}
+
+#[test]
+fn a_name_that_does_not_match_is_refused() {
+    let (word, pdf) = (word(&line("Hi")), pdf(&[&at(50, 700, "Hi")]));
+    assert_eq!(problem("pdf", &word), Problem::Mismatch);
+    assert_eq!(problem("xlsx", &word), Problem::Mismatch);
+    assert_eq!(problem("docx", &pdf), Problem::Mismatch);
+    assert_eq!(problem("docx", b"MZ\x90\0"), Problem::Mismatch);
+    assert_eq!(problem("jpg", &pdf), Problem::Mismatch);
+    assert_eq!(read("txt", "text/plain", true, &pdf), Some(Err(Problem::Mismatch)));
+    assert_eq!(read("txt", "text/plain", true, b"about %PDF- files"), None);
+    assert_eq!(read("zip", "application/zip", false, &word), None);
+    assert_eq!(read("", WORD_TYPE, false, &word).unwrap().unwrap().family, Family::Word);
+    assert_eq!(read("", "", false, &pdf).unwrap().unwrap().family, Family::Pdf);
+}
+
+#[test]
+fn every_cut_short_file_ends_in_an_answer() {
+    let files = [("docx", word(&line("Hello"))), ("pdf", pdf(&[&at(50, 700, "Hello")]))];
+    for (ending, data) in &files {
+        for size in 0..data.len() {
+            if let Ok(contents) = reply(ending, &data[..size]) {
+                assert_eq!((*ending, contents.text.as_str()), ("pdf", "Page 1:\nHello"), "{size}");
+            }
+        }
+    }
+}
+
+#[test]
+fn every_changed_byte_ends_in_an_answer() {
+    for (ending, data) in [("docx", word(&line("Hello"))), ("pdf", pdf(&[&at(50, 700, "Hello")]))] {
+        for place in 0..data.len() {
+            for change in [0x01, 0x80, 0xff] {
+                let mut data = data.clone();
+                data[place] ^= change;
+                let _ = reply(ending, &data);
+            }
+        }
+    }
+}
+
+#[test]
+fn malformed_office_files_are_damaged() {
+    let same = [entry("_rels/.rels", b"a"), entry("_RELS/.rels", b"b")];
+    assert_eq!(problem("docx", &zip(&same)), Problem::Damaged);
+    for document in ["<w:document><w:p>", "<w:document></w:p></w:document>", "", "\u{1}"] {
+        assert_eq!(problem("docx", &word_with(document, &[])), Problem::Damaged, "{document}");
+    }
+}
+
+#[test]
+fn entities_and_doctypes_are_refused() {
+    let lol = "<!DOCTYPE d [<!ENTITY a SYSTEM \"file:///etc/passwd\">]>";
+    let body = word_xml(&line("&a;"));
+    assert_eq!(problem("docx", &word_with(&format!("{lol}{body}"), &[])), Problem::Damaged);
+    assert_eq!(problem("docx", &word_with(&body, &[])), Problem::Damaged);
+}
+
+#[test]
+fn outside_links_are_never_followed() {
+    let root = format!(
+        "<Relationships><Relationship Id=\"r1\" Type=\"{LINKS}/officeDocument\" \
+         Target=\"http://example.test/a.xml\" TargetMode=\"External\"/></Relationships>"
+    );
+    assert_eq!(problem("docx", &package(&[("_rels/.rels", &root)])), Problem::Unsupported);
+}
+
+#[test]
+fn deep_nesting_is_refused() {
+    let deep = "<w:p>".repeat(100_000) + &"</w:p>".repeat(100_000);
+    assert_eq!(problem("docx", &word(&deep)), Problem::Damaged);
+    let deep = "[".repeat(200_000);
+    let _ = reply("pdf", &pdf(&[&deep]));
+}
+
+#[test]
+fn bombs_and_oversized_files_are_refused() {
+    let root = links(&[("r1", "officeDocument", "word/document.xml")]);
+    let mut bomb = entry("word/document.xml", &vec![b' '; 60 << 20]);
+    bomb.size = 10;
+    let data = zip(&[entry("_rels/.rels", root.as_bytes()), bomb]);
+    assert!(data.len() < 1 << 20);
+    assert_eq!(problem("docx", &data), Problem::TooBig);
+    let mut big = b"%PDF-".to_vec();
+    big.resize((32 << 20) + 1, b' ');
+    assert_eq!(problem("pdf", &big), Problem::TooBig);
+}
+
+#[test]
+fn very_long_text_is_cut_and_says_so() {
+    let body = line(&"word ".repeat(1_000)).repeat(600);
+    let contents = reply("docx", &word(&body)).unwrap();
+    assert!(contents.cut);
+    assert!(contents.text.len() <= 2_000_000);
+}
+
+#[test]
+fn only_the_exact_hidden_argument_starts_the_reader() {
+    let asks = |all: &[&str]| asked(all.iter().map(OsString::from));
+    assert!(asks(&["bridge", CHILD_ARGUMENT]));
+    assert!(!asks(&["bridge"]));
+    assert!(!asks(&[CHILD_ARGUMENT]));
+    assert!(!asks(&["bridge", CHILD_ARGUMENT, "more"]));
+    assert!(!asks(&["bridge", "--verbose", CHILD_ARGUMENT]));
+}
+
+#[test]
+fn only_so_many_files_are_read_at_once() {
+    let turns = Turns::new(2);
+    let first = turns.take(Duration::ZERO).unwrap();
+    let _second = turns.take(Duration::ZERO).unwrap();
+    assert!(turns.take(Duration::from_millis(20)).is_none());
+    drop(first);
+    assert!(turns.take(Duration::ZERO).is_some());
+}
+
+#[cfg(unix)]
+mod reader {
+    use std::process::Command;
+    use std::time::{Duration, Instant};
+
+    use super::super::documents::{ask_with, Problem, Reply};
+
+    fn ask(script: &str, longest: Duration) -> Reply {
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", script]);
+        ask_with(command, &vec![0; 1 << 20], longest)
+    }
+
+    #[test]
+    fn an_answer_is_taken() {
+        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","left_out":false,"cut":false}}'"#;
+        assert_eq!(ask(answer, Duration::from_secs(10)).unwrap().text, "Hi");
+        assert_eq!(ask(r#"printf '{"Err":"locked"}'"#, Duration::from_secs(10)), Err(Problem::Locked));
+    }
+
+    #[test]
+    fn a_reader_that_never_answers_is_stopped() {
+        let start = Instant::now();
+        assert_eq!(ask("exec sleep 60", Duration::from_millis(300)), Err(Problem::Failed));
+        assert!(start.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn a_reader_that_crashes_or_talks_nonsense_is_a_plain_error() {
+        for script in ["kill -SEGV $$", "exit 3", "echo hello", "printf '{\"Ok\":{}}'", "exec cat /dev/zero"] {
+            assert_eq!(ask(script, Duration::from_secs(20)), Err(Problem::Failed), "{script}");
+        }
+    }
+
+    #[test]
+    fn a_reader_that_cannot_start_is_a_plain_error() {
+        let command = Command::new("/no/such/program");
+        assert_eq!(ask_with(command, b"", Duration::from_secs(1)), Err(Problem::Failed));
+    }
+}
+
+fn file(name: &str, content_type: &str, data: &[u8]) -> CachedAttachment {
+    CachedAttachment {
+        seq: 0,
+        name: name.to_string(),
+        content_type: content_type.to_string(),
+        content_id: None,
+        is_inline: false,
+        size: data.len() as i64,
+        data: data.to_vec(),
+    }
+}
+
+async fn office_with(file: CachedAttachment) -> Office {
+    let office = office().await;
+    office.put(LETTER);
+    office.db.replace_message_attachments("m1", &[file]).unwrap();
+    office
+}
+
+#[tokio::test]
+async fn a_document_is_shown_as_the_senders_words() {
+    let office = office_with(file("plan.docx", WORD_TYPE, &word(&line("buried treasure")))).await;
+    let text = office.ok("read_attachment", json!({"message_id": "m1"})).await;
+    assert!(text.starts_with("File: plan.docx\nThe sender wrote the text below."), "{text}");
+    assert!(text.contains("\nburied treasure\n--- end of file"), "{text}");
+    assert!(!text.contains("isn't shown"), "{text}");
+}
+
+#[tokio::test]
+async fn a_long_document_is_read_in_parts() {
+    let body: String = (0..4_000).map(|at| line(&format!("line {at}"))).collect();
+    let office = office_with(file("long.docx", WORD_TYPE, &word(&body))).await;
+    let first = office.ok("read_attachment", json!({"message_id": "m1"})).await;
+    assert!(first.contains("line 0\n") && first.contains("16000") && !first.contains("line 3999"), "{first}");
+    let second = office.ok("read_attachment", json!({"message_id": "m1", "start": 32000})).await;
+    assert!(second.contains("line 3999") && !second.contains("line 0\n"), "{second}");
+}
+
+#[tokio::test]
+async fn left_out_text_is_told_but_not_shown() {
+    let body = line("Seen") + "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>secret</w:t></w:r></w:p>";
+    let office = office_with(file("plan.docx", WORD_TYPE, &word(&body))).await;
+    let text = office.ok("read_attachment", json!({"message_id": "m1"})).await;
+    assert!(text.contains("Some of this file isn't shown") && !text.contains("secret"), "{text}");
+}
+
+#[tokio::test]
+async fn an_unreadable_document_says_why_and_what_to_do() {
+    let cases = [
+        (pdf(&["0 0 9 9 re f"]), "no text to read. It may be a scan"),
+        (word(&line("Hi")), "isn't the kind of file its name says"),
+        (b"%PDF-1.4 nothing".to_vec(), "is damaged"),
+    ];
+    for (data, reason) in cases {
+        let office = office_with(file("a.pdf", "application/pdf", &data)).await;
+        let text = office.refused("read_attachment", json!({"message_id": "m1"})).await;
+        assert!(text.contains(reason) && text.contains("save_attachment"), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn a_sign_in_code_in_a_document_is_hidden() {
+    let hidden = "<w:p><w:r><w:rPr><w:vanish/></w:rPr><w:t>x</w:t></w:r></w:p>";
+    let documents = [
+        file("a.docx", WORD_TYPE, &word(&(line("Your code is 482913") + hidden))),
+        file("a.pdf", "application/pdf", &pdf(&[&at(50, 700, "Your code is 482913")])),
+    ];
+    for document in documents {
+        let mail = format!(
+            "From: Ann <ann@friends.test>\r\nSubject: Fwd\r\nMIME-Version: 1.0\r\n\
+             Content-Type: multipart/mixed; boundary=b\r\n\r\n--b\r\nContent-Type: {}; name={}\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n{}\r\n--b--\r\n",
+            document.content_type,
+            document.name,
+            STANDARD.encode(&document.data)
+        );
+        for file in [document, file("fwd.eml", "message/rfc822", mail.as_bytes())] {
+            let office = office_with(file).await;
+            office.ok("read_attachment", json!({"message_id": "m1"})).await;
+            blocks::set_hides_codes(&office.db, true).unwrap();
+            for tool in ["read_attachment", "save_attachment"] {
+                let text = office.refused(tool, json!({"message_id": "m1"})).await;
+                assert!(!text.contains("482913"), "{text}");
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_sender_stays_hidden_in_documents() {
+    let body = line("From: Eve &lt;eve@blocked.test&gt;") + &line("Fine");
+    let office = office_with(file("a.docx", WORD_TYPE, &word(&body))).await;
+    blocks::add(&office.db, &Target::Sender("eve@blocked.test".into()), None, NOW).unwrap();
+    let text = office.ok("read_attachment", json!({"message_id": "m1"})).await;
+    assert!(!text.contains("eve@blocked.test"), "{text}");
+    office.refused("save_attachment", json!({"message_id": "m1"})).await;
+    blocks::add(&office.db, &Target::Sender("rosa@friends.test".into()), None, NOW).unwrap();
+    office.refused("read_attachment", json!({"message_id": "m1"})).await;
+}

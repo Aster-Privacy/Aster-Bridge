@@ -1,0 +1,353 @@
+//
+// Aster Communications Inc.
+//
+// Copyright (c) 2026 Aster Communications Inc.
+//
+// This file is part of this project.
+//
+// This program is free software: you can redistribute it and/or modify
+// it under the terms of the GNU Affero General Public License as published by
+// the Free Software Foundation, either version 3 of the License, or
+// (at your option) any later version.
+//
+// This program is distributed in the hope that it will be useful,
+// but WITHOUT ANY WARRANTY; without even the implied warranty of
+// MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+// GNU Affero General Public License for more details.
+//
+// You should have received a copy of the GNU Affero General Public License
+// along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::collections::HashMap;
+
+use chrono::{Duration, NaiveDate, NaiveDateTime};
+
+use super::office::{links, text_part, Link, Output};
+use super::xml::{is_on, Piece, Tag, Xml};
+use super::zip::Package;
+use super::{Family, Problem, Reply};
+
+const MOST_COLUMNS: usize = 16_384;
+const MOST_COLUMN_RANGES: usize = 16_384;
+const MOST_GAP: usize = 16;
+const LONGEST_CELL: usize = 32_767;
+const LAST_DAY: f64 = 2_958_466.0;
+const DAY_THAT_NEVER_WAS: i64 = 60;
+const SECONDS_IN_DAY: f64 = 86_400.0;
+const UNREAD: &[&str] = &["comments", "threadedComment"];
+
+struct Sheet {
+    name: String,
+    id: String,
+    is_hidden: bool,
+}
+
+#[derive(Default)]
+struct Book {
+    sheets: Vec<Sheet>,
+    starts_in_1904: bool,
+    strings: Vec<String>,
+    date_styles: Vec<bool>,
+}
+
+#[derive(Default)]
+struct Cell {
+    column: usize,
+    kind: String,
+    is_date: bool,
+    value: String,
+}
+
+struct Reading<'b, 'o> {
+    book: &'b Book,
+    output: &'o mut Output,
+    hidden_columns: Vec<bool>,
+    column_ranges: usize,
+    is_row_hidden: bool,
+    next_column: usize,
+    last_written: Option<usize>,
+    cell: Cell,
+    is_value: bool,
+}
+
+fn is_set(tag: &Tag, name: &str) -> bool {
+    tag.own(name).is_some_and(|value| is_on(Some(value)))
+}
+
+fn is_zero(tag: &Tag, name: &str) -> bool {
+    tag.own(name).and_then(|size| size.parse::<f64>().ok()) == Some(0.0)
+}
+
+fn column_of(place: &str) -> Option<usize> {
+    let letters = place.bytes().take_while(u8::is_ascii_alphabetic).take(4);
+    let column = letters.fold(0, |sum, letter| {
+        sum * 26 + usize::from(letter.to_ascii_uppercase() - b'A') + 1
+    });
+    (1..=MOST_COLUMNS).contains(&column).then(|| column - 1)
+}
+
+fn shows_date(code: &str) -> bool {
+    let mut chars = code.chars();
+    let mut is_quoted = false;
+    while let Some(ch) = chars.next() {
+        match ch {
+            '"' => is_quoted = !is_quoted,
+            _ if is_quoted => {}
+            '\\' | '_' | '*' => {
+                chars.next();
+            }
+            '[' => {
+                let inside: String = chars.by_ref().take_while(|ch| *ch != ']').collect();
+                if inside.starts_with(['h', 'H', 'm', 's', 'S']) {
+                    return false;
+                }
+            }
+            ';' => return false,
+            'd' | 'D' | 'm' | 'M' | 'y' | 'Y' | 'h' | 'H' | 's' | 'S' => return true,
+            _ => {}
+        }
+    }
+    false
+}
+
+fn is_date_number(number: usize) -> bool {
+    matches!(number, 14..=22 | 27..=36 | 45 | 47 | 50..=58)
+}
+
+fn shown_date(serial: f64, starts_in_1904: bool) -> Option<String> {
+    if !(0.0..LAST_DAY).contains(&serial) {
+        return None;
+    }
+    let seconds = (serial.fract() * SECONDS_IN_DAY).round() as i64;
+    let days = serial.trunc() as i64;
+    let first = match (starts_in_1904, days) {
+        (true, _) => NaiveDate::from_ymd_opt(1904, 1, 1)?,
+        (false, DAY_THAT_NEVER_WAS) => return Some("1900-02-29".to_string()),
+        (false, 0..DAY_THAT_NEVER_WAS) => NaiveDate::from_ymd_opt(1899, 12, 31)?,
+        (false, _) => NaiveDate::from_ymd_opt(1899, 12, 30)?,
+    };
+    let at: NaiveDateTime = first.and_hms_opt(0, 0, 0)? + Duration::days(days) + Duration::seconds(seconds);
+    let shape = match (days, seconds) {
+        (_, 0) => "%Y-%m-%d",
+        (0, _) if !starts_in_1904 => "%H:%M:%S",
+        _ => "%Y-%m-%d %H:%M:%S",
+    };
+    Some(at.format(shape).to_string())
+}
+
+impl Book {
+    fn of(text: &str) -> Result<Self, Problem> {
+        let mut book = Self::default();
+        let mut xml = Xml::new(text);
+        loop {
+            let tag = match xml.next()? {
+                Piece::Open(tag) => tag,
+                Piece::End => return Ok(book),
+                _ => continue,
+            };
+            match tag.name.as_str() {
+                "workbookPr" => book.starts_in_1904 = is_set(&tag, "date1904"),
+                "sheet" => book.sheets.push(Sheet {
+                    name: tag.own("name").unwrap_or_default().to_string(),
+                    id: tag.linked("id").unwrap_or_default().to_string(),
+                    is_hidden: !matches!(tag.own("state"), None | Some("visible")),
+                }),
+                _ => {}
+            }
+        }
+    }
+
+    fn read_strings(&mut self, text: &str) -> Result<(), Problem> {
+        let mut xml = Xml::new(text);
+        let mut is_text = false;
+        loop {
+            match xml.next()? {
+                Piece::Open(tag) => match tag.name.as_str() {
+                    "si" => self.strings.push(String::new()),
+                    "rPh" => xml.skip(0)?,
+                    "t" => is_text = true,
+                    _ => {}
+                },
+                Piece::Close(name) if name == "t" => is_text = false,
+                Piece::Text(text) if is_text => {
+                    if let Some(string) = self.strings.last_mut() {
+                        string.push_str(&text);
+                    }
+                }
+                Piece::End => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+
+    fn read_styles(&mut self, text: &str) -> Result<(), Problem> {
+        let mut xml = Xml::new(text);
+        let mut codes: HashMap<usize, bool> = HashMap::new();
+        let number = |tag: &Tag| tag.own("numFmtId").and_then(|id| id.parse::<usize>().ok());
+        loop {
+            match xml.next()? {
+                Piece::Open(tag) if tag.name == "numFmt" => {
+                    if let (Some(id), Some(code)) = (number(&tag), tag.own("formatCode")) {
+                        codes.insert(id, shows_date(code));
+                    }
+                }
+                Piece::Open(tag) if tag.name == "xf" && xml.is_in(&["cellXfs"]) => {
+                    let id = number(&tag).unwrap_or_default();
+                    let is_date = codes.get(&id).copied().unwrap_or_else(|| is_date_number(id));
+                    self.date_styles.push(is_date);
+                }
+                Piece::End => return Ok(()),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl Reading<'_, '_> {
+    fn hide_columns(&mut self, tag: &Tag) -> Result<(), Problem> {
+        if !is_set(tag, "hidden") && !is_zero(tag, "width") {
+            return Ok(());
+        }
+        self.column_ranges += 1;
+        if self.column_ranges > MOST_COLUMN_RANGES {
+            return Err(Problem::Damaged);
+        }
+        let end = |name: &str| tag.own(name).and_then(|at| at.parse::<usize>().ok()).unwrap_or_default();
+        let last = end("max").min(MOST_COLUMNS);
+        for column in end("min").max(1)..=last {
+            self.hidden_columns[column - 1] = true;
+        }
+        Ok(())
+    }
+
+    fn open_cell(&mut self, tag: &Tag) {
+        let column = tag.own("r").and_then(column_of).unwrap_or(self.next_column);
+        let style = tag.own("s").and_then(|style| style.parse::<usize>().ok()).unwrap_or_default();
+        self.next_column = column + 1;
+        self.cell = Cell {
+            column,
+            kind: tag.own("t").unwrap_or("n").to_string(),
+            is_date: self.book.date_styles.get(style).copied().unwrap_or_default(),
+            value: String::new(),
+        };
+    }
+
+    fn shown(&self) -> String {
+        let value = self.cell.value.trim();
+        let whole = match self.cell.kind.as_str() {
+            "s" => {
+                let at = value.parse::<usize>().ok();
+                at.and_then(|at| self.book.strings.get(at)).map(String::as_str).unwrap_or_default()
+            }
+            "b" if value == "1" => "TRUE",
+            "b" => "FALSE",
+            "n" if self.cell.is_date => {
+                let serial = value.parse().ok();
+                let date = serial.and_then(|serial| shown_date(serial, self.book.starts_in_1904));
+                return date.unwrap_or_else(|| value.to_string());
+            }
+            _ => value,
+        };
+        let within = whole.char_indices().nth(LONGEST_CELL).map_or(whole, |(end, _)| &whole[..end]);
+        within.split_whitespace().collect::<Vec<_>>().join(" ")
+    }
+
+    fn close_cell(&mut self) {
+        let shown = self.shown();
+        if shown.is_empty() {
+            return;
+        }
+        let column = self.cell.column;
+        if self.is_row_hidden || self.hidden_columns.get(column).copied().unwrap_or_default() {
+            self.output.left_out = true;
+            return;
+        }
+        let gap = column.saturating_sub(self.last_written.unwrap_or_default());
+        let gap = if self.last_written.is_some() { gap.max(1) } else { gap };
+        self.output.push(&"\t".repeat(gap.min(MOST_GAP)));
+        self.output.push(&shown);
+        self.last_written = Some(column);
+    }
+
+    fn open(&mut self, tag: &Tag, xml: &mut Xml<'_>) -> Result<(), Problem> {
+        match tag.name.as_str() {
+            "col" => self.hide_columns(tag)?,
+            "row" => {
+                self.is_row_hidden = is_set(tag, "hidden") || is_zero(tag, "ht");
+                self.next_column = 0;
+                self.last_written = None;
+            }
+            "c" => self.open_cell(tag),
+            "rPh" => xml.skip(0)?,
+            "v" if xml.is_in(&["c"]) => self.is_value = true,
+            "t" if xml.is_in(&["is"]) || xml.is_in(&["is", "r"]) => self.is_value = true,
+            _ => {}
+        }
+        Ok(())
+    }
+
+    fn read(mut self, text: &str) -> Result<(), Problem> {
+        let mut xml = Xml::new(text);
+        while !self.output.is_cut {
+            match xml.next()? {
+                Piece::Open(tag) => self.open(&tag, &mut xml)?,
+                Piece::Close(name) => match name.as_str() {
+                    "v" | "t" => self.is_value = false,
+                    "c" => self.close_cell(),
+                    "row" if self.last_written.is_some() => self.output.end_line(),
+                    _ => {}
+                },
+                Piece::Text(text) if self.is_value => self.cell.value.push_str(&text),
+                Piece::Text(_) => {}
+                Piece::End => return Ok(()),
+            }
+        }
+        Ok(())
+    }
+}
+
+fn part_of_kind(package: &mut Package<'_>, links: &[Link], kind: &str) -> Result<Option<String>, Problem> {
+    match links.iter().find(|link| link.kind == kind) {
+        Some(link) => text_part(package, &link.part),
+        None => Ok(None),
+    }
+}
+
+pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
+    let parts = links(package, main)?;
+    let mut book = Book::of(text)?;
+    if let Some(strings) = part_of_kind(package, &parts, "sharedStrings")? {
+        book.read_strings(&strings)?;
+    }
+    if let Some(styles) = part_of_kind(package, &parts, "styles")? {
+        book.read_styles(&styles)?;
+    }
+    let mut output = Output::default();
+    for sheet in &book.sheets {
+        if output.is_cut {
+            break;
+        }
+        if sheet.is_hidden {
+            output.left_out = true;
+            continue;
+        }
+        let Some(link) = parts.iter().find(|link| link.id == sheet.id) else {
+            continue;
+        };
+        let text = text_part(package, &link.part)?.ok_or(Problem::Damaged)?;
+        output.head(format!("Sheet {}:", sheet.name));
+        Reading {
+            book: &book,
+            output: &mut output,
+            hidden_columns: vec![false; MOST_COLUMNS],
+            column_ranges: 0,
+            is_row_hidden: false,
+            next_column: 0,
+            last_written: None,
+            cell: Cell::default(),
+            is_value: false,
+        }
+        .read(&text)?;
+        output.left_out |= links(package, &link.part)?.iter().any(|link| UNREAD.contains(&link.kind.as_str()));
+    }
+    output.finish(Family::Sheet)
+}

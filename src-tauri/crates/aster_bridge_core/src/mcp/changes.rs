@@ -31,6 +31,7 @@ use super::calendar::{self, Diary, RevisedEvent, SavedEvent, TrashedEvent};
 use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
+use super::documents::{Contents, Problem};
 use super::files;
 use super::mail::{self, Answer, Folder, Mailbox, Stop};
 use super::people::{self, addresses_of, Own};
@@ -1040,7 +1041,42 @@ fn names_sender(blocks: &BlockSet, file: &CachedAttachment) -> bool {
 }
 
 fn is_hidden(blocks: &BlockSet, file: &CachedAttachment) -> bool {
-    holds_code(blocks, file) || names_sender(blocks, file)
+    let (hides_codes, hides_senders) = (blocks.hides_codes(), blocks.hides_any_sender());
+    let is_hidden_text = |text: &str| {
+        hides_codes && blocks::looks_like_code("", text) || hides_senders && blocks.names_hidden(text)
+    };
+    let raw = || files::decoded(&file.content_type, &file.data);
+    (hides_codes || hides_senders) && any_text(file, is_hidden_text)
+        || hides_senders && raw().is_some_and(|text| blocks.names_hidden(&text))
+}
+
+fn unread_document(name: &str, problem: Problem) -> String {
+    let reason = match problem {
+        Problem::Locked => "is locked with a password, so it wasn't read",
+        Problem::NoText => "has no text to read. It may be a scan or a picture",
+        Problem::Unsupported => "is a kind of file that can't be read here",
+        Problem::Mismatch => "isn't the kind of file its name says, so it wasn't read",
+        Problem::Damaged => "is damaged, so it wasn't read",
+        Problem::TooBig => "is too big to read here",
+        Problem::Failed => "couldn't be read",
+        Problem::Busy => {
+            return format!("{name} wasn't read, because Aster Bridge is reading other files. Try again in a minute.");
+        }
+    };
+    format!("{name} {reason}. To put it in the user's Downloads folder, use save_attachment.")
+}
+
+fn document_notes(contents: &Contents) -> String {
+    let mut notes = String::new();
+    if contents.left_out {
+        notes.push_str(
+            "\nSome of this file isn't shown, such as hidden or deleted text, comments, or pictures.",
+        );
+    }
+    if contents.cut {
+        notes.push_str("\nOnly the first part of this file can be read here, because it's very long.");
+    }
+    notes
 }
 
 pub(super) fn still_allowed(may_go_on: &(dyn Fn() -> bool + Send + Sync)) -> Result<(), Stop> {
@@ -1080,20 +1116,30 @@ async fn read_file(
         };
         let name = text::line(&file.name, 100);
         let is_mail = files::is_mail(&file.name, &file.content_type);
-        if holds_code(&blocks, file) || is_mail && names_sender(&blocks, file) {
+        let document = files::document(&file.name, &file.content_type, &file.data);
+        let is_blocked = match &document {
+            Some(Ok(contents)) => blocks.hides_codes() && blocks::looks_like_code("", &contents.text),
+            Some(Err(_)) => false,
+            None => holds_code(&blocks, file) || is_mail && names_sender(&blocks, file),
+        };
+        if is_blocked {
             return Err(Stop::Blocked(format!("The user blocked mail that is in {name}.")));
         }
-        let read = files::readable(&file.name, &file.content_type, &file.data);
+        let (read, notes) = match document {
+            Some(Ok(contents)) => (Some(contents.text.clone()), document_notes(&contents)),
+            Some(Err(problem)) => return explain(unread_document(&name, problem)),
+            None => (files::readable(&file.name, &file.content_type, &file.data), String::new()),
+        };
         let Some(mut whole) = read else {
             return explain(format!(
-                "{name} isn't a text file. To put it in the user's Downloads folder, use save_attachment."
+                "{name} is a kind of file that can't be read here. To put it in the user's Downloads folder, use save_attachment."
             ));
         };
         if blocks.hides_any_sender() {
             whole = quotes::without(&whole, |line| blocks.names_hidden(line));
         }
         let (part, next) = text::page(&whole, start, mail::PART_CHARS);
-        let mut shown = format!("File: {name}\n{}", mail::as_information("file", &part));
+        let mut shown = format!("File: {name}\n{}{notes}", mail::as_information("file", &part));
         if let Some(next) = next {
             shown.push_str(&format!(
                 "\nThis file is longer. To continue, use read_attachment with the same message_id and file, \
