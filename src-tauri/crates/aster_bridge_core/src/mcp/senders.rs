@@ -24,7 +24,7 @@ use zeroize::Zeroizing;
 
 use super::args::Args;
 use super::blocks::sender_value;
-use super::changes::{finished, quiet, server_said, Desk, Job, Plan, ServerSaid};
+use super::changes::{finished, quiet, server_said, Desk, Job, Plan, Problems, ServerSaid};
 use super::compose;
 use super::contacts::{emails, explain};
 use super::mail::{Answer, Stop};
@@ -166,12 +166,12 @@ pub(super) fn unblock(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     })
 }
 
-fn problem(error: &BridgeError) -> String {
+fn problem(error: &BridgeError) -> (bool, String) {
     match server_said(error) {
-        ServerSaid::Refused(reason) => format!("Aster didn't accept this change: {reason}"),
-        ServerSaid::PlanLimit => "this account's plan doesn't allow this change".to_string(),
+        ServerSaid::Refused(reason) => (true, format!("Aster didn't accept this change: {reason}")),
+        ServerSaid::PlanLimit => (true, "this account's plan doesn't allow this change".to_string()),
         ServerSaid::Missing | ServerSaid::Unclear => {
-            "Aster couldn't confirm the change, so check blocked senders in Aster Mail".to_string()
+            (false, "the user can check blocked senders in Aster Mail".to_string())
         }
     }
 }
@@ -180,27 +180,15 @@ fn ended() -> String {
     "this app's access ended or changed".to_string()
 }
 
-fn summary(done: &[String], problems: &[String], said: impl Fn(&str) -> String) -> Result<Answer, Stop> {
-    let list = problems.join("\n");
-    if done.is_empty() {
-        return explain(format!("Nothing was changed.\n{list}"));
-    }
-    let mut text = said(&done.join(", "));
-    if !problems.is_empty() {
-        text.push_str(&format!("\nThese didn't change:\n{list}"));
-    }
-    Ok(Answer { text, items: done.len() })
-}
-
 pub(super) async fn save_blocks(
     ctx: &Arc<JmapContext>,
     addresses: &[String],
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Answer, Stop> {
-    let (mut done, mut problems) = (Vec::new(), Vec::new());
+    let (mut done, mut problems) = (Vec::<String>::new(), Problems::default());
     for address in addresses {
         if !may_go_on() {
-            problems.push(format!("{address}: {}", ended()));
+            problems.add(true, format!("{address}: {}", ended()));
             continue;
         }
         let (access_token, key) = {
@@ -209,26 +197,32 @@ pub(super) async fn save_blocks(
             (session.access_token.clone(), key.filter(|key| !is_public_storage_key(key)))
         };
         let Some(key) = key else {
-            return explain(
-                "Aster Bridge can't block senders until the user signs in to it again. Nothing was changed.",
-            );
+            problems.add(true, format!("{address}: the user has to sign in to Aster Bridge again first"));
+            continue;
         };
         let now = Utc::now().to_rfc3339_opts(SecondsFormat::Millis, true);
         let body = sealed_block(&key, address, &now).map_err(|error| Stop::Broken(error.to_string()))?;
         match ctx.client.block_sender(&access_token, &body).await {
             Ok(()) => done.push(address.clone()),
-            Err(error) => problems.push(format!("{address}: {}", problem(&error))),
+            Err(error) => {
+                let (is_refusal, reason) = problem(&error);
+                problems.add(is_refusal, format!("{address}: {reason}"));
+            }
         }
     }
-    summary(&done, &problems, |list| {
-        format!("Blocked {list} for the whole account. New mail goes to Spam. Mail that is already here didn't move.")
-    })
+    let list = done.join(", ");
+    let text =
+        format!("Blocked {list} for the whole account. New mail goes to Spam. Mail that is already here didn't move.");
+    problems.answer(text, done.len())
 }
 
-async fn remove(ctx: &Arc<JmapContext>, blocked: &Blocked) -> Result<(), BridgeError> {
+async fn remove(ctx: &Arc<JmapContext>, blocked: &Blocked) -> Result<(), (bool, String)> {
     let access_token = ctx.session.read().await.access_token.clone();
-    for token in &blocked.tokens {
-        ctx.client.unblock_sender(&access_token, token).await?;
+    for (removed, token) in blocked.tokens.iter().enumerate() {
+        if let Err(error) = ctx.client.unblock_sender(&access_token, token).await {
+            let (is_refusal, reason) = problem(&error);
+            return Err((is_refusal && removed == 0, reason));
+        }
     }
     Ok(())
 }
@@ -238,18 +232,18 @@ pub(super) async fn remove_blocks(
     senders: &[Blocked],
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Answer, Stop> {
-    let (mut done, mut problems) = (Vec::new(), Vec::new());
+    let (mut done, mut problems) = (Vec::<String>::new(), Problems::default());
     for blocked in senders {
         if !may_go_on() {
-            problems.push(format!("{}: {}", blocked.address, ended()));
+            problems.add(true, format!("{}: {}", blocked.address, ended()));
             continue;
         }
         match remove(ctx, blocked).await {
             Ok(()) => done.push(blocked.address.clone()),
-            Err(error) => problems.push(format!("{}: {}", blocked.address, problem(&error))),
+            Err((is_refusal, reason)) => problems.add(is_refusal, format!("{}: {reason}", blocked.address)),
         }
     }
-    summary(&done, &problems, |list| {
-        format!("Unblocked {list} for the whole account. Mail that is already in Spam didn't move.")
-    })
+    let list = done.join(", ");
+    let text = format!("Unblocked {list} for the whole account. Mail that is already in Spam didn't move.");
+    problems.answer(text, done.len())
 }

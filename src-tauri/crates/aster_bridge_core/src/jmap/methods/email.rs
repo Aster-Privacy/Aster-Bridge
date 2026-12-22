@@ -766,6 +766,10 @@ fn tag_error(e: crate::tag_ops::TagOpError) -> Value {
     }
 }
 
+fn unfinished(rejection: Value) -> Value {
+    json!({"type": "serverFail", "description": rejection["description"]})
+}
+
 fn invalid_keywords() -> Value {
     json!({
         "type": "invalidProperties",
@@ -848,6 +852,7 @@ async fn apply_tag_keywords(
     }
     let identity_key = ctx.session.read().await.identity_key.clone();
     let ids = [id.to_string()];
+    let mut is_changed = false;
     for (op, keywords) in steps {
         let outcome = crate::tag_ops::apply_keywords(
             &ctx.db,
@@ -860,17 +865,17 @@ async fn apply_tag_keywords(
             label_budget,
         )
         .await;
+        is_changed |= !outcome.changed.is_empty();
         if !outcome.unmapped.is_empty() || outcome.error.is_some() {
             if !outcome.changed.is_empty() {
                 let refs: Vec<&str> = outcome.changed.iter().map(|changed| changed.as_str()).collect();
                 let _ = ctx.db.jmap_record_updated_batch("Email", &refs);
             }
-            if !outcome.unmapped.is_empty() {
-                return Err(invalid_keywords());
-            }
-            if let Some(e) = outcome.error {
-                return Err(tag_error(e));
-            }
+            let rejection = match outcome.error {
+                Some(e) if outcome.unmapped.is_empty() => tag_error(e),
+                _ => invalid_keywords(),
+            };
+            return Err(if is_changed { unfinished(rejection) } else { rejection });
         }
     }
     Ok(())
@@ -975,6 +980,7 @@ async fn apply_update_patch(
         }
     }
 
+    let mut is_moved = false;
     if let Some(target) = &move_target {
         if target != &existing.folder {
             if target == "spam" && ctx.db.is_system_message(id) {
@@ -1020,11 +1026,12 @@ async fn apply_update_patch(
             let _ = ctx.db.set_folder_if_changed(id, target);
             let _ = ctx.db.assign_uid_if_missing(target, id);
             *mailbox_counts_touched = true;
+            is_moved = true;
         }
     }
 
     if let Err(rejection) = apply_tag_keywords(ctx, access_token, id, patch_obj, label_budget).await {
-        return PatchOutcome::Rejected(rejection);
+        return PatchOutcome::Rejected(if is_moved { unfinished(rejection) } else { rejection });
     }
 
     let old_flags = ctx.db.get_message_flags_by_id(id).unwrap_or(existing.flags) as u32;

@@ -442,6 +442,11 @@ impl CalendarStore {
         error
     }
 
+    async fn not_confirmed(&self, error: StoreError) -> StoreError {
+        self.mark_stale().await;
+        self.fail(error)
+    }
+
     async fn drive_sync(&self, ring: Arc<CalendarKeyring>, force: bool) -> Result<bool, SyncFailure> {
         let sync = self.sync.clone();
         let client = self.client.clone();
@@ -1054,7 +1059,7 @@ impl CalendarStore {
                         return Err(StoreError::Conflict);
                     }
                 }
-                Err(error) => return Err(self.fail(error)),
+                Err(error) => return Err(self.not_confirmed(error).await),
             }
         }
         Err(StoreError::Conflict)
@@ -1112,7 +1117,7 @@ impl CalendarStore {
                     return Ok(());
                 }
                 Err(StoreError::Conflict) => {}
-                Err(error) => return Err(self.fail(error)),
+                Err(error) => return Err(self.not_confirmed(error).await),
             }
             self.resync(&ring).await;
             ring = self.floored(ring).await?;
@@ -1263,7 +1268,7 @@ impl CalendarStore {
                 self.resync(&ring).await;
                 Err(StoreError::Precondition)
             }
-            Err(error) => Err(self.fail(error)),
+            Err(error) => Err(self.not_confirmed(error).await),
         }
     }
 
@@ -1345,7 +1350,7 @@ impl CalendarStore {
                         return Err(StoreError::Conflict);
                     }
                 }
-                Err(error) => return Err(self.fail(error)),
+                Err(error) => return Err(self.not_confirmed(error).await),
             }
         }
         Err(StoreError::Conflict)
