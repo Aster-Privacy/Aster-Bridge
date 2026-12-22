@@ -76,7 +76,7 @@ const READS: [Action; 9] = [
     Action::ReadAliases,
 ];
 
-const UNDOABLE_CHANGES: [Action; 11] = [
+const UNDOABLE_CHANGES: [Action; 13] = [
     Action::SaveDraft,
     Action::MoveMail,
     Action::LabelMail,
@@ -88,6 +88,8 @@ const UNDOABLE_CHANGES: [Action; 11] = [
     Action::TrashEvent,
     Action::ChangeRule(RuleEffect::SortsMail),
     Action::ChangeAlias(AliasEffect::Adjusts),
+    Action::ChangeFolder,
+    Action::ChangeLabel,
 ];
 
 const SENDS_TO_KNOWN: [Action; 1] = [
@@ -98,7 +100,7 @@ const SENDS_TO_ALLOWED: [Action; 1] = [
     Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written),
 ];
 
-const RISKY_CHANGES: [(Action, AskReason); 16] = [
+const RISKY_CHANGES: [(Action, AskReason); 17] = [
     (Action::ChangeContact(Edit::Removes), AskReason::PermanentDelete),
     (Action::ChangeEvent(Edit::Removes), AskReason::PermanentDelete),
     (Action::ChangeRule(RuleEffect::SortsOldMail), AskReason::OldMail),
@@ -113,6 +115,7 @@ const RISKY_CHANGES: [(Action, AskReason); 16] = [
     ),
     (Action::DeleteRule, AskReason::PermanentDelete),
     (Action::DeleteAlias, AskReason::PermanentDelete),
+    (Action::DeleteFolder, AskReason::PermanentDelete),
     (Action::ChangeRule(RuleEffect::TouchesBlocked), AskReason::OpensBlocked),
     (Action::DeleteForever, AskReason::PermanentDelete),
     (Action::DeleteContact, AskReason::PermanentDelete),
@@ -297,6 +300,7 @@ fn action_codes_are_distinct() {
             Action::DeleteContact,
             Action::DeleteRule,
             Action::DeleteAlias,
+            Action::DeleteFolder,
         ])
         .collect();
     let codes: std::collections::BTreeSet<_> = one_of_each.iter().map(|a| a.code()).collect();

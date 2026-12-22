@@ -40,6 +40,7 @@ use super::contacts;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
 use super::people::{self, Own};
+use super::places;
 use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
 use super::rules;
@@ -802,7 +803,11 @@ fn changes(
         read_only: !action.is_change(),
         destructive: matches!(
             action,
-            Action::DeleteForever | Action::DeleteContact | Action::DeleteRule | Action::DeleteAlias
+            Action::DeleteForever
+                | Action::DeleteContact
+                | Action::DeleteRule
+                | Action::DeleteAlias
+                | Action::DeleteFolder
         ),
         open_world: matches!(action, Action::SendMail(..)),
     };
@@ -1263,6 +1268,76 @@ fn offers() -> Vec<Offer> {
             fields(
                 json!({"alias": {"type": "string", "description": "The alias address or its ID"}}),
                 &["alias"],
+            ),
+        ),
+        changes(
+            Action::ChangeFolder,
+            places::create_folder,
+            "create_folder",
+            "Create a folder",
+            "Creates a mail folder, on its own or inside another one.",
+            fields(
+                json!({
+                    "name": {"type": "string", "description": "Up to 100 characters, without a slash"},
+                    "inside": {"type": "string", "description": "The folder to put it in, by path"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "Color of the folder"},
+                }),
+                &["name"],
+            ),
+        ),
+        changes(
+            Action::ChangeFolder,
+            places::change_folder,
+            "change_folder",
+            "Change a folder",
+            "Renames a folder or changes its color. Aster's own folders, such as Inbox, can't be changed.",
+            fields(
+                json!({
+                    "folder": {"type": "string", "description": "Name or path from list_folders"},
+                    "name": {"type": "string", "description": "The new name"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "The new color"},
+                }),
+                &["folder"],
+            ),
+        ),
+        changes(
+            Action::DeleteFolder,
+            places::delete_folder,
+            "delete_folder",
+            "Delete a folder",
+            "Deletes a folder and moves its emails to the inbox. No email is deleted. The user is asked first.",
+            fields(
+                json!({"folder": {"type": "string", "description": "Name or path from list_folders"}}),
+                &["folder"],
+            ),
+        ),
+        changes(
+            Action::ChangeLabel,
+            places::create_label,
+            "create_label",
+            "Create a label",
+            "Creates a label. To add labels to messages, use label_mail.",
+            fields(
+                json!({
+                    "name": {"type": "string", "description": "Up to 100 characters, without a slash"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "Color of the label"},
+                }),
+                &["name"],
+            ),
+        ),
+        changes(
+            Action::ChangeLabel,
+            places::change_label,
+            "change_label",
+            "Change a label",
+            "Renames a label or changes its color, everywhere the label is used.",
+            fields(
+                json!({
+                    "label": {"type": "string", "description": "The label's name"},
+                    "name": {"type": "string", "description": "The new name"},
+                    "color": {"type": "string", "enum": places::COLORS.map(|(name, _)| name), "description": "The new color"},
+                }),
+                &["label"],
             ),
         ),
     ]

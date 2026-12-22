@@ -193,6 +193,12 @@ async fn answer(
             Json(json!({"id": "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11", "version": 1, "success": true})),
         );
     }
+    if path.contains("/mail/v1/labels") || path.contains("/mail/v1/tags/") {
+        if let Some((status, body)) = backend.refusal.lock().unwrap().clone() {
+            return (StatusCode::from_u16(status).unwrap(), Json(body));
+        }
+        return (StatusCode::OK, Json(json!({"id": "srv-folder", "success": true})));
+    }
     if path.ends_with("/mail/v1/tags") {
         return (StatusCode::OK, Json(json!({"id": "srv-tag", "success": true})));
     }

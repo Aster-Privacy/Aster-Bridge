@@ -35,6 +35,7 @@ mod mail;
 pub mod manage;
 pub mod people;
 pub mod policy;
+mod places;
 mod quotes;
 pub mod relay;
 mod rules;
@@ -62,6 +63,8 @@ mod hostile_tests;
 mod manage_tests;
 #[cfg(test)]
 mod people_tests;
+#[cfg(test)]
+mod places_tests;
 #[cfg(test)]
 mod quotes_tests;
 #[cfg(test)]

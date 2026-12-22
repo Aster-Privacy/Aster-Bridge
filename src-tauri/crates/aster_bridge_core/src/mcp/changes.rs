@@ -32,8 +32,9 @@ use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
 use super::files;
-use super::mail::{self, Answer, Mailbox, Stop};
+use super::mail::{self, Answer, Folder, Mailbox, Stop};
 use super::people::{self, addresses_of, Own};
+use super::places::{self, Place};
 use super::policy::{Action, MailContent, Recipients};
 use super::quotes;
 use super::requests::Preview;
@@ -80,6 +81,7 @@ pub(super) enum Job {
     DeleteRule { id: String, name: String },
     SaveAlias(SavedAlias),
     DeleteAlias { id: String, address: String },
+    Place(Place),
     Tell { text: String, items: usize },
 }
 
@@ -588,20 +590,10 @@ pub(super) fn move_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let ids = message_ids(&mut args)?;
     let name = args.required("folder").map_err(Stop::Explain)?;
     finished(args)?;
-    let labels = desk.mailbox.labels_named(&name)?;
-    let shown = text::line(&name, 100);
-    let [label] = labels.as_slice() else {
-        return explain(format!(
-            "More than one folder is named \"{shown}\". Use the full path from list_folders."
-        ));
-    };
-    if matches!(label.as_str(), "drafts" | "sent") {
-        return explain(format!("Mail can't be moved to \"{shown}\"."));
+    let folder = one_folder(desk, &name)?;
+    if matches!(folder.row.folder_label.as_str(), "drafts" | "sent") {
+        return explain(format!("Mail can't be moved to \"{}\".", text::line(&name, 100)));
     }
-    let folders = desk.mailbox.folders()?;
-    let Some(folder) = folders.iter().find(|folder| folder.row.folder_label == *label) else {
-        return explain(format!("There is no folder named \"{shown}\"."));
-    };
     seen_by_app(desk, &ids)?;
     Ok(Plan {
         action: Action::MoveMail,
@@ -612,6 +604,18 @@ pub(super) fn move_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
             patch: json!({"mailboxIds": {folder.row.id.as_str(): true}}),
         },
     })
+}
+
+pub(super) fn one_folder(desk: &Desk<'_>, name: &str) -> Result<Folder, Stop> {
+    let labels = desk.mailbox.labels_named(name)?;
+    let shown = text::line(name, 100);
+    let [label] = labels.as_slice() else {
+        return explain(format!(
+            "More than one folder is named \"{shown}\". Use the full path from list_folders."
+        ));
+    };
+    let folder = desk.mailbox.folders()?.into_iter().find(|folder| folder.row.folder_label == *label);
+    folder.ok_or_else(|| Stop::Explain(format!("There is no folder named \"{shown}\".")))
 }
 
 pub(super) fn trash_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
@@ -886,6 +890,7 @@ pub(super) async fn carry_out(
         Job::SaveRule(rule) => rules::save(ctx, rule, may_go_on).await,
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,
         Job::SaveAlias(alias) => aliases::save(ctx, alias).await,
+        Job::Place(place) => places::carry_out(ctx, place).await,
         Job::DeleteAlias { id, address } => aliases::delete(ctx, id, address).await,
         Job::Tell { text, items } => Ok(Answer { text: text.clone(), items: *items }),
     }
