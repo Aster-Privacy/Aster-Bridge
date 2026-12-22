@@ -24,7 +24,7 @@ use std::sync::Arc;
 
 use aster_bridge_core::db::Database;
 use aster_bridge_core::mcp::requests::{Preview, Waiting};
-use aster_bridge_core::mcp::setup::{known_apps, KnownApp, Places};
+use aster_bridge_core::mcp::setup::{known_apps, Entry, KnownApp, Places};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
@@ -136,7 +136,7 @@ impl Computer {
 
     async fn connect(&self, name: &str) -> Value {
         self.owner
-            .connect(self.known(), name, None, "/opt/aster-bridge".to_string(), NOW)
+            .connect(self.known(), name, None, "/opt/aster-bridge".to_string(), false, NOW)
             .await
             .unwrap()
     }
@@ -200,7 +200,7 @@ async fn a_failed_reconnect_keeps_the_old_access() {
     std::fs::write(computer.claude_file(), "{ broken").unwrap();
     let answer = computer
         .owner
-        .connect(computer.known(), "claude", Some("automatic".into()), "/opt/aster-bridge".to_string(), NOW)
+        .connect(computer.known(), "claude", Some("automatic".into()), "/opt/aster-bridge".to_string(), false, NOW)
         .await
         .unwrap();
     assert_eq!(answer["problem"]["code"], "setup");
@@ -220,7 +220,7 @@ async fn a_setup_that_fails_halfway_is_undone() {
     let first = claude.files[0].clone();
     let answer = computer
         .owner
-        .connect(known, "claude", None, "/opt/aster-bridge".to_string(), NOW)
+        .connect(known, "claude", None, "/opt/aster-bridge".to_string(), false, NOW)
         .await
         .unwrap();
     assert_eq!(answer["problem"]["code"], "setup");
@@ -288,4 +288,40 @@ async fn open_requests_are_taken_off_the_screen_when_bridge_stops() {
     assert_eq!(screen.recv().await, Some(still_open));
     drop(closed);
     assert_eq!(screen.recv().await, Some(Vec::new()));
+}
+
+#[tokio::test]
+async fn an_app_connected_to_another_bridge_is_replaced_only_when_the_person_agrees() {
+    let computer = computer();
+    let other = Entry::starting(std::env::current_exe().unwrap().to_str().unwrap().to_string(), "other", None);
+    let claude = || computer.known().into_iter().find(|app| app.id == "claude").unwrap();
+    claude().add(&other).unwrap();
+
+    let asked = computer.connect("claude").await;
+    assert_eq!(asked["problem"]["code"], "other_bridge", "{asked}");
+    assert!(claude().has(&other).unwrap());
+    assert_eq!(computer.apps().await, 0);
+
+    let agreed = computer
+        .owner
+        .connect(computer.known(), "claude", None, "/opt/aster-bridge".to_string(), true, NOW)
+        .await
+        .unwrap();
+    assert_eq!(agreed["added"], json!(true));
+    assert!(!claude().has(&other).unwrap());
+    assert_eq!(computer.connect("claude").await["again"], json!(true));
+}
+
+#[tokio::test]
+async fn the_overview_shows_an_app_whose_entry_leads_elsewhere() {
+    let computer = computer();
+    computer.connect("claude").await;
+    let program = || Ok("/opt/aster-bridge".to_string());
+    let overview = |program| computer.owner.request(computer.known(), program, json!({ "do": "overview" }), NOW);
+    assert_eq!(overview(program()).await.unwrap()["apps"][0]["set_up"], json!(true));
+
+    std::fs::write(computer.claude_file(), "{ damaged").unwrap();
+    assert_eq!(overview(program()).await.unwrap()["apps"][0]["set_up"], json!(false));
+    let unknown = overview(Err("no program".to_string())).await.unwrap();
+    assert_eq!(unknown["apps"][0]["set_up"], Value::Null);
 }

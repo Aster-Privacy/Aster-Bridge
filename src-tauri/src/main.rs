@@ -400,7 +400,10 @@ fn known_ai_apps() -> Vec<KnownApp> {
 
 #[tauri::command]
 async fn ai_apps_request(state: State<'_, AppState>, request: serde_json::Value) -> Result<serde_json::Value, String> {
-    ai_apps_owner(&state).await.send(request, unix_now()).await
+    ai_apps_owner(&state)
+        .await
+        .request(known_ai_apps(), ai_apps::this_program(), request, unix_now())
+        .await
 }
 
 #[tauri::command]
@@ -412,7 +415,7 @@ fn ai_apps_known() -> Vec<serde_json::Value> {
 }
 
 #[tauri::command]
-async fn ai_apps_connect(state: State<'_, AppState>, name: String, mode: Option<String>) -> Result<serde_json::Value, String> {
+async fn ai_apps_connect(state: State<'_, AppState>, name: String, mode: Option<String>, replace: bool) -> Result<serde_json::Value, String> {
     if !state.0.lock().await.has_bridge_access {
         return Err("bridge_access_required".to_string());
     }
@@ -422,7 +425,7 @@ async fn ai_apps_connect(state: State<'_, AppState>, name: String, mode: Option<
     };
     ai_apps_owner(&state)
         .await
-        .connect(known_ai_apps(), &name, mode, program, unix_now())
+        .connect(known_ai_apps(), &name, mode, program, replace, unix_now())
         .await
 }
 

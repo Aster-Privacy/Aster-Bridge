@@ -25,9 +25,10 @@ use jsonc_parser::cst::{CstInputValue, CstRootNode};
 use jsonc_parser::ParseOptions;
 use toml_edit::{value, Array, Document, Item, Table};
 
+use super::entries::{found_in, Found};
 use crate::atomic_file;
 
-const SERVER: &str = "aster-mail";
+pub(super) const SERVER: &str = "aster-mail";
 const BACKUP: &str = ".aster-backup";
 const MOST_LINKS: usize = 16;
 const EDIT_TRIES: usize = 5;
@@ -35,7 +36,7 @@ const BYTE_ORDER_MARK: char = '\u{feff}';
 const CLAUDE_FILE: &str = "claude_desktop_config.json";
 const COPILOT_FILE: &str = "mcp-config.json";
 const CLAUDE_STORE: &str = "Packages/Claude_pzs8sxrjxfjjc/LocalCache/Roaming/Claude";
-const JSON: ParseOptions = ParseOptions {
+pub(super) const JSON: ParseOptions = ParseOptions {
     allow_comments: true,
     allow_loose_object_property_names: false,
     allow_trailing_commas: true,
@@ -49,11 +50,17 @@ const JSON: ParseOptions = ParseOptions {
 };
 
 #[derive(Clone, Copy)]
-enum Format {
+pub(super) enum Format {
     Json(&'static str),
     TypedJson(&'static str),
     Copilot(&'static str),
     Toml(&'static str),
+}
+
+impl Format {
+    pub(super) fn names_type(self) -> bool {
+        matches!(self, Format::TypedJson(_) | Format::Copilot(_))
+    }
 }
 
 pub struct Places {
@@ -198,11 +205,17 @@ pub fn plain_name(name: &str) -> String {
         .collect()
 }
 
-pub fn find_known(known: Vec<KnownApp>, name: &str) -> Option<KnownApp> {
+fn goes_by(app: &KnownApp, name: &str) -> bool {
     let wanted = plain_name(name);
-    known.into_iter().find(|app| {
-        [app.id, app.name].iter().chain(app.also()).any(|one| plain_name(one) == wanted)
-    })
+    [app.id, app.name].iter().chain(app.also()).any(|one| plain_name(one) == wanted)
+}
+
+pub fn known_as<'a>(known: &'a [KnownApp], name: &str) -> Option<&'a KnownApp> {
+    known.iter().find(|app| goes_by(app, name))
+}
+
+pub fn find_known(known: Vec<KnownApp>, name: &str) -> Option<KnownApp> {
+    known.into_iter().find(|app| goes_by(app, name))
 }
 
 pub(super) struct Edit {
@@ -238,27 +251,25 @@ impl Entry {
         with_entry(Format::Json("mcpServers"), "", self).unwrap_or_default()
     }
 
-    fn json(&self, format: Format) -> CstInputValue {
+    fn json(&self, format: Format) -> Vec<(String, CstInputValue)> {
         let args = self.args.iter().cloned().map(CstInputValue::String);
         let mut fields = vec![
             ("command".to_string(), CstInputValue::String(self.command.clone())),
             ("args".to_string(), CstInputValue::Array(args.collect())),
         ];
-        if matches!(format, Format::TypedJson(_) | Format::Copilot(_)) {
+        if format.names_type() {
             fields.insert(0, ("type".to_string(), CstInputValue::String("stdio".to_string())));
         }
         if matches!(format, Format::Copilot(_)) {
             let every_tool = CstInputValue::String("*".to_string());
             fields.push(("tools".to_string(), CstInputValue::Array(vec![every_tool])));
         }
-        CstInputValue::Object(fields)
+        fields
     }
 
-    fn toml(&self) -> Item {
-        let mut table = Table::new();
-        table["command"] = value(self.command.as_str());
-        table["args"] = value(self.args.iter().map(String::as_str).collect::<Array>());
-        Item::Table(table)
+    fn toml(&self) -> [(&'static str, Item); 2] {
+        let args = self.args.iter().map(String::as_str).collect::<Array>();
+        [("command", value(self.command.as_str())), ("args", value(args))]
     }
 }
 
@@ -293,12 +304,21 @@ impl KnownApp {
 
     pub fn has(&self, entry: &Entry) -> Result<bool, String> {
         for file in &self.files {
-            let edit = self.prepare(file, |text| with_entry(self.format_of(file), text, entry).map(Some))?;
-            if edit.is_none_or(|edit| edit.text.is_some()) {
+            let found = self.found_entry(file)?;
+            if !found.is_some_and(|found| found.starts(entry, self.format_of(file))) {
                 return Ok(false);
             }
         }
         Ok(!self.files.is_empty())
+    }
+
+    pub(super) fn found_entry(&self, file: &Path) -> Result<Option<Found>, String> {
+        let mut found = None;
+        self.prepare(file, |text| {
+            found = found_in(self.format_of(file), text)?;
+            Some(None)
+        })?;
+        Ok(found)
     }
 
     pub fn remove(&self, app_id: &str) -> Result<bool, String> {
@@ -490,12 +510,24 @@ fn with_entry(format: Format, text: &str, entry: &Entry) -> Option<String> {
             let servers = root
                 .object_value_or_create()?
                 .object_value_or_create(section)?;
-            let json = entry.json(format);
-            match servers.get(SERVER) {
-                Some(server) => server.set_value(json),
-                None => {
-                    servers.append(SERVER, json);
+            let whole = || CstInputValue::Object(entry.json(format));
+            let Some(server) = servers.get(SERVER) else {
+                servers.append(SERVER, whole());
+                return Some(root.to_string());
+            };
+            match server.object_value().map(|fields| (Found::in_json(&fields), fields)) {
+                Some((found, fields)) if !found.is_remote => {
+                    for (key, value) in entry.json(format) {
+                        match fields.get(&key) {
+                            Some(_) if key == "tools" || found.holds(&key, entry) => {}
+                            Some(field) => field.set_value(value),
+                            None => {
+                                fields.append(&key, value);
+                            }
+                        }
+                    }
                 }
+                _ => server.set_value(whole()),
             }
             Some(root.to_string())
         }
@@ -503,11 +535,17 @@ fn with_entry(format: Format, text: &str, entry: &Entry) -> Option<String> {
             let mut config: Document = text.parse().ok()?;
             let mut empty = Table::new();
             empty.set_implicit(true);
-            config
-                .entry(section)
-                .or_insert(Item::Table(empty))
-                .as_table_like_mut()?
-                .insert(SERVER, entry.toml());
+            let servers = config.entry(section).or_insert(Item::Table(empty)).as_table_like_mut()?;
+            let found = servers.get(SERVER).and_then(Item::as_table_like).map(Found::in_toml);
+            if found.as_ref().is_none_or(|found| found.is_remote) {
+                servers.insert(SERVER, Item::Table(Table::new()));
+            }
+            let server = servers.get_mut(SERVER)?.as_table_like_mut()?;
+            for (key, value) in entry.toml() {
+                if !found.as_ref().is_some_and(|found| !found.is_remote && found.holds(key, entry)) {
+                    server.insert(key, value);
+                }
+            }
             Some(config.to_string())
         }
     }

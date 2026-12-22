@@ -19,11 +19,14 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
-import { type KeyboardEvent, type ReactNode, useEffect, useRef } from "react";
+import { type ReactNode, useEffect, useRef } from "react";
 import { Modal } from "@aster/ui";
 import { AiAppLogo } from "@/ai_app_logo";
+import { next_stop } from "@/lib/focus_stops";
 
 const CAN_FOCUS = "button:not([disabled]), input:not([disabled]), a[href], [tabindex='0']";
+
+export const SETTLE_MS = 400;
 
 export interface AiDialogProps {
   app: string;
@@ -35,6 +38,8 @@ export interface AiDialogProps {
   size?: "md" | "lg";
   title: string;
 }
+
+const is_on_top = (part: Element | null) => [...document.querySelectorAll(".aster_modal_open")].pop()?.contains(part) ?? false;
 
 export function AiDialog({ app, children, close_on_overlay, on_close, open, shown, size = "md", title }: AiDialogProps) {
   const heading = useRef<HTMLHeadingElement>(null);
@@ -51,19 +56,23 @@ export function AiDialog({ app, children, close_on_overlay, on_close, open, show
     if (open) heading.current?.focus();
   }, [open, shown, title]);
 
-  const keep_inside = (event: KeyboardEvent<HTMLDivElement>) => {
-    if (event.key !== "Tab") return;
-    const stops = [...event.currentTarget.querySelectorAll<HTMLElement>(CAN_FOCUS)].filter((stop) => stop.tabIndex >= 0);
-    if (stops.length === 0) {
-      event.preventDefault();
-      return;
-    }
-    const at = stops.indexOf(document.activeElement as HTMLElement);
-    const leaving = event.shiftKey ? at <= 0 : at === stops.length - 1;
-    if (!leaving) return;
-    event.preventDefault();
-    stops[event.shiftKey ? stops.length - 1 : 0].focus();
-  };
+  useEffect(() => {
+    if (open && is_on_top(heading.current) && document.activeElement === document.body) heading.current?.focus();
+  });
+
+  useEffect(() => {
+    if (!open) return;
+    const keep_inside = (event: KeyboardEvent) => {
+      const dialog = heading.current?.closest("[role='dialog']");
+      if (event.key !== "Tab" || !dialog || !is_on_top(dialog)) return;
+      const stops = [...dialog.querySelectorAll<HTMLElement>(CAN_FOCUS)].filter((stop) => stop.tabIndex >= 0);
+      const next = next_stop(stops, document.activeElement as HTMLElement | null, event.shiftKey);
+      if (stops.length === 0 || next) event.preventDefault();
+      next?.focus();
+    };
+    document.addEventListener("keydown", keep_inside);
+    return () => document.removeEventListener("keydown", keep_inside);
+  }, [open]);
 
   return (
     <Modal
@@ -72,7 +81,6 @@ export function AiDialog({ app, children, close_on_overlay, on_close, open, show
       className="ai_dialog"
       close_on_overlay={close_on_overlay}
       on_close={on_close}
-      onKeyDown={keep_inside}
       open={open}
       role="dialog"
       size={size}

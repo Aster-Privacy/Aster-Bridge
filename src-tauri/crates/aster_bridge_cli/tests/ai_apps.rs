@@ -895,3 +895,53 @@ fn a_command_that_is_ended_leaves_the_terminal_usable() {
         }
     }
 }
+
+fn seed_other_bridge(env: &Env) -> Value {
+    let entry = json!({
+        "command": std::env::current_exe().unwrap(),
+        "args": ["mcp", "serve", "--app", "7f3b1a52-98a4-4b0e-8f0d-93c1a0a8f0aa"],
+    });
+    std::fs::create_dir_all(claude_file(env).parent().unwrap()).unwrap();
+    std::fs::write(claude_file(env), json!({ "mcpServers": { "aster-mail": entry } }).to_string()).unwrap();
+    entry
+}
+
+#[test]
+fn an_app_connected_to_another_bridge_moves_only_when_a_person_agrees() {
+    let env = Env::new();
+    env.login();
+    let other = seed_other_bridge(&env);
+
+    let refused = env.json(&["mcp", "connect", "claude"]);
+    refused.expect(2);
+    assert_eq!(refused.error_code(), "terminal_required");
+    let kept = env.on_screen(&["mcp", "connect", "claude"], "n");
+    kept.expect(0);
+    assert!(kept.stdout.contains("Claude stays connected to the other Aster Bridge."), "{}", kept.stdout);
+    assert_eq!(claude_entry(&env), Some(other));
+    assert_eq!(overview(&env)["apps"], json!([]));
+
+    env.at_terminal(&["mcp", "connect", "claude"], "y").expect(0);
+    assert_eq!(overview(&env)["apps"][0]["set_up"], json!(true));
+    connect(&env, &["claude"]);
+}
+
+#[test]
+fn the_list_says_when_an_app_leads_to_another_bridge() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    let fine = env.run(&["mcp"]);
+    assert!(!fine.stdout.contains("connected again"), "{}", fine.stdout);
+    seed_other_bridge(&env);
+    for text in [None, Some("{ damaged")] {
+        if let Some(text) = text {
+            std::fs::write(claude_file(&env), text).unwrap();
+        }
+        assert_eq!(overview(&env)["apps"][0]["set_up"], json!(false));
+        let shown = env.run(&["mcp"]);
+        shown.expect(0);
+        assert!(shown.stdout.contains("Claude needs to be connected again."), "{}", shown.stdout);
+        assert!(shown.stdout.contains("aster-bridge mcp connect claude"), "{}", shown.stdout);
+    }
+}

@@ -26,10 +26,11 @@ use std::ffi::OsStr;
 use std::time::Duration;
 
 use aster_bridge_core::auth::app_passwords::clean_label;
+use aster_bridge_core::mcp::entries::{is_from_another_bridge, mark_set_up, Launch};
 use aster_bridge_core::mcp::{door, keys, manage};
 use aster_bridge_core::mcp::policy::{Ability, Access, Mode};
 use aster_bridge_core::mcp::relay::Relay;
-use aster_bridge_core::mcp::setup::{self, as_text, find_known, Entry, KnownApp, Places};
+use aster_bridge_core::mcp::setup::{self, as_text, find_known, KnownApp, Places};
 use chrono::{Local, NaiveTime};
 use serde_json::{json, Value};
 
@@ -230,8 +231,19 @@ fn unchanged(ctx: &Context, still: &str) -> CliResult<i32> {
     Ok(EXIT_OK)
 }
 
+fn mark(ctx: &Context, overview: &mut Value) {
+    if let Ok(launch) = launch_details(ctx) {
+        mark_set_up(overview, &known_apps(), &launch);
+    }
+}
+
+fn works_here(app: &Value) -> bool {
+    app["set_up"] != json!(false)
+}
+
 async fn home(ctx: &Context) -> CliResult<i32> {
     let mut answer = overview(ctx).await?;
+    mark(ctx, &mut answer.value);
     if ctx.out.json {
         answer.value["running"] = json!(answer.running);
         ctx.out.json(answer.value);
@@ -274,7 +286,7 @@ fn pick_app(out: &Output, overview: &Value) -> CliResult<Option<String>> {
     known.sort_by_key(|app| !app.found);
     let apps: Vec<_> = known
         .iter()
-        .map(|app| (app.name, app.found, find_app(overview, app.name).is_some()))
+        .map(|app| (app.name, app.found, find_app(overview, app.name).is_some_and(works_here)))
         .collect();
     let Some(picked) = picker::pick(out, "Which AI app do you want to connect?", &app_rows(&apps), 0)? else {
         return Ok(None);
@@ -285,13 +297,13 @@ fn pick_app(out: &Output, overview: &Value) -> CliResult<Option<String>> {
     }
 }
 
-fn launch_details(ctx: &Context) -> CliResult<(String, Option<String>)> {
+fn launch_details(ctx: &Context) -> CliResult<Launch> {
     let command = command_for(service::launch_command_from_env().as_deref())?;
     let data_dir = context::folder_tag(&ctx.data_dir)
         .map(|_| as_text(&ctx.data_dir))
         .transpose()
         .map_err(|problem| CliError::coded(CODE_AI_APP_SETUP, problem))?;
-    Ok((command, data_dir))
+    Ok(Launch { command, data_dir })
 }
 
 fn command_for(launch_command: Option<&OsStr>) -> CliResult<String> {
@@ -301,7 +313,8 @@ fn command_for(launch_command: Option<&OsStr>) -> CliResult<String> {
 
 async fn connect(ctx: &Context, name: Option<String>, mode: Option<ModeChoice>) -> CliResult<i32> {
     common::ensure_plan_allows_bridge(&common::require_account(&ctx.data_dir)?)?;
-    let before = overview(ctx).await?.value;
+    let mut before = overview(ctx).await?.value;
+    mark(ctx, &mut before);
     let name = match name {
         Some(name) => name,
         None => match pick_app(&ctx.out, &before)? {
@@ -321,11 +334,15 @@ async fn connect(ctx: &Context, name: Option<String>, mode: Option<ModeChoice>) 
         }
     }
 
-    let (command, data_dir) = launch_details(ctx)?;
+    let launch = launch_details(ctx)?;
+    let taken = known.as_ref().is_some_and(|known| is_from_another_bridge(known, &launch, &before));
+    if taken && !prompt::confirm(&screens::moving(&name))? {
+        return unchanged(ctx, &screens::stays(&name));
+    }
     let answer = send(ctx, json!({ "do": "connect", "name": name, "mode": mode.map(Mode::code) })).await?;
     let app = &answer.value["app"];
     let again = is_on(&answer.value, "again");
-    let entry = Entry::starting(command, text(app, "id"), data_dir.as_deref());
+    let entry = launch.entry(text(app, "id"));
     if let Some(known) = &known {
         if let Err(problem) = known.add(&entry) {
             if again {
@@ -414,8 +431,7 @@ async fn check_app(ctx: &Context, app: &Value, can_answer: bool) -> CliResult<Ch
     let known_id = known.as_ref().map(|known| known.id);
     let set_up = match known {
         Some(known) => {
-            let (command, data_dir) = launch_details(ctx)?;
-            let found = known.has(&Entry::starting(command, id, data_dir.as_deref()));
+            let found = known.has(&launch_details(ctx)?.entry(id));
             Some(found.unwrap_or_else(|why| {
                 problem = Some(why);
                 false

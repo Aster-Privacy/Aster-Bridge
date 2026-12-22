@@ -30,6 +30,7 @@ mod compose;
 mod contacts;
 pub mod documents;
 pub mod door;
+pub mod entries;
 mod files;
 pub mod gateway;
 pub mod keys;

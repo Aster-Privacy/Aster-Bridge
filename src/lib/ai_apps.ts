@@ -46,7 +46,7 @@ export function answered_key(event: AiEvent): string | null {
 }
 
 export function apps_to_connect(known: KnownAiApp[], overview: AiAppsOverview): KnownAiApp[] {
-  const connected = new Set(overview.apps.map((app) => app.name.toLowerCase()));
+  const connected = new Set(overview.apps.filter((app) => app.set_up !== false).map((app) => app.name.toLowerCase()));
   const open = known.filter((app) => !connected.has(app.name.toLowerCase()));
   return [...open.filter((app) => app.found), ...open.filter((app) => !app.found)];
 }

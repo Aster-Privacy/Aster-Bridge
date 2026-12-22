@@ -38,7 +38,7 @@ import {
 } from "@aster/ui";
 import { AiAppLogo } from "@/ai_app_logo";
 import { ConfirmActions, StaleLine } from "@/ai_apps_parts";
-import { AiDialog } from "@/ai_dialog";
+import { AiDialog, SETTLE_MS } from "@/ai_dialog";
 import { AiModeChoice } from "@/ai_mode_choice";
 import * as api from "@/api";
 import type { AiApp, AiAppsOverview, AiAppsRequest, AiBlockKind, AiConnected, AiEvent, AiMode, KnownAiApp } from "@/api";
@@ -146,6 +146,7 @@ function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: st
   const [busy, set_busy] = useState(false);
   const [problem, set_problem] = useState<string | null>(null);
   const [connected, set_connected] = useState<AiConnected | null>(null);
+  const [moving, set_moving] = useState(false);
 
   useEffect(() => {
     if (app === null) return;
@@ -154,14 +155,18 @@ function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: st
     set_first_time(!introduced);
     set_problem(null);
     set_connected(null);
+    set_moving(false);
   }, [app]);
 
   const connect = async () => {
     set_busy(true);
     set_problem(null);
     try {
-      const answer = await api.ai_apps_connect(name, picked_mode);
-      if (is_problem(answer)) set_problem(answer.problem.text);
+      const answer = await api.ai_apps_connect(name, picked_mode, moving);
+      if (is_problem(answer) && answer.problem.code === "other_bridge") {
+        set_moving(true);
+        await new Promise((resolve) => setTimeout(resolve, SETTLE_MS));
+      } else if (is_problem(answer)) set_problem(answer.problem.text);
       else {
         set_connected(answer);
         if (first_time) api.ai_apps_request({ do: "introduced" }).catch(() => undefined);
@@ -220,6 +225,7 @@ function ConnectDialog({ app, apps, introduced, on, tools, on_close }: { app: st
             <p className="mb-3 text-sm text-txt-secondary">{t("ai_connect_question")}</p>
             <AiModeChoice label={t("ai_connect_question")} on_change={set_picked_mode} value={mode} />
             {first_time && <p className="mt-3 text-[13px] text-txt-muted">{t("ai_privacy")}</p>}
+            {moving && <p className="mt-3 text-[13px] text-txt-secondary" role="alert">{t("ai_connect_move", { app: name })}</p>}
             {problem && <p className="mt-3 text-[13px] text-[var(--color-danger)]" role="alert">{problem}</p>}
           </ModalBody>
           <ConfirmActions busy={busy} on_cancel={close} on_confirm={connect}>{t("ai_connect")}</ConfirmActions>
@@ -387,7 +393,9 @@ export function AppsPage({ overview, known, change, tools, on_open, on_connect }
               <IslandRow
                 chevron
                 description={
-                  app.last_used_at === null
+                  app.set_up === false
+                    ? t("ai_app_reconnect")
+                    : app.last_used_at === null
                     ? t("ai_app_unused", { mode: t(mode_key(app.mode)) })
                     : t("ai_app_used", { mode: t(mode_key(app.mode)), time: tools.relative_time(app.last_used_at) })
                 }

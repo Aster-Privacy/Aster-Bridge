@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 
 #[cfg(unix)]
 use super::setup::belongs_to_someone_else;
+use super::entries::{is_from_another_bridge, mark_set_up, Launch};
 use super::setup::{find_known, known_apps, Entry, KnownApp, Places};
 
 const ID: &str = "0b5c4a7e-6f0d-4a53-9d5b-2f9a3f6f1c11";
@@ -565,4 +566,154 @@ fn an_administrator_does_not_take_over_settings_of_another_person() {
         assert!(!belongs_to_someone_else(path, owner + 1), "{}", path.display());
         assert_eq!(belongs_to_someone_else(path, 0), owner != 0, "{}", path.display());
     }
+}
+
+#[test]
+fn what_a_person_added_to_an_entry_stays() {
+    let computer = computer();
+    let cursor = computer.seed(
+        "cursor",
+        r#"{"mcpServers":{"aster-mail":{"type":"stdio","command":"old","args":["mcp"],"env":{"A":"1"},"timeout":9,"cwd":"/work"}}}"#,
+    );
+    let app = computer.app("cursor");
+    app.add(&entry(ID)).unwrap();
+    let server = &read_json(&cursor)["mcpServers"]["aster-mail"];
+    assert_eq!(server["command"], entry(ID).command);
+    assert_eq!(server["args"], json!(entry(ID).args));
+    assert_eq!(server["env"], json!({ "A": "1" }));
+    assert_eq!(server["timeout"], 9);
+    assert_eq!(server["cwd"], "/work");
+    assert!(app.has(&entry(ID)).unwrap());
+
+    for old in [
+        "[mcp_servers.aster-mail]\ncommand = \"old\"\nargs = []\ntool_timeout_sec = 9\n\n[mcp_servers.aster-mail.env]\nA = \"1\"\n",
+        "[mcp_servers]\naster-mail = { command = \"old\", args = [], tool_timeout_sec = 9, env = { A = \"1\" } }\n",
+    ] {
+        let codex = computer.seed("chatgpt", old);
+        let app = computer.app("chatgpt");
+        app.add(&entry(ID)).unwrap();
+        let config: toml::Value = toml::from_str(&read(&codex)).unwrap();
+        let server = &config["mcp_servers"]["aster-mail"];
+        assert_eq!(server["command"].as_str(), Some(entry(ID).command.as_str()));
+        assert_eq!(server["tool_timeout_sec"].as_integer(), Some(9));
+        assert_eq!(server["env"]["A"].as_str(), Some("1"));
+        assert!(app.has(&entry(ID)).unwrap());
+    }
+}
+
+#[test]
+fn an_entry_that_leads_to_another_server_is_replaced_whole() {
+    let computer = computer();
+    let written = format!(r#""command":{},"args":{}"#, json!(entry(ID).command), json!(entry(ID).args));
+    for other in [r#""url":"https://mail.example/mcp""#, r#""httpUrl":"https://mail.example/mcp""#, r#""type":"http""#] {
+        let file = computer.seed(
+            "gemini",
+            &format!(r#"{{"mcpServers":{{"aster-mail":{{{written},{other},"headers":{{"A":"1"}}}}}}}}"#),
+        );
+        let app = computer.app("gemini");
+        assert!(!app.has(&entry(ID)).unwrap(), "{other}");
+        app.add(&entry(ID)).unwrap();
+        assert_eq!(
+            read_json(&file)["mcpServers"]["aster-mail"],
+            json!({ "command": entry(ID).command, "args": entry(ID).args })
+        );
+    }
+    let file = computer.seed("grok", "[mcp_servers.aster-mail]\nurl = \"https://mail.example/mcp\"\nbearer_token_env_var = \"T\"\n");
+    let app = computer.app("grok");
+    app.add(&entry(ID)).unwrap();
+    assert!(app.has(&entry(ID)).unwrap());
+    assert!(!read(&file).contains("url") && !read(&file).contains("bearer"));
+}
+
+#[test]
+fn an_entry_with_its_transport_named_still_counts() {
+    let computer = computer();
+    let app = computer.app("claude-code");
+    app.add(&entry(ID)).unwrap();
+    let mut config = read_json(&app.files[0]);
+    config["mcpServers"]["aster-mail"]["type"] = json!("stdio");
+    fs::write(&app.files[0], config.to_string()).unwrap();
+    assert!(app.has(&entry(ID)).unwrap());
+}
+
+#[test]
+fn a_shorter_list_of_tools_for_copilot_stays() {
+    let computer = computer();
+    let folder = computer.places.home.join(".copilot");
+    fs::create_dir_all(&folder).unwrap();
+    let app = computer.app("vscode");
+    app.add(&entry(ID)).unwrap();
+    let file = folder.join("mcp-config.json");
+    let mut config = read_json(&file);
+    config["mcpServers"]["aster-mail"]["tools"] = json!(["search_mail"]);
+    fs::write(&file, config.to_string()).unwrap();
+    assert!(app.has(&entry(ID)).unwrap());
+    app.add(&entry(OTHER_ID)).unwrap();
+    assert_eq!(read_json(&file)["mcpServers"]["aster-mail"]["tools"], json!(["search_mail"]));
+}
+
+fn launch(command: &Path, data_dir: Option<&Path>) -> Launch {
+    let text = |path: &Path| path.to_str().unwrap().to_string();
+    Launch { command: text(command), data_dir: data_dir.map(text) }
+}
+
+#[test]
+fn only_an_entry_of_another_working_bridge_belongs_to_it() {
+    let computer = computer();
+    let program = |name: &str| {
+        let path = computer.dir.path().join(name);
+        fs::write(&path, "").unwrap();
+        path
+    };
+    let (here, there) = (program("desktop"), program("cli"));
+    let folder = computer.dir.path().join("data");
+    fs::create_dir_all(&folder).unwrap();
+    let gone = computer.dir.path().join("gone");
+    let overview = json!({ "apps": [{ "id": ID, "name": "Cursor" }] });
+    let ours = launch(&here, None);
+    for id in ["cursor", "chatgpt"] {
+        let app = computer.app(id);
+        assert!(!is_from_another_bridge(&app, &ours, &overview), "no file yet");
+        for (writer, app_id, expected) in [
+            (launch(&there, None), OTHER_ID, true),
+            (launch(&here, Some(&folder)), OTHER_ID, true),
+            (launch(Path::new("aster-bridge"), None), OTHER_ID, true),
+            (launch(&there, None), ID, false),
+            (launch(&here, None), OTHER_ID, false),
+            (launch(&gone, None), OTHER_ID, false),
+            (launch(&there, Some(&gone)), OTHER_ID, false),
+        ] {
+            app.add(&writer.entry(app_id)).unwrap();
+            let found = is_from_another_bridge(&app, &ours, &overview);
+            assert_eq!(found, expected, "{id} {} {:?} {app_id}", writer.command, writer.data_dir);
+        }
+    }
+    let moved = launch(&here, Some(&folder));
+    let app = computer.app("cursor");
+    app.add(&launch(&there, Some(&folder)).entry(OTHER_ID)).unwrap();
+    assert!(!is_from_another_bridge(&app, &moved, &overview));
+    fs::write(&app.files[0], r#"{"mcpServers":{"aster-mail":{"command":"node","args":["mine.js"]}}}"#).unwrap();
+    assert!(!is_from_another_bridge(&app, &ours, &overview));
+    fs::write(&app.files[0], "{ not json").unwrap();
+    assert!(!is_from_another_bridge(&app, &ours, &overview));
+}
+
+#[test]
+fn the_overview_says_which_apps_are_still_set_up() {
+    let computer = computer();
+    let ours = launch(Path::new("/opt/aster-bridge"), None);
+    let known = known_apps(&computer.places);
+    computer.app("cursor").add(&ours.entry(ID)).unwrap();
+    computer.app("gemini").add(&ours.entry(OTHER_ID)).unwrap();
+    computer.seed("grok", "not = [toml");
+    let app = |id: &str, name: &str| json!({ "id": id, "name": name });
+    let mut overview = json!({ "apps": [
+        app(ID, "Cursor"), app(ID, "Gemini CLI"), app(ID, "Grok Build"), app(ID, "Claude"), app(ID, "My helper"),
+    ] });
+    mark_set_up(&mut overview, &known, &ours);
+    let marks: Vec<Value> = (0..5).map(|at| overview["apps"][at]["set_up"].clone()).collect();
+    assert_eq!(marks, [json!(true), json!(false), json!(false), json!(false), Value::Null]);
+    let mut problem = json!({ "problem": { "code": "x" } });
+    mark_set_up(&mut problem, &known, &ours);
+    assert_eq!(problem, json!({ "problem": { "code": "x" } }));
 }
