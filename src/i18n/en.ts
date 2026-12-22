@@ -603,7 +603,7 @@ const en = {
   ai_blocked_for: "{{kind}}, blocked for {{app}}",
   ai_codes_title: "Sign-in codes",
   ai_codes_body: "Hide emails that look like they hold a code or a password reset.",
-  ai_activity_empty_title: "Nothing yet",
+  ai_activity_empty_title: "No activity yet",
   ai_activity_empty_body: "When an AI app uses your mail, you see it here.",
   ai_activity_failed: "Bridge couldn't open the activity log. It keeps trying while this page is open.",
   ai_activity_footer: "This log stays on your computer and never holds the text of your mail.",

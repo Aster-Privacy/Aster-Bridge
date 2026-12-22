@@ -221,11 +221,11 @@ fn required_app<'a>(overview: &'a Value, name: &str) -> CliResult<&'a Value> {
     })
 }
 
-fn unchanged(ctx: &Context) -> CliResult<i32> {
+fn unchanged(ctx: &Context, still: &str) -> CliResult<i32> {
     if ctx.out.json {
         ctx.out.json(json!({ "changed": false }));
     } else {
-        ctx.out.line("Nothing changed.");
+        ctx.out.line(still);
     }
     Ok(EXIT_OK)
 }
@@ -306,17 +306,18 @@ async fn connect(ctx: &Context, name: Option<String>, mode: Option<ModeChoice>) 
         Some(name) => name,
         None => match pick_app(&ctx.out, &before)? {
             Some(name) => name,
-            None => return unchanged(ctx),
+            None => return unchanged(ctx, "No app was connected."),
         },
     };
     let known = find_known(known_apps(), &name);
     let name = known.as_ref().map_or(name, |app| app.name.to_string());
     let mode = mode.map(ModeChoice::mode);
     if let Some(mode) = mode {
-        let current = find_app(&before, &name).map_or_else(|| Access::new(Mode::AskFirst), access_of);
+        let connected = find_app(&before, &name);
+        let current = connected.map_or_else(|| Access::new(Mode::AskFirst), access_of);
         let wanted = Access { mode, abilities: current.abilities.clone() };
         if wanted.is_looser_than(&current) && !prompt::confirm(&screens::loosening(&name, &current, &wanted))? {
-            return unchanged(ctx);
+            return unchanged(ctx, &screens::kept(&name, connected.is_some()));
         }
     }
 
@@ -477,7 +478,7 @@ async fn access(
     if mode.is_none() && on.is_empty() && off.is_empty() {
         match pick_mode(&ctx.out, text(app, "name"), current.mode)? {
             Some(mode) => wanted.mode = mode,
-            None => return unchanged(ctx),
+            None => return unchanged(ctx, &screens::kept(text(app, "name"), true)),
         }
     }
     wanted.abilities.extend(on.iter().map(|choice| choice.ability()));
@@ -487,7 +488,7 @@ async fn access(
     if wanted.is_looser_than(&current)
         && !prompt::confirm(&screens::loosening(text(app, "name"), &current, &wanted))?
     {
-        return unchanged(ctx);
+        return unchanged(ctx, &screens::kept(text(app, "name"), true));
     }
     let codes = |choices: &[AbilityChoice]| -> Vec<&str> {
         choices.iter().map(|choice| choice.ability().code()).collect()
@@ -605,7 +606,7 @@ async fn unblock(
     if kind == BlockKind::Codes {
         no_extras(&value, &app)?;
         if !prompt::confirm("Let your AI apps see emails that hold sign-in codes?")? {
-            return unchanged(ctx);
+            return unchanged(ctx, "Sign-in codes stay hidden.");
         }
         let answer = send(ctx, json!({ "do": "hide_codes", "on": false })).await?;
         if ctx.out.json {
@@ -644,12 +645,12 @@ async fn unblock(
         "" => "your AI apps".to_string(),
         app => screens::shown(app),
     };
-    let question = match kind {
-        BlockKind::Sender => format!("Let {} see mail from {}?", who, name),
-        _ => format!("Let {} see mail in {}?", who, name),
+    let place = match kind {
+        BlockKind::Sender => format!("from {}", name),
+        _ => format!("in {}", name),
     };
-    if !prompt::confirm(&question)? {
-        return unchanged(ctx);
+    if !prompt::confirm(&format!("Let {} see mail {}?", who, place))? {
+        return unchanged(ctx, &format!("Mail {} stays hidden.", place));
     }
     let answer = send(ctx, json!({ "do": "unblock", "id": found["id"] })).await?;
     if ctx.out.json {
@@ -784,7 +785,7 @@ async fn start(ctx: &Context) -> CliResult<i32> {
         json!({ "on": true, "apps": list(&before, "apps").len() })
     } else {
         if !prompt::confirm("Let your connected AI apps use your mail again?")? {
-            return unchanged(ctx);
+            return unchanged(ctx, "Your AI apps stay off.");
         }
         send(ctx, json!({ "do": "turn_on" })).await?.value
     };

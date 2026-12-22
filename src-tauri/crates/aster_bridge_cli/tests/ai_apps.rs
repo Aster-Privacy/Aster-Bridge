@@ -611,6 +611,43 @@ fn declining_in_the_terminal_sends_nothing() {
 }
 
 #[test]
+fn saying_no_shows_what_stays_the_same() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    env.json(&["mcp", "block", "news@shop.example"]).expect(0);
+    env.json(&["mcp", "block", "folder", "Archive"]).expect(0);
+    env.json(&["mcp", "block", "codes"]).expect(0);
+    env.json(&["mcp", "stop"]).expect(0);
+    let automatic = ["--mode", "automatic"];
+    for (args, extra, shown) in [
+        (["mcp", "access", "claude"].as_slice(), automatic.as_slice(), "Claude keeps the access it has now."),
+        (&["mcp", "connect", "claude"], &automatic, "Claude keeps the access it has now."),
+        (&["mcp", "connect", "cursor"], &automatic, "Cursor isn't connected."),
+        (&["mcp", "unblock", "news@shop.example"], &[], "Mail from news@shop.example stays hidden."),
+        (&["mcp", "unblock", "folder", "archive"], &[], "Mail in Archive stays hidden."),
+        (&["mcp", "unblock", "codes"], &[], "Sign-in codes stay hidden."),
+        (&["mcp", "start"], &[], "Your AI apps stay off."),
+    ] {
+        let run = env.on_screen(&[args, extra].concat(), "n");
+        run.expect(0);
+        assert!(run.stdout.contains(shown), "{args:?}: {}", run.stdout);
+    }
+}
+
+#[test]
+fn an_answer_says_what_the_app_does_next() {
+    for (key, shown) in [("y", "Claude can go ahead"), ("a", "Claude can go ahead"), ("n", "Claude won't do this")] {
+        let asking = asking_to_write_to_rosa(&["claude"]);
+        let run = asking.env.on_screen(&["mcp", "approve"], key);
+        run.expect(0);
+        assert!(run.stdout.contains(shown), "{key}: {}", run.stdout);
+        assert!(!run.stdout.contains("Nothing is waiting"), "{key}: {}", run.stdout);
+        assert_eq!(asking.app.join().unwrap().0, key == "n");
+    }
+}
+
+#[test]
 fn a_key_that_means_nothing_leaves_the_request_waiting() {
     let asking = asking_to_write_to_rosa(&["claude"]);
     asking.env.on_screen(&["mcp", "approve"], "x").expect(0);

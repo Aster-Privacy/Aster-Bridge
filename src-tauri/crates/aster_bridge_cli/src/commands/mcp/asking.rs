@@ -54,6 +54,7 @@ pub async fn waiting_if_running(ctx: &Context) -> CliResult<Vec<Value>> {
 
 pub async fn approve(ctx: &Context) -> CliResult<i32> {
     let mut requests = waiting(ctx).await?;
+    let none_waiting = requests.is_empty();
     let stopped = signals::ctrl_c();
     tokio::pin!(stopped);
     let mut keyboard = None;
@@ -70,7 +71,7 @@ pub async fn approve(ctx: &Context) -> CliResult<i32> {
     }
     if ctx.out.json {
         ctx.out.json(json!({ "waiting": requests.len() }));
-    } else if requests.is_empty() {
+    } else if none_waiting {
         screens::nothing_waiting(&ctx.out);
     }
     Ok(EXIT_OK)

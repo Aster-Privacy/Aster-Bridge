@@ -98,6 +98,13 @@ pub fn loosening(name: &str, current: &Access, wanted: &Access) -> String {
     }
 }
 
+pub fn kept(name: &str, connected: bool) -> String {
+    match connected {
+        true => format!("{} keeps the access it has now.", shown(name)),
+        false => format!("{} isn't connected.", shown(name)),
+    }
+}
+
 fn name_of(app: &Value) -> String {
     shown(field(app, "name"))
 }
@@ -639,12 +646,12 @@ pub fn unanswered(out: &Output, request: &Value) {
 pub fn decided(out: &Output, request: &Value, decided: Decided) {
     let app = shown(field(request, "app"));
     match decided {
-        Decided::Approved => out.banner(Tone::Good, "Approved"),
+        Decided::Approved => out.banner(Tone::Good, &format!("{} can go ahead", app)),
         Decided::Always => {
-            out.banner(Tone::Good, "Approved");
+            out.banner(Tone::Good, &format!("{} can go ahead", app));
             out.line(format!("From now on, {} can send to {} without asking.", app, people_of(request)));
         }
-        Decided::Declined => out.banner(Tone::Warn, "Declined"),
+        Decided::Declined => out.banner(Tone::Warn, &format!("{} won't do this", app)),
         Decided::Ended => out.line("This request isn't waiting anymore."),
         Decided::Left => out.line(format!("{} is still waiting for your answer.", app)),
     }
