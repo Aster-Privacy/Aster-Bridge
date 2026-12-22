@@ -22,6 +22,7 @@ use super::zip::{plain_name, Package};
 use super::{sheets, slides, words, Contents, Family, Problem, Reply, MOST_TEXT};
 
 const FOLDERS_UP: &str = "..";
+const ENDS_LINE: &[&str] = &["p", "v", "comment", "threadedComment"];
 
 pub(super) struct Link {
     pub id: String,
@@ -32,9 +33,11 @@ pub(super) struct Link {
 #[derive(Default)]
 pub(super) struct Output {
     text: String,
+    unseen: String,
     heading: Option<String>,
     pub left_out: bool,
     pub is_cut: bool,
+    pub is_unchecked: bool,
 }
 
 struct Row {
@@ -73,6 +76,19 @@ impl Output {
         }
     }
 
+    pub(super) fn hide(&mut self, text: &str) {
+        self.left_out |= !text.trim().is_empty();
+        self.is_unchecked |= !push_within(&mut self.unseen, text);
+    }
+
+    pub(super) fn is_unseen_full(&self) -> bool {
+        self.unseen.len() + char::MAX.len_utf8() > MOST_TEXT
+    }
+
+    pub(super) fn into_text(self) -> String {
+        self.text
+    }
+
     fn show_heading(&mut self) {
         let Some(heading) = self.heading.take() else {
             return;
@@ -83,6 +99,7 @@ impl Output {
     }
 
     pub(super) fn end_line(&mut self) {
+        end_line(&mut self.unseen);
         if self.heading.is_none() {
             end_line(&mut self.text);
         }
@@ -94,10 +111,12 @@ impl Output {
 
     pub(super) fn finish(self, family: Family) -> Reply {
         let text = self.text.trim().to_string();
-        if text.is_empty() {
+        let unseen = self.unseen.trim().to_string();
+        let unchecked = self.is_unchecked || self.is_cut;
+        if text.is_empty() && unseen.is_empty() && !unchecked {
             return Err(Problem::NoText);
         }
-        Ok(Contents { family, text, left_out: self.left_out, cut: self.is_cut })
+        Ok(Contents { family, text, unseen, left_out: self.left_out, cut: self.is_cut, unchecked })
     }
 }
 
@@ -115,7 +134,10 @@ impl<'o> Flow<'o> {
 
     pub(super) fn end_line(&mut self) {
         match self.cells.last_mut() {
-            Some(cell) => end_line(cell),
+            Some(cell) => {
+                end_line(cell);
+                end_line(&mut self.output.unseen);
+            }
             None => self.output.end_line(),
         }
     }
@@ -147,7 +169,8 @@ impl<'o> Flow<'o> {
         };
         let has_text = row.cells.iter().any(|cell| !cell.is_empty());
         if row.is_hidden {
-            self.output.left_out |= has_text;
+            self.output.hide(&row.cells.join("\t"));
+            self.output.end_line();
         } else if has_text {
             self.push(&row.cells.join("\t"));
             self.end_line();
@@ -204,6 +227,32 @@ pub(super) fn links(package: &mut Package<'_>, part: &str) -> Result<Vec<Link>, 
 
 pub(super) fn text_part(package: &mut Package<'_>, name: &str) -> Result<Option<String>, Problem> {
     package.part(name)?.map(text_of).transpose()
+}
+
+pub(super) fn hide_part(package: &mut Package<'_>, part: &str, output: &mut Output) {
+    output.left_out = true;
+    output.is_unchecked |= hide_all(package, part, output).is_err();
+    output.end_line();
+}
+
+fn hide_all(package: &mut Package<'_>, part: &str, output: &mut Output) -> Result<(), Problem> {
+    let text = text_part(package, part)?.ok_or(Problem::Damaged)?;
+    let mut xml = Xml::new(&text);
+    while !output.is_unseen_full() {
+        match xml.next()? {
+            Piece::End => return Ok(()),
+            piece => hide_piece(&piece, output),
+        }
+    }
+    Err(Problem::TooBig)
+}
+
+pub(super) fn hide_piece(piece: &Piece, output: &mut Output) {
+    match piece {
+        Piece::Text(text) => output.hide(text),
+        Piece::Close(name) if ENDS_LINE.contains(&name.as_str()) => output.end_line(),
+        _ => {}
+    }
 }
 
 fn root_of(text: &str) -> Result<String, Problem> {

@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
-use super::office::{links, text_part, Link, Output};
+use super::office::{hide_part, links, text_part, Link, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
 use super::{Family, Problem, Reply};
@@ -62,6 +62,7 @@ struct Reading<'b, 'o> {
     output: &'o mut Output,
     hidden_columns: Vec<bool>,
     column_ranges: usize,
+    is_sheet_hidden: bool,
     is_row_hidden: bool,
     next_column: usize,
     last_written: Option<usize>,
@@ -231,7 +232,7 @@ impl Reading<'_, '_> {
         };
     }
 
-    fn shown(&self) -> String {
+    fn shown(&self) -> (String, bool) {
         let value = self.cell.value.trim();
         let whole = match self.cell.kind.as_str() {
             "s" => {
@@ -243,22 +244,26 @@ impl Reading<'_, '_> {
             "n" if self.cell.is_date => {
                 let serial = value.parse().ok();
                 let date = serial.and_then(|serial| shown_date(serial, self.book.starts_in_1904));
-                return date.unwrap_or_else(|| value.to_string());
+                return (date.unwrap_or_else(|| value.to_string()), false);
             }
             _ => value,
         };
-        let within = whole.char_indices().nth(LONGEST_CELL).map_or(whole, |(end, _)| &whole[..end]);
-        within.split_whitespace().collect::<Vec<_>>().join(" ")
+        let end = whole.char_indices().nth(LONGEST_CELL).map(|(end, _)| end);
+        let within = &whole[..end.unwrap_or(whole.len())];
+        (within.split_whitespace().collect::<Vec<_>>().join(" "), end.is_some())
     }
 
     fn close_cell(&mut self) {
-        let shown = self.shown();
+        let (shown, is_cut) = self.shown();
+        self.output.is_unchecked |= is_cut;
         if shown.is_empty() {
             return;
         }
         let column = self.cell.column;
-        if self.is_row_hidden || self.hidden_columns.get(column).copied().unwrap_or_default() {
-            self.output.left_out = true;
+        let is_column_hidden = self.hidden_columns.get(column).copied().unwrap_or_default();
+        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden {
+            self.output.hide(&shown);
+            self.output.hide("\t");
             return;
         }
         let gap = column.saturating_sub(self.last_written.unwrap_or_default());
@@ -287,13 +292,13 @@ impl Reading<'_, '_> {
 
     fn read(mut self, text: &str) -> Result<(), Problem> {
         let mut xml = Xml::new(text);
-        while !self.output.is_cut {
+        while !self.output.is_cut && !(self.is_sheet_hidden && self.output.is_unseen_full()) {
             match xml.next()? {
                 Piece::Open(tag) => self.open(&tag, &mut xml)?,
                 Piece::Close(name) => match name.as_str() {
                     "v" | "t" => self.is_value = false,
                     "c" => self.close_cell(),
-                    "row" if self.last_written.is_some() => self.output.end_line(),
+                    "row" => self.output.end_line(),
                     _ => {}
                 },
                 Piece::Text(text) if self.is_value => self.cell.value.push_str(&text),
@@ -301,6 +306,7 @@ impl Reading<'_, '_> {
                 Piece::End => return Ok(()),
             }
         }
+        self.output.is_unchecked = true;
         Ok(())
     }
 }
@@ -326,20 +332,20 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
         if output.is_cut {
             break;
         }
-        if sheet.is_hidden {
-            output.left_out = true;
-            continue;
-        }
+        output.left_out |= sheet.is_hidden;
         let Some(link) = parts.iter().find(|link| link.id == sheet.id) else {
             continue;
         };
         let text = text_part(package, &link.part)?.ok_or(Problem::Damaged)?;
-        output.head(format!("Sheet {}:", sheet.name));
+        if !sheet.is_hidden {
+            output.head(format!("Sheet {}:", sheet.name));
+        }
         Reading {
             book: &book,
             output: &mut output,
             hidden_columns: vec![false; MOST_COLUMNS],
             column_ranges: 0,
+            is_sheet_hidden: sheet.is_hidden,
             is_row_hidden: false,
             next_column: 0,
             last_written: None,
@@ -347,7 +353,11 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             is_value: false,
         }
         .read(&text)?;
-        output.left_out |= links(package, &link.part)?.iter().any(|link| UNREAD.contains(&link.kind.as_str()));
+        for link in links(package, &link.part)? {
+            if UNREAD.contains(&link.kind.as_str()) {
+                hide_part(package, &link.part, &mut output);
+            }
+        }
     }
     output.finish(Family::Sheet)
 }

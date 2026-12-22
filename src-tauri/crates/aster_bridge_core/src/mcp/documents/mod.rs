@@ -19,6 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use serde::{Deserialize, Serialize};
 
+mod budget;
 mod child;
 mod launch;
 mod limits;
@@ -30,9 +31,10 @@ mod words;
 mod xml;
 mod zip;
 
+pub(super) use budget::{Budget, LONGEST_CALL};
 pub use child::{asked, serve, CHILD_ARGUMENT};
 #[cfg(test)]
-pub(super) use launch::{ask_with, Turns};
+pub(super) use launch::{ask_in_turn, ask_with, Turns};
 
 const MOST_BYTES: usize = 32 << 20;
 const MOST_TEXT: usize = 2_000_000;
@@ -55,8 +57,10 @@ pub(super) enum Family {
 pub(super) struct Contents {
     pub family: Family,
     pub text: String,
+    pub unseen: String,
     pub left_out: bool,
     pub cut: bool,
+    pub unchecked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,7 +72,7 @@ pub(super) enum Problem {
     Mismatch,
     Damaged,
     TooBig,
-    Busy,
+    OutOfTime,
     Failed,
 }
 
@@ -121,10 +125,16 @@ fn shape_of(data: &[u8], pdf_start_within: usize) -> Option<Shape> {
     }
 }
 
-pub(super) fn read(ending: &str, content_type: &str, is_text: bool, data: &[u8]) -> Option<Reply> {
+pub(super) fn read(
+    ending: &str,
+    content_type: &str,
+    is_text: bool,
+    data: &[u8],
+    budget: &mut Budget,
+) -> Option<Reply> {
     let claim = claimed_by_name(ending).or_else(|| claimed_by_type(content_type).filter(|_| !is_text));
     let Some(claim) = claim else {
-        return read_unclaimed(ending, is_text, data);
+        return read_unclaimed(ending, is_text, data, budget);
     };
     if data.is_empty() {
         return Some(Err(Problem::Damaged));
@@ -137,18 +147,18 @@ pub(super) fn read(ending: &str, content_type: &str, is_text: bool, data: &[u8])
     if !fits {
         return Some(Err(Problem::Mismatch));
     }
-    Some(launch::ask(data).and_then(|contents| match contents.family == claim {
+    Some(launch::ask(data, budget).and_then(|contents| match contents.family == claim {
         true => Ok(contents),
         false => Err(Problem::Mismatch),
     }))
 }
 
-fn read_unclaimed(ending: &str, is_text: bool, data: &[u8]) -> Option<Reply> {
+fn read_unclaimed(ending: &str, is_text: bool, data: &[u8], budget: &mut Budget) -> Option<Reply> {
     if is_text {
         return shape_of(data, PDF_START.len()).map(|_| Err(Problem::Mismatch));
     }
     match (shape_of(data, PDF_START_WITHIN)?, ending.is_empty()) {
-        (_, true) => Some(launch::ask(data)),
+        (_, true) => Some(launch::ask(data, budget)),
         (Shape::Pdf, false) => Some(Err(Problem::Mismatch)),
         (Shape::Zip | Shape::OldOffice, false) => None,
     }

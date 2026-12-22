@@ -58,14 +58,23 @@ struct Letters {
     recent: VecDeque<(Point, u32)>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Look {
+    Seen,
+    Unseen,
+    Dropped,
+}
+
 struct Sight {
     bounds: Rect,
     seen: Letters,
     unseen: Letters,
+    dropped: Letters,
     opacities: Vec<f32>,
     left_out: bool,
     has_picture: bool,
     is_full: bool,
+    is_unchecked: bool,
 }
 
 impl Letters {
@@ -79,6 +88,14 @@ impl Letters {
         }
         self.recent.push_back((start, code));
         is_known
+    }
+
+    fn hide(&self, output: &mut Output) {
+        let mut hidden = Output::default();
+        self.write(&mut hidden);
+        output.is_unchecked |= hidden.is_cut;
+        output.hide(&hidden.into_text());
+        output.end_line();
     }
 
     fn write(&self, output: &mut Output) {
@@ -140,7 +157,7 @@ fn is_clear(paint: &Paint<'_>) -> bool {
 }
 
 impl Sight {
-    fn see(&mut self, glyph: &PositionedGlyph<'_>, place: Affine, mode: WritingMode, is_seen: bool) {
+    fn see(&mut self, glyph: &PositionedGlyph<'_>, place: Affine, mode: WritingMode, look: Look) {
         let Some(text) = text_of(glyph).filter(|text| !text.is_empty()) else {
             self.left_out = true;
             return;
@@ -154,14 +171,25 @@ impl Sight {
             WritingMode::Vertical => (-up, size),
         };
         let is_blank = text.trim().is_empty();
-        if !size.is_finite() || size < SMALLEST || ahead.hypot() == 0.0 || !self.bounds.contains(start) {
-            self.left_out |= !is_blank;
+        let has_place = size.is_finite() && size > 0.0 && ahead.hypot() > 0.0 && start.is_finite();
+        let look = match has_place && size >= SMALLEST && self.bounds.contains(start) {
+            true => look,
+            false => Look::Dropped,
+        };
+        self.left_out |= look == Look::Dropped && !is_blank;
+        if !has_place {
+            self.is_unchecked |= !is_blank;
             return;
         }
         let ahead = ahead.normalize();
-        let letters = if is_seen { &mut self.seen } else { &mut self.unseen };
+        let letters = match look {
+            Look::Seen => &mut self.seen,
+            Look::Unseen => &mut self.unseen,
+            Look::Dropped => &mut self.dropped,
+        };
         if letters.all.len() == MOST_LETTERS {
-            self.is_full = true;
+            self.is_full |= look != Look::Dropped;
+            self.is_unchecked = true;
             return;
         }
         if !letters.is_drawn_again(start, glyph.char_code(), size) {
@@ -180,13 +208,15 @@ impl<'a> Device<'a> for Sight {
     }
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
-        if is_clear(&props.paint) || self.opacities.iter().any(|opacity| *opacity <= 0.0) {
-            self.left_out = true;
-            return;
-        }
-        let is_seen = !matches!(mode, DrawMode::Invisible);
+        let is_dropped = is_clear(&props.paint) || self.opacities.iter().any(|opacity| *opacity <= 0.0);
+        let look = match mode {
+            _ if is_dropped => Look::Dropped,
+            DrawMode::Invisible => Look::Unseen,
+            _ => Look::Seen,
+        };
+        self.left_out |= is_dropped;
         for glyph in run.glyphs() {
-            self.see(glyph, props.transform * glyph.transform(), run.writing_mode(), is_seen);
+            self.see(glyph, props.transform * glyph.transform(), run.writing_mode(), look);
         }
     }
 
@@ -210,20 +240,27 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
         bounds,
         seen: Letters::default(),
         unseen: Letters::default(),
+        dropped: Letters::default(),
         opacities: Vec::new(),
         left_out: false,
         has_picture: false,
         is_full: false,
+        is_unchecked: false,
     };
     interpret_page(page, &mut context, &mut sight);
     let has_text = |letters: &Letters| letters.all.iter().any(|letter| !letter.text.trim().is_empty());
     let (is_seen, is_unseen) = (has_text(&sight.seen), has_text(&sight.unseen));
     output.left_out |= sight.left_out || is_seen && is_unseen || !is_seen && !is_unseen && sight.has_picture;
     output.is_cut |= sight.is_full;
+    output.is_unchecked |= sight.is_unchecked;
     match is_seen {
-        true => sight.seen.write(output),
+        true => {
+            sight.seen.write(output);
+            sight.unseen.hide(output);
+        }
         false => sight.unseen.write(output),
     }
+    sight.dropped.hide(output);
 }
 
 pub(super) fn read(data: Vec<u8>) -> Reply {

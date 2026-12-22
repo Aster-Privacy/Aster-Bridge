@@ -1580,7 +1580,7 @@ async fn a_batch_ends_when_the_app_loses_access() {
     }
 }
 
-fn note_to_rosa() -> compose::Letter {
+pub(super) fn note_to_rosa() -> compose::Letter {
     compose::Letter {
         from: "maya@aster.test".to_string(),
         to: vec!["rosa@friends.test".to_string()],
@@ -1624,12 +1624,21 @@ async fn office_with_files() -> Office {
 }
 
 async fn carried_out(office: &Office, job: changes::Job, may_go_on: bool) -> Result<String, String> {
+    carried_out_within(office, job, may_go_on, Duration::from_secs(300)).await
+}
+
+pub(super) async fn carried_out_within(
+    office: &Office,
+    job: changes::Job,
+    may_go_on: bool,
+    longest: Duration,
+) -> Result<String, String> {
     let mut plan = contacts::tell(Action::SaveDraft, String::new(), 1);
     plan.job = job;
     let ctx = &office.ctx;
     let contacts = ContactsStore::new(ctx.client.clone(), ctx.session.clone());
     let calendar = CalendarStore::new(ctx.client.clone(), ctx.session.clone(), Arc::new(IcsCodec));
-    changes::carry_out(ctx, &contacts, &calendar, &plan, &|| may_go_on)
+    changes::carry_out_within(ctx, &contacts, &calendar, &plan, &|| may_go_on, longest)
         .await
         .map(|answer| answer.text)
         .map_err(|stop| format!("{stop:?}"))

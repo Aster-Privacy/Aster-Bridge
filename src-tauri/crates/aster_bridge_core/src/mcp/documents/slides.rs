@@ -17,11 +17,12 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use super::office::{links, text_part, Flow, Output};
+use super::office::{hide_part, hide_piece, links, text_part, Flow, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
 use super::{Family, Problem, Reply};
 
+const NOTES: &str = "notesSlide";
 const UNREAD: &[&str] = &["chart", "chartEx", "diagramData", "comments"];
 
 fn is_set(tag: &Tag, name: &str) -> bool {
@@ -32,7 +33,7 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>) -> Result<(), Problem
     match tag.name.as_str() {
         "cNvPr" if is_set(tag, "hidden") => {
             flow.output.left_out = true;
-            xml.skip(2)?;
+            xml.pass(2, |piece| hide_piece(piece, flow.output))?;
         }
         "ph" if tag.own("type") == Some("sldNum") => xml.skip(3)?,
         "tr" => flow.open_row(),
@@ -101,18 +102,25 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
         };
         let text = text_part(package, &slide.part)?.ok_or(Problem::Damaged)?;
         if !is_shown(&text)? {
-            output.left_out = true;
+            hide_part(package, &slide.part, &mut output);
+            for link in links(package, &slide.part)? {
+                if link.kind == NOTES || UNREAD.contains(&link.kind.as_str()) {
+                    hide_part(package, &link.part, &mut output);
+                }
+            }
             continue;
         }
         output.head(format!("Slide {}:", at + 1));
         tell(&text, &mut output)?;
         for link in links(package, &slide.part)? {
-            if link.kind == "notesSlide" {
+            if link.kind == NOTES {
                 let notes = text_part(package, &link.part)?.ok_or(Problem::Damaged)?;
                 output.head(format!("Notes for slide {}:", at + 1));
                 tell(&notes, &mut output)?;
             }
-            output.left_out |= UNREAD.contains(&link.kind.as_str());
+            if UNREAD.contains(&link.kind.as_str()) {
+                hide_part(package, &link.part, &mut output);
+            }
         }
     }
     output.finish(Family::Slides)
