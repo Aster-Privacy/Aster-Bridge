@@ -2875,6 +2875,61 @@ fn judge_opening(
     }
 }
 
+fn mirrored_entries(entry: &serde_json::Value) -> Vec<serde_json::Value> {
+    use crate::crypto::ratchet::{b64_decode, mirrored_point};
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let mirrored = |value: Option<&serde_json::Value>| {
+        let point = b64_decode(value?.as_str()?).ok()?;
+        mirrored_point(&point).map(|point| serde_json::json!(STANDARD.encode(point)))
+    };
+    let ephemeral = mirrored(entry.get("ephemeral_key"));
+    let dh_public = mirrored(entry.get("header").and_then(|header| header.get("dh_public")));
+    let (Some(ephemeral), Some(dh_public)) = (ephemeral, dh_public) else {
+        return Vec::new();
+    };
+    [(true, false), (false, true), (true, true)]
+        .into_iter()
+        .map(|(swap_ephemeral, swap_dh_public)| {
+            let mut mirror = entry.clone();
+            if swap_ephemeral {
+                mirror["ephemeral_key"] = ephemeral.clone();
+            }
+            if swap_dh_public {
+                mirror["header"]["dh_public"] = dh_public.clone();
+            }
+            mirror
+        })
+        .collect()
+}
+
+fn mirrored_standing(
+    ctx: &InternalDecryptContext<'_>,
+    ratchet_obj: &serde_json::Value,
+    entry: &serde_json::Value,
+    sender_email: &str,
+    aster_id: &str,
+) -> Result<Option<OpeningStanding>, String> {
+    use crate::crypto::opening_records::{opening_keys, RecordedOwner};
+
+    let mut standing = None;
+    for mirror in mirrored_entries(entry) {
+        if let Some(record_key) = opening_record_key(ratchet_obj, &mirror) {
+            let owner = ctx.db.opening_owner(ctx.account_id, &record_key, aster_id)?.owner;
+            if owner.is_some_and(|owner| owner.aster_id != aster_id) {
+                return Ok(Some(OpeningStanding::Reused));
+            }
+        }
+        let shared = opening_keys(ratchet_obj, &mirror)
+            .map(|keys| ctx.recovery.opening_records.owner(sender_email, &keys, aster_id));
+        if matches!(shared, Some(RecordedOwner::Other | RecordedOwner::Conflicting)) {
+            standing = Some(OpeningStanding::DisplayOnly);
+        }
+    }
+    Ok(standing)
+}
+
 fn opening_standing(
     ctx: &InternalDecryptContext<'_>,
     ratchet_obj: &serde_json::Value,
@@ -2890,6 +2945,20 @@ fn opening_standing(
     };
     let shared = crate::crypto::opening_records::opening_keys(ratchet_obj, entry)
         .map_or(RecordedOwner::Absent, |keys| ctx.recovery.opening_records.owner(sender_email, &keys, aster_id));
+    let mirrored = ctx.db.opening_owner(ctx.account_id, &record_key, aster_id).and_then(|lookup| {
+        if shared == RecordedOwner::Same || lookup.owner.is_some_and(|owner| owner.aster_id == aster_id) {
+            return Ok(None);
+        }
+        mirrored_standing(ctx, ratchet_obj, entry, sender_email, aster_id)
+    });
+    match mirrored {
+        Ok(None) => {}
+        Ok(Some(standing)) => return standing,
+        Err(e) => {
+            tracing::warn!("opening history could not be read: {}", e);
+            return OpeningStanding::DisplayOnly;
+        }
+    }
     let device = if claim {
         ctx.db
             .claim_opening(ctx.account_id, &record_key, aster_id, shared == RecordedOwner::Same)
@@ -8078,6 +8147,44 @@ mod tests {
             entry["ephemeral_key"] = serde_json::json!(STANDARD.encode(point.as_bytes()));
         })
         .await;
+    }
+
+    fn mirror_ephemeral_key(entry: &mut serde_json::Value) {
+        let point = STANDARD.decode(entry["ephemeral_key"].as_str().unwrap()).unwrap();
+        let mirrored = crate::crypto::ratchet::mirrored_point(&point).unwrap();
+        assert_eq!(mirrored[1..33], point[1..33]);
+        assert_ne!(mirrored[33..], point[33..]);
+        entry["ephemeral_key"] = serde_json::json!(STANDARD.encode(mirrored));
+    }
+
+    #[tokio::test]
+    async fn an_opening_with_a_mirrored_ephemeral_key_is_still_the_same_opening() {
+        respelled_opening_is_refused(mirror_ephemeral_key).await;
+    }
+
+    #[tokio::test]
+    async fn a_mirrored_opening_leaves_the_first_item_readable() {
+        let (_dir, db) = temp_db();
+        let results = open_opening_items(
+            &db,
+            false,
+            &[("first-item", unchanged), ("second-item", mirror_ephemeral_key), ("first-item", unchanged)],
+        )
+        .await;
+        assert!(results[1].is_none());
+        let again = results[2].as_ref().unwrap();
+        assert_eq!(again.body, "hello bob");
+        assert!(!again.sender_unverified);
+    }
+
+    #[tokio::test]
+    async fn a_mirrored_opening_recorded_by_another_client_is_shown_unverified() {
+        let (_dir, db) = temp_db();
+        let items: [(&str, EntryEdit); 1] = [("second-item", mirror_ephemeral_key)];
+        let results = open_opening_items_with(&db, false, Some("first-item"), &[], &items).await;
+        let bundle = results[0].as_ref().unwrap();
+        assert_eq!(bundle.body, "hello bob");
+        assert!(bundle.sender_unverified);
     }
 
     #[tokio::test]

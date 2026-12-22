@@ -117,6 +117,14 @@ pub fn is_p256_public(public: &[u8]) -> bool {
     public.len() == P256_PUBLIC_LEN && public[0] == 0x04 && PublicKey::from_sec1_bytes(public).is_ok()
 }
 
+pub(crate) fn mirrored_point(public: &[u8]) -> Option<Vec<u8>> {
+    let point = PublicKey::from_sec1_bytes(public).ok()?;
+    let mut compressed = point.to_sec1_point(true).as_bytes().to_vec();
+    compressed[0] ^= 1;
+    let mirrored = PublicKey::from_sec1_bytes(&compressed).ok()?;
+    Some(mirrored.to_sec1_point(false).as_bytes().to_vec())
+}
+
 pub fn has_canonical_opening_keys(msg: &RatchetMessage) -> bool {
     is_p256_public(&msg.sender_identity_public)
         && is_p256_public(&msg.ephemeral_public)
