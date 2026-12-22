@@ -483,9 +483,7 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
     account_state::clear_guard_state();
     if held.is_some() {
         let user_id = session.user_id.to_string();
-        if cached.cache_user_id.as_deref().is_some_and(|owner| owner != user_id) {
-            common::clear_previous_account(&db, &dir)?;
-        }
+        common::take_over_data(&db, &dir, &user_id, cached.cache_user_id.as_deref())?;
         common::save_state(&dir, |s| s.cache_user_id = Some(user_id));
     }
     let email = session.default_sender_address();

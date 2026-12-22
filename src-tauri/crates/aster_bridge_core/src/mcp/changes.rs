@@ -66,7 +66,7 @@ const MOST_RECIPIENTS: usize = 100;
 pub(super) const MOST_LABELS: usize = 10;
 const SAVE_FOLDER: &str = "Aster Mail";
 const UPDATES_AT_ONCE: usize = 5;
-const ACCESS_ENDED: &str = "Nothing was done, because this app's access ended or changed.";
+pub(super) const ACCESS_ENDED: &str = "Nothing was done, because this app's access ended or changed.";
 const UNCONFIRMED_DRAFT: &str = "Aster Bridge couldn't confirm that the draft was sent, and it's still in Drafts. \
     Check Sent first. If the email isn't there, use send_draft on this same draft again instead of writing a new \
     email, so that it can't be sent twice.";

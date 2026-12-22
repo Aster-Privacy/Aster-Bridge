@@ -23,7 +23,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::RwLock;
 
 use crate::api_client::ApiClient;
-use crate::auth::session::Session;
+use crate::auth::session::{session_rejected, Session};
 use crate::db::{Database, OutboxRow};
 use crate::error::BridgeError;
 use crate::mcp::apps;
@@ -360,6 +360,10 @@ pub fn sent_copy_exists(db: &Database, row: &OutboxRow) -> bool {
     })
 }
 
+fn may_send_now(row: &OutboxRow, is_signed_in: bool) -> bool {
+    is_signed_in || row.app_id.is_none()
+}
+
 pub(crate) async fn process_one(
     row: &OutboxRow,
     session: &Arc<RwLock<Session>>,
@@ -436,7 +440,7 @@ pub async fn run_outbox_loop(
                     Err(e) => { tracing::warn!("outbox list failed: {}", e); continue; }
                 };
                 for row in rows {
-                    if !due_for_automatic_send(&row) {
+                    if !due_for_automatic_send(&row) || !may_send_now(&row, !session_rejected()) {
                         continue;
                     }
                     process_one(&row, &session, &client, &db).await;
@@ -446,7 +450,7 @@ pub async fn run_outbox_loop(
                 let Some(id) = maybe_id else { return; };
                 match db.outbox_get(id) {
                     Ok(Some(row)) => {
-                        if row.status == "sent" {
+                        if row.status == "sent" || !may_send_now(&row, !session_rejected()) {
                             continue;
                         }
                         process_one(&row, &session, &client, &db).await;
@@ -493,6 +497,16 @@ mod tests {
             status: "pending".to_string(),
             app_id: None,
         }
+    }
+
+    #[test]
+    fn mail_from_ai_apps_waits_while_signed_out() {
+        let own = row_with(0, None, 0);
+        let from_app = OutboxRow { app_id: Some("app".to_string()), ..row_with(0, None, 0) };
+        assert!(may_send_now(&own, true));
+        assert!(may_send_now(&own, false));
+        assert!(may_send_now(&from_app, true));
+        assert!(!may_send_now(&from_app, false));
     }
 
     #[test]

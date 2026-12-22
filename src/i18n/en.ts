@@ -62,6 +62,7 @@ const en = {
   setup_get_new_code: "Get new code",
   setup_error_title: "Linking failed",
   setup_error_subtitle: "Aster Bridge couldn't link this device. Check your internet connection, then try again.",
+  setup_data_kept_subtitle: "Aster Bridge couldn't clear the previous account's data from this device. Quit Aster Bridge, open it, and then try again.",
   setup_try_again: "Try again",
 
   config_title: "Configuration",

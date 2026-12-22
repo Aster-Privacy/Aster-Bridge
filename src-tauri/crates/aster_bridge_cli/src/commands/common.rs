@@ -28,9 +28,9 @@ use aster_bridge_core::auth::device_identity;
 use aster_bridge_core::auth::session::{self, Session};
 use aster_bridge_core::config::{self, BridgeConfig};
 use aster_bridge_core::crypto::recipient_trust;
+use aster_bridge_core::data_owner;
 use aster_bridge_core::db::Database;
 use aster_bridge_core::error::BridgeError;
-use aster_bridge_core::mcp::keys;
 use aster_bridge_core::runtime;
 use serde_json::{json, Value};
 use zeroize::Zeroizing;
@@ -76,16 +76,18 @@ pub fn save_state(data_dir: &Path, f: impl FnOnce(&mut CliState)) {
     }
 }
 
-pub fn clear_previous_account(db: &Database, data_dir: &Path) -> CliResult<()> {
-    db.clear_all_user_data().map_err(|e| {
+pub fn take_over_data(
+    db: &Database,
+    data_dir: &Path,
+    user_id: &str,
+    last_known: Option<&str>,
+) -> CliResult<()> {
+    data_owner::take_over(db, data_dir, user_id, last_known).map_err(|e| {
         CliError::coded(
             CODE_CACHE_REBUILD,
             format!("Couldn't clear the previous account's cache: {}", e),
         )
     })?;
-    if let Err(e) = keys::remove_all(data_dir) {
-        tracing::warn!("the keys of the previous account's AI apps weren't deleted: {}", e);
-    }
     Ok(())
 }
 

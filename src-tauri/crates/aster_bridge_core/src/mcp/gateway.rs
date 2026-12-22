@@ -20,6 +20,7 @@
 use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -85,6 +86,10 @@ impl Reply {
         )
     }
 
+    pub(crate) fn signed_out() -> Self {
+        Self::failure("Aster Bridge is signed out. Ask the user to sign in to Aster Bridge again.")
+    }
+
     pub(crate) fn trouble(error: &str) -> Self {
         tracing::warn!(error, "an AI app call could not be completed");
         Self::failure("Aster Bridge couldn't finish this. Try again in a moment.")
@@ -125,11 +130,14 @@ pub(super) const REPLY_WITHIN: Duration = Duration::from_secs(40);
 const WAITS_AT_ONCE: usize = 4;
 const LOOK_FOR_MAIL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
+pub type SignedIn = Arc<dyn Fn() -> bool + Send + Sync>;
+
 pub struct Gateway {
     ctx: Arc<JmapContext>,
     contacts: ContactsStore,
     calendar: CalendarStore,
     stopped: watch::Receiver<Option<StopReason>>,
+    is_signed_in: SignedIn,
     requests: Requests,
     turns: Mutex<()>,
     waits: Semaphore,
@@ -206,12 +214,17 @@ pub fn not_waiting() -> Value {
 }
 
 impl Gateway {
-    pub fn new(ctx: Arc<JmapContext>, stopped: watch::Receiver<Option<StopReason>>) -> Self {
+    pub fn new(
+        ctx: Arc<JmapContext>,
+        stopped: watch::Receiver<Option<StopReason>>,
+        is_signed_in: SignedIn,
+    ) -> Self {
         Gateway {
             contacts: ContactsStore::new(ctx.client.clone(), ctx.session.clone()),
             calendar: CalendarStore::new(ctx.client.clone(), ctx.session.clone(), Arc::new(IcsCodec)),
             ctx,
             stopped,
+            is_signed_in,
             requests: Requests::default(),
             turns: Mutex::new(()),
             waits: Semaphore::new(WAITS_AT_ONCE),
@@ -805,7 +818,11 @@ impl Gateway {
             return reply;
         }
         let blocks = in_force(&self.ctx.db);
+        let sign_in_ended = AtomicBool::new(false);
         let may_go_on = || {
+            if !(self.is_signed_in)() {
+                sign_in_ended.store(true, Ordering::SeqCst);
+            }
             self.ensure_running().is_ok()
                 && still_allows(&self.ctx.db, &app.id, plan.action)
                 && (!change.with_calendar || still_allows(&self.ctx.db, &app.id, Action::ReadCalendar))
@@ -813,7 +830,7 @@ impl Gateway {
                 && in_force(&self.ctx.db) == blocks
         };
         let done = changes::carry_out(&self.ctx, &self.contacts, &self.calendar, &plan, &may_go_on).await;
-        let (reply, items, outcome) = match done {
+        let (mut reply, items, outcome) = match done {
             Ok(answer) => {
                 if matches!(plan.action, Action::SendMail(..) | Action::Unsubscribe) {
                     let left = match &plan.job {
@@ -837,6 +854,13 @@ impl Gateway {
                 (reply, plan.items, outcome)
             }
         };
+        if sign_in_ended.load(Ordering::SeqCst) {
+            let ending = Reply::signed_out().text;
+            reply.text = match reply.text == changes::ACCESS_ENDED {
+                true => ending,
+                false => format!("{}\n{ending}", reply.text),
+            };
+        }
         self.note_after(id, app, plan.action, items, outcome, change.clock).await;
         reply
     }
@@ -895,9 +919,12 @@ impl Gateway {
     }
 
     fn ensure_running(&self) -> Result<(), Reply> {
-        match *self.stopped.borrow() {
-            None => Ok(()),
-            Some(_) => Err(Reply::not_running()),
+        if self.stopped.borrow().is_some() {
+            return Err(Reply::not_running());
+        }
+        match (self.is_signed_in)() {
+            true => Ok(()),
+            false => Err(Reply::signed_out()),
         }
     }
 }
