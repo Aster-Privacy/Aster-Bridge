@@ -823,15 +823,13 @@ END:VCARD
         assert!(keyring.previous.iter().any(|k| k.same_key(&a)));
     }
 
-    #[tokio::test]
-    async fn longer_saved_pronouns_survive_an_edit_to_another_field() {
+    async fn saved_after_put(pronouns: &str, line: &str) -> Value {
         let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
         use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, FakeServer};
         use axum::routing::get;
 
         let raw_key = [3u8; 32];
         let keys = ContactsKeys::from_raw(&raw_key);
-        let pronouns = "a".repeat(260);
         let sealed = keys
             .encrypt_data(&serde_json::json!({
                 "first_name": "Ada",
@@ -887,7 +885,7 @@ END:VCARD
         );
 
         let vcard = format!(
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ada\r\nORG:Acme\r\nX-ASTER-PRONOUNS:{pronouns}\r\nEND:VCARD\r\n"
+            "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ada\r\nORG:Acme\r\n{line}END:VCARD\r\n"
         );
         let outcome = store.put("c1", &vcard, &Preconditions::default()).await.unwrap();
         assert!(matches!(outcome, PutOutcome::Stored(_, false)));
@@ -900,7 +898,30 @@ END:VCARD
             )
             .unwrap();
         assert_eq!(saved["company"], Value::from("Acme"));
+        saved
+    }
+
+    #[tokio::test]
+    async fn longer_saved_pronouns_survive_an_edit_to_another_field() {
+        let pronouns = "a".repeat(260);
+        let saved = saved_after_put(&pronouns, &format!("X-ASTER-PRONOUNS:{pronouns}\r\n")).await;
         assert_eq!(saved["pronouns"], Value::from(pronouns));
+    }
+
+    #[tokio::test]
+    async fn saved_pronouns_survive_a_card_without_the_field() {
+        let saved = saved_after_put("they/them", "").await;
+        assert_eq!(saved["pronouns"], Value::from("they/them"));
+    }
+
+    #[tokio::test]
+    async fn an_edited_or_blank_pronouns_field_replaces_the_saved_value() {
+        let edited = "X-ASTER-PRONOUNS:they/them\r\nPRONOUNS:she/her\r\n";
+        let saved = saved_after_put("they/them", edited).await;
+        assert_eq!(saved["pronouns"], Value::from("she/her"));
+
+        let saved = saved_after_put("they/them", "X-ASTER-PRONOUNS:\r\n").await;
+        assert!(saved.get("pronouns").is_none());
     }
 
     #[test]
