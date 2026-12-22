@@ -44,7 +44,7 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>) -> Result<(), Problem
     Ok(())
 }
 
-fn tell(text: &str, output: &mut Output) -> Result<(), Problem> {
+pub(super) fn tell(text: &str, output: &mut Output) -> Result<(), Problem> {
     let mut xml = Xml::new(text);
     let mut flow = Flow::new(output);
     let mut is_text = false;
@@ -61,6 +61,7 @@ fn tell(text: &str, output: &mut Output) -> Result<(), Problem> {
             },
             Piece::Text(text) if is_text => flow.push(&text),
             Piece::Text(_) => {}
+            Piece::Unused(text) => flow.output.hide(&text),
             Piece::End => return Ok(()),
         }
     }

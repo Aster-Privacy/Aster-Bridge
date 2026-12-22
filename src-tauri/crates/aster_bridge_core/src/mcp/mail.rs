@@ -456,23 +456,21 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
         .take(limit)
         .map(|position| position.id.clone())
         .collect();
-    let (mut text, shown) = listed(mailbox, &ids)?;
+    let (hits, shown) = listed(mailbox, &ids)?;
     if shown == 0 {
         return Ok(Answer {
             text: "No messages match.".to_string(),
             items: 0,
         });
     }
+    let mut text = as_information("messages", hits.trim_end());
     if found.len() > shown {
         let cursor = found[shown - 1].encode();
         text.push_str(&format!(
             "\nMore messages match. To see them, repeat the search with cursor \"{cursor}\"."
         ));
     }
-    Ok(Answer {
-        text: text.trim_end().to_string(),
-        items: shown,
-    })
+    Ok(Answer { text, items: shown })
 }
 
 pub(super) fn listed(mailbox: &Mailbox<'_>, ids: &[String]) -> Result<(String, usize), Stop> {
@@ -661,7 +659,7 @@ fn opened(
     start: usize,
     max_chars: usize,
 ) -> Result<String, Stop> {
-    let mut lines = vec![
+    let mut head = vec![
         format!(
             "From: {}",
             text::line(message.sender.as_deref().unwrap_or("Unknown sender"), 200)
@@ -680,19 +678,21 @@ fn opened(
         ),
         format!("Folder: {}", folder_of(message, folders)),
     ];
-    lines.extend(attachment_line(mailbox.db, &message.aster_id)?);
+    head.extend(attachment_line(mailbox.db, &message.aster_id)?);
+    let head = head.join("\n");
+    let mut lines = Vec::new();
     if sender_unverified(&meta_of(message)) {
         lines.push("Warning: the sender could not be verified.".to_string());
     }
     let body = match mailbox.body_of(message, usize::MAX) {
         Ok(body) => body,
         Err(reason) => {
-            lines.push(reason.to_string());
+            lines.extend([as_information("message", &head), reason.to_string()]);
             return Ok(lines.join("\n"));
         }
     };
     let (part, next) = text::page(&body, start, max_chars);
-    lines.push(as_information("message", &part));
+    lines.push(as_information("message", &format!("{head}\n\n{part}")));
     if let Some(next) = next {
         lines.push(format!(
             "This message is longer. To continue, use read_message with \"message_id\": \"{}\", \"start\": {next}.",

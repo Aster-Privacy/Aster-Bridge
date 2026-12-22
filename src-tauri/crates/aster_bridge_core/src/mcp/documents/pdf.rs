@@ -17,13 +17,18 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 
 use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
 use hayro_interpret::hayro_cmap::{BfString, WritingMode};
+use hayro_interpret::hayro_syntax::object::dict::keys::{
+    ACRO_FORM, ANNOTS, AP, AS, BASE_STATE, CONTENTS, D, F, FIELDS, KIDS, N, OCGS, OCPROPERTIES, OFF, ON, PARENT,
+    RECT, V,
+};
+use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, ObjectIdentifier, Stream};
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf};
-use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Vec2};
+use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
     InterpreterCache, InterpreterSettings, Paint, SoftMask, TransformExt,
@@ -43,6 +48,11 @@ const WORD_GAP: f64 = 0.15;
 const COLUMN_GAP: f64 = 2.0;
 const DRAWN_AGAIN: usize = 300;
 const SAME_PLACE: f64 = 0.05;
+const BELOW_LINE: f64 = 0.25;
+const MOST_FIELDS: usize = 20_000;
+const DEEPEST_FIELD: usize = 32;
+const OFF_STATE: &[u8] = b"Off";
+const NOT_VIEWED: u32 = 1 << 1 | 1 << 5;
 
 struct Letter {
     text: String,
@@ -65,12 +75,18 @@ enum Look {
     Dropped,
 }
 
+struct Group {
+    opacity: f32,
+    is_masked: bool,
+}
+
 struct Sight {
     bounds: Rect,
     seen: Letters,
     unseen: Letters,
     dropped: Letters,
-    opacities: Vec<f32>,
+    groups: Vec<Group>,
+    clips: Vec<Rect>,
     left_out: bool,
     has_picture: bool,
     is_full: bool,
@@ -156,7 +172,23 @@ fn is_clear(paint: &Paint<'_>) -> bool {
     matches!(paint, Paint::Color(color) if color.to_rgba().to_rgba8()[3] == 0)
 }
 
+fn has_overlap(one: Rect, other: Rect) -> bool {
+    one.x0 < other.x1 && one.x1 > other.x0 && one.y0 < other.y1 && one.y1 > other.y0
+}
+
 impl Sight {
+    fn clip(&self) -> Rect {
+        self.clips.last().copied().unwrap_or(self.bounds)
+    }
+
+    fn shows(&self, start: Point, along: Vec2, up: Vec2) -> bool {
+        let clip = self.clip();
+        let low = start - up * BELOW_LINE;
+        let place = Rect::from_points(low, start + along + up)
+            .union(Rect::from_points(low + along, start + up));
+        self.bounds.contains(start) && clip.area() > 0.0 && has_overlap(place, clip)
+    }
+
     fn see(&mut self, glyph: &PositionedGlyph<'_>, place: Affine, mode: WritingMode, look: Look) {
         let Some(text) = text_of(glyph).filter(|text| !text.is_empty()) else {
             self.left_out = true;
@@ -172,7 +204,8 @@ impl Sight {
         };
         let is_blank = text.trim().is_empty();
         let has_place = size.is_finite() && size > 0.0 && ahead.hypot() > 0.0 && start.is_finite();
-        let look = match has_place && size >= SMALLEST && self.bounds.contains(start) {
+        let along = if has_place { ahead.normalize() * length } else { Vec2::ZERO };
+        let look = match has_place && size >= SMALLEST && self.shows(start, along, up) {
             true => look,
             false => Look::Dropped,
         };
@@ -182,6 +215,7 @@ impl Sight {
             return;
         }
         let ahead = ahead.normalize();
+        let end = start + along;
         let letters = match look {
             Look::Seen => &mut self.seen,
             Look::Unseen => &mut self.unseen,
@@ -193,7 +227,7 @@ impl Sight {
             return;
         }
         if !letters.is_drawn_again(start, glyph.char_code(), size) {
-            letters.all.push(Letter { text, start, end: start + ahead * length, ahead, size });
+            letters.all.push(Letter { text, start, end, ahead, size });
         }
     }
 }
@@ -201,20 +235,28 @@ impl Sight {
 impl<'a> Device<'a> for Sight {
     fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
 
-    fn push_clip_path(&mut self, _: &ClipPath) {}
+    fn push_clip_path(&mut self, clip: &ClipPath) {
+        self.push_clip_rect(&clip.path.bounding_box());
+    }
 
-    fn push_transparency_group(&mut self, opacity: f32, _: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {
-        self.opacities.push(opacity);
+    fn push_clip_rect(&mut self, clip: &Rect) {
+        self.clips.push(self.clip().intersect(*clip));
+    }
+
+    fn push_transparency_group(&mut self, opacity: f32, mask: Option<SoftMask<'a>>, _: BlendMode, _: bool, _: bool) {
+        self.groups.push(Group { opacity, is_masked: mask.is_some() });
     }
 
     fn draw_glyph_run(&mut self, run: &GlyphRun<'_, 'a>, props: DrawProps<'a>, mode: &DrawMode) {
-        let is_dropped = is_clear(&props.paint) || self.opacities.iter().any(|opacity| *opacity <= 0.0);
+        let is_dropped = is_clear(&props.paint) || self.groups.iter().any(|group| group.opacity <= 0.0);
         let look = match mode {
             _ if is_dropped => Look::Dropped,
             DrawMode::Invisible => Look::Unseen,
             _ => Look::Seen,
         };
-        self.left_out |= is_dropped;
+        let is_masked = props.soft_mask.is_some() || self.groups.iter().any(|group| group.is_masked);
+        let has_text = |glyph| text_of(glyph).is_none_or(|text| !text.trim().is_empty());
+        self.left_out |= is_dropped || is_masked && run.glyphs().iter().any(has_text);
         for glyph in run.glyphs() {
             self.see(glyph, props.transform * glyph.transform(), run.writing_mode(), look);
         }
@@ -224,11 +266,105 @@ impl<'a> Device<'a> for Sight {
         self.has_picture = true;
     }
 
-    fn pop_clip(&mut self) {}
+    fn pop_clip(&mut self) {
+        self.clips.pop();
+    }
 
     fn pop_transparency_group(&mut self) {
-        self.opacities.pop();
+        self.groups.pop();
     }
+}
+
+fn has_layer_off(catalog: &Dict<'_>) -> bool {
+    let Some(layers) = catalog.get::<Dict<'_>>(OCPROPERTIES) else {
+        return false;
+    };
+    let Some(settings) = layers.get::<Dict<'_>>(D) else {
+        return false;
+    };
+    let named = |from: &Dict<'_>, key: &[u8]| -> HashSet<ObjectIdentifier> {
+        let list = from.get::<Array<'_>>(key).unwrap_or_default();
+        list.raw_iter().filter_map(|layer| layer.as_obj_ref()).map(Into::into).collect()
+    };
+    let starts_off = settings.get::<Name<'_>>(BASE_STATE).is_some_and(|state| *state == *b"OFF");
+    !named(&settings, OFF).is_empty() || starts_off && !named(&layers, OCGS).is_subset(&named(&settings, ON))
+}
+
+fn has_words(object: &Object<'_>) -> bool {
+    match object {
+        Object::String(text) => {
+            text.as_bytes().iter().any(|byte| !byte.is_ascii_whitespace() && ![0, 0xfe, 0xff].contains(byte))
+        }
+        Object::Stream(_) => true,
+        _ => false,
+    }
+}
+
+fn says(dict: &Dict<'_>, key: &[u8]) -> bool {
+    match dict.get::<Object<'_>>(key) {
+        Some(Object::Array(list)) => list.iter::<Object<'_>>().any(|object| has_words(&object)),
+        Some(object) => has_words(&object),
+        None => false,
+    }
+}
+
+fn has_value(field: &Dict<'_>) -> bool {
+    let mut field = field.clone();
+    for _ in 0..DEEPEST_FIELD {
+        if field.contains_key(V) {
+            return says(&field, V);
+        }
+        match field.get::<Dict<'_>>(PARENT) {
+            Some(parent) => field = parent,
+            None => return false,
+        }
+    }
+    true
+}
+
+fn is_drawn(note: &Dict<'_>) -> bool {
+    if note.get::<u32>(F).unwrap_or_default() & NOT_VIEWED != 0 || !note.contains_key(RECT) {
+        return false;
+    }
+    match note.get::<Dict<'_>>(AP).and_then(|looks| looks.get::<Object<'_>>(N)) {
+        Some(Object::Stream(_)) => true,
+        Some(Object::Dict(states)) => {
+            let state = note.get::<Name<'_>>(AS).and_then(|state| states.get::<Stream<'_>>(state));
+            state.or_else(|| states.get::<Stream<'_>>(OFF_STATE)).is_some()
+        }
+        _ => false,
+    }
+}
+
+fn is_unread(note: &Dict<'_>) -> bool {
+    !is_drawn(note) && (says(note, CONTENTS) || has_value(note))
+}
+
+fn has_unread_note(page: &Page<'_>) -> bool {
+    let notes = page.raw().get::<Array<'_>>(ANNOTS).unwrap_or_default();
+    notes.filter_iter::<Dict<'_>>().any(|note| is_unread(&note))
+}
+
+fn has_unread_field(catalog: &Dict<'_>) -> bool {
+    let Some(form) = catalog.get::<Dict<'_>>(ACRO_FORM) else {
+        return false;
+    };
+    let mut lists = vec![(form.get::<Array<'_>>(FIELDS).unwrap_or_default(), 0)];
+    let mut count = 0;
+    while let Some((fields, depth)) = lists.pop() {
+        for field in fields.filter_iter::<Dict<'_>>() {
+            count += 1;
+            if count > MOST_FIELDS || depth > DEEPEST_FIELD {
+                return true;
+            }
+            match field.get::<Array<'_>>(KIDS).filter(|kids| kids.raw_iter().next().is_some()) {
+                Some(kids) => lists.push((kids, depth + 1)),
+                None if is_unread(&field) => return true,
+                None => {}
+            }
+        }
+    }
+    false
 }
 
 fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>, output: &mut Output) {
@@ -241,7 +377,8 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
         seen: Letters::default(),
         unseen: Letters::default(),
         dropped: Letters::default(),
-        opacities: Vec::new(),
+        groups: Vec::new(),
+        clips: Vec::new(),
         left_out: false,
         has_picture: false,
         is_full: false,
@@ -252,7 +389,9 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
     let (is_seen, is_unseen) = (has_text(&sight.seen), has_text(&sight.unseen));
     output.left_out |= sight.left_out || is_seen && is_unseen || !is_seen && !is_unseen && sight.has_picture;
     output.is_cut |= sight.is_full;
-    output.is_unchecked |= sight.is_unchecked;
+    let has_unread_note = has_unread_note(page);
+    output.left_out |= has_unread_note;
+    output.is_unchecked |= sight.is_unchecked || has_unread_note;
     match is_seen {
         true => {
             sight.seen.write(output);
@@ -270,6 +409,11 @@ pub(super) fn read(data: Vec<u8>) -> Reply {
     })?;
     let cache = InterpreterCache::new();
     let mut output = Output::default();
+    let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap_or_default();
+    if has_layer_off(&catalog) || has_unread_field(&catalog) {
+        output.left_out = true;
+        output.is_unchecked = true;
+    }
     for (at, page) in pdf.pages().iter().enumerate() {
         if at == MOST_PAGES || output.is_cut {
             output.is_cut = true;

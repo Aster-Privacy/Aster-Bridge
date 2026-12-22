@@ -32,6 +32,7 @@ const LONGEST_NAME: usize = 100;
 const LONGEST_NAME_BYTES: usize = 180;
 const LONGEST_ENDING: usize = 16;
 const MOST_NESTED: usize = 10;
+const LONGEST_FIELD_NAME: usize = 80;
 const MOST_COPIES: usize = 1_000;
 const NO_NAME: &str = "attachment";
 
@@ -251,6 +252,36 @@ pub(super) fn decoded(content_type: &str, data: &[u8]) -> Option<String> {
     charset_decoder(b"windows-1252").map(|decode| decode(data))
 }
 
+fn is_mailbox(name: &str, content_type: &str, data: &[u8]) -> bool {
+    let essence = content_type.split(';').next().unwrap_or_default().trim();
+    data.starts_with(b"From ") || ending(name) == "mbox" || essence.eq_ignore_ascii_case("application/mbox")
+}
+
+fn starts_with_field(data: &[u8]) -> bool {
+    let end = data.iter().take(LONGEST_FIELD_NAME).position(|byte| *byte == b':');
+    end.is_some_and(|end| end > 0 && data[..end].iter().all(u8::is_ascii_graphic))
+}
+
+fn emails<'d>(name: &str, content_type: &str, data: &'d [u8]) -> Vec<&'d [u8]> {
+    if !is_mailbox(name, content_type, data) {
+        return vec![data];
+    }
+    let mut found = Vec::new();
+    let (mut start, mut at) = (0, 0);
+    while at < data.len() {
+        let line_end = data[at..].iter().position(|byte| *byte == b'\n');
+        let next = line_end.map_or(data.len(), |end| at + end + 1);
+        if data[at..].starts_with(b"From ") && starts_with_field(&data[next..]) {
+            found.push(&data[start..at]);
+            start = next;
+        }
+        at = next;
+    }
+    found.push(&data[start..]);
+    found.retain(|email| !email.trim_ascii().is_empty());
+    found
+}
+
 fn mail_text(mail: &Message<'_>) -> String {
     let people = |list: Option<&mail_parser::Address<'_>>| {
         let list: Vec<String> = list?
@@ -330,10 +361,13 @@ fn gather(
         return gather_file(name, content_type, data, found);
     }
     found.texts.extend(decoded(content_type, data));
-    match MessageParser::default().parse(data) {
-        Some(mail) => gather_mail(&mail, depth, found),
-        None => Ok(()),
+    for email in emails(name, content_type, data) {
+        found.budget.left()?;
+        if let Some(mail) = MessageParser::default().parse(email) {
+            gather_mail(&mail, depth, found)?;
+        }
     }
+    Ok(())
 }
 
 pub(super) fn all_text(
@@ -370,6 +404,10 @@ pub(super) fn readable(name: &str, content_type: &str, data: &[u8]) -> Option<St
         Kind::Other => None,
         Kind::Text => decoded(content_type, data).map(|text| text::clean(&text)),
         Kind::Page => decoded(content_type, data).map(|page| text::from_html(&page)),
-        Kind::Mail => MessageParser::default().parse(data).map(|mail| mail_text(&mail)),
+        Kind::Mail => {
+            let parsed = emails(name, content_type, data).into_iter().filter_map(|email| MessageParser::default().parse(email));
+            let texts: Vec<String> = parsed.map(|mail| mail_text(&mail)).collect();
+            (!texts.is_empty()).then(|| texts.join("\n\n"))
+        }
     }
 }

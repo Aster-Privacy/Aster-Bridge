@@ -81,6 +81,15 @@ impl Output {
         self.is_unchecked |= !push_within(&mut self.unseen, text);
     }
 
+    pub(super) fn hide_output(&mut self, other: Output) {
+        self.left_out |= other.left_out;
+        self.is_unchecked |= other.is_unchecked || other.is_cut;
+        for text in [other.text, other.unseen] {
+            self.hide(&text);
+            self.end_line();
+        }
+    }
+
     pub(super) fn is_unseen_full(&self) -> bool {
         self.unseen.len() + char::MAX.len_utf8() > MOST_TEXT
     }
@@ -249,7 +258,7 @@ fn hide_all(package: &mut Package<'_>, part: &str, output: &mut Output) -> Resul
 
 pub(super) fn hide_piece(piece: &Piece, output: &mut Output) {
     match piece {
-        Piece::Text(text) => output.hide(text),
+        Piece::Text(text) | Piece::Unused(text) => output.hide(text),
         Piece::Close(name) if ENDS_LINE.contains(&name.as_str()) => output.end_line(),
         _ => {}
     }

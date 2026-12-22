@@ -40,6 +40,40 @@ fn a_quote_from_a_blocked_sender_is_left_out() {
 }
 
 #[test]
+fn a_header_split_over_lines_is_left_out() {
+    for header in [
+        "From:\nDoctor <doctor@clinic.test>\nSent: Friday\nTo: Rosa\nSubject: Results",
+        "From: Doctor\n<doctor@clinic.test>\nSent: Friday\nTo: Rosa",
+        "From:\n\nDoctor <doctor@clinic.test>\n\nSent:\n\nFriday",
+        "From:\nDoctor <doctor@clinic.test>",
+        "From: Doctor\ndoctor@clinic.test",
+        "From: The Doctor of the\nLong Name Clinic <doctor@clinic.test>\nSent: Friday",
+        "*From:*\nDoctor\n<doctor@clinic.test>\n*Sent:* Friday",
+        "From:\nDoctor\nSent:\nFriday\nTo:\nRosa",
+        "Sent: Friday\nFrom:\nDoctor <doctor@clinic.test>\nTo: Rosa",
+    ] {
+        let left = seen(&format!("Thanks!\n\n{header}\n\nYour results are back."));
+        assert!(left.starts_with("Thanks!") && left.ends_with(GONE), "{header}: {left}");
+        assert!(!left.contains("results are back") && !left.contains("clinic"), "{header}: {left}");
+    }
+    let quoted = "Yes.\n> From:\n> Doctor <doctor@clinic.test>\n> Sent: Friday\n>\n> Your results\nRosa";
+    assert_eq!(seen(quoted), format!("Yes.\n{GONE}\nRosa"));
+}
+
+#[test]
+fn a_split_header_in_a_web_page_is_left_out() {
+    for html in [
+        "<div>Thanks!</div><div>From:</div><div>Doctor &lt;doctor@clinic.test&gt;</div><div>Sent: Friday</div><div>Your results</div>",
+        "<p>Thanks!</p><p>From:</p><p>Doctor &lt;doctor@clinic.test&gt;</p><p>Sent: Friday</p><p>Your results</p>",
+        "<p>Thanks!</p><table><tr><td>From:</td><td>Doctor &lt;doctor@clinic.test&gt;</td></tr><tr><td>Sent:</td><td>Friday</td></tr></table><p>Your results</p>",
+    ] {
+        let text = seen(&super::text::from_html(html));
+        assert!(text.contains("Thanks!") && text.ends_with(GONE), "{text}");
+        assert!(!text.contains("results"), "{text}");
+    }
+}
+
+#[test]
 fn a_reply_below_the_quote_stays() {
     assert_eq!(
         seen("On Friday, doctor@clinic.test wrote:\n> Your results\n\nGood news!\n\nRosa"),
@@ -70,6 +104,12 @@ fn ordinary_mentions_stay() {
         "On Friday, maya@aster.test wrote:\n> Ask doctor@clinic.test.",
         "From: Rosa <rosa@friends.test>\nTo: doctor@clinic.test\nCc: maya@aster.test\nSubject: Hi\n\nHello",
         "Email: doctor@clinic.test\nPhone: 555 0100",
+        "From: Rosa\n<rosa@friends.test>\nSent: Friday\nTo: doctor@clinic.test\n\nHello",
+        "From:\nRosa <rosa@friends.test>\nTo:\ndoctor@clinic.test\nSubject: Hi\n\nHello",
+        "From: Rosa\nAsk doctor@clinic.test about it.\nPS: bring tea",
+        "From: 9:00\nTo: 10:00\nWrite to doctor@clinic.test.",
+        "Contacts:\ndoctor@clinic.test\nrosa@friends.test",
+        "Email:\ndoctor@clinic.test\nPhone:\n555 0100",
         "",
         "\n\n> \n",
     ] {

@@ -193,6 +193,38 @@ fn an_attached_email_is_read_like_an_email() {
     assert!(text.contains("Meet at noon") && !text.contains("X-Trace"), "{text}");
 }
 
+const MAILBOX: &[u8] = b"From ann@friends.test Fri Dec 18 12:00:00 2026\r\nFrom: Ann <ann@friends.test>\r\nSubject: Plan\r\n\r\nMeet at noon\r\n\r\nFrom eve@blocked.test Fri Dec 18 13:00:00 2026\r\nFrom: Eve <eve@blocked.test>\r\nSubject: Map\r\nContent-Transfer-Encoding: base64\r\n\r\nYnVyaWVkIHRyZWFzdXJl\r\n";
+
+#[test]
+fn every_email_in_a_mailbox_file_is_read() {
+    for (name, kind) in [("all.mbox", "application/octet-stream"), ("all", "application/mbox")] {
+        let text = readable(name, kind, MAILBOX).unwrap();
+        for part in ["From: Ann", "Meet at noon", "From: Eve", "Subject: Map", "buried treasure"] {
+            assert!(text.contains(part), "{part}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_blocked_sender_later_in_a_mailbox_file_stays_hidden() {
+    let office = office_with(&[file("all.mbox", "application/mbox", MAILBOX)]).await;
+    blocks::add(&office.db, &Target::Sender("eve@blocked.test".into()), None, NOW).unwrap();
+    let args = json!({"message_id": "m1"});
+    let read = office.call("read_attachment", args.clone()).await;
+    assert!(!read.text.contains("treasure"), "{}", read.text);
+    office.refused("save_attachment", args).await;
+    assert!(saved(&office).is_empty());
+}
+
+#[tokio::test]
+async fn a_code_later_in_a_mailbox_file_is_hidden_too() {
+    let later = String::from_utf8_lossy(MAILBOX).replace("Ann <", "Bo <").replace("YnVyaWVkIHRyZWFzdXJl", "WW91ciBjb2RlOiA0ODI5MTM=");
+    let office = office_with(&[file("all.mbox", "application/mbox", later.as_bytes())]).await;
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    let text = office.refused("read_attachment", json!({"message_id": "m1"})).await;
+    assert!(!text.contains("482913"), "{text}");
+}
+
 #[test]
 fn a_web_page_is_read_without_its_hidden_text() {
     let page = b"<p>Hello</p><p style=\"display:none\">secret order</p><script>x()</script>";
