@@ -16,6 +16,8 @@ const ACTIONS: ReadonlySet<string> = new Set([
   "change_contact", "delete_contact", "read_calendar", "change_event", "trash_event", "read_rules", "change_rule", "delete_rule", "read_aliases",
   "change_alias", "delete_alias",
   "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender", "unblock_sender", "unsubscribe", "whats_new",
+  "schedule_mail", "list_scheduled", "cancel_scheduled",
+  "read_vacation", "set_vacation", "stop_vacation",
 ]);
 
 const OUTCOMES: ReadonlySet<string> = new Set([

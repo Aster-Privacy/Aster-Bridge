@@ -153,10 +153,19 @@ async fn an_ai_app_connects_and_reads_mail() {
             assert!(!tool["title"].as_str().unwrap().is_empty());
             assert!(tool["description"].is_string());
             let sends = [
-                "send_mail", "send_draft", "forward_message", "respond_to_invitation", "send_invitation",
-                "cancel_invitation", "unsubscribe",
+                "send_mail",
+                "send_draft",
+                "forward_message",
+                "respond_to_invitation",
+                "send_invitation",
+                "cancel_invitation",
+                "unsubscribe",
+                "schedule_mail",
+                "change_scheduled_time",
+                "set_vacation_reply",
             ]
-            .iter().any(|name| tool["name"] == *name);
+            .iter()
+            .any(|name| tool["name"] == *name);
             assert_eq!(tool["annotations"]["openWorldHint"], sends, "{}", tool["name"]);
         }
         let (text, failed) = client.call("search_mail", json!({"text": "lunch"})).await;

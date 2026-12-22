@@ -2357,6 +2357,25 @@ impl ApiClient {
         Self::settle(resp).await.map(drop)
     }
 
+    pub async fn vacation_reply(&self, access_token: &str) -> Result<serde_json::Value> {
+        let url = format!("{}/mail/v1/vacation_reply", self.base_url);
+        let resp = self.client.get(url).bearer_auth(access_token).send().await?;
+        Ok(Self::settle(resp).await?.json().await?)
+    }
+
+    pub async fn save_vacation_reply(&self, access_token: &str, reply: &serde_json::Value) -> Result<()> {
+        let url = format!("{}/mail/v1/vacation_reply", self.base_url);
+        let resp = self.client.post(url).bearer_auth(access_token).json(reply).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn stop_vacation_reply(&self, access_token: &str) -> Result<()> {
+        let url = format!("{}/mail/v1/vacation_reply/toggle", self.base_url);
+        let off = serde_json::json!({"is_enabled": false});
+        let resp = self.client.patch(url).bearer_auth(access_token).json(&off).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
     fn alias_url(&self, alias_id: &str) -> String {
         format!("{}/addresses/v1/aliases/{}", self.base_url, urlencoding_path(alias_id))
     }

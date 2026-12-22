@@ -36,7 +36,7 @@ use super::args::Args;
 use super::asking::{Answered, Said, Taken};
 use super::blocks::{self, Block, BlockSet};
 use super::calendar::{self, Diary};
-use super::changes::{self, Desk, Plan, Prepare};
+use super::changes::{self, Desk, Job, Plan, Prepare};
 use super::contacts;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
@@ -46,9 +46,11 @@ use super::places;
 use super::policy::{decide, Action, AliasEffect, BlockEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Progress, Requests, Verdict, Waiting};
 use super::rules;
+use super::scheduled;
 use super::senders::{self, SenderBlocks};
 use super::text;
 use super::unsubscribe;
+use super::vacation::{self, Reply as VacationReply};
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -575,6 +577,7 @@ impl Gateway {
         let rules = self.rules_for(change).await;
         let aliases = self.aliases_for(change).await;
         let sender_blocks = self.sender_blocks_for(change).await;
+        let vacation = self.vacation_for(change).await;
         let sent_lately = self.requests.sent_lately(&change.app.id, change.key);
         let change = change.clone();
         let downloads = self.downloads.clone();
@@ -611,6 +614,7 @@ impl Gateway {
                 .map_err(Stop::Explain)
                 .and_then(|args| {
                     let blocks = BlockSet::load(db, &app.id)?;
+                    let vacation = vacation.map_err(Stop::Explain)?;
                     let desk = Desk {
                         mailbox: Mailbox::open(db, &blocks),
                         blocks: &blocks,
@@ -619,6 +623,7 @@ impl Gateway {
                         rules: &rules.map_err(Stop::Explain)?,
                         aliases: &aliases.map_err(Stop::Explain)?,
                         sender_blocks: &sender_blocks.map_err(Stop::Explain)?,
+                        vacation: vacation.as_ref(),
                         now,
                         db,
                         app_id: &app.id,
@@ -747,6 +752,20 @@ impl Gateway {
         })
     }
 
+    async fn vacation_for(&self, change: &Change) -> Result<Option<VacationReply>, String> {
+        let needed = matches!(
+            change.action,
+            Action::ReadVacation | Action::SetVacation | Action::StopVacation
+        );
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(None);
+        }
+        vacation::load(&self.ctx).await.map_err(|error| {
+            tracing::warn!("loading the vacation reply for an AI app failed: {error}");
+            "Aster couldn't load the vacation reply. Try again in a moment.".to_string()
+        })
+    }
+
     async fn calendar_for(&self, change: &Change, decided: bool) -> Result<Diary, String> {
         let needed = matches!(
             change.action,
@@ -766,9 +785,12 @@ impl Gateway {
         id: &str,
         change: &Change,
         app: App,
-        plan: Plan,
+        mut plan: Plan,
         approved: Option<(Arc<Plan>, bool)>,
     ) -> Reply {
+        if let Job::Schedule(booking) = &mut plan.job {
+            booking.approved = approved.is_some();
+        }
         if let Err(reply) = self.ensure_running() {
             return reply;
         }
@@ -783,7 +805,7 @@ impl Gateway {
         let done = changes::carry_out(&self.ctx, &self.contacts, &self.calendar, &plan, &may_go_on).await;
         let (reply, items, outcome) = match done {
             Ok(answer) => {
-                if plan.action.sends_to().is_some() {
+                if matches!(plan.action, Action::SendMail(..)) {
                     self.requests.note_sent(&app.id, change.key);
                 }
                 if let Some((shown, true)) = &approved {
@@ -821,20 +843,7 @@ impl Gateway {
     }
 
     async fn own(&self) -> Own {
-        let session = self.ctx.session.read().await;
-        let mut addresses = vec![session.email.to_string()];
-        for identity in &session.send_identities {
-            let known = addresses
-                .iter()
-                .any(|one| one.eq_ignore_ascii_case(&identity.address));
-            if identity.enabled && !identity.sending_disabled && !known {
-                addresses.push(identity.address.to_string());
-            }
-        }
-        Own {
-            default: session.default_sender_address(),
-            addresses,
-        }
+        own_of(&self.ctx).await
     }
 
     async fn note_after(
@@ -1050,8 +1059,13 @@ fn changes(
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeAlias(_)
+                | Action::CancelScheduled
+                | Action::SetVacation
         ),
-        open_world: matches!(action, Action::SendMail(..) | Action::Unsubscribe),
+        open_world: matches!(
+            action,
+            Action::SendMail(..) | Action::ScheduleMail(..) | Action::SetVacation | Action::Unsubscribe
+        ),
         idempotent: !matches!(
             action,
             Action::SaveDraft
@@ -1063,6 +1077,7 @@ fn changes(
                 | Action::ChangeFolder
                 | Action::ChangeLabel
                 | Action::Unsubscribe
+                | Action::ScheduleMail(..)
         ),
     };
     Offer {
@@ -1097,6 +1112,23 @@ fn invites(offer: Offer) -> Offer {
     }
 }
 
+pub(super) async fn own_of(ctx: &JmapContext) -> Own {
+    let session = ctx.session.read().await;
+    let mut addresses = vec![session.email.to_string()];
+    for identity in &session.send_identities {
+        let known = addresses
+            .iter()
+            .any(|one| one.eq_ignore_ascii_case(&identity.address));
+        if identity.enabled && !identity.sending_disabled && !known {
+            addresses.push(identity.address.to_string());
+        }
+    }
+    Own {
+        default: session.default_sender_address(),
+        addresses,
+    }
+}
+
 fn offers() -> Vec<Offer> {
     let message_id =
         json!({"type": "string", "description": "The ID in square brackets from search_mail."});
@@ -1115,6 +1147,10 @@ fn offers() -> Vec<Offer> {
     let from = json!({"type": "string", "description": "Which of the user's own addresses to send from. Without it, Aster Bridge picks the right one."});
     let reply_to = json!({"type": "string", "description": "The ID of the message this answers, from search_mail."});
     let reply_all = json!({"type": "boolean", "description": "true to answer everyone on the original message."});
+    let scheduled_id = json!({"type": "string", "description": "The ID in square brackets from list_scheduled."});
+    let send_at = json!({"type": "string", "description": "When to send it, as YYYY-MM-DDTHH:MM. Up to 90 days ahead."});
+    let time_zone = json!({"type": "string", "description": "The time zone of send_at, such as Europe/Berlin."});
+    let schedule = Action::ScheduleMail(Recipients::AlwaysAllowed, MailContent::Written);
     let send = Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written);
     vec![
         reads(
@@ -1751,6 +1787,90 @@ fn offers() -> Vec<Offer> {
                 json!({"message_id": {"type": "string", "description": "ID from search_mail of an email from the list"}}),
                 &["message_id"],
             ),
+        ),
+        changes(
+            schedule,
+            scheduled::schedule_mail,
+            "schedule_mail",
+            "Schedule an email",
+            "Sends an email or a reply later, without attachments. It goes out only while Aster Bridge is running, \
+             so tell the user that. Aster Bridge can ask the user to approve it now.",
+            fields(
+                json!({
+                    "to": people("Who the email is for."),
+                    "cc": people("Who gets a copy."),
+                    "bcc": people("Who gets a hidden copy."),
+                    "subject": subject,
+                    "body": body,
+                    "from": from,
+                    "reply_to": reply_to,
+                    "reply_all": reply_all,
+                    "send_at": send_at,
+                    "time_zone": time_zone,
+                }),
+                &["body", "send_at"],
+            ),
+        ),
+        changes(
+            Action::ListScheduled,
+            scheduled::list_scheduled,
+            "list_scheduled",
+            "List scheduled emails",
+            "Lists the emails this app scheduled that are waiting, and what happened to those from the last 7 days.",
+            fields(json!({}), &[]),
+        ),
+        changes(
+            schedule,
+            scheduled::change_scheduled_time,
+            "change_scheduled_time",
+            "Change when an email is sent",
+            "Changes the time of a waiting email. To change its text or recipients, cancel it and schedule a new one.",
+            fields(
+                json!({"scheduled_id": scheduled_id, "send_at": send_at, "time_zone": time_zone}),
+                &["scheduled_id", "send_at"],
+            ),
+        ),
+        changes(
+            Action::CancelScheduled,
+            scheduled::cancel_scheduled,
+            "cancel_scheduled",
+            "Cancel a scheduled email",
+            "Cancels an email that is still waiting, so it isn't sent.",
+            fields(json!({"scheduled_id": scheduled_id}), &["scheduled_id"]),
+        ),
+        changes(
+            Action::ReadVacation,
+            vacation::find_vacation_reply,
+            "find_vacation_reply",
+            "Read the vacation reply",
+            "Shows the user's automatic vacation reply, its dates, and whether it's on.",
+            fields(json!({}), &[]),
+        ),
+        changes(
+            Action::SetVacation,
+            vacation::set_vacation_reply,
+            "set_vacation_reply",
+            "Turn on a vacation reply",
+            "Turns on an automatic answer to everyone who emails the user. Aster Bridge always asks the user first. \
+             Anything left out keeps its saved value, except the dates.",
+            fields(
+                json!({
+                    "subject": {"type": "string", "description": "The subject of the automatic answer."},
+                    "body": {"type": "string", "description": "The text of the automatic answer, as plain text."},
+                    "start_date": {"type": "string", "description": "The first day, as YYYY-MM-DD in UTC. Without it, it starts now."},
+                    "end_date": {"type": "string", "description": "The last day, as YYYY-MM-DD in UTC. Without it, it stays on until it's turned off."},
+                    "only_outside_aster": {"type": "boolean", "description": "true to answer only people who don't use Aster."},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::StopVacation,
+            vacation::turn_off_vacation_reply,
+            "turn_off_vacation_reply",
+            "Turn off the vacation reply",
+            "Stops the automatic vacation reply. Its text stays saved.",
+            fields(json!({}), &[]),
         ),
     ]
 }

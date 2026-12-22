@@ -140,6 +140,22 @@ fn encoded_header_text(value: &str) -> String {
 }
 
 fn failed_send_notice(row: &OutboxRow, reason: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<u8> {
+    send_notice(
+        row,
+        reason,
+        now,
+        "Aster Bridge couldn't send this message.",
+        "To try again, send the message again from your mail app.",
+    )
+}
+
+pub(crate) fn send_notice(
+    row: &OutboxRow,
+    reason: &str,
+    now: chrono::DateTime<chrono::Utc>,
+    opening: &str,
+    closing: &str,
+) -> Vec<u8> {
     use mail_parser::MessageParser;
     let parsed = MessageParser::default().parse(&row.raw_mime);
     let subject = parsed
@@ -182,7 +198,7 @@ fn failed_send_notice(row: &OutboxRow, reason: &str, now: chrono::DateTime<chron
     out.push_str("MIME-Version: 1.0\r\n");
     out.push_str("Content-Type: text/plain; charset=utf-8\r\n");
     out.push_str("Content-Transfer-Encoding: 8bit\r\n\r\n");
-    out.push_str("Aster Bridge couldn't send this message.\r\n\r\n");
+    out.push_str(&format!("{opening}\r\n\r\n"));
     if let Some(s) = &subject {
         out.push_str(&format!("Subject: {}\r\n", s));
     }
@@ -190,7 +206,7 @@ fn failed_send_notice(row: &OutboxRow, reason: &str, now: chrono::DateTime<chron
         out.push_str(&format!("To: {}\r\n", recipients.join(", ")));
     }
     out.push_str(&format!("Reason: {}\r\n\r\n", reason));
-    out.push_str("To try again, send the message again from your mail app.\r\n");
+    out.push_str(&format!("{closing}\r\n"));
     out.into_bytes()
 }
 

@@ -115,6 +115,12 @@ pub enum Action {
     BlockSender(BlockEffect),
     UnblockSender,
     Unsubscribe,
+    ScheduleMail(Recipients, MailContent),
+    ListScheduled,
+    CancelScheduled,
+    ReadVacation,
+    SetVacation,
+    StopVacation,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -248,6 +254,12 @@ impl Action {
             Action::BlockSender(_) => "block_sender",
             Action::UnblockSender => "unblock_sender",
             Action::Unsubscribe => "unsubscribe",
+            Action::ScheduleMail(..) => "schedule_mail",
+            Action::ListScheduled => "list_scheduled",
+            Action::CancelScheduled => "cancel_scheduled",
+            Action::ReadVacation => "read_vacation",
+            Action::SetVacation => "set_vacation",
+            Action::StopVacation => "stop_vacation",
         }
     }
 
@@ -258,7 +270,15 @@ impl Action {
             | Action::WhatsNew
             | Action::ReadMessage
             | Action::ReadConversation => Ability::ReadMail,
-            Action::SaveDraft | Action::SendMail(..) | Action::Unsubscribe => Ability::WriteMail,
+            Action::SaveDraft
+            | Action::SendMail(..)
+            | Action::ScheduleMail(..)
+            | Action::ListScheduled
+            | Action::CancelScheduled
+            | Action::ReadVacation
+            | Action::SetVacation
+            | Action::StopVacation
+            | Action::Unsubscribe => Ability::WriteMail,
             Action::MoveMail
             | Action::LabelMail
             | Action::MarkMail
@@ -300,12 +320,14 @@ impl Action {
                 | Action::ReadCalendar
                 | Action::ReadRules
                 | Action::ReadAliases
+                | Action::ListScheduled
+                | Action::ReadVacation
         )
     }
 
     pub fn sends_to(self) -> Option<Recipients> {
         match self {
-            Action::SendMail(recipients, _) => Some(recipients),
+            Action::SendMail(recipients, _) | Action::ScheduleMail(recipients, _) => Some(recipients),
             Action::Unsubscribe => Some(Recipients::SomeNew),
             _ => None,
         }
@@ -315,6 +337,7 @@ impl Action {
         matches!(
             self,
             Action::SendMail(..)
+                | Action::ScheduleMail(..)
                 | Action::ChangeContact(_)
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)
@@ -325,6 +348,7 @@ impl Action {
                 | Action::BlockSender(_)
                 | Action::UnblockSender
                 | Action::Unsubscribe
+                | Action::SetVacation
         )
     }
 
@@ -347,9 +371,13 @@ impl Action {
             }
             Action::ChangeRule(RuleEffect::TouchesBlocked) => Some(AskReason::OpensBlocked),
             Action::SendMail(_, MailContent::Forwarded | MailContent::WithFiles)
+            | Action::ScheduleMail(_, MailContent::Forwarded | MailContent::WithFiles)
             | Action::ChangeRule(RuleEffect::ForwardsOrDeletes)
+            | Action::SetVacation
             | Action::Unsubscribe => Some(AskReason::LeavesAccount),
-            Action::SendMail(Recipients::SomeNew, _) => Some(AskReason::NewRecipient),
+            Action::SendMail(Recipients::SomeNew, _) | Action::ScheduleMail(Recipients::SomeNew, _) => {
+                Some(AskReason::NewRecipient)
+            }
             _ => None,
         }
     }

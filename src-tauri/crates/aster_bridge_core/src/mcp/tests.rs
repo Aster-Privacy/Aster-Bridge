@@ -64,7 +64,7 @@ fn all_abilities(mode: Mode) -> Access {
     }
 }
 
-const READS: [Action; 10] = [
+const READS: [Action; 12] = [
     Action::ListFolders,
     Action::WhatsNew,
     Action::SearchMail,
@@ -75,9 +75,11 @@ const READS: [Action; 10] = [
     Action::ReadCalendar,
     Action::ReadRules,
     Action::ReadAliases,
+    Action::ListScheduled,
+    Action::ReadVacation,
 ];
 
-const UNDOABLE_CHANGES: [Action; 17] = [
+const UNDOABLE_CHANGES: [Action; 19] = [
     Action::SaveDraft,
     Action::MoveMail,
     Action::LabelMail,
@@ -95,17 +97,26 @@ const UNDOABLE_CHANGES: [Action; 17] = [
     Action::NotSpam,
     Action::BlockSender(BlockEffect::Stranger),
     Action::UnblockSender,
+    Action::CancelScheduled,
+    Action::StopVacation,
 ];
 
-const SENDS_TO_KNOWN: [Action; 1] = [
+const SENDS_TO_KNOWN: [Action; 2] = [
     Action::SendMail(Recipients::AllKnown, MailContent::Written),
+    Action::ScheduleMail(Recipients::AllKnown, MailContent::Written),
 ];
 
-const SENDS_TO_ALLOWED: [Action; 1] = [
+const SENDS_TO_ALLOWED: [Action; 2] = [
     Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written),
+    Action::ScheduleMail(Recipients::AlwaysAllowed, MailContent::Written),
 ];
 
-const RISKY_CHANGES: [(Action, AskReason); 19] = [
+const RISKY_CHANGES: [(Action, AskReason); 21] = [
+    (Action::SetVacation, AskReason::LeavesAccount),
+    (
+        Action::ScheduleMail(Recipients::SomeNew, MailContent::Written),
+        AskReason::NewRecipient,
+    ),
     (Action::ChangeContact(Edit::Removes), AskReason::PermanentDelete),
     (Action::ChangeEvent(Edit::Removes), AskReason::PermanentDelete),
     (Action::ChangeRule(RuleEffect::SortsOldMail), AskReason::OldMail),

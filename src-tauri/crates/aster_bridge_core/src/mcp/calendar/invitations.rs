@@ -665,7 +665,7 @@ pub(in crate::mcp) async fn deliver(
             data: stamped(&mail.file, Utc::now().timestamp()).into_bytes(),
         };
         match send_file(ctx, &mail.letter, file, may_go_on).await {
-            Ok(answer) => lines.push(answer.text),
+            Ok(said) => lines.push(said),
             Err(stop) => {
                 missed.extend(mail.letter.to.iter().cloned());
                 last_reason = reason_of(stop);

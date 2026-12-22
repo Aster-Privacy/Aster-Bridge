@@ -376,6 +376,18 @@ fn action_name(event: &Value) -> &'static str {
         "unblock_sender" => "Unblock a sender for the whole account",
         "unsubscribe" if happened => "Unsubscribed from a mailing list",
         "unsubscribe" => "Unsubscribe from a mailing list",
+        "schedule_mail" if happened => "Scheduled an email",
+        "schedule_mail" => "Schedule an email",
+        "list_scheduled" if happened => "Looked at scheduled emails",
+        "list_scheduled" => "Look at scheduled emails",
+        "cancel_scheduled" if happened => "Canceled a scheduled email",
+        "cancel_scheduled" => "Cancel a scheduled email",
+        "read_vacation" if happened => "Read your vacation reply",
+        "read_vacation" => "Read your vacation reply",
+        "set_vacation" if happened => "Turned on a vacation reply",
+        "set_vacation" => "Turn on a vacation reply",
+        "stop_vacation" if happened => "Turned off your vacation reply",
+        "stop_vacation" => "Turn off your vacation reply",
         _ if happened => "Used your mail",
         _ => "Use your mail",
     }
@@ -734,7 +746,7 @@ mod tests {
     use crate::cli::{ColorChoice, ThemeChoice};
     use serde_json::json;
 
-    const ACTIONS: [&str; 34] = [
+    const ACTIONS: [&str; 40] = [
         "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
         "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment",
         "read_contacts", "change_contact", "delete_contact", "delete_rule", "read_calendar", "change_event",
@@ -742,6 +754,8 @@ mod tests {
         "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender",
         "unblock_sender", "unsubscribe",
         "whats_new",
+        "schedule_mail", "list_scheduled", "cancel_scheduled",
+        "read_vacation", "set_vacation", "stop_vacation",
     ];
 
     fn name(action: &str, outcome: &str) -> &'static str {
