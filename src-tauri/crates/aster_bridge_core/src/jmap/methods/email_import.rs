@@ -661,6 +661,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sent_message_imported_to_the_inbox_is_listed() {
+        use crate::imap::server::tests::{spawn_mock_backend_full, MockOpts};
+        let (base, _calls) = spawn_mock_backend_full(MockOpts::default()).await;
+        let (ctx, _d) = test_ctx_with(
+            crate::api_client::ApiClient::new_with_base_url(&base),
+            Some("identity-key-for-import"),
+        );
+        ctx.db
+            .upsert_cached_message(
+                "sent-src",
+                "sent",
+                Some("Project question"),
+                Some("tester@aster.test"),
+                Some("bob@example.com"),
+                Some("2026-05-21T10:00:00+00:00"),
+                0,
+                Some("hi"),
+                None,
+            )
+            .unwrap();
+        put_blob(
+            &ctx,
+            "blob-s",
+            b"From: tester@aster.test\r\nTo: bob@example.com\r\nSubject: Project question\r\nDate: Thu, 21 May 2026 10:00:00 +0000\r\nMessage-ID: <own-1@aster.test>\r\n\r\nhi\r\n",
+        );
+        let res = run(
+            &ctx,
+            json!({"emails": {"s": {"blobId": "blob-s", "mailboxIds": {"mbx_inbox": true}}}}),
+        )
+        .await;
+        let id = res["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{}", res)).to_string();
+        let stored = ctx.db.get_cached_message(&id).unwrap().expect("the import is not listed");
+        assert_eq!(stored.folder, "inbox");
+        assert!(ctx.db.get_cached_message("sent-src").unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn a_draft_import_without_the_draft_keyword_is_still_a_draft() {
         let (base, _calls) = spawn_drafts_backend().await;
         let (ctx, _d) = test_ctx_with(

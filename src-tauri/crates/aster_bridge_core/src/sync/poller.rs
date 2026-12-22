@@ -1736,7 +1736,10 @@ fn prepare_mail_item(
     }
 
     if db.is_server_echo(&item.id) {
-        return Prepared::Done(CacheOutcome::default());
+        if folder == "inbox" {
+            return Prepared::Done(CacheOutcome::default());
+        }
+        let _ = db.forget_server_echo(&item.id);
     }
 
     if db.body_cached(&item.id) {
@@ -1939,7 +1942,10 @@ fn prepare_mail_item(
         expected_attachments,
         unencrypted,
         sender_unverified,
-        own_copy: authenticated && !is_ratchet_envelope && !has_transit_headers(&parsed),
+        own_copy: authenticated
+            && !is_ratchet_envelope
+            && !has_transit_headers(&parsed)
+            && json_str(&parsed, "source").is_none(),
         sealed_ratchet: is_ratchet_envelope,
         attachments_unlisted,
         external_key_allowed,
@@ -6095,6 +6101,79 @@ mod tests {
             assert!(cached_in(&db, "sent").len() == 1);
             let raw = crate::message_render::render(&db.get_cached_message("sent-1").unwrap().unwrap(), &[], true);
             assert!(raw.text.contains("Message-ID: <server-id-1@example.test>"), "echo first: {}", echo_first);
+        }
+    }
+
+    fn hidden_echo(db: &Database) -> (MailItem, MailItem) {
+        own_scope(db);
+        let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+        let echo = item_with_envelope(
+            "echo-1",
+            &outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:03Z"),
+        );
+        assert!(cache_mail_item(db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        for _ in 0..3 {
+            assert!(!cache_mail_item(db, "inbox", &echo, b"pass", IK, &[], &[]).was_new);
+            assert!(!cache_mail_item(db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+            assert!(cached_in(db, "inbox").is_empty());
+        }
+        assert!(db.is_server_echo("echo-1"));
+        (sent, echo)
+    }
+
+    #[test]
+    fn imported_mail_is_listed_beside_its_sent_copy_on_every_sync() {
+        for source in ["eml", "mbox"] {
+            for sent_first in [true, false] {
+                let (_dir, db) = temp_db();
+                own_scope(&db);
+                let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+                let mut envelope = outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:00Z");
+                envelope["source"] = serde_json::json!(source);
+                let imported = item_with_envelope("imported-1", &envelope);
+                let order = if sent_first { [("sent", &sent), ("inbox", &imported)] } else { [("inbox", &imported), ("sent", &sent)] };
+                for (folder, item) in order {
+                    assert!(cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]).was_new, "{source} {folder}");
+                }
+                for _ in 0..2 {
+                    for (folder, item) in order {
+                        cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]);
+                    }
+                    assert_eq!(cached_in(&db, "inbox"), vec!["imported-1".to_string()], "{source} {sent_first}");
+                    assert_eq!(cached_in(&db, "sent"), vec!["sent-1".to_string()], "{source} {sent_first}");
+                }
+                assert!(!db.is_server_echo("imported-1"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_echo_is_listed_once_its_sent_mail_is_gone_and_hidden_again_if_it_returns() {
+        let (_dir, db) = temp_db();
+        let (sent, echo) = hidden_echo(&db);
+        db.delete_message_by_aster_id("sent-1").unwrap();
+        assert!(cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()]);
+
+        assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]);
+        assert!(cached_in(&db, "inbox").is_empty());
+    }
+
+    #[test]
+    fn an_echo_moved_out_of_the_inbox_is_listed_there_and_stays_listed_when_moved_back() {
+        for folder in ["archive", "trash", "folder:tok_a"] {
+            let (_dir, db) = temp_db();
+            let (sent, echo) = hidden_echo(&db);
+            assert!(cache_mail_item(&db, folder, &echo, b"pass", IK, &[], &[]).was_new, "{folder}");
+            assert_eq!(cached_in(&db, folder), vec!["echo-1".to_string()]);
+
+            for _ in 0..2 {
+                cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]);
+                cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]);
+                assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()], "{folder}");
+                assert_eq!(cached_in(&db, "sent"), vec!["sent-1".to_string()], "{folder}");
+            }
         }
     }
 

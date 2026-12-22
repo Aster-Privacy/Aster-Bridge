@@ -1777,6 +1777,13 @@ impl Database {
         .unwrap_or(false)
     }
 
+    pub fn forget_server_echo(&self, aster_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM server_echo WHERE aster_id = ?1", [aster_id])?;
+            Ok(())
+        })
+    }
+
     pub fn note_server_echo(
         &self,
         aster_id: &str,
@@ -2542,7 +2549,13 @@ fn delete_message_by_uid_on(conn: &Connection, uid: i64, folder: &str) -> rusqli
             "DELETE FROM uid_map WHERE aster_id = ?1 AND folder = ?2",
             rusqlite::params![id, folder],
         )?;
+        release_echo_of_on(conn, id)?;
     }
+    Ok(())
+}
+
+fn release_echo_of_on(conn: &Connection, sent_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM server_echo WHERE adopted_to = ?1", [sent_id])?;
     Ok(())
 }
 
@@ -2565,7 +2578,7 @@ fn delete_message_by_aster_id_on(conn: &Connection, aster_id: &str) -> rusqlite:
     conn.execute("DELETE FROM listing_member WHERE aster_id = ?1", [aster_id])?;
     conn.execute("DELETE FROM history_prune_queue WHERE aster_id = ?1", [aster_id])?;
     conn.execute("DELETE FROM history_retry WHERE aster_id = ?1", [aster_id])?;
-    Ok(())
+    release_echo_of_on(conn, aster_id)
 }
 
 fn assign_uid_if_missing_on(conn: &Connection, folder: &str, aster_id: &str) -> rusqlite::Result<u32> {
@@ -6679,6 +6692,35 @@ mod db_tests {
             serde_json::json!({"message_id": "<reply-1@mail.test>", "in_reply_to": "<sent-1-id@example.test>"}),
         );
         assert_eq!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"));
+    }
+
+    #[test]
+    fn deleting_the_sent_copy_releases_only_its_own_echo() {
+        for by_uid in [false, true] {
+            let (_d, db) = open_db();
+            for (n, date) in [(1, "2026-03-02T09:00:00Z"), (2, "2026-03-03T09:00:00Z")] {
+                sent(&db, &format!("sent-{n}"), date, serde_json::json!({"message_id": null}));
+                note_echo(&db, &format!("echo-{n}"), &format!("<id-{n}@example.test>"), THEM, date);
+                assert!(db.is_server_echo(&format!("echo-{n}")));
+            }
+            if by_uid {
+                let uid = db.assign_uid_if_missing("sent", "sent-1").unwrap();
+                db.delete_message_by_uid(uid as i64, "sent").unwrap();
+            } else {
+                db.delete_message_by_aster_id("sent-1").unwrap();
+            }
+            assert!(!db.is_server_echo("echo-1"), "by uid: {by_uid}");
+            assert!(db.is_server_echo("echo-2"), "by uid: {by_uid}");
+        }
+    }
+
+    #[test]
+    fn trimming_the_cache_keeps_the_echo_of_a_trimmed_sent_copy_hidden() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        assert_eq!(db.trim_folders_to_newest(0).unwrap(), vec!["sent-1".to_string()]);
+        assert!(db.is_server_echo("echo-1"));
     }
 
     #[test]
