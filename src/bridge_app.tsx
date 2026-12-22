@@ -58,6 +58,7 @@ import { notify_native, should_notify_activation } from "@/notify";
 import { GuardPendingPanel } from "./guard_pending_panel";
 import { ReconnectingPanel } from "./reconnecting_panel";
 import { choose_link_view, type LinkAttention } from "@/lib/link_view";
+import { hide_dismissed_keys } from "@/lib/key_notice";
 import { BridgeWordmark } from "./bridge_wordmark";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
@@ -3257,8 +3258,8 @@ export function BridgeApp() {
   const [port_conflict, set_port_conflict] = useState<PortConflict | null>(null);
   const [insecure_sign_in, set_insecure_sign_in] = useState<InsecureSignIn | null>(null);
   const dismissed_insecure_seq = useRef(0);
-  const [unverified_recipient_keys, set_unverified_recipient_keys] = useState(0);
-  const unverified_keys_dismissed = useRef(false);
+  const [unverified_recipient_keys, set_unverified_recipient_keys] = useState<string[]>([]);
+  const dismissed_recipient_keys = useRef<ReadonlySet<string>>(new Set());
   const update_required_shown = useRef(false);
   const sign_in_again_shown = useRef(false);
   const was_guard_pending = useRef(false);
@@ -3291,10 +3292,10 @@ export function BridgeApp() {
     set_insecure_sign_in(null);
   }, [insecure_sign_in]);
   const handle_dismiss_unverified_recipient_keys = useCallback(() => {
-    unverified_keys_dismissed.current = true;
-    set_unverified_recipient_keys(0);
-    api.dismiss_unverified_recipient_keys().catch(() => {});
-  }, []);
+    dismissed_recipient_keys.current = new Set([...dismissed_recipient_keys.current, ...unverified_recipient_keys]);
+    set_unverified_recipient_keys([]);
+    api.dismiss_unverified_recipient_keys(unverified_recipient_keys).catch(() => {});
+  }, [unverified_recipient_keys]);
   const handle_dismiss_import = useCallback(() => {
     set_import_progress(prev => {
       if (prev) import_dismissed.current = prev.started_at_ms;
@@ -3361,8 +3362,9 @@ export function BridgeApp() {
             ? state.insecure_sign_in
             : null,
         );
-        if (state.unverified_recipient_keys === 0) unverified_keys_dismissed.current = false;
-        set_unverified_recipient_keys(unverified_keys_dismissed.current ? 0 : state.unverified_recipient_keys);
+        const key_notice = hide_dismissed_keys(state.unverified_recipient_keys, dismissed_recipient_keys.current);
+        dismissed_recipient_keys.current = key_notice.dismissed;
+        set_unverified_recipient_keys(key_notice.visible);
         apply_import_progress(state.import_progress);
         set_was_enrolled(true);
         sync_theme();
@@ -3791,7 +3793,7 @@ export function BridgeApp() {
         import_progress={import_progress} on_dismiss_import={handle_dismiss_import}
         port_conflict={port_conflict} on_use_alternate_ports={handle_use_alternate_ports}
         insecure_sign_in={insecure_sign_in} on_dismiss_insecure_sign_in={handle_dismiss_insecure_sign_in}
-        unverified_recipient_keys={unverified_recipient_keys} on_dismiss_unverified_recipient_keys={handle_dismiss_unverified_recipient_keys}
+        unverified_recipient_keys={unverified_recipient_keys.length} on_dismiss_unverified_recipient_keys={handle_dismiss_unverified_recipient_keys}
       />
       <Modal open={!!provision_label} on_close={cancel_provision}>
         <p className="text-base font-semibold text-txt-primary">{i18next.t("provision_title")}</p>

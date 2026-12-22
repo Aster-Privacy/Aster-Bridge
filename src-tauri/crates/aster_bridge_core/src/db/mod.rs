@@ -997,6 +997,27 @@ fn write_pin_row(
     Ok(())
 }
 
+fn read_pending_notices(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT pin_id, identity_fingerprint, owner_fingerprint, pq_fingerprint, pending_identity
+         FROM recipient_key_pin WHERE unverified_notice = ?1 ORDER BY pin_id",
+    )?;
+    let rows = stmt
+        .query_map([crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING], |r| {
+            let pin_id: String = r.get(0)?;
+            let mark = crate::crypto::recipient_trust::notice_mark(
+                &pin_id,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+                &r.get::<_, String>(3)?,
+                &r.get::<_, String>(4)?,
+            );
+            Ok((pin_id, mark))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+
 const OPENING_RECORD_TABLES: &[&str] = &[
     "opened_bootstrap",
     "message_copy_format",
@@ -4090,26 +4111,31 @@ impl Database {
         })
     }
 
-    pub fn recipient_pin_unverified_notice_count(&self) -> Result<i64, String> {
+    pub fn recipient_pin_unverified_notice_marks(&self) -> Result<Vec<String>, String> {
         self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM recipient_key_pin WHERE unverified_notice = ?1",
-                [crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING],
-                |r| r.get(0),
-            )
+            Ok(read_pending_notices(conn)?
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .collect())
         })
     }
 
-    pub fn recipient_pin_dismiss_unverified_notice(&self) -> Result<(), String> {
+    pub fn recipient_pin_dismiss_unverified_notice(&self, shown_marks: &[String]) -> Result<(), String> {
+        let shown: std::collections::HashSet<&str> = shown_marks.iter().map(String::as_str).collect();
         self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE recipient_key_pin SET unverified_notice = ?1 WHERE unverified_notice = ?2",
-                [
-                    crate::crypto::recipient_trust::UNVERIFIED_NOTICE_SHOWN,
-                    crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING,
-                ],
-            )?;
-            Ok(())
+            let tx = conn.unchecked_transaction()?;
+            for (pin_id, mark) in read_pending_notices(&tx)? {
+                if shown.contains(mark.as_str()) {
+                    tx.execute(
+                        "UPDATE recipient_key_pin SET unverified_notice = ?1 WHERE pin_id = ?2",
+                        rusqlite::params![
+                            crate::crypto::recipient_trust::UNVERIFIED_NOTICE_SHOWN,
+                            pin_id
+                        ],
+                    )?;
+                }
+            }
+            tx.commit()
         })
     }
 
@@ -8145,12 +8171,12 @@ mod db_tests {
     }
 
     #[test]
-    fn the_not_verified_notice_counts_pending_pins_and_is_shown_once() {
+    fn the_not_verified_notice_lists_pending_pins_and_is_shown_once() {
         use crate::crypto::recipient_trust::{
             RecipientPin, UNVERIFIED_NOTICE_NONE, UNVERIFIED_NOTICE_PENDING, UNVERIFIED_NOTICE_SHOWN,
         };
         let (_d, db) = open_db();
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 0);
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
         for (id, notice) in [
             ("a", UNVERIFIED_NOTICE_PENDING),
             ("b", UNVERIFIED_NOTICE_PENDING),
@@ -8167,11 +8193,91 @@ mod db_tests {
             )
             .unwrap();
         }
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 2);
-        db.recipient_pin_dismiss_unverified_notice().unwrap();
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 0);
+        let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+        assert_eq!(shown.len(), 2);
+        db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
         assert_eq!(db.recipient_pin_get("a").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_SHOWN);
         assert_eq!(db.recipient_pin_get("c").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_NONE);
+    }
+
+    fn pin_with_pending_notice(identity: &str) -> crate::crypto::recipient_trust::RecipientPin {
+        crate::crypto::recipient_trust::RecipientPin {
+            identity_fingerprint: identity.to_string(),
+            owner_fingerprint: "owner".to_string(),
+            pq_fingerprint: "pq".to_string(),
+            unverified_notice: crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dismissing_the_notice_keeps_an_address_added_after_it_was_shown() {
+        use crate::crypto::recipient_trust::{UNVERIFIED_NOTICE_PENDING, UNVERIFIED_NOTICE_SHOWN};
+        let (_d, db) = open_db();
+        db.recipient_pin_put("a", &pin_with_pending_notice("first")).unwrap();
+        let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+        db.recipient_pin_put("b", &pin_with_pending_notice("second")).unwrap();
+
+        db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+        assert_eq!(db.recipient_pin_get("a").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_SHOWN);
+        assert_eq!(db.recipient_pin_get("b").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_PENDING);
+
+        let remaining = db.recipient_pin_unverified_notice_marks().unwrap();
+        assert_eq!(remaining.len(), 1);
+        db.recipient_pin_dismiss_unverified_notice(&[]).unwrap();
+        assert_eq!(db.recipient_pin_unverified_notice_marks().unwrap(), remaining);
+        db.recipient_pin_dismiss_unverified_notice(&remaining).unwrap();
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dismissing_the_notice_keeps_an_address_whose_key_changed_after_it_was_shown() {
+        use crate::crypto::recipient_trust::{RecipientPin, UNVERIFIED_NOTICE_PENDING, UNVERIFIED_NOTICE_SHOWN};
+        let first = pin_with_pending_notice("first");
+        let changes = [
+            RecipientPin { identity_fingerprint: "next".to_string(), ..first.clone() },
+            RecipientPin { owner_fingerprint: "next".to_string(), ..first.clone() },
+            RecipientPin { pq_fingerprint: "next".to_string(), ..first.clone() },
+            RecipientPin { pending_identity: "next".to_string(), ..first.clone() },
+        ];
+        for changed in changes {
+            let (_d, db) = open_db();
+            db.recipient_pin_put("a", &first).unwrap();
+            let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+            db.recipient_pin_put("a", &changed).unwrap();
+
+            db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+            assert_eq!(db.recipient_pin_get("a").unwrap(), Some(changed));
+            assert_eq!(
+                db.recipient_pin_get("a").unwrap().unwrap().unverified_notice,
+                UNVERIFIED_NOTICE_PENDING
+            );
+
+            let shown_again = db.recipient_pin_unverified_notice_marks().unwrap();
+            assert_ne!(shown_again, shown);
+            db.recipient_pin_dismiss_unverified_notice(&shown_again).unwrap();
+            assert_eq!(
+                db.recipient_pin_get("a").unwrap().unwrap().unverified_notice,
+                UNVERIFIED_NOTICE_SHOWN
+            );
+        }
+    }
+
+    #[test]
+    fn sending_with_the_same_keys_does_not_bring_back_a_dismissed_notice() {
+        use crate::crypto::recipient_trust::RecipientPin;
+        let (_d, db) = open_db();
+        let first = pin_with_pending_notice("first");
+        db.recipient_pin_put("a", &first).unwrap();
+        let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+        db.recipient_pin_put(
+            "a",
+            &RecipientPin { opk_seen: true, opk_grace_at: 1_790_000_000, ..first },
+        )
+        .unwrap();
+        db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
     }
 
     #[test]
