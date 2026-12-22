@@ -126,6 +126,10 @@ fn line(text: &str) -> String {
 }
 
 fn sheets(book: &str, strings: &str, styles: &str, all: &[&str]) -> Vec<u8> {
+    sheets_with(book, strings, styles, all, &[])
+}
+
+fn sheets_with(book: &str, strings: &str, styles: &str, all: &[&str], extra: &[(&str, &str)]) -> Vec<u8> {
     let root = links(&[("r1", "officeDocument", "xl/workbook.xml")]);
     let names: Vec<_> = (1..=all.len()).map(|at| (format!("s{at}"), format!("worksheets/sheet{at}.xml"))).collect();
     let mut found: Vec<_> = names.iter().map(|(id, name)| (id.as_str(), "worksheet", name.as_str())).collect();
@@ -140,6 +144,7 @@ fn sheets(book: &str, strings: &str, styles: &str, all: &[&str]) -> Vec<u8> {
         ("xl/sharedStrings.xml", strings),
         ("xl/styles.xml", styles),
     ];
+    parts.extend(extra);
     parts.extend(paths.iter().zip(all).map(|(path, text)| (path.as_str(), *text)));
     package(&parts)
 }
@@ -178,6 +183,35 @@ fn pdf_with(pages: &[&str], trailer: &str) -> Vec<u8> {
         ));
         objects.push(format!("<< /Length {} >>\nstream\n{page}\nendstream", page.len()));
     }
+    pdf_of(&objects, trailer)
+}
+
+#[derive(Default)]
+struct Page<'a> {
+    content: &'a str,
+    catalog: &'a str,
+    resources: &'a str,
+    annotations: &'a str,
+    extra: &'a [&'a str],
+}
+
+fn pdf_page(page: Page<'_>) -> Vec<u8> {
+    let Page { content, catalog, resources, annotations, extra } = page;
+    let mut objects = vec![
+        format!("<< /Type /Catalog /Pages 2 0 R {catalog} >>"),
+        "<< /Type /Pages /Count 1 /Kids [4 0 R] >>".to_string(),
+        "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica /Encoding /WinAnsiEncoding >>".to_string(),
+        format!(
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 600 800] /Contents 5 0 R /Annots [{annotations}] \
+             /Resources << /Font << /F1 3 0 R >> {resources} >> >>"
+        ),
+        format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+    ];
+    objects.extend(extra.iter().map(|object| object.to_string()));
+    pdf_of(&objects, "")
+}
+
+fn pdf_of(objects: &[String], trailer: &str) -> Vec<u8> {
     let mut all = "%PDF-1.4\n".to_string();
     let mut places = Vec::new();
     for (at, object) in objects.iter().enumerate() {
@@ -266,6 +300,108 @@ fn hidden_and_deleted_word_text_is_left_out() {
     assert_eq!(text("docx", &word(shown)), ("Seen".to_string(), false));
 }
 
+const SHAPES: &str = "http://schemas.microsoft.com/office/word/2010/wordprocessingShape";
+
+fn either(prefix: &str, address: &str, requires: &str, choice: &str, fallback: &str) -> Vec<u8> {
+    let body = format!(
+        "{}<w:p><w:r><mc:AlternateContent xmlns:mc=\"mc\"><mc:Choice Requires=\"{requires}\">{choice}</mc:Choice>\
+         <mc:Fallback>{fallback}</mc:Fallback></mc:AlternateContent></w:r></w:p>",
+        line("Seen")
+    );
+    let root = format!("<w:document xmlns:w=\"w\" xmlns:{prefix}=\"{address}\"><w:body>{body}</w:body></w:document>");
+    word_with(&root, &[])
+}
+
+#[test]
+fn the_version_an_office_app_shows_is_read() {
+    let (new, old) = ("<w:t>New</w:t>", "<w:t>Old</w:t>");
+    for (prefix, address, requires, shown, unseen) in [
+        ("wps", SHAPES, "wps", "New", "Old"),
+        ("any", SHAPES, "any", "New", "Old"),
+        ("zz", "urn:nobody", "zz", "Old", "New"),
+        ("wps", "urn:nobody", "wps", "Old", "New"),
+        ("wps", SHAPES, "wps zz", "Old", "New"),
+        ("wps", SHAPES, "", "Old", "New"),
+    ] {
+        let contents = reply("docx", &either(prefix, address, requires, new, old)).unwrap();
+        assert_eq!(contents.text, format!("Seen\n{shown}"), "{prefix} {address} {requires}");
+        assert!(contents.left_out && contents.unseen.contains(unseen), "{requires}: {contents:?}");
+        assert!(!contents.unseen.contains(shown), "{requires}: {contents:?}");
+    }
+}
+
+#[test]
+fn a_second_version_with_the_same_text_needs_no_note() {
+    let choice = "<wp:posOffset>120</wp:posOffset><w:t>Text </w:t><w:t>box</w:t>";
+    let same = either("wps", SHAPES, "wps", choice, "<w:pict><w:t>Text box</w:t></w:pict>");
+    assert_eq!(text("docx", &same), ("Seen\nText box".to_string(), false));
+    let inner = format!(
+        "<mc:AlternateContent><mc:Choice Requires=\"wps\">{choice}</mc:Choice>\
+         <mc:Fallback><w:t>Text box</w:t></mc:Fallback></mc:AlternateContent>"
+    );
+    assert_eq!(text("docx", &either("wps", SHAPES, "wps", &inner, &inner)), ("Seen\nText box".to_string(), false));
+    let picture = either("wps", SHAPES, "wps", choice, "<w:pict/>");
+    assert_eq!(text("docx", &picture), ("Seen\nText box".to_string(), false));
+}
+
+#[test]
+fn both_versions_inside_hidden_text_are_kept_for_checks() {
+    let versions = "<w:p><w:del><mc:AlternateContent xmlns:mc=\"mc\"><mc:Choice Requires=\"zz\"><w:t>First</w:t></mc:Choice>\
+                    <mc:Fallback><w:t>Second</w:t></mc:Fallback></mc:AlternateContent></w:del></w:p>";
+    let contents = reply("docx", &word(&(line("Seen") + versions))).unwrap();
+    assert_eq!(contents.text, "Seen");
+    assert!(contents.unseen.contains("First") && contents.unseen.contains("Second"), "{contents:?}");
+}
+
+fn sheet_with_shapes(state: &str) -> Vec<u8> {
+    let book = format!(r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" {state} r:id="s1"/></sheets></workbook>"#);
+    let sheet = r#"<worksheet><sheetData><row r="1"><c r="A1" t="str"><v>Tea</v></c></row></sheetData>
+        <headerFooter><oddHeader>&amp;L&amp;"Arial,Bold"&amp;12&amp;K01+000Plan &amp;&amp; costs&amp;RPage &amp;P of &amp;N</oddHeader><oddFooter>&amp;CKeep safe</oddFooter></headerFooter>
+        </worksheet>"#;
+    let shape = |about: &str, text: &str| {
+        format!(
+            "<xdr:sp><xdr:nvSpPr><xdr:cNvPr {about}/></xdr:nvSpPr><xdr:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></xdr:txBody></xdr:sp>"
+        )
+    };
+    let drawing = format!(
+        "<xdr:wsDr xmlns:xdr=\"xdr\" xmlns:a=\"a\">{}{}</xdr:wsDr>",
+        shape("", "Buy more"),
+        shape("hidden=\"1\"", "secret")
+    );
+    let sheet_links = links(&[("d", "drawing", "../drawings/drawing1.xml")]);
+    let drawing_links = links(&[("c", "chart", "../charts/chart1.xml")]);
+    sheets_with(
+        &book,
+        "<sst/>",
+        "<styleSheet/>",
+        &[sheet],
+        &[
+            ("xl/worksheets/_rels/sheet1.xml.rels", &sheet_links),
+            ("xl/drawings/drawing1.xml", &drawing),
+            ("xl/drawings/_rels/drawing1.xml.rels", &drawing_links),
+            ("xl/charts/chart1.xml", "<c:chart xmlns:c=\"c\"><c:v>Growth</c:v></c:chart>"),
+        ],
+    )
+}
+
+#[test]
+fn text_boxes_and_page_headers_of_a_sheet_are_read() {
+    let contents = reply("xlsx", &sheet_with_shapes("")).unwrap();
+    let wanted = "Sheet Costs:\nTea\n\nHeader and footer of Costs:\nPlan & costs\nPage\u{20}of\nKeep safe\n\nText boxes in Costs:\nBuy more";
+    assert_eq!(contents.text.replace("Page  of", "Page of"), wanted);
+    assert!(contents.left_out && !contents.unchecked, "{contents:?}");
+    assert!(contents.unseen.contains("secret") && contents.unseen.contains("Growth"), "{contents:?}");
+}
+
+#[test]
+fn text_boxes_and_page_headers_of_a_hidden_sheet_stay_hidden() {
+    let contents = reply("xlsx", &sheet_with_shapes("state=\"hidden\"")).unwrap();
+    assert_eq!(contents.text, "");
+    for part in ["Tea", "costs", "Keep safe", "Buy more", "secret", "Growth"] {
+        assert!(contents.unseen.contains(part), "{part}: {contents:?}");
+    }
+}
+
 #[test]
 fn a_workbook_is_read_without_hidden_parts() {
     let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/><sheet name="Old" state="hidden" r:id="s2"/><sheet name="Older" state="veryHidden" r:id="s2"/></sheets></workbook>"#;
@@ -315,6 +451,83 @@ fn hidden_pdf_text_is_left_out() {
     assert_eq!(text("pdf", &data), ("Page 1:\nSeen".to_string(), true));
     let outside = at(50, 700, "Seen") + &at(5_000, 700, "secret");
     assert_eq!(text("pdf", &pdf(&[&outside])), ("Page 1:\nSeen".to_string(), true));
+    for clip in ["0 0 10 10 re", "0 0 m 10 0 l 5 10 l h", "0 0 300 800 re W n 400 0 100 800 re"] {
+        let clipped = format!("q {clip} W n {} Q {}", at(50, 600, "secret"), at(50, 700, "Seen"));
+        let contents = reply("pdf", &pdf(&[&clipped])).unwrap();
+        assert_eq!((contents.text.as_str(), contents.left_out), ("Page 1:\nSeen", true), "{clip}");
+        assert!(contents.unseen.contains("secret"), "{clip}");
+    }
+}
+
+#[test]
+fn clipped_pdf_text_that_shows_is_read() {
+    for clip in ["40 690 200 40 re", "0 0 m 600 0 l 600 800 l 0 800 l 0 0 l 300 0 l h", "55 0 500 800 re"] {
+        let clipped = format!("q {clip} W n {} Q", at(50, 700, "Seen"));
+        assert_eq!(text("pdf", &pdf(&[&clipped])), ("Page 1:\nSeen".to_string(), false), "{clip}");
+    }
+}
+
+#[test]
+fn pdf_text_behind_a_mask_is_noted() {
+    let mask = "<< /Type /XObject /Subtype /Form /BBox [0 0 600 800] /Length 1 \
+                /Group << /S /Transparency /CS /DeviceGray >> >>\nstream\n \nendstream";
+    let form_text = at(50, 600, "Faint");
+    let form = format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 600 800] /Length {} /Group << /S /Transparency >> \
+         /Resources << /Font << /F1 3 0 R >> >> >>\nstream\n{form_text}\nendstream",
+        form_text.len()
+    );
+    for drawn in [form_text.as_str(), "/F Do"] {
+        let contents = reply(
+            "pdf",
+            &pdf_page(Page {
+                content: &format!("{} q /G gs {drawn} Q", at(50, 700, "Seen")),
+                resources: "/ExtGState << /G << /SMask << /S /Luminosity /G 6 0 R >> >> >> /XObject << /F 7 0 R >>",
+                extra: &[mask, &form],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(contents.left_out && contents.text.contains("Seen"), "{drawn}: {contents:?}");
+    }
+}
+
+fn layered(state: &str) -> Vec<u8> {
+    pdf_page(Page {
+        content: &format!("{} /OC /L BDC {} EMC", at(50, 700, "Seen"), at(50, 600, "Extra")),
+        catalog: &format!("/OCProperties << /OCGs [6 0 R] /D << {state} >> >>"),
+        resources: "/Properties << /L 6 0 R >>",
+        extra: &["<< /Type /OCG /Name (Extra) >>"],
+        ..Default::default()
+    })
+}
+
+fn annotated(annotation: &str) -> Vec<u8> {
+    pdf_page(Page {
+        content: &at(50, 700, "Seen"),
+        annotations: annotation,
+        extra: &[
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 100 20] /Length 0 >>\nstream\n\nendstream",
+            "<< /FT /Tx /T (name) /V (secret) >>",
+        ],
+        ..Default::default()
+    })
+}
+
+#[test]
+fn an_ordinary_pdf_with_layers_or_fields_needs_no_note() {
+    let files = [
+        layered(""),
+        layered("/BaseState /OFF /ON [6 0 R]"),
+        annotated("<< /Subtype /Link /Rect [0 0 9 9] >>"),
+        annotated("<< /Subtype /Link /Rect [0 0 9 9] /Contents ( ) >>"),
+        annotated("<< /Subtype /Widget /FT /Btn /V /Off /Rect [0 0 9 9] >>"),
+        annotated("<< /Subtype /Widget /FT /Tx /V (Ann) /Rect [0 0 100 20] /AP << /N 6 0 R >> >>"),
+    ];
+    for (at, data) in files.iter().enumerate() {
+        let contents = reply("pdf", data).unwrap();
+        assert!(!contents.left_out && !contents.unchecked, "{at}: {contents:?}");
+    }
 }
 
 #[test]
@@ -785,6 +998,15 @@ fn word_with_long_deletion() -> Vec<u8> {
     word(&(line("Seen") + &deleted(&long_line()) + &deleted(CODE)))
 }
 
+fn field_without_a_place() -> Vec<u8> {
+    pdf_page(Page {
+        content: &at(50, 700, "Seen"),
+        catalog: "/AcroForm << /Fields [6 0 R] >>",
+        extra: &["<< /FT /Tx /T (name) /V (secret) >>"],
+        ..Default::default()
+    })
+}
+
 #[test]
 fn text_that_was_not_checked_is_noted() {
     let far: String = (0..51).map(|row| at(5_000, 700 - row * 12, &"abcdefghij".repeat(1_000))).collect();
@@ -797,11 +1019,21 @@ fn text_that_was_not_checked_is_noted() {
         ("a broken hidden slide", "pptx", slides_with_hidden(&format!("</wrong>{CODE}"))),
         ("a long cell", "xlsx", sheet_with_hidden_row(&long_cell)),
         ("another file inside", "docx", word(&chunk)),
+        ("a layer that is off", "pdf", layered("/OFF [6 0 R]")),
+        ("layers that start off", "pdf", layered("/BaseState /OFF")),
+        ("a field that is not drawn", "pdf", annotated("<< /Subtype /Widget /FT /Tx /V (secret) /Rect [0 0 9 9] >>")),
+        ("a field with a shared value", "pdf", annotated("<< /Subtype /Widget /Parent 7 0 R /Rect [0 0 9 9] >>")),
+        ("a hidden field", "pdf", annotated("<< /Subtype /Widget /FT /Tx /V (secret) /F 2 /Rect [0 0 9 9] /AP << /N 6 0 R >> >>")),
+        ("a note that is not drawn", "pdf", annotated("<< /Subtype /Text /Contents (secret) /Rect [0 0 9 9] >>")),
+        ("a field without a place", "pdf", field_without_a_place()),
         ("far too many letters off the page", "pdf", pdf(&[&(at(50, 700, "Seen") + &far)])),
     ];
     let missed: Vec<_> =
         files.iter().filter(|(_, ending, data)| !reply(ending, data).unwrap().unchecked).map(|file| file.0).collect();
     assert!(missed.is_empty(), "{missed:?}");
+    for (name, ending, data) in files.iter().filter(|(_, ending, _)| *ending == "pdf") {
+        assert!(reply(ending, data).unwrap().left_out, "{name}");
+    }
 }
 
 #[track_caller]

@@ -195,6 +195,7 @@ impl Story<'_, '_> {
                 Piece::Close(name) => self.close(&name),
                 Piece::Text(text) if self.is_text => self.push(&text),
                 Piece::Text(_) => {}
+                Piece::Unused(text) => self.flow.output.hide(&text),
                 Piece::End => return Ok(()),
             }
         }

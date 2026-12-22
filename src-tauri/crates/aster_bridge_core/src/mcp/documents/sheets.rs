@@ -22,6 +22,7 @@ use std::collections::HashMap;
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
 use super::office::{hide_part, links, text_part, Link, Output};
+use super::slides;
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
 use super::{Family, Problem, Reply};
@@ -34,6 +35,9 @@ const LAST_DAY: f64 = 2_958_466.0;
 const DAY_THAT_NEVER_WAS: i64 = 60;
 const SECONDS_IN_DAY: f64 = 86_400.0;
 const UNREAD: &[&str] = &["comments", "threadedComment"];
+const UNREAD_IN_DRAWINGS: &[&str] = &["chart", "chartEx", "diagramData"];
+const MARGINS: &[&str] = &["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"];
+const LONGEST_COLOR: usize = 6;
 
 struct Sheet {
     name: String,
@@ -68,6 +72,42 @@ struct Reading<'b, 'o> {
     last_written: Option<usize>,
     cell: Cell,
     is_value: bool,
+    margin: Option<Margin>,
+    margins: Vec<Margin>,
+    has_even_pages: bool,
+    has_first_page: bool,
+}
+
+struct Margin {
+    text: String,
+    is_shown: bool,
+}
+
+fn margin_text(coded: &str) -> String {
+    let mut text = String::new();
+    let mut letters = coded.chars().peekable();
+    while let Some(letter) = letters.next() {
+        if letter != '&' {
+            text.push(letter);
+            continue;
+        }
+        match letters.next() {
+            Some('&') => text.push('&'),
+            Some('L' | 'C' | 'R') => text.push('\n'),
+            Some('"') => {
+                letters.by_ref().find(|letter| *letter == '"');
+            }
+            Some('K') => {
+                for _ in 0..LONGEST_COLOR {
+                    letters.next_if(|letter| letter.is_ascii_hexdigit() || ['+', '-'].contains(letter));
+                }
+            }
+            Some('0'..='9') => while letters.next_if(char::is_ascii_digit).is_some() {},
+            _ => {}
+        }
+    }
+    let lines = text.lines().map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "));
+    lines.filter(|line| !line.is_empty()).collect::<Vec<_>>().join("\n")
 }
 
 fn is_set(tag: &Tag, name: &str) -> bool {
@@ -283,6 +323,18 @@ impl Reading<'_, '_> {
             }
             "c" => self.open_cell(tag),
             "rPh" => xml.skip(0)?,
+            "headerFooter" => {
+                self.has_even_pages = is_set(tag, "differentOddEven");
+                self.has_first_page = is_set(tag, "differentFirst");
+            }
+            name if MARGINS.contains(&name) && xml.is_in(&["headerFooter"]) => {
+                let is_shown = match name {
+                    "evenHeader" | "evenFooter" => self.has_even_pages,
+                    "firstHeader" | "firstFooter" => self.has_first_page,
+                    _ => true,
+                };
+                self.margin = Some(Margin { text: String::new(), is_shown });
+            }
             "v" if xml.is_in(&["c"]) => self.is_value = true,
             "t" if xml.is_in(&["is"]) || xml.is_in(&["is", "r"]) => self.is_value = true,
             _ => {}
@@ -290,24 +342,40 @@ impl Reading<'_, '_> {
         Ok(())
     }
 
-    fn read(mut self, text: &str) -> Result<(), Problem> {
+    fn close_margin(&mut self) {
+        let Some(Margin { text, is_shown }) = self.margin.take() else {
+            return;
+        };
+        let text = margin_text(&text);
+        if !text.is_empty() && !self.margins.iter().any(|known| known.text == text && known.is_shown == is_shown) {
+            self.margins.push(Margin { text, is_shown });
+        }
+    }
+
+    fn read(mut self, text: &str) -> Result<Vec<Margin>, Problem> {
         let mut xml = Xml::new(text);
-        while !self.output.is_cut && !(self.is_sheet_hidden && self.output.is_unseen_full()) {
+        while !(self.output.is_cut || self.is_sheet_hidden && self.output.is_unseen_full()) {
             match xml.next()? {
                 Piece::Open(tag) => self.open(&tag, &mut xml)?,
                 Piece::Close(name) => match name.as_str() {
                     "v" | "t" => self.is_value = false,
                     "c" => self.close_cell(),
                     "row" => self.output.end_line(),
+                    name if MARGINS.contains(&name) => self.close_margin(),
                     _ => {}
                 },
                 Piece::Text(text) if self.is_value => self.cell.value.push_str(&text),
-                Piece::Text(_) => {}
-                Piece::End => return Ok(()),
+                Piece::Text(text) => {
+                    if let Some(margin) = &mut self.margin {
+                        margin.text.push_str(&text);
+                    }
+                }
+                Piece::Unused(text) => self.output.hide(&text),
+                Piece::End => return Ok(self.margins),
             }
         }
         self.output.is_unchecked = true;
-        Ok(())
+        Ok(self.margins)
     }
 }
 
@@ -316,6 +384,38 @@ fn part_of_kind(package: &mut Package<'_>, links: &[Link], kind: &str) -> Result
         Some(link) => text_part(package, &link.part),
         None => Ok(None),
     }
+}
+
+fn tell_margins(margins: &[Margin], sheet: &Sheet, output: &mut Output) {
+    output.head(format!("Header and footer of {}:", sheet.name));
+    let (shown, hidden): (Vec<_>, Vec<_>) = margins.iter().partition(|margin| margin.is_shown && !sheet.is_hidden);
+    for margin in shown {
+        output.push(&margin.text);
+        output.end_line();
+    }
+    for margin in hidden {
+        output.hide(&margin.text);
+        output.end_line();
+    }
+}
+
+fn tell_shapes(package: &mut Package<'_>, part: &str, sheet: &Sheet, output: &mut Output) -> Result<(), Problem> {
+    let text = text_part(package, part)?.ok_or(Problem::Damaged)?;
+    if sheet.is_hidden {
+        let mut hidden = Output::default();
+        let told = slides::tell(&text, &mut hidden);
+        output.hide_output(hidden);
+        told?;
+    } else {
+        output.head(format!("Text boxes in {}:", sheet.name));
+        slides::tell(&text, output)?;
+    }
+    for link in links(package, part)? {
+        if UNREAD_IN_DRAWINGS.contains(&link.kind.as_str()) {
+            hide_part(package, &link.part, output);
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
@@ -340,7 +440,7 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
         if !sheet.is_hidden {
             output.head(format!("Sheet {}:", sheet.name));
         }
-        Reading {
+        let margins = Reading {
             book: &book,
             output: &mut output,
             hidden_columns: vec![false; MOST_COLUMNS],
@@ -351,11 +451,20 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             last_written: None,
             cell: Cell::default(),
             is_value: false,
+            margin: None,
+            margins: Vec::new(),
+            has_even_pages: false,
+            has_first_page: false,
         }
         .read(&text)?;
+        tell_margins(&margins, sheet, &mut output);
         for link in links(package, &link.part)? {
             if UNREAD.contains(&link.kind.as_str()) {
                 hide_part(package, &link.part, &mut output);
+            }
+            if link.kind == "drawing" && tell_shapes(package, &link.part, sheet, &mut output).is_err() {
+                output.left_out = true;
+                output.is_unchecked = true;
             }
         }
     }
