@@ -31,7 +31,6 @@ const SUBMISSION_PROPERTIES: &[&str] = &[
     "dsnBlobIds",
     "mdnBlobIds",
 ];
-const MAX_GET_IDS: usize = 500;
 const DEFAULT_QUERY_LIMIT: i64 = 50;
 const MAX_QUERY_LIMIT: i64 = 500;
 const UTC_DATE_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
@@ -101,8 +100,11 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
     match args.get("ids") {
         None | Some(Value::Null) => list.extend(rows.iter().map(submission_json)),
         Some(Value::Array(ids)) => {
-            if ids.len() > MAX_GET_IDS {
-                return Err(MethodError::new("requestTooLarge", "too many ids"));
+            if ids.len() > super::MAX_OBJECTS_IN_GET {
+                return Err(MethodError::new(
+                    "requestTooLarge",
+                    format!("ids exceeds maxObjectsInGet ({})", super::MAX_OBJECTS_IN_GET),
+                ));
             }
             for id in ids {
                 let id = id
@@ -931,6 +933,14 @@ pub async fn set(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+    let update_count = args.get("update").and_then(|v| v.as_object()).map_or(0, |v| v.len());
+    let destroy_count = args.get("destroy").and_then(|v| v.as_array()).map_or(0, |v| v.len());
+    if creates.len() + update_count + destroy_count > super::MAX_OBJECTS_IN_SET {
+        return Err(MethodError::new(
+            "requestTooLarge",
+            format!("exceeds maxObjectsInSet ({})", super::MAX_OBJECTS_IN_SET),
+        ));
+    }
 
     let mut created = serde_json::Map::new();
     let mut not_created = serde_json::Map::new();

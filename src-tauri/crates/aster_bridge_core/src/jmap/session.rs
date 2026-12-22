@@ -334,17 +334,25 @@ mod tests {
         let too_many_set: serde_json::Map<String, serde_json::Value> =
             (0..=MAX_OBJECTS_IN_SET).map(|i| (format!("c{}", i), json!({}))).collect();
         let body = json!({
-            "using": [CORE_CAPABILITY, MAIL_CAPABILITY],
+            "using": [CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY],
             "methodCalls": [
                 ["Email/get", {"accountId": account, "ids": too_many_get}, "g1"],
                 ["Mailbox/get", {"accountId": account, "ids": too_many_get}, "g2"],
                 ["Thread/get", {"accountId": account, "ids": too_many_get}, "g3"],
+                ["EmailSubmission/get", {"accountId": account, "ids": too_many_get}, "g4"],
                 ["Mailbox/set", {"accountId": account, "create": too_many_set}, "s1"],
                 ["Email/set", {"accountId": account, "create": too_many_set}, "s2"],
-                ["Email/import", {"accountId": account, "emails": too_many_set}, "s3"]
+                ["Email/import", {"accountId": account, "emails": too_many_set}, "s3"],
+                ["EmailSubmission/set", {"accountId": account, "create": too_many_set}, "s4"],
+                ["EmailSubmission/set", {
+                    "accountId": account,
+                    "update": {"one-more": {"undoStatus": "canceled"}},
+                    "destroy": too_many_get[1..]
+                }, "s5"]
             ]
         });
         let res = crate::jmap::dispatcher::dispatch_request(&ctx, body).await.ok().unwrap();
+        assert_eq!(res["methodResponses"].as_array().unwrap().len(), 9);
         for response in res["methodResponses"].as_array().unwrap() {
             assert_eq!(response[0], json!("error"), "{:?}", response);
             assert_eq!(response[1]["type"], json!("requestTooLarge"), "{:?}", response);
