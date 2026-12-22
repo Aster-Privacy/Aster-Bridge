@@ -27,7 +27,8 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, DuplexStream, Lines, 
 use tokio::net::TcpStream;
 use tokio::sync::{mpsc, Semaphore};
 
-use super::door::{AskError, Door};
+use super::door::{self, AskError, Door, Pass};
+use super::policy::{Ability, Access, Mode};
 use super::reading_tests::{desk, Desk, LETTER};
 use super::relay::{unanswered, Relay};
 use super::{apps, keys};
@@ -60,6 +61,17 @@ impl Client {
         let line = tokio::time::timeout(Duration::from_secs(10), self.lines.next_line());
         let line = line.await.expect("no answer").unwrap().expect("closed");
         serde_json::from_str(&line).unwrap()
+    }
+
+    async fn names(&mut self, params: Value) -> Vec<String> {
+        let listed = self.ask("tools/list", params).await;
+        let tools = listed["result"]["tools"].as_array().unwrap_or_else(|| panic!("{listed}"));
+        tools.iter().map(|tool| tool["name"].as_str().unwrap().to_string()).collect()
+    }
+
+    async fn stays_quiet(&mut self) {
+        let line = tokio::time::timeout(Duration::from_millis(400), self.lines.next_line()).await;
+        assert!(line.is_err(), "{line:?}");
     }
 
     pub(super) async fn ask(&mut self, method: &str, params: Value) -> Value {
@@ -359,4 +371,112 @@ async fn a_call_canceled_while_it_waits_its_turn_never_runs() {
     go.add_permits(20);
     let next = tokio::time::timeout(Duration::from_secs(1), requests.recv()).await;
     assert!(next.is_err(), "{next:?}");
+}
+
+fn allow(desk: &Desk, mode: Mode, without: &[Ability]) {
+    let mut access = Access::new(mode);
+    access.abilities.retain(|ability| !without.contains(ability));
+    apps::set_access(&desk.db, &desk.app_id, &access).unwrap();
+}
+
+const CHANGED: &str = "notifications/tools/list_changed";
+
+#[tokio::test]
+async fn an_app_hears_when_its_tools_change() {
+    let (desk, dir) = connected();
+    let _door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    let hello = client.start("2025-06-18").await;
+    assert_eq!(hello["capabilities"]["tools"]["listChanged"], true, "{hello}");
+    assert!(client.names(json!({})).await.contains(&"send_mail".to_string()));
+
+    allow(&desk, Mode::ReadOnly, &[Ability::People]);
+
+    assert_eq!(client.receive().await["method"], CHANGED);
+    client.stays_quiet().await;
+    let names = client.names(json!({})).await;
+    assert!(names.contains(&"search_mail".to_string()));
+    for gone in ["send_mail", "trash_mail", "find_contacts"] {
+        assert!(!names.contains(&gone.to_string()), "{gone}");
+    }
+    assert!(client.call("send_mail", json!({"to": ["rosa@friends.test"], "text": "Hi"})).await.1);
+    assert!(client.call("find_contacts", json!({})).await.1);
+
+    allow(&desk, Mode::AskFirst, &[]);
+
+    assert_eq!(client.receive().await["method"], CHANGED);
+    assert!(client.names(json!({})).await.contains(&"send_mail".to_string()));
+}
+
+#[tokio::test]
+async fn an_app_hears_nothing_when_its_tools_stay_the_same() {
+    let (desk, dir) = connected();
+    let _door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    client.start("2025-06-18").await;
+    allow(&desk, Mode::ReadOnly, &[]);
+    client.stays_quiet().await;
+    client.names(json!({})).await;
+    allow(&desk, Mode::ReadOnly, &[]);
+    apps::set_turned_on(&desk.db, false).unwrap();
+    client.stays_quiet().await;
+}
+
+#[tokio::test]
+async fn an_app_started_before_bridge_hears_which_tools_it_may_use() {
+    let (desk, dir) = connected();
+    allow(&desk, Mode::ReadOnly, &[]);
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    client.start("2025-06-18").await;
+    client.names(json!({})).await;
+
+    let door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+
+    assert_eq!(client.receive().await["method"], CHANGED);
+    assert!(!client.names(json!({})).await.contains(&"send_mail".to_string()));
+    drop(door);
+    assert!(!client.names(json!({})).await.contains(&"send_mail".to_string()));
+    client.stays_quiet().await;
+}
+
+#[tokio::test]
+async fn the_newest_protocol_hears_about_tools_only_when_it_listens() {
+    let (desk, dir) = connected();
+    let _door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+    let mut client = Client::attach(dir.path(), &desk.app_id);
+    let meta = json!({
+        "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+        "io.modelcontextprotocol/clientInfo": {"name": "test", "version": "1"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    });
+    client.names(json!({"_meta": meta})).await;
+    allow(&desk, Mode::ReadOnly, &[]);
+    client.stays_quiet().await;
+    let params = json!({"_meta": meta, "notifications": {"toolsListChanged": true, "promptsListChanged": true}});
+    let listen = json!({"jsonrpc": "2.0", "id": "ears", "method": "subscriptions/listen", "params": params});
+
+    client.send(&listen.to_string()).await;
+
+    let agreed = client.receive().await;
+    assert_eq!(agreed["method"], "notifications/subscriptions/acknowledged", "{agreed}");
+    assert_eq!(agreed["params"]["notifications"], json!({"toolsListChanged": true}));
+    assert_eq!(client.receive().await["method"], CHANGED);
+    assert!(!client.names(json!({"_meta": meta})).await.contains(&"send_mail".to_string()));
+}
+
+#[tokio::test]
+async fn checking_for_changed_tools_does_not_count_as_using_the_app() {
+    let (desk, dir) = connected();
+    let _door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+    let pass = Pass { app_id: &desk.app_id, token: &desk.token };
+    let last_used = || apps::list(&desk.db).unwrap()[0].last_used_at;
+    let before = last_used();
+
+    let peeked = door::peek(dir.path(), &pass).await.unwrap().unwrap();
+
+    assert_eq!(last_used(), before);
+    assert_eq!(door::tools(dir.path(), &pass).await.unwrap().unwrap(), peeked);
+    assert_ne!(last_used(), before);
+    let wrong = Pass { app_id: &desk.app_id, token: "aster_mcp_wrong" };
+    assert!(door::peek(dir.path(), &wrong).await.unwrap().is_err());
 }

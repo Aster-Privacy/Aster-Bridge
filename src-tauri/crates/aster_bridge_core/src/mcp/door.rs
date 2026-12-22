@@ -91,6 +91,7 @@ struct Request {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Ask {
     Tools,
+    Peek,
     Call {
         tool: String,
         arguments: Value,
@@ -160,11 +161,11 @@ pub async fn tools(
     data_dir: &Path,
     pass: &Pass<'_>,
 ) -> Result<Result<Vec<Tool>, Reply>, AskError> {
-    Ok(match ask(data_dir, pass, Ask::Tools).await? {
-        Answer::Tools(tools) => Ok(tools),
-        Answer::Reply(reply) => Err(reply),
-        _ => return Err(AskError::CutOff),
-    })
+    listed(ask(data_dir, pass, Ask::Tools).await?)
+}
+
+pub async fn peek(data_dir: &Path, pass: &Pass<'_>) -> Result<Result<Vec<Tool>, Reply>, AskError> {
+    listed(ask(data_dir, pass, Ask::Peek).await?)
 }
 
 pub async fn call(
@@ -204,6 +205,14 @@ pub async fn hand_back(
 ) -> Result<Result<Taken, Reply>, AskError> {
     let (id, code) = (asked.id.clone(), asked.code.clone());
     taken(ask(data_dir, pass, Ask::HandBack { id, code }).await?)
+}
+
+fn listed(answer: Answer) -> Result<Result<Vec<Tool>, Reply>, AskError> {
+    match answer {
+        Answer::Tools(tools) => Ok(Ok(tools)),
+        Answer::Reply(reply) => Ok(Err(reply)),
+        _ => Err(AskError::CutOff),
+    }
 }
 
 fn said(answer: Answer) -> Result<Said, AskError> {
@@ -300,6 +309,10 @@ async fn respond(gateway: &Arc<Gateway>, request: Request) -> Answer {
     let now = chrono::Utc::now().timestamp();
     match ask {
         Ask::Tools => match gateway.tools(&app_id, &token, now).await {
+            Ok(tools) => Answer::Tools(tools),
+            Err(reply) => Answer::Reply(reply),
+        },
+        Ask::Peek => match gateway.peek(&app_id, &token).await {
             Ok(tools) => Answer::Tools(tools),
             Err(reply) => Answer::Reply(reply),
         },
