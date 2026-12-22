@@ -700,7 +700,7 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
     }
     let live = if ctx.out.animates() { &ctx.out } else { &quiet };
     let mut keyboard = if ctx.out.json { None } else { Keyboard::open() };
-    let mut asked: HashSet<String> = HashSet::new();
+    let mut seen: HashSet<(String, bool)> = HashSet::new();
     let mut requests: Vec<Value> = Vec::new();
     let mut spinner = Spinner::start(live, "Watching for activity. Press Ctrl+C to stop.");
     let mut frame = tokio::time::interval(WATCH_FRAME);
@@ -721,13 +721,14 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
                 screens::event(&ctx.out, &event);
             }
         }
-        requests.retain(|request| !asked.contains(text(request, "id")));
         for request in std::mem::take(&mut requests) {
-            asked.insert(text(&request, "id").to_string());
+            let Some(asks_here) = first_look(&mut seen, &request) else {
+                continue;
+            };
             spinner.clear();
             if ctx.out.json {
                 events::emit_line("request", request);
-            } else if let Some(keyboard) = &mut keyboard {
+            } else if let Some(keyboard) = keyboard.as_mut().filter(|_| asks_here) {
                 if asking::decide(ctx, keyboard, &request, stopped.as_mut()).await? == Decided::Left {
                     return Ok(EXIT_OK);
                 }
@@ -748,6 +749,11 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
             }
         }
     }
+}
+
+fn first_look(seen: &mut HashSet<(String, bool)>, request: &Value) -> Option<bool> {
+    let asks_here = !is_on(request, "in_app");
+    seen.insert((text(request, "id").to_string(), asks_here)).then_some(asks_here)
 }
 
 async fn stop(ctx: &Context) -> CliResult<i32> {
@@ -804,6 +810,16 @@ mod tests {
         let marked: Vec<bool> = rows.iter().map(|row| row.name.ends_with("(now)")).collect();
         assert_eq!(marked, [false, true, false]);
         assert!(rows.iter().all(|row| !row.note.is_empty()));
+    }
+
+    #[test]
+    fn a_question_asked_in_the_ai_app_is_asked_here_only_after_it_comes_back() {
+        let mut seen = HashSet::new();
+        let request = |in_app: bool| json!({"id": "one", "in_app": in_app});
+        assert_eq!(first_look(&mut seen, &request(true)), Some(false));
+        assert_eq!(first_look(&mut seen, &request(true)), None);
+        assert_eq!(first_look(&mut seen, &request(false)), Some(true));
+        assert_eq!(first_look(&mut seen, &request(false)), None);
     }
 
     #[test]

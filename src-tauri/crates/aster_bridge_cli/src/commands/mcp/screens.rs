@@ -372,7 +372,12 @@ fn result(event: &Value) -> (String, Tone) {
         "stopped" => ("canceled", Tone::Warn),
         _ => ("didn't work", Tone::Bad),
     };
-    (result.to_string(), tone)
+    let place = match field(event, "answered_in") {
+        "ai_app" => " in the AI app",
+        "bridge" => " in Bridge",
+        _ => "",
+    };
+    (format!("{result}{place}"), tone)
 }
 
 fn clock(event: &Value, format: &str) -> String {
@@ -822,6 +827,17 @@ mod tests {
     fn paths_use_one_kind_of_slash() {
         assert_eq!(with_separator("C:\\Users\\Maya\\.codex/config.toml", '\\'), "C:\\Users\\Maya\\.codex\\config.toml");
         assert_eq!(with_separator("/home/maya/odd\\name", '/'), "/home/maya/odd\\name");
+    }
+
+    #[test]
+    fn the_log_says_where_an_answer_came_from() {
+        let words = |outcome: &str, place: Value| {
+            result(&json!({"action": "send_mail", "outcome": outcome, "answered_in": place, "items": 1})).0
+        };
+        assert_eq!(words("approved", json!("ai_app")), "approved in the AI app");
+        assert_eq!(words("declined", json!("bridge")), "declined in Bridge");
+        assert_eq!(words("approved", Value::Null), "approved");
+        assert_eq!(words("expired", Value::Null), "no answer in time");
     }
 
     #[test]

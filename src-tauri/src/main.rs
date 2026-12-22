@@ -321,7 +321,8 @@ fn show_requests() -> impl Fn(Vec<Waiting>) + Send + 'static {
         };
         let _ = app.emit("ai_requests", &waiting);
         let mut shown = shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        let newest = waiting.iter().rev().find(|request| !shown.contains(&request.id));
+        let asks_here = waiting.iter().filter(|request| !request.in_app);
+        let newest = asks_here.clone().rev().find(|request| !shown.contains(&request.id));
         if let Some(request) = newest {
             use tauri_plugin_notification::NotificationExt;
             let _ = app
@@ -332,7 +333,7 @@ fn show_requests() -> impl Fn(Vec<Waiting>) + Send + 'static {
                 .show();
             shell::show_main_window(app);
         }
-        *shown = waiting.iter().map(|request| request.id.clone()).collect();
+        *shown = asks_here.map(|request| request.id.clone()).collect();
     }
 }
 

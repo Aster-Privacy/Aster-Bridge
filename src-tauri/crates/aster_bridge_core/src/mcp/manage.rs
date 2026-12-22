@@ -395,5 +395,6 @@ fn event_json(event: &Event) -> Value {
         "action": event.action,
         "items": event.items,
         "outcome": event.outcome.code(),
+        "answered_in": event.answered_in,
     })
 }

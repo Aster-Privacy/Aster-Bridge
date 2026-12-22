@@ -36,6 +36,7 @@ use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
 
+use super::asking::{Answered, Asked, Said, Taken};
 use super::gateway::{Gateway, Reply, Tool};
 use crate::auth::device_identity::write_private_file;
 use crate::runtime::LOOPBACK_HOST;
@@ -90,7 +91,15 @@ struct Request {
 #[serde(tag = "op", rename_all = "snake_case")]
 enum Ask {
     Tools,
-    Call { tool: String, arguments: Value },
+    Call {
+        tool: String,
+        arguments: Value,
+        #[serde(default)]
+        in_app: bool,
+    },
+    Follow { id: String, seconds: u64 },
+    Respond(Answered),
+    HandBack { id: String, code: String },
 }
 
 #[derive(Serialize, Deserialize)]
@@ -98,6 +107,19 @@ enum Ask {
 enum Answer {
     Tools(Vec<Tool>),
     Reply(Reply),
+    Waiting(Reply),
+    Asks(Asked),
+    Taken(Taken),
+}
+
+impl From<Said> for Answer {
+    fn from(said: Said) -> Self {
+        match said {
+            Said::Done(reply) => Answer::Reply(reply),
+            Said::Waiting(reply) => Answer::Waiting(reply),
+            Said::Asks(asked) => Answer::Asks(asked),
+        }
+    }
 }
 
 pub struct Door {
@@ -141,6 +163,7 @@ pub async fn tools(
     Ok(match ask(data_dir, pass, Ask::Tools).await? {
         Answer::Tools(tools) => Ok(tools),
         Answer::Reply(reply) => Err(reply),
+        _ => return Err(AskError::CutOff),
     })
 }
 
@@ -149,11 +172,54 @@ pub async fn call(
     pass: &Pass<'_>,
     tool: &str,
     arguments: Value,
-) -> Result<Reply, AskError> {
+    in_app: bool,
+) -> Result<Said, AskError> {
     let tool = tool.to_string();
-    match ask(data_dir, pass, Ask::Call { tool, arguments }).await? {
-        Answer::Reply(reply) => Ok(reply),
-        Answer::Tools(_) => Err(AskError::CutOff),
+    let call = Ask::Call {
+        tool,
+        arguments,
+        in_app,
+    };
+    said(ask(data_dir, pass, call).await?)
+}
+
+pub async fn follow(data_dir: &Path, pass: &Pass<'_>, id: &str, wait: Duration) -> Result<Said, AskError> {
+    let id = id.to_string();
+    let seconds = wait.as_secs();
+    said(ask(data_dir, pass, Ask::Follow { id, seconds }).await?)
+}
+
+pub async fn respond_to(
+    data_dir: &Path,
+    pass: &Pass<'_>,
+    answer: Answered,
+) -> Result<Result<Taken, Reply>, AskError> {
+    taken(ask(data_dir, pass, Ask::Respond(answer)).await?)
+}
+
+pub async fn hand_back(
+    data_dir: &Path,
+    pass: &Pass<'_>,
+    asked: &Asked,
+) -> Result<Result<Taken, Reply>, AskError> {
+    let (id, code) = (asked.id.clone(), asked.code.clone());
+    taken(ask(data_dir, pass, Ask::HandBack { id, code }).await?)
+}
+
+fn said(answer: Answer) -> Result<Said, AskError> {
+    match answer {
+        Answer::Reply(reply) => Ok(Said::Done(reply)),
+        Answer::Waiting(reply) => Ok(Said::Waiting(reply)),
+        Answer::Asks(asked) => Ok(Said::Asks(asked)),
+        Answer::Tools(_) | Answer::Taken(_) => Err(AskError::CutOff),
+    }
+}
+
+fn taken(answer: Answer) -> Result<Result<Taken, Reply>, AskError> {
+    match answer {
+        Answer::Taken(taken) => Ok(Ok(taken)),
+        Answer::Reply(reply) => Ok(Err(reply)),
+        _ => Err(AskError::CutOff),
     }
 }
 
@@ -237,9 +303,23 @@ async fn respond(gateway: &Arc<Gateway>, request: Request) -> Answer {
             Ok(tools) => Answer::Tools(tools),
             Err(reply) => Answer::Reply(reply),
         },
-        Ask::Call { tool, arguments } => {
-            Answer::Reply(gateway.call(&app_id, &token, &tool, arguments, now).await)
+        Ask::Call {
+            tool,
+            arguments,
+            in_app,
+        } => gateway.talk(&app_id, &token, &tool, arguments, in_app, now).await.into(),
+        Ask::Follow { id, seconds } => {
+            let wait = Duration::from_secs(seconds);
+            gateway.follow(&app_id, &token, &id, wait, now).await.into()
         }
+        Ask::Respond(answer) => match gateway.answer_in_app(&app_id, &token, answer, now).await {
+            Ok(taken) => Answer::Taken(taken),
+            Err(reply) => Answer::Reply(reply),
+        },
+        Ask::HandBack { id, code } => match gateway.hand_back(&app_id, &token, &id, &code, now).await {
+            Ok(taken) => Answer::Taken(taken),
+            Err(reply) => Answer::Reply(reply),
+        },
     }
 }
 

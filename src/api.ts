@@ -620,6 +620,7 @@ export interface AiEvent {
   action: string;
   items: number;
   outcome: string;
+  answered_in: "ai_app" | "bridge" | null;
 }
 
 export interface AiRequest {
@@ -631,6 +632,7 @@ export interface AiRequest {
   body: string | null;
   people: string[];
   seconds_left: number;
+  in_app: boolean;
 }
 
 export type AiAppsRequest =
