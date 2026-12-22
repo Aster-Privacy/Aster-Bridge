@@ -58,6 +58,7 @@ pub(super) struct Backend {
     contacts_fail: AtomicBool,
     rules: Mutex<Vec<Value>>,
     aliases: Mutex<Vec<Value>>,
+    blocked_senders: Mutex<Vec<Value>>,
     refusal: Mutex<Option<(u16, Value)>>,
     slow: AtomicBool,
 }
@@ -118,6 +119,27 @@ impl Backend {
         }
     }
 
+    fn blocked_senders(&self, method: &Method, query: Option<&str>, body: Value) -> (StatusCode, Json<Value>) {
+        if let ("POST" | "DELETE", Some((status, body))) = (method.as_str(), self.refusal.lock().unwrap().clone()) {
+            return (StatusCode::from_u16(status).unwrap(), Json(body));
+        }
+        let mut records = self.blocked_senders.lock().unwrap();
+        match *method {
+            Method::GET => (StatusCode::OK, Json(json!({"blocked_senders": *records, "total": records.len()}))),
+            Method::POST => {
+                records.push(body);
+                (StatusCode::OK, Json(json!({"success": true})))
+            }
+            _ => {
+                let asked = query.and_then(|query| query.strip_prefix("sender_token=")).unwrap();
+                let token = percent_encoding::percent_decode_str(asked).decode_utf8().unwrap();
+                let before = records.len();
+                records.retain(|record| record["sender_token"] != *token);
+                (StatusCode::OK, Json(json!({"success": records.len() < before})))
+            }
+        }
+    }
+
     fn settings(&self, method: &Method, path: &str, body: Value) -> (StatusCode, Json<Value>) {
         if let ("POST" | "PATCH" | "DELETE", Some((status, body))) =
             (method.as_str(), self.refusal.lock().unwrap().clone())
@@ -170,6 +192,9 @@ async fn answer(
         .lock()
         .unwrap()
         .push((format!("{method} {path}"), body.clone()));
+    if path.contains("/contacts/v1/blocked_senders") {
+        return backend.blocked_senders(&method, uri.query(), body);
+    }
     if path.contains("/contacts/v1") {
         return backend.contacts(&method, &path, body);
     }
@@ -419,6 +444,20 @@ impl Office {
             record["note_nonce"] = json!(nonce);
         }
         self.backend.aliases.lock().unwrap().push(record);
+    }
+
+    pub(super) fn blocked_sender(&self, token: &str, sender_hash: Option<&str>, is_domain: bool) {
+        self.backend.blocked_senders.lock().unwrap().push(json!({
+            "id": "one",
+            "sender_token": token,
+            "sender_hash": sender_hash,
+            "is_domain": is_domain,
+            "action": "spam",
+        }));
+    }
+
+    pub(super) fn blocked_senders(&self) -> Vec<Value> {
+        self.backend.blocked_senders.lock().unwrap().clone()
     }
 
     pub(super) fn spoil_the_last_note(&self) {
@@ -750,6 +789,8 @@ async fn read_only_and_abilities_refuse_before_anything_happens() {
         ("trash_mail", json!({"message_ids": ["m1"]})),
         ("report_spam", json!({"message_ids": ["m1"]})),
         ("not_spam", json!({"message_ids": ["m1"]})),
+        ("block_mail_from", json!({"addresses": ["ads@shop.test"]})),
+        ("unblock_mail_from", json!({"addresses": ["ads@shop.test"]})),
         ("delete_forever", json!({"message_ids": ["m1"]})),
     ] {
         let text = office.refused(tool, args).await;
@@ -1246,7 +1287,7 @@ async fn tools_say_what_they_change() {
             .unwrap_or_else(|| panic!("{name} is missing"));
         (tool.read_only, tool.destructive)
     };
-    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail", "report_spam", "not_spam"] {
+    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail", "report_spam", "not_spam", "block_mail_from", "unblock_mail_from"] {
         assert_eq!(hints(name), (false, false), "{name}");
     }
     assert_eq!(hints("delete_forever"), (false, true));

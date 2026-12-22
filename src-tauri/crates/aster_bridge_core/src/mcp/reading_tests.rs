@@ -758,6 +758,8 @@ async fn every_tool_describes_itself() {
             "change_label",
             "report_spam",
             "not_spam",
+            "block_mail_from",
+            "unblock_mail_from",
             "check_request"
         ]
     );

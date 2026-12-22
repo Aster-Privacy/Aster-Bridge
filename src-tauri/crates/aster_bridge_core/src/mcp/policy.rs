@@ -111,6 +111,14 @@ pub enum Action {
     ChangeLabel,
     ReportSpam,
     NotSpam,
+    BlockSender(BlockEffect),
+    UnblockSender,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum BlockEffect {
+    Stranger,
+    Contact,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -234,6 +242,8 @@ impl Action {
             Action::ChangeLabel => "change_label",
             Action::ReportSpam => "report_spam",
             Action::NotSpam => "not_spam",
+            Action::BlockSender(_) => "block_sender",
+            Action::UnblockSender => "unblock_sender",
         }
     }
 
@@ -253,7 +263,9 @@ impl Action {
             | Action::DeleteFolder
             | Action::ChangeLabel
             | Action::ReportSpam
-            | Action::NotSpam => Ability::Organize,
+            | Action::NotSpam
+            | Action::BlockSender(_)
+            | Action::UnblockSender => Ability::Organize,
             Action::ReadAttachment | Action::SaveAttachment => Ability::Attachments,
             Action::ReadContacts
             | Action::ChangeContact(_)
@@ -303,6 +315,8 @@ impl Action {
                 | Action::ChangeFolder
                 | Action::DeleteFolder
                 | Action::ChangeLabel
+                | Action::BlockSender(_)
+                | Action::UnblockSender
         )
     }
 
@@ -316,7 +330,9 @@ impl Action {
             | Action::DeleteAlias
             | Action::DeleteFolder => Some(AskReason::PermanentDelete),
             Action::ChangeRule(RuleEffect::SortsOldMail) => Some(AskReason::OldMail),
-            Action::ChangeAlias(AliasEffect::TurnsOff) => Some(AskReason::StopsMail),
+            Action::ChangeAlias(AliasEffect::TurnsOff) | Action::BlockSender(BlockEffect::Contact) => {
+                Some(AskReason::StopsMail)
+            }
             Action::ChangeRule(RuleEffect::TouchesBlocked) => Some(AskReason::OpensBlocked),
             Action::SendMail(_, MailContent::Forwarded | MailContent::WithFiles)
             | Action::ChangeRule(RuleEffect::ForwardsOrDeletes) => Some(AskReason::LeavesAccount),

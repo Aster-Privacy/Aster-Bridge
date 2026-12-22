@@ -40,6 +40,7 @@ mod quotes;
 pub mod relay;
 mod rules;
 pub mod requests;
+mod senders;
 pub mod setup;
 pub mod text;
 
@@ -73,6 +74,8 @@ mod reading_tests;
 mod relay_tests;
 #[cfg(test)]
 mod requests_tests;
+#[cfg(test)]
+mod senders_tests;
 #[cfg(test)]
 mod rules_tests;
 #[cfg(test)]

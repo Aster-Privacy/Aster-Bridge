@@ -123,7 +123,7 @@ describe("wording", () => {
       "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment", "read_contacts",
       "change_contact", "delete_contact", "read_calendar", "change_event", "trash_event", "read_rules", "change_rule", "delete_rule", "read_aliases",
       "change_alias", "delete_alias",
-      "change_folder", "delete_folder", "change_label", "report_spam", "not_spam",
+      "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender", "unblock_sender",
     ];
     for (const action of actions) {
       expect(action_key(action, "done")).toBe(`ai_action_${action}`);

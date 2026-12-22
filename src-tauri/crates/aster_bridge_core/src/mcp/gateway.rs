@@ -41,9 +41,10 @@ use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
 use super::people::{self, Own};
 use super::places;
-use super::policy::{decide, Action, AliasEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
+use super::policy::{decide, Action, AliasEffect, BlockEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
 use super::rules;
+use super::senders::{self, SenderBlocks};
 use super::text;
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
@@ -411,6 +412,7 @@ impl Gateway {
         let diary = self.calendar_for(change, approved.is_some()).await;
         let rules = self.rules_for(change).await;
         let aliases = self.aliases_for(change).await;
+        let sender_blocks = self.sender_blocks_for(change).await;
         let sent_lately = self.requests.sent_lately(&change.app.id, change.key);
         let change = change.clone();
         let downloads = self.downloads.clone();
@@ -450,6 +452,7 @@ impl Gateway {
                         calendar: &diary.map_err(Stop::Explain)?,
                         rules: &rules.map_err(Stop::Explain)?,
                         aliases: &aliases.map_err(Stop::Explain)?,
+                        sender_blocks: &sender_blocks.map_err(Stop::Explain)?,
                         now,
                         db,
                         app_id: &app.id,
@@ -495,7 +498,10 @@ impl Gateway {
     ) -> Result<Vec<ContactEntry>, String> {
         let needed = matches!(
             change.action,
-            Action::ReadContacts | Action::ChangeContact(_) | Action::DeleteContact
+            Action::ReadContacts
+                | Action::ChangeContact(_)
+                | Action::DeleteContact
+                | Action::BlockSender(_)
         );
         if !needed || refusal(&change.app, change.action).is_some() {
             return Ok(Vec::new());
@@ -534,6 +540,17 @@ impl Gateway {
         aliases::load(&self.ctx).await.map_err(|error| {
             tracing::warn!("loading the aliases for an AI app failed: {error}");
             "Aster couldn't load the aliases. Try again in a moment.".to_string()
+        })
+    }
+
+    async fn sender_blocks_for(&self, change: &Change) -> Result<SenderBlocks, String> {
+        let needed = matches!(change.action, Action::BlockSender(_) | Action::UnblockSender);
+        if !needed || refusal(&change.app, change.action).is_some() {
+            return Ok(SenderBlocks::default());
+        }
+        senders::load(&self.ctx).await.map_err(|error| {
+            tracing::warn!("loading the blocked senders for an AI app failed: {error}");
+            "Aster couldn't load the blocked senders. Nothing changed. Try again in a moment.".to_string()
         })
     }
 
@@ -1360,6 +1377,28 @@ fn offers() -> Vec<Offer> {
             fields(
                 json!({"message_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 50, "description": "IDs from search_mail"}}),
                 &["message_ids"],
+            ),
+        ),
+        changes(
+            Action::BlockSender(BlockEffect::Stranger),
+            senders::block,
+            "block_mail_from",
+            "Block mail from a sender",
+            "Blocks addresses for the whole account, so new mail from them goes to Spam. It doesn't hide mail from AI apps. Only the user can do that, in Aster Bridge.",
+            fields(
+                json!({"addresses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "Full email addresses to block"}}),
+                &["addresses"],
+            ),
+        ),
+        changes(
+            Action::UnblockSender,
+            senders::unblock,
+            "unblock_mail_from",
+            "Unblock mail from a sender",
+            "Removes blocks that apply to the whole account. It can't change what the user hides from AI apps.",
+            fields(
+                json!({"addresses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "Full email addresses to unblock"}}),
+                &["addresses"],
             ),
         ),
     ]

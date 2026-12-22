@@ -39,6 +39,7 @@ use super::policy::{Action, MailContent, Recipients};
 use super::quotes;
 use super::requests::Preview;
 use super::rules::{self, SavedRule};
+use super::senders::{self, Blocked, SenderBlocks};
 use super::text;
 use crate::address::{meta_address_text, split_address_list};
 use crate::calendar::store::CalendarStore;
@@ -82,6 +83,8 @@ pub(super) enum Job {
     SaveAlias(SavedAlias),
     DeleteAlias { id: String, address: String },
     Place(Place),
+    BlockSenders(Vec<String>),
+    UnblockSenders(Vec<Blocked>),
     Tell { text: String, items: usize },
 }
 
@@ -117,6 +120,7 @@ pub(super) struct Desk<'a> {
     pub calendar: &'a Diary,
     pub rules: &'a [Value],
     pub aliases: &'a [Alias],
+    pub sender_blocks: &'a SenderBlocks,
     pub now: i64,
     pub db: &'a Database,
     pub app_id: &'a str,
@@ -935,6 +939,8 @@ pub(super) async fn carry_out(
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,
         Job::SaveAlias(alias) => aliases::save(ctx, alias).await,
         Job::Place(place) => places::carry_out(ctx, place).await,
+        Job::BlockSenders(addresses) => senders::save_blocks(ctx, addresses, may_go_on).await,
+        Job::UnblockSenders(list) => senders::remove_blocks(ctx, list, may_go_on).await,
         Job::DeleteAlias { id, address } => aliases::delete(ctx, id, address).await,
         Job::Tell { text, items } => Ok(Answer { text: text.clone(), items: *items }),
     }
