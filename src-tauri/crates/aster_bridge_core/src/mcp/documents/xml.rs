@@ -175,8 +175,15 @@ impl<'a> Xml<'a> {
     }
 
     pub(super) fn is_in(&self, parents: &[&str]) -> bool {
-        let above = self.path.len().saturating_sub(1);
-        let mut names = self.path[..above]
+        self.ends_with(self.path.len().saturating_sub(1), parents)
+    }
+
+    pub(super) fn has_open(&self, names: &[&str]) -> bool {
+        self.ends_with(self.path.len(), names)
+    }
+
+    fn ends_with(&self, end: usize, parents: &[&str]) -> bool {
+        let mut names = self.path[..end]
             .iter()
             .rev()
             .filter(|name| ![VERSIONS, CHOICE, FALLBACK].contains(&name.as_str()));

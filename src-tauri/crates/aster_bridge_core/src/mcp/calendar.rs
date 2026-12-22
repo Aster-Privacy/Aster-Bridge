@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use super::args::Args;
 use super::changes::{finished, quiet, Desk, Job, Plan};
-use super::contacts::{explain, tell, text_edit, texts_in, written, Difference};
+use super::contacts::{explain, tell, text_edit, texts_in, written, Difference, Report};
 use super::mail::{framed, now_line, Answer, Stop};
 use super::policy::{Action, Edit};
 use super::requests::Preview;
@@ -79,7 +79,7 @@ pub(super) struct SavedEvent {
     name: String,
     body: String,
     etag: Option<String>,
-    report: String,
+    report: Report,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -754,12 +754,13 @@ fn add_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
         name if name.is_empty() => String::new(),
         name => format!("Calendar: {name}\n"),
     };
-    let report = format!(
+    let said = format!(
         "Added {title}.\nWhen: {} ({})\n{place}ID: {}",
         when.shown(home),
         home.name(),
         event_id(calendar, &name)
     );
+    let report = Report { said, ..Default::default() };
     Ok(Plan {
         action: Action::ChangeEvent(Edit::Adds),
         items: 1,
@@ -904,15 +905,16 @@ fn moved(before: When, after: When) -> Difference {
     }
 }
 
-fn change_lines(changes: &[Difference]) -> String {
-    let mut lines = String::new();
-    if changes.iter().any(|change| change.label == "When") {
-        lines.push_str(&format!(" Times are in {}.", ics::host_tz().name()));
+fn updated(entry: &Entry, title: &str, changes: &[Difference], note: &str) -> Report {
+    let zone = match changes.iter().any(|change| change.label == "When") {
+        true => format!(" Times are in {}.", ics::host_tz().name()),
+        false => String::new(),
+    };
+    let lines: String = changes.iter().map(|change| format!("\n{}: {}", change.label, change.shown())).collect();
+    Report {
+        said: format!("Updated the event.{zone}{note}{}", untold(entry)),
+        details: format!("Event: {title}{lines}"),
     }
-    for change in changes {
-        lines.push_str(&format!("\n{}: {}", change.label, change.shown()));
-    }
-    lines
 }
 
 fn untold(entry: &Entry) -> &'static str {
@@ -939,9 +941,8 @@ fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop>
         changes.extend(details.move_one(&mut members[0], desk.now)?);
     }
     changes.extend(details.set_texts(&mut members, 0));
-    let title = title_of(&members[0]);
     if changes.is_empty() {
-        return Ok(nothing_new(&title));
+        return Ok(nothing_new());
     }
     let edit = changes.iter().map(|one| one.edit).max().unwrap_or(Edit::Adds);
     let refs: Vec<&Event> = members.iter().collect();
@@ -950,7 +951,8 @@ fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop>
     };
     let mut fields = vec![("Event".to_string(), old_title)];
     fields.extend(changes.iter().map(|change| (change.label.to_string(), change.shown())));
-    let report = format!("Updated {title}.{}{}\nID: {}", change_lines(&changes), untold(entry), entry.id);
+    let mut report = updated(entry, &title_of(&members[0]), &changes, "");
+    report.said.push_str(&format!("\nID: {}", entry.id));
     Ok(Plan {
         action: Action::ChangeEvent(edit),
         items: 1,
@@ -965,8 +967,8 @@ fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop>
     })
 }
 
-fn nothing_new(title: &str) -> Plan {
-    let text = format!("{title} already has these details, so nothing changed.");
+fn nothing_new() -> Plan {
+    let text = "This event already has these details, so nothing changed.".to_string();
     tell(Action::ChangeEvent(Edit::Adds), text, 0)
 }
 
@@ -1024,7 +1026,7 @@ pub(super) async fn save(store: &CalendarStore, saved: &SavedEvent) -> Result<An
         None => Preconditions { if_none_match: Some(vec!["*".to_string()]), ..Default::default() },
     };
     match store.put(saved.calendar, &saved.name, saved.body.as_bytes(), &pre).await {
-        Ok(_) => Ok(Answer { text: saved.report.clone(), items: 1 }),
+        Ok(_) => Ok(Answer { text: saved.report.shown(), items: 1 }),
         Err(error) => problem(&error),
     }
 }
@@ -1032,7 +1034,13 @@ pub(super) async fn save(store: &CalendarStore, saved: &SavedEvent) -> Result<An
 pub(super) async fn trash(store: &CalendarStore, event: &TrashedEvent) -> Result<Answer, Stop> {
     let pre = Preconditions { if_match: Some(vec![event.etag.clone()]), ..Default::default() };
     match store.delete(event.calendar, &event.name, &pre).await {
-        Ok(()) => Ok(Answer { text: format!("Moved {} to the trash.", event.title), items: 1 }),
+        Ok(()) => {
+            let report = Report {
+                said: "Moved the event to the trash.".to_string(),
+                details: format!("Event: {}", event.title),
+            };
+            Ok(Answer { text: report.shown(), items: 1 })
+        }
         Err(error) => problem(&error),
     }
 }

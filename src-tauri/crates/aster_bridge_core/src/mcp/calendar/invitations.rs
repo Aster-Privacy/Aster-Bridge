@@ -57,8 +57,12 @@ pub(in crate::mcp) struct Mailing {
     mails: Vec<Mail>,
     method: &'static str,
     after: After,
-    note: String,
+    note: Report,
     trouble: String,
+}
+
+fn about(title: &str, said: impl Into<String>) -> Report {
+    Report { said: said.into(), details: format!("Event: {title}") }
 }
 
 fn time_line(event: &Event, zone: Tz) -> String {
@@ -125,7 +129,7 @@ fn saved_as(entry: &Entry, event: &[Event]) -> Result<SavedEvent, Stop> {
         name: entry.resource.href.clone(),
         body: body.to_string(),
         etag: Some(entry.resource.etag.clone()),
-        report: String::new(),
+        report: Report::default(),
     })
 }
 
@@ -282,7 +286,7 @@ fn new_event(desk: &Desk<'_>, invitation: &Invitation, event: &Event) -> Result<
         name: derived_name(&invitation.component.uid),
         body: body.to_string(),
         etag: None,
-        report: String::new(),
+        report: Report::default(),
     })
 }
 
@@ -374,7 +378,7 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
     preview.fields.push(("Your answer".to_string(), who.label.to_string()));
     preview.fields.push(("Organizer".to_string(), who.organizer.clone()));
     preview.fields.push(("Calendar".to_string(), change.to_string()));
-    let mut note = format!("The answer to {title} is {}.", who.label);
+    let mut note = format!("The answer is {}.", who.label);
     let mut content = MailContent::Written;
     if let Some(warning) = who.warning() {
         note.push_str(&format!(" {warning}"));
@@ -398,7 +402,7 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
             mails: vec![Mail { letter: reply, file }],
             method: Method::Reply.name(),
             after: After::Nothing,
-            note,
+            note: about(&title, note),
             trouble: trouble.to_string(),
         }),
     })
@@ -581,7 +585,7 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
             mails,
             method: Method::Request.name(),
             after: After::Nothing,
-            note: format!("The invitation is for {title}."),
+            note: about(&title, "The invitation is for this event."),
             trouble: "The guests are saved on the event. To try again, use send_invitation with only these addresses \
                       in \"people\"."
                 .to_string(),
@@ -631,13 +635,13 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
                 etag: host.entry.resource.etag.clone(),
                 title: title.clone(),
             };
-            (After::Trash(trashed), format!("{title} is in the trash."))
+            (After::Trash(trashed), "The event is in the trash.")
         }
         false => {
             host.lead();
             host.remove(&shown.to);
             let saved = saved_as(host.entry, std::slice::from_ref(&host.event))?;
-            (After::Save(saved), format!("They are no longer on {title}."))
+            (After::Save(saved), "They are no longer on the event.")
         }
     };
     Ok(Plan {
@@ -650,7 +654,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
             mails,
             method: Method::Cancel.name(),
             after,
-            note,
+            note: about(&title, note),
             trouble: "The event wasn't changed. To try again, use cancel_invitation the same way.".to_string(),
         }),
     })
@@ -703,7 +707,7 @@ pub(in crate::mcp) async fn deliver(
         After::Trash(event) => trash(store, event).await.map(|_| ()),
     };
     lines.push(match finished {
-        Ok(()) => mailing.note.clone(),
+        Ok(()) => mailing.note.shown(),
         Err(stop) => format!("The emails were sent, but the calendar wasn't updated. {}", reason_of(stop)),
     });
     if !missed.is_empty() {
