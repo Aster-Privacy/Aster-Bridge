@@ -17,12 +17,13 @@ use serde_json::{json, Value};
 use super::auth::AuthedAccount;
 use super::methods;
 use super::server::AppState;
-use super::state::{snapshot_all_states, JmapContext};
+use super::state::JmapContext;
 
 const ADVERTISED_CAPS: &[&str] = &[
     "urn:ietf:params:jmap:core",
     "urn:ietf:params:jmap:mail",
     "urn:ietf:params:jmap:submission",
+    "urn:ietf:params:jmap:websocket",
 ];
 
 pub async fn handle(
@@ -159,8 +160,7 @@ pub async fn dispatch_request(
         }
     }
 
-    let states = snapshot_all_states(&ctx.db);
-    let session_state = crate::jmap::state::compose_session_state(&states);
+    let session_state = ctx.session_state().await;
 
     let mut out = json!({
         "methodResponses": method_responses,
@@ -196,6 +196,7 @@ impl MethodError {
 fn required_capability(method: &str) -> Option<&'static str> {
     let prefix = method.split('/').next().unwrap_or("");
     match prefix {
+        "Core" => Some("urn:ietf:params:jmap:core"),
         "Mailbox" | "Email" | "Thread" | "SearchSnippet" => Some("urn:ietf:params:jmap:mail"),
         "EmailSubmission" | "Identity" => Some("urn:ietf:params:jmap:submission"),
         _ => None,
@@ -209,6 +210,7 @@ async fn dispatch_one(
     created_ids_out: &mut HashMap<String, String>,
 ) -> Result<Value, MethodError> {
     match method {
+        "Core/echo" => Ok(args),
         "Mailbox/get" => methods::mailbox::get(ctx, args).await,
         "Mailbox/query" => methods::mailbox::query(ctx, args).await,
         "Mailbox/changes" => methods::mailbox::changes(ctx, args).await,

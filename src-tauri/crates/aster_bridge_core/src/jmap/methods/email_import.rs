@@ -16,7 +16,7 @@ use crate::jmap::dispatcher::MethodError;
 use crate::jmap::state::{JmapContext, StateChange};
 use crate::jmap::store;
 
-const MAX_IMPORTS: usize = 100;
+const MAX_IMPORTS: usize = super::MAX_OBJECTS_IN_SET;
 const MAX_IMPORT_BYTES: i64 = 50_000_000;
 const MAX_KEYWORD_CHARS: usize = 255;
 const FLAG_SEEN: i64 = 1;

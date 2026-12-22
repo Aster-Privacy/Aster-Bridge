@@ -23,7 +23,7 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
     let mut not_found = Vec::new();
 
     if let Some(ids) = requested {
-        if ids.len() > 500 {
+        if ids.len() > super::MAX_OBJECTS_IN_GET {
             return Err(MethodError::new("requestTooLarge", "too many ids"));
         }
         let want: Vec<String> = ids
@@ -387,8 +387,11 @@ pub async fn set(
     let creates = args.get("create").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let updates = args.get("update").and_then(|v| v.as_object()).cloned().unwrap_or_default();
     let destroys = string_ids(args.get("destroy"));
-    if creates.len() + updates.len() + destroys.len() > 500 {
-        return Err(MethodError::new("requestTooLarge", "exceeds maxObjectsInSet (500)"));
+    if creates.len() + updates.len() + destroys.len() > super::MAX_OBJECTS_IN_SET {
+        return Err(MethodError::new(
+            "requestTooLarge",
+            format!("exceeds maxObjectsInSet ({})", super::MAX_OBJECTS_IN_SET),
+        ));
     }
     let remove_emails = args
         .get("onDestroyRemoveEmails")

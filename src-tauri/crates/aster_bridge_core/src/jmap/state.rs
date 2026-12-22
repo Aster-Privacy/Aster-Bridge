@@ -47,6 +47,11 @@ impl JmapContext {
         self.session.read().await.email.clone()
     }
 
+    pub async fn session_state(&self) -> String {
+        let session = self.session.read().await;
+        super::session::compute_session_state(&session.user_id.to_string(), &session.email)
+    }
+
     pub async fn require_account(
         &self,
         args: &serde_json::Value,
@@ -76,11 +81,6 @@ pub fn snapshot_all_states(db: &Database) -> HashMap<String, String> {
         out.insert((*ty).to_string(), s.to_string());
     }
     out
-}
-
-pub fn compose_session_state(states: &HashMap<String, String>) -> String {
-    let get = |k: &str| states.get(k).map(|s| s.as_str()).unwrap_or("0");
-    format!("{}-{}-{}", get("Email"), get("Mailbox"), get("Thread"))
 }
 
 #[cfg(test)]
@@ -122,22 +122,6 @@ mod tests {
     }
 
     #[test]
-    fn compose_session_state_default_zeros() {
-        let states = HashMap::new();
-        assert_eq!(compose_session_state(&states), "0-0-0");
-    }
-
-    #[test]
-    fn compose_session_state_uses_email_mailbox_thread() {
-        let mut states = HashMap::new();
-        states.insert("Email".to_string(), "3".to_string());
-        states.insert("Mailbox".to_string(), "1".to_string());
-        states.insert("Thread".to_string(), "7".to_string());
-        states.insert("Identity".to_string(), "9".to_string());
-        assert_eq!(compose_session_state(&states), "3-1-7");
-    }
-
-    #[test]
     fn snapshot_all_states_covers_all_types_default_zero() {
         let (db, _dir) = test_db();
         let snap = snapshot_all_states(&db);
@@ -153,17 +137,6 @@ mod tests {
         db.jmap_state_bump("Email").unwrap();
         let snap = snapshot_all_states(&db);
         assert_eq!(snap.get("Email").map(|s| s.as_str()), Some("2"));
-    }
-
-    #[test]
-    fn session_state_monotonic_after_bump() {
-        let (db, _dir) = test_db();
-        let before = compose_session_state(&snapshot_all_states(&db));
-        db.jmap_state_bump("Mailbox").unwrap();
-        let after = compose_session_state(&snapshot_all_states(&db));
-        assert_ne!(before, after);
-        assert_eq!(before, "0-0-0");
-        assert_eq!(after, "0-1-0");
     }
 
     #[test]

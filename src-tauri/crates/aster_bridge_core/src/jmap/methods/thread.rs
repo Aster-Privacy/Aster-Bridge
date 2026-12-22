@@ -24,7 +24,7 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
                 .collect()
         })
         .unwrap_or_default();
-    if want.len() > 500 {
+    if want.len() > super::MAX_OBJECTS_IN_GET {
         return Err(MethodError::new("requestTooLarge", "too many ids"));
     }
 

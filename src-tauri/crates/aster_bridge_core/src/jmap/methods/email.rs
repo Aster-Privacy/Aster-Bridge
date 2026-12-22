@@ -31,10 +31,10 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
             })
             .unwrap_or_default()
     };
-    if want.len() > 500 {
+    if want.len() > super::MAX_OBJECTS_IN_GET {
         return Err(MethodError::new(
             "requestTooLarge",
-            "ids exceeds maxObjectsInGet (500)",
+            format!("ids exceeds maxObjectsInGet ({})", super::MAX_OBJECTS_IN_GET),
         ));
     }
     let properties = args
@@ -841,6 +841,27 @@ fn sanitize_fts_term(input: &str) -> String {
     tokens.join(" ")
 }
 
+/// The sort properties `build_sort` honours, advertised as emailQuerySortOptions.
+pub const QUERY_SORT_PROPERTIES: &[&str] = &[
+    "receivedAt",
+    "sentAt",
+    "from",
+    "to",
+    "cc",
+    "subject",
+    "size",
+    "hasKeyword",
+    "someInThreadHaveKeyword",
+    "allInThreadHaveKeyword",
+];
+
+#[cfg(test)]
+pub fn sort_is_honoured(property: &str) -> bool {
+    let comparator = json!([{"property": property, "keyword": "$flagged", "isAscending": true}]);
+    let default = build_sort(None, &mut Vec::new()).unwrap();
+    matches!(build_sort(Some(&comparator), &mut Vec::new()), Ok(sql) if sql != default)
+}
+
 const SORT_COLLATION: &str = "i;ascii-casemap";
 
 // Builds the ORDER BY clause. Sort keys that test a keyword bind it as a
@@ -1384,10 +1405,10 @@ pub async fn set(
         .map(|a| a.iter().filter_map(|v| v.as_str().map(|s| s.to_string())).collect())
         .unwrap_or_default();
 
-    if updates.len() + destroys.len() + creates.len() > 500 {
+    if updates.len() + destroys.len() + creates.len() > super::MAX_OBJECTS_IN_SET {
         return Err(MethodError::new(
             "requestTooLarge",
-            "exceeds maxObjectsInSet (500)",
+            format!("exceeds maxObjectsInSet ({})", super::MAX_OBJECTS_IN_SET),
         ));
     }
 
@@ -2341,6 +2362,14 @@ mod tests {
     #[test]
     fn sanitize_fts_term_drops_punctuation_only() {
         assert_eq!(sanitize_fts_term("!!! ???"), "");
+    }
+
+    #[test]
+    fn advertised_sort_properties_are_honoured_and_unknown_ones_are_not() {
+        for property in QUERY_SORT_PROPERTIES {
+            assert!(sort_is_honoured(property), "{} is advertised but ignored", property);
+        }
+        assert!(!sort_is_honoured("bogus"));
     }
 
     #[test]

@@ -506,6 +506,91 @@ mod e2e_tests {
         assert_eq!(v["type"], "urn:ietf:params:jmap:error:unknownCapability");
     }
 
+    async fn post_session_api(base: &str, auth: &str, body: serde_json::Value) -> serde_json::Value {
+        let r = reqwest::Client::new()
+            .post(format!("{}/jmap/api", base))
+            .header("authorization", auth)
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.status(), 200);
+        r.json().await.unwrap()
+    }
+
+    #[tokio::test]
+    async fn core_echo_returns_its_arguments_unchanged() {
+        let (base, auth, _dir) = start_server().await;
+        let args = json!({"hello": true, "list": [1, "two", null], "nested": {"a": {}}});
+        let v = post_session_api(
+            &base,
+            &auth,
+            json!({
+                "using": ["urn:ietf:params:jmap:core"],
+                "methodCalls": [["Core/echo", args, "c0"]]
+            }),
+        )
+        .await;
+        assert_eq!(v["methodResponses"][0], json!(["Core/echo", args, "c0"]));
+    }
+
+    #[tokio::test]
+    async fn core_echo_needs_the_core_capability_in_using() {
+        let (base, auth, _dir) = start_server().await;
+        let v = post_session_api(
+            &base,
+            &auth,
+            json!({
+                "using": ["urn:ietf:params:jmap:mail"],
+                "methodCalls": [["Core/echo", {}, "c0"]]
+            }),
+        )
+        .await;
+        assert_eq!(v["methodResponses"][0][0], "error");
+        assert_eq!(v["methodResponses"][0][1]["type"], "unknownMethod");
+    }
+
+    #[tokio::test]
+    async fn websocket_capability_is_accepted_in_using() {
+        let (base, auth, _dir) = start_server().await;
+        let v = post_session_api(
+            &base,
+            &auth,
+            json!({
+                "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:websocket"],
+                "methodCalls": [["Core/echo", {"ok": 1}, "c0"]]
+            }),
+        )
+        .await;
+        assert_eq!(v["methodResponses"][0], json!(["Core/echo", {"ok": 1}, "c0"]));
+    }
+
+    #[tokio::test]
+    async fn api_session_state_matches_the_session_document() {
+        let (base, auth, _dir) = start_server().await;
+        let session: serde_json::Value = reqwest::Client::new()
+            .get(format!("{}/jmap/session", base))
+            .header("authorization", auth.clone())
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let v = post_session_api(
+            &base,
+            &auth,
+            json!({
+                "using": ["urn:ietf:params:jmap:core"],
+                "methodCalls": [["Core/echo", {}, "c0"]]
+            }),
+        )
+        .await;
+        assert_eq!(v["sessionState"], session["state"]);
+        let account = session["primaryAccounts"]["urn:ietf:params:jmap:mail"].as_str().unwrap();
+        assert!(session["accounts"][account]["accountCapabilities"]["urn:ietf:params:jmap:mail"]["maxMailboxesPerEmail"] == 1);
+    }
+
     #[tokio::test]
     async fn back_reference_resolves() {
         let (base, auth, _dir) = start_server().await;
