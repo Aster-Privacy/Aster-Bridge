@@ -600,3 +600,18 @@ async fn many_rules_do_not_make_the_list_too_long() {
     assert!(text.len() < 40_000, "{}", text.len());
     assert!(text.contains(" of 300 rules. For more, use \"start\": "));
 }
+
+#[tokio::test]
+async fn a_changed_rule_does_not_run_once_the_app_loses_access() {
+    let office = office().await;
+    office.rule("r1", "Old", invoices(), marks_read());
+    office.mode(Mode::Automatic);
+    office.access_ends_after_one_change();
+    let call = office.start("save_rule", json!({"rule_id": "r1", "name": "New", "run_on_existing": true}));
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert_eq!(office.rules()[0]["name"], "New");
+    assert!(office.asked_the_server("POST /mail/v1/mail-rules/r1/run-on-existing").is_empty(), "{}", reply.text);
+    assert!(reply.text.contains("Changed the rule") && reply.text.contains("didn't run"), "{}", reply.text);
+    assert!(reply.text.contains("access ended") && !reply.text.contains("Nothing was done"), "{}", reply.text);
+}
