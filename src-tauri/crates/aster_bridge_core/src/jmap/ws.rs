@@ -119,7 +119,7 @@ async fn send_loop(
             ev = bcast.recv() => {
                 let changed = match ev {
                     Ok(ch) => tracker.observe(ch.changed),
-                    Err(RecvError::Lagged(_)) => tracker.resync(snapshot_all_states(&state.ctx.db)),
+                    Err(RecvError::Lagged(_)) => tracker.resync(&mut bcast, &state.ctx.db),
                     Err(RecvError::Closed) => return,
                 };
                 let decision = {

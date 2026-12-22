@@ -7,6 +7,11 @@
 //
 use std::collections::{HashMap, HashSet};
 
+use tokio::sync::broadcast;
+
+use super::state::{snapshot_all_states, StateChange};
+use crate::db::Database;
+
 pub fn push_state(states: &HashMap<String, String>) -> String {
     let sum: u128 = states
         .values()
@@ -68,8 +73,13 @@ impl StateTracker {
         moved
     }
 
-    pub fn resync(&mut self, current: HashMap<String, String>) -> HashMap<String, String> {
-        self.observe(current)
+    pub fn resync(
+        &mut self,
+        rx: &mut broadcast::Receiver<StateChange>,
+        db: &Database,
+    ) -> HashMap<String, String> {
+        *rx = rx.resubscribe();
+        self.observe(snapshot_all_states(db))
     }
 }
 
@@ -115,5 +125,22 @@ mod tests {
         assert_eq!(moved, states(&[("Mailbox", "2")]));
         assert!(tracker.observe(states(&[("Mailbox", "2")])).is_empty());
         assert_eq!(tracker.push_state(), "3");
+    }
+
+    #[test]
+    fn a_resync_reports_the_current_state_and_skips_queued_ones() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[3u8; 32]).unwrap();
+        let (tx, mut rx) = broadcast::channel(2);
+        let mut tracker = StateTracker::new(snapshot_all_states(&db));
+        for _ in 0..5 {
+            let state = db.jmap_state_bump("Email").unwrap().to_string();
+            tx.send(StateChange { changed: states(&[("Email", &state)]) }).unwrap();
+        }
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Lagged(_))));
+        assert_eq!(tracker.resync(&mut rx, &db), states(&[("Email", "5")]));
+        assert!(matches!(rx.try_recv(), Err(broadcast::error::TryRecvError::Empty)));
+        tx.send(StateChange { changed: states(&[("Email", "6")]) }).unwrap();
+        assert_eq!(tracker.observe(rx.try_recv().unwrap().changed), states(&[("Email", "6")]));
     }
 }

@@ -5,7 +5,7 @@
 //
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -30,6 +30,8 @@ const MAILBOX_PROPERTIES: [&str; 11] = [
 ];
 
 const SORT_ORDER_LIMIT: i64 = 1 << 31;
+const FOLDER_PAGE_SIZE: i64 = 100;
+const FOLDER_EMPTY_ROUNDS: usize = 5;
 
 fn string_list(args: &Value, key: &str) -> Result<Option<Vec<String>>, MethodError> {
     match args.get(key) {
@@ -696,6 +698,66 @@ struct Destroyed {
     removed_emails: Vec<String>,
 }
 
+fn server_fail(description: String) -> Value {
+    json!({"type": "serverFail", "description": description})
+}
+
+async fn folder_email_ids(ctx: &JmapContext, access_token: &str, token: &str) -> Result<Vec<String>, String> {
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut ids = Vec::new();
+    let mut offset = 0;
+    loop {
+        let page = ctx
+            .client
+            .list_folder_mail_with(access_token, token, FOLDER_PAGE_SIZE, offset, false)
+            .await
+            .map_err(|e| e.to_string())?;
+        offset += page.items.len() as i64;
+        let mut advanced = false;
+        for item in page.items {
+            if !seen.insert(item.id.clone()) {
+                continue;
+            }
+            advanced = true;
+            if item.is_spam != Some(true) {
+                ids.push(item.id);
+            }
+        }
+        if !page.has_more {
+            return Ok(ids);
+        }
+        if !advanced {
+            return Err("the server did not list every message in this mailbox".to_string());
+        }
+    }
+}
+
+async fn remove_folder_emails(
+    ctx: &JmapContext,
+    access_token: &str,
+    token: &str,
+    removed: &mut Vec<String>,
+) -> Result<(), String> {
+    for _ in 0..FOLDER_EMPTY_ROUNDS {
+        let message_ids = folder_email_ids(ctx, access_token, token).await?;
+        if message_ids.is_empty() {
+            return Ok(());
+        }
+        for message_id in message_ids {
+            match ctx.client.delete_mail_item_permanent(access_token, &message_id).await {
+                Ok(()) => {}
+                Err(crate::error::BridgeError::Api(ref msg)) if msg.starts_with("404") => {}
+                Err(e) => return Err(e.to_string()),
+            }
+            ctx.db.delete_message_by_aster_id(&message_id)?;
+            if !removed.contains(&message_id) {
+                removed.push(message_id);
+            }
+        }
+    }
+    Err("this mailbox still holds messages, try again".to_string())
+}
+
 async fn destroy_mailbox(
     ctx: &JmapContext,
     access_token: &str,
@@ -717,38 +779,23 @@ async fn destroy_mailbox(
         return Err((FolderOpError::HasChildren.jmap_set_error(), outcome));
     }
     let label = crate::folders::folder_label(&token);
-    if ctx.db.count_cached_messages(&label).unwrap_or(0) > 0 {
-        if !remove_emails {
-            return Err((
-                json!({
-                    "type": "mailboxHasEmail",
-                    "description": "move or delete the messages in this mailbox first"
-                }),
-                outcome,
-            ));
+    let cached = match ctx.db.count_cached_messages(&label) {
+        Ok(cached) => cached,
+        Err(e) => return Err((server_fail(e), outcome)),
+    };
+    if remove_emails {
+        let emptied = remove_folder_emails(ctx, access_token, &token, &mut outcome.removed_emails).await;
+        if let Err(e) = emptied {
+            return Err((server_fail(e), outcome));
         }
-        let message_ids: Vec<String> = ctx
-            .db
-            .with_conn(|conn| {
-                let mut stmt = conn.prepare("SELECT aster_id FROM message_cache WHERE folder = ?1")?;
-                let rows = stmt.query_map([&label], |r| r.get::<_, String>(0))?;
-                rows.collect::<std::result::Result<Vec<_>, _>>()
-            })
-            .unwrap_or_default();
-        for message_id in message_ids {
-            match ctx.client.delete_mail_item_permanent(access_token, &message_id).await {
-                Ok(()) => {}
-                Err(crate::error::BridgeError::Api(ref msg)) if msg.starts_with("404") => {}
-                Err(e) => {
-                    return Err((
-                        json!({"type": "serverFail", "description": e.to_string()}),
-                        outcome,
-                    ))
-                }
-            }
-            let _ = ctx.db.delete_message_by_aster_id(&message_id);
-            outcome.removed_emails.push(message_id);
-        }
+    } else if cached > 0 {
+        return Err((
+            json!({
+                "type": "mailboxHasEmail",
+                "description": "move or delete the messages in this mailbox first"
+            }),
+            outcome,
+        ));
     }
     match crate::folder_ops::delete(&ctx.db, &ctx.client, access_token, &token).await {
         Ok(moved) => {
@@ -1633,14 +1680,52 @@ mod tests {
         assert!(created_mailbox(&db, &id, "Notes").get("name").is_none());
     }
 
-    async fn ok_backend() -> (String, Arc<tokio::sync::Mutex<Vec<String>>>) {
+    async fn folder_backend(
+        ids: &[&str],
+        page: usize,
+        stalled: bool,
+    ) -> (String, Arc<tokio::sync::Mutex<Vec<String>>>) {
         let calls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let held = Arc::new(tokio::sync::Mutex::new(
+            ids.iter().map(|id| id.to_string()).collect::<Vec<String>>(),
+        ));
         let seen = calls.clone();
         let app = axum::Router::new().fallback(move |req: axum::http::Request<axum::body::Body>| {
             let seen = seen.clone();
+            let held = held.clone();
             async move {
-                seen.lock().await.push(format!("{} {}", req.method(), req.uri().path()));
-                axum::http::StatusCode::OK
+                let path = req.uri().path().to_string();
+                seen.lock().await.push(format!("{} {}", req.method(), path));
+                let mut held = held.lock().await;
+                if let Some(id) = path.strip_prefix("/mail/v1/messages/") {
+                    held.retain(|h| h != id);
+                }
+                let offset = req
+                    .uri()
+                    .query()
+                    .unwrap_or("")
+                    .split('&')
+                    .find_map(|pair| pair.strip_prefix("offset="))
+                    .and_then(|v| v.parse::<usize>().ok())
+                    .unwrap_or(0);
+                let items: Vec<Value> = held
+                    .iter()
+                    .skip(offset)
+                    .take(page)
+                    .map(|id| {
+                        json!({
+                            "id": id,
+                            "item_type": "received",
+                            "encrypted_envelope": "",
+                            "envelope_nonce": "",
+                            "folder_token": "",
+                            "is_external": false,
+                            "created_at": "2026-01-01T00:00:00Z",
+                        })
+                    })
+                    .collect();
+                let has_more = stalled || offset + items.len() < held.len();
+                axum::Json(json!({"items": items, "total": held.len(), "has_more": has_more}))
             }
         });
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -1651,10 +1736,64 @@ mod tests {
         (format!("http://127.0.0.1:{}", port), calls)
     }
 
+    fn with_backend(ctx: &Arc<JmapContext>, base: &str) -> Arc<JmapContext> {
+        JmapContext::new(
+            ctx.session.clone(),
+            ctx.db.clone(),
+            Arc::new(crate::api_client::ApiClient::new_with_base_url(base)),
+            ctx.broadcaster.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn set_destroy_with_remove_emails_covers_messages_not_yet_synced() {
+        let (ctx, _d) = test_ctx();
+        let (base, calls) = folder_backend(&["x1", "x2", "x3"], 1, false).await;
+        let ctx = with_backend(&ctx, &base);
+        let id = add_custom(&ctx, "tok_x", "Scratch", None);
+        add_msg(&ctx, "x1", "folder:tok_x", false);
+        let args = json!({"destroy": [id.clone()], "onDestroyRemoveEmails": true});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["destroyed"], json!([id]));
+        let calls = calls.lock().await.clone();
+        for message_id in ["x1", "x2", "x3"] {
+            assert!(calls.contains(&format!("DELETE /mail/v1/messages/{}", message_id)), "{:?}", calls);
+        }
+        assert!(ctx.db.list_custom_folders().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn set_destroy_with_remove_emails_keeps_the_folder_when_the_listing_is_incomplete() {
+        let (ctx, _d) = test_ctx();
+        let (base, calls) = folder_backend(&["x1"], 10, true).await;
+        let ctx = with_backend(&ctx, &base);
+        let id = add_custom(&ctx, "tok_x", "Scratch", None);
+        let args = json!({"destroy": [id.clone()], "onDestroyRemoveEmails": true});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notDestroyed"][&id]["type"], json!("serverFail"));
+        assert!(calls.lock().await.iter().all(|call| call.starts_with("GET ")));
+        assert_eq!(ctx.db.list_custom_folders().unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_destroy_reports_a_failed_message_count() {
+        for remove_emails in [true, false] {
+            let (ctx, _d) = test_ctx();
+            let (base, _calls) = folder_backend(&[], 10, false).await;
+            let ctx = with_backend(&ctx, &base);
+            let id = add_custom(&ctx, "tok_x", "Scratch", None);
+            ctx.db.with_conn(|conn| conn.execute_batch("DROP TABLE message_cache;")).unwrap();
+            let args = json!({"destroy": [id.clone()], "onDestroyRemoveEmails": remove_emails});
+            let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+            assert_eq!(res["notDestroyed"][&id]["type"], json!("serverFail"));
+            assert_eq!(ctx.db.list_custom_folders().unwrap().len(), 1);
+        }
+    }
+
     #[tokio::test]
     async fn set_destroy_with_remove_emails_destroys_the_messages_it_held() {
         let (ctx, _d) = test_ctx();
-        let (base, calls) = ok_backend().await;
+        let (base, calls) = folder_backend(&["x1", "x2"], 100, false).await;
         let ctx = JmapContext::new(
             ctx.session.clone(),
             ctx.db.clone(),

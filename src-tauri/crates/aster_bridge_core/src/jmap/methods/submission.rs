@@ -31,6 +31,8 @@ const SUBMISSION_PROPERTIES: &[&str] = &[
     "dsnBlobIds",
     "mdnBlobIds",
 ];
+const MAX_CHANGES: usize = 500;
+const SUBMISSIONS_KEPT: usize = 1_000;
 const DEFAULT_QUERY_LIMIT: i64 = 50;
 const MAX_QUERY_LIMIT: i64 = 500;
 const UTC_DATE_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
@@ -129,23 +131,38 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
 
 pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
-    let since = args
+    let since_state = args
         .get("sinceState")
         .and_then(|v| v.as_str())
-        .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
+    let max_changes = match args.get("maxChanges") {
+        None | Some(Value::Null) => MAX_CHANGES,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => n.min(MAX_CHANGES as u64) as usize,
+            _ => return Err(MethodError::invalid_args("maxChanges must be a positive integer")),
+        },
+    };
+    let current = ctx
+        .db
+        .jmap_state_get("EmailSubmission")
+        .map_err(|e| MethodError::new("serverError", e))?;
+    let since = match since_state.parse::<i64>() {
+        Ok(n) if (0..=current).contains(&n) => n,
+        _ => {
+            return Err(MethodError::new(
+                "cannotCalculateChanges",
+                "sinceState is not a state this server knows",
+            ))
+        }
+    };
     let (entries, partial_state, too_old, has_more) = ctx
         .db
-        .jmap_changes_since("EmailSubmission", since)
+        .jmap_changes_since_limited("EmailSubmission", since, max_changes)
         .map_err(|e| MethodError::new("serverError", e))?;
     if too_old {
         return Err(MethodError::new("cannotCalculateChanges", "sinceState too old"));
     }
-    let new_state = if has_more {
-        partial_state
-    } else {
-        ctx.db.jmap_state_get("EmailSubmission").unwrap_or(since)
-    };
+    let new_state = if has_more { partial_state } else { partial_state.max(current) };
     let (created, updated, destroyed) = crate::jmap::methods::mailbox::partition_ops(entries);
     Ok(json!({
         "accountId": account_id,
@@ -991,7 +1008,7 @@ pub async fn set(
             continue;
         };
 
-        let (resolved_sender, own_addresses, sending_disabled) = {
+        let (resolved_sender, own_addresses) = {
             let s = ctx.session.read().await;
             let resolved = match requested_identity_id.as_str() {
                 id if id == expected_primary => Some((s.email.clone(), None, None)),
@@ -1014,8 +1031,7 @@ pub async fn set(
             };
             let mut own = vec![s.email.clone()];
             own.extend(s.send_identities.iter().filter(|i| i.enabled).map(|i| i.address.clone()));
-            let blocked = resolved.as_ref().is_some_and(|(email, _, _)| s.is_sending_disabled(email));
-            (resolved, own, blocked)
+            (resolved, own)
         };
 
         let (sender_email, sender_alias_hash, sender_display_name) = match resolved_sender {
@@ -1029,7 +1045,7 @@ pub async fn set(
             }
         };
 
-        if sending_disabled {
+        if crate::smtp::server::sender_is_blocked(&ctx.session, &ctx.client, &sender_email).await {
             not_created.insert(
                 creation_id.clone(),
                 json!({"type": "forbiddenToSend", "description": "sending is disabled for this identity"}),
@@ -1165,7 +1181,10 @@ pub async fn set(
                     undo_status: "final".to_string(),
                 };
                 match ctx.db.jmap_submission_put(&row) {
-                    Ok(()) => record_change(ctx, &sub_id, "created"),
+                    Ok(()) => {
+                        record_change(ctx, &sub_id, "created");
+                        prune_submissions(ctx, SUBMISSIONS_KEPT);
+                    }
                     Err(e) => tracing::warn!("could not keep the submission record: {}", e),
                 }
                 created.insert(creation_id.clone(), submission_json(&row));
@@ -1218,6 +1237,17 @@ pub async fn set(
 fn record_change(ctx: &Arc<JmapContext>, id: &str, op: &str) {
     if let Ok(state) = ctx.db.jmap_state_bump("EmailSubmission") {
         let _ = ctx.db.jmap_change_log_append("EmailSubmission", state, id, op);
+    }
+}
+
+fn prune_submissions(ctx: &Arc<JmapContext>, keep: usize) {
+    match ctx.db.jmap_submission_prune(keep) {
+        Ok(ids) => {
+            for id in ids {
+                record_change(ctx, &id, "destroyed");
+            }
+        }
+        Err(e) => tracing::warn!("could not prune the submission records: {}", e),
     }
 }
 
@@ -1565,6 +1595,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changes_refuses_a_state_it_never_gave_out() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        for since in ["2", "-1", "soon"] {
+            assert_eq!(
+                err_kind(changes(&ctx, json!({"sinceState": since})).await),
+                "cannotCalculateChanges"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_honours_max_changes_and_continues_from_the_new_state() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        put_submission(&ctx, "submission-e2", "e2", "2026-01-02T00:00:00Z");
+        let res = ok(changes(&ctx, json!({"sinceState": "0", "maxChanges": 1})).await);
+        assert_eq!(res["created"], json!(["submission-e1"]));
+        assert_eq!(res["hasMoreChanges"], json!(true));
+        assert_eq!(res["newState"], json!("1"));
+        let res = ok(changes(&ctx, json!({"sinceState": "1", "maxChanges": 1})).await);
+        assert_eq!(res["created"], json!(["submission-e2"]));
+        assert_eq!(res["hasMoreChanges"], json!(false));
+        assert_eq!(res["newState"], json!("2"));
+        for max_changes in [json!(0), json!(-1), json!("5")] {
+            assert_eq!(
+                err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": max_changes})).await),
+                "invalidArguments"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pruned_submissions_are_reported_as_destroyed() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        put_submission(&ctx, "submission-e2", "e2", "2026-01-02T00:00:00Z");
+        prune_submissions(&ctx, 1);
+        let res = ok(changes(&ctx, json!({"sinceState": "2"})).await);
+        assert_eq!(res["destroyed"], json!(["submission-e1"]));
+        assert_eq!(res["newState"], json!("3"));
+        assert!(ctx.db.jmap_submission_get("submission-e2").unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn query_filters_sorts_and_pages() {
         let (ctx, _a, _d) = test_ctx();
         put_submission(&ctx, "s-a", "e1", "2026-01-01T00:00:00Z");
@@ -1714,11 +1789,18 @@ mod tests {
         assert!(!forbidden_from(Some(""), &own));
     }
 
-    #[tokio::test]
-    async fn set_refuses_an_identity_that_may_not_send() {
+    async fn ctx_with_disabled_sender(primary_disabled: bool) -> (Arc<JmapContext>, String, tempfile::TempDir) {
         use crate::auth::session::{SendIdentity, SendIdentityKind};
-        let (ctx, account, _d) = test_ctx();
-        add_msg(&ctx, "e1");
+        let (ctx, account, dir) = test_ctx();
+        let app = axum::Router::new().route(
+            "/addresses/v1/aliases/sending-blocks",
+            axum::routing::get(move || async move { axum::Json(json!({"primary": primary_disabled})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
         ctx.session.write().await.send_identities = vec![SendIdentity {
             address: "tester@aster.test".to_string(),
             auth_hash_b64: None,
@@ -1728,10 +1810,35 @@ mod tests {
             sending_disabled: true,
             sender_id: "primary".to_string(),
         }];
+        let ctx = JmapContext::new(
+            ctx.session.clone(),
+            ctx.db.clone(),
+            Arc::new(crate::api_client::ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port))),
+            ctx.broadcaster.clone(),
+        );
+        (ctx, account, dir)
+    }
+
+    #[tokio::test]
+    async fn set_refuses_an_identity_that_may_not_send() {
+        let (ctx, account, _d) = ctx_with_disabled_sender(true).await;
+        add_msg(&ctx, "e1");
         let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{}", account)}}});
         let res = ok(set(&ctx, args, &mut HashMap::new()).await);
         assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenToSend"));
         assert_eq!(res["notCreated"]["c1"]["description"], json!("sending is disabled for this identity"));
+    }
+
+    #[tokio::test]
+    async fn set_reads_the_current_sending_status_of_an_identity() {
+        let (ctx, account, _d) = ctx_with_disabled_sender(false).await;
+        ctx.db
+            .upsert_cached_message("e1", "drafts", Some("S"), Some("other@example.test"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 10, Some("body"), Some("{}"))
+            .unwrap();
+        let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenFrom"));
+        assert!(!ctx.session.read().await.is_sending_disabled("tester@aster.test"));
     }
 
     #[test]

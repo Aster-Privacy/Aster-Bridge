@@ -136,7 +136,7 @@ fn state_stream(
                 _ = &mut closed => Step::Stop,
                 msg = rx.recv() => match msg {
                     Ok(change) => Step::Changed(tracker.observe(change.changed)),
-                    Err(RecvError::Lagged(_)) => Step::Changed(tracker.resync(snapshot_all_states(&db))),
+                    Err(RecvError::Lagged(_)) => Step::Changed(tracker.resync(&mut rx, &db)),
                     Err(RecvError::Closed) => Step::Stop,
                 },
                 _ = async {
@@ -298,6 +298,21 @@ mod tests {
         let _ = text(&mut s).await;
         tx.send(changed(&[("Email", "1")])).unwrap();
         assert!(nothing_within(&mut s, 100).await);
+    }
+
+    #[tokio::test]
+    async fn a_stream_that_falls_behind_gets_the_current_state_once() {
+        let (db, _dir) = test_db();
+        let (tx, _rx) = broadcast::channel(2);
+        let mut s = start(&db, &tx, config());
+        let _ = text(&mut s).await;
+        for _ in 0..5 {
+            let state = db.jmap_state_bump("Email").unwrap().to_string();
+            tx.send(changed(&[("Email", &state)])).unwrap();
+        }
+        let next = text(&mut s).await;
+        assert!(next.contains(r#"\"Email\":\"5\""#), "{next}");
+        assert!(nothing_within(&mut s, 100).await, "an earlier state was pushed again");
     }
 
     #[tokio::test]

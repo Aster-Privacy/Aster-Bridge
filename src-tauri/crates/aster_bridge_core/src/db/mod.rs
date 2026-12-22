@@ -2347,6 +2347,8 @@ fn index_thread_keys_on(conn: &Connection) -> rusqlite::Result<usize> {
 }
 
 const MAILBOX_COUNTS_KEY: &str = "jmap_mailbox_counts";
+const JMAP_FLOOR_PREFIX: &str = "jmap_floor:";
+const JMAP_STATE_TYPES: [&str; 5] = ["Email", "Mailbox", "Thread", "EmailSubmission", "Identity"];
 
 fn mailbox_counts_on(conn: &Connection) -> rusqlite::Result<HashMap<String, [u32; 4]>> {
     let mut stmt = conn.prepare(
@@ -2432,6 +2434,18 @@ fn log_mailbox_count_changes_on(conn: &Connection, state: i64) -> rusqlite::Resu
         )?;
     }
     Ok(())
+}
+
+fn jmap_submission_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JmapSubmissionRow> {
+    Ok(JmapSubmissionRow {
+        id: r.get(0)?,
+        email_id: r.get(1)?,
+        thread_id: r.get(2)?,
+        identity_id: r.get(3)?,
+        envelope: r.get(4)?,
+        send_at: r.get(5)?,
+        undo_status: r.get(6)?,
+    })
 }
 
 fn record_jmap_changes_on(conn: &Connection, ty: &str, ids: &[&str], op: &str) -> rusqlite::Result<i64> {
@@ -4232,10 +4246,14 @@ impl Database {
                 )
                 .ok()
                 .flatten();
-            let too_old = match oldest {
-                Some(o) => since < o - 1,
-                None => false,
-            };
+            let floor: Option<i64> = conn
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
+                    [format!("{}{}", JMAP_FLOOR_PREFIX, ty)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let too_old = oldest.is_some_and(|o| since < o - 1) || floor.is_some_and(|f| since < f);
             if too_old {
                 return Ok((Vec::new(), since, true, false));
             }
@@ -4294,24 +4312,43 @@ impl Database {
                  FROM jmap_submission ORDER BY rowid",
             )?;
             let rows = stmt
-                .query_map([], |r| {
-                    Ok(JmapSubmissionRow {
-                        id: r.get(0)?,
-                        email_id: r.get(1)?,
-                        thread_id: r.get(2)?,
-                        identity_id: r.get(3)?,
-                        envelope: r.get(4)?,
-                        send_at: r.get(5)?,
-                        undo_status: r.get(6)?,
-                    })
-                })?
+                .query_map([], jmap_submission_from_row)?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             Ok(rows)
         })
     }
 
     pub fn jmap_submission_get(&self, id: &str) -> Result<Option<JmapSubmissionRow>, String> {
-        Ok(self.jmap_submission_list()?.into_iter().find(|row| row.id == id))
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, email_id, thread_id, identity_id, envelope, send_at, undo_status
+                 FROM jmap_submission WHERE id = ?1",
+                [id],
+                jmap_submission_from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn jmap_submission_prune(&self, keep: usize) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM jmap_submission
+                     WHERE undo_status = 'final'
+                       AND rowid NOT IN (SELECT rowid FROM jmap_submission ORDER BY rowid DESC LIMIT ?1)
+                     ORDER BY rowid",
+                )?;
+                let rows = stmt.query_map([keep as i64], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
     }
 
     pub fn jmap_submission_delete(&self, id: &str) -> Result<bool, String> {
@@ -4805,12 +4842,12 @@ impl Database {
 
     pub fn repair_cache(&self) -> Result<(), String> {
         self.with_conn(|conn| {
-            conn.execute_batch(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
                 "DELETE FROM message_thread_key;
                  DELETE FROM message_cache;
                  DELETE FROM message_attachment;
                  DELETE FROM message_fts;
-                 DELETE FROM jmap_state;
                  DELETE FROM jmap_change_log;
                  DELETE FROM jmap_blob;
                  DELETE FROM jmap_submission;
@@ -4822,8 +4859,16 @@ impl Database {
                  DELETE FROM server_echo;
                  DELETE FROM sync_state;",
             )?;
-            conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
-            Ok(())
+            tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
+            for ty in JMAP_STATE_TYPES {
+                tx.execute("INSERT OR IGNORE INTO jmap_state (type, counter) VALUES (?1, 0)", [ty])?;
+            }
+            tx.execute("UPDATE jmap_state SET counter = counter + 1", [])?;
+            tx.execute(
+                "INSERT INTO sync_state (key, value) SELECT ?1 || type, CAST(counter AS TEXT) FROM jmap_state",
+                [JMAP_FLOOR_PREFIX],
+            )?;
+            tx.commit()
         })
     }
 
@@ -8164,6 +8209,56 @@ mod db_tests {
         assert_eq!(db.count_cached_messages("inbox").unwrap(), 0);
         assert_eq!(db.max_uid("inbox").unwrap(), 0);
         assert!(db.get_sync_state("k").unwrap().is_none());
+    }
+
+    #[test]
+    fn repair_cache_moves_every_state_forward() {
+        let (_d, db) = open_db();
+        for _ in 0..3 {
+            let state = db.jmap_state_bump("Email").unwrap();
+            db.jmap_change_log_append("Email", state, "a1", "updated").unwrap();
+        }
+        for _ in 0..2 {
+            let before: Vec<i64> = JMAP_STATE_TYPES.iter().map(|ty| db.jmap_state_get(ty).unwrap()).collect();
+            db.repair_cache().unwrap();
+            for (ty, old) in JMAP_STATE_TYPES.iter().zip(before) {
+                let now = db.jmap_state_get(ty).unwrap();
+                assert!(now > old, "{ty}");
+                assert!(db.jmap_changes_since(ty, old).unwrap().2, "{ty}");
+                assert!(db.jmap_changes_since_whole_states(ty, old, 10).unwrap().2, "{ty}");
+                assert_eq!(db.jmap_changes_since(ty, now).unwrap(), (Vec::new(), now, false, false));
+            }
+        }
+        let repaired = db.jmap_state_get("Email").unwrap();
+        let state = db.jmap_state_bump("Email").unwrap();
+        db.jmap_change_log_append("Email", state, "a2", "created").unwrap();
+        let (entries, _, too_old, _) = db.jmap_changes_since("Email", repaired).unwrap();
+        assert!(!too_old);
+        assert_eq!(entries, vec![("a2".to_string(), "created".to_string())]);
+        assert!(db.jmap_changes_since("Email", repaired - 1).unwrap().2);
+    }
+
+    #[test]
+    fn submissions_are_read_by_id_and_pruned_to_the_newest() {
+        let (_d, db) = open_db();
+        for (id, undo_status) in [("s1", "pending"), ("s2", "final"), ("s3", "final"), ("s4", "final")] {
+            db.jmap_submission_put(&JmapSubmissionRow {
+                id: id.to_string(),
+                email_id: format!("e-{}", id),
+                thread_id: "t".to_string(),
+                identity_id: "i".to_string(),
+                envelope: "{}".to_string(),
+                send_at: "2026-01-01T00:00:00Z".to_string(),
+                undo_status: undo_status.to_string(),
+            })
+            .unwrap();
+        }
+        assert_eq!(db.jmap_submission_get("s3").unwrap().unwrap().email_id, "e-s3");
+        assert!(db.jmap_submission_get("s9").unwrap().is_none());
+        assert!(db.jmap_submission_prune(4).unwrap().is_empty());
+        assert_eq!(db.jmap_submission_prune(2).unwrap(), vec!["s2".to_string()]);
+        let left: Vec<String> = db.jmap_submission_list().unwrap().into_iter().map(|row| row.id).collect();
+        assert_eq!(left, ["s1", "s3", "s4"]);
     }
 
     fn owner(aster_id: &str, unrecorded: bool) -> OpeningOwner {
