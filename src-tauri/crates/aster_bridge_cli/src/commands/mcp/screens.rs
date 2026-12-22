@@ -270,7 +270,7 @@ pub fn blocks(out: &Output, blocks: &[Value], hides_codes: bool) {
         out.banner(Tone::Accent, "Nothing is hidden from your AI apps");
         out.blank();
         let steps = [
-            ("Hide a sender", "aster-bridge mcp block sender bank@example.com"),
+            ("Hide a sender", "aster-bridge mcp block bank@example.com"),
             ("Hide a folder", "aster-bridge mcp block folder Archive"),
             ("Hide sign-in codes", "aster-bridge mcp block codes"),
         ];
@@ -399,7 +399,7 @@ fn result(event: &Value) -> (String, Tone) {
         "done" if field(event, "action") == "search_mail" => return (format!("{} found", items), Tone::Muted),
         "done" if items > 1 => return (common::plural(items, "item", "items"), Tone::Muted),
         "done" => ("", Tone::Muted),
-        "approved" => ("approved", Tone::Good),
+        "approved" => ("approved", Tone::Muted),
         "declined" => ("declined", Tone::Warn),
         "expired" => ("no answer in time", Tone::Warn),
         "read_only" => ("refused, this app is read only", Tone::Warn),
@@ -881,6 +881,14 @@ mod tests {
         assert_eq!(words("declined", json!("bridge")), "declined in Bridge");
         assert_eq!(words("approved", Value::Null), "approved");
         assert_eq!(words("expired", Value::Null), "no answer in time");
+    }
+
+    #[test]
+    fn results_that_went_fine_stay_quiet() {
+        for outcome in ["done", "approved"] {
+            let (_, tone) = result(&json!({"action": "send_mail", "outcome": outcome, "items": 1}));
+            assert_eq!(tone, Tone::Muted, "{outcome}");
+        }
     }
 
     #[test]

@@ -35,7 +35,7 @@ use serde_json::{json, Value};
 
 use self::asking::Decided;
 use super::{common, service};
-use crate::cli::{AbilityChoice, BlockKind, McpArgs, McpCommand, ModeChoice};
+use crate::cli::{AbilityChoice, BlockKind, BlockTarget, McpArgs, McpCommand, ModeChoice};
 use crate::context::{self, Context};
 use crate::control;
 use crate::events;
@@ -538,10 +538,18 @@ async fn disconnect(ctx: &Context, name: &str) -> CliResult<i32> {
     Ok(EXIT_OK)
 }
 
+fn kind_and_value(target: BlockTarget, value: Option<String>) -> CliResult<(BlockKind, Option<String>)> {
+    match target {
+        BlockTarget::Kind(kind) => Ok((kind, value)),
+        BlockTarget::Address(address) if value.is_none() => Ok((BlockKind::Sender, Some(address))),
+        BlockTarget::Address(_) => Err(CliError::usage("Enter one address at a time.")),
+    }
+}
+
 fn block_value(kind: BlockKind, value: Option<String>) -> CliResult<String> {
     value.ok_or_else(|| {
         CliError::usage(match kind {
-            BlockKind::Sender => "Add the address to block, such as: aster-bridge mcp block sender bank@example.com",
+            BlockKind::Sender => "Add the address to block, such as: aster-bridge mcp block bank@example.com",
             BlockKind::Folder => "Add the name of the folder, such as: aster-bridge mcp block folder Archive",
             _ => "Add the name of the label, such as: aster-bridge mcp block label Private",
         })
@@ -557,11 +565,11 @@ fn no_extras(value: &Option<String>, app: &Option<String>) -> CliResult<()> {
 
 async fn block(
     ctx: &Context,
-    kind: Option<BlockKind>,
+    target: Option<BlockTarget>,
     value: Option<String>,
     app: Option<String>,
 ) -> CliResult<i32> {
-    let Some(kind) = kind else {
+    let Some(target) = target else {
         let overview = overview(ctx).await?.value;
         if ctx.out.json {
             ctx.out.json(json!({ "blocks": overview["blocks"], "hides_codes": overview["hides_codes"] }));
@@ -570,6 +578,7 @@ async fn block(
         }
         return Ok(EXIT_OK);
     };
+    let (kind, value) = kind_and_value(target, value)?;
     let answer = if kind == BlockKind::Codes {
         no_extras(&value, &app)?;
         send(ctx, json!({ "do": "hide_codes", "on": true })).await?
@@ -588,10 +597,11 @@ async fn block(
 
 async fn unblock(
     ctx: &Context,
-    kind: BlockKind,
+    target: BlockTarget,
     value: Option<String>,
     app: Option<String>,
 ) -> CliResult<i32> {
+    let (kind, value) = kind_and_value(target, value)?;
     if kind == BlockKind::Codes {
         no_extras(&value, &app)?;
         if !prompt::confirm("Let your AI apps see emails that hold sign-in codes?")? {
@@ -719,6 +729,7 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
                 events::emit_line("activity", event);
             } else {
                 screens::event(&ctx.out, &event);
+                spinner.keep_apart();
             }
         }
         for request in std::mem::take(&mut requests) {
@@ -735,6 +746,7 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
                 break;
             } else {
                 screens::unanswered(&ctx.out, &request);
+                spinner.keep_apart();
             }
         }
         tokio::select! {

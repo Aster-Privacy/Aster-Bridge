@@ -36,6 +36,7 @@ pub struct Spinner {
     detail: String,
     frame: usize,
     drawn: usize,
+    apart: bool,
     painted: String,
     cursor_hidden: bool,
 }
@@ -48,6 +49,7 @@ impl Spinner {
             detail: String::new(),
             frame: 0,
             drawn: 0,
+            apart: false,
             painted: String::new(),
             cursor_hidden: false,
         };
@@ -57,6 +59,10 @@ impl Spinner {
             spinner.out.line(&spinner.label);
         }
         spinner
+    }
+
+    pub fn keep_apart(&mut self) {
+        self.apart = self.out.ansi();
     }
 
     pub fn set_detail(&mut self, detail: impl Into<String>) {
@@ -77,17 +83,20 @@ impl Spinner {
             self.show_cursor();
             return;
         }
-        let mut frame = String::with_capacity(self.drawn + 8);
-        if self.out.ansi() {
-            frame.push_str("\r\x1b[2K");
-        } else {
-            frame.push('\r');
-            frame.push_str(&" ".repeat(self.drawn));
-            frame.push('\r');
-        }
+        let frame = self.erase();
         self.drawn = 0;
         self.write(&frame);
         self.show_cursor();
+    }
+
+    fn erase(&self) -> String {
+        if self.apart {
+            "\r\x1b[2K\x1b[1A".to_string()
+        } else if self.out.ansi() {
+            "\r\x1b[2K".to_string()
+        } else {
+            format!("\r{}\r", " ".repeat(self.drawn))
+        }
     }
 
     fn write(&self, frame: &str) {
@@ -153,6 +162,9 @@ impl Spinner {
         }
         let visible = GUTTER.len() + visible_len(&rendered);
         let mut frame = String::with_capacity(rendered.len() + 16);
+        if self.apart && self.drawn == 0 {
+            frame.push('\n');
+        }
         frame.push('\r');
         frame.push_str(GUTTER);
         frame.push_str(&rendered);
@@ -243,6 +255,20 @@ mod tests {
         assert_eq!(frame.matches('\r').count(), 1);
         assert_eq!(frame.matches("\x1b[2K").count(), 0);
         assert!(frame.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn a_label_set_apart_keeps_one_empty_line_above_it() {
+        let mut spinner = Spinner::start(&animating(), "Watching");
+        spinner.keep_apart();
+        spinner.painted.clear();
+        spinner.drawn = 0;
+        let first = spinner.compose(Some(120)).expect("first frame");
+        assert!(first.starts_with("\n\r  "), "{first:?}");
+        spinner.painted.clear();
+        let next = spinner.compose(Some(120)).expect("next frame");
+        assert!(next.starts_with("\r  "), "{next:?}");
+        assert_eq!(spinner.erase(), "\r\x1b[2K\x1b[1A");
     }
 
     #[test]

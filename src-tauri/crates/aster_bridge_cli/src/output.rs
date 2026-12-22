@@ -663,6 +663,10 @@ fn unicode_ready() -> bool {
     true
 }
 
+pub fn error_colors_ready() -> bool {
+    vt_ready(false, std::io::stdout().is_terminal()) && vt_ready(true, std::io::stderr().is_terminal())
+}
+
 fn vt_ready(stderr: bool, is_terminal: bool) -> bool {
     if !is_terminal {
         return true;

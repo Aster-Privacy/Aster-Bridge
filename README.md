@@ -103,7 +103,7 @@ If you set an AI app to answer questions for you, it can also answer these. Leav
 | Check that everything is ready | `aster-bridge mcp check` |
 | Keep Aster Bridge running in the background | `aster-bridge service install` |
 | Change what an app can do | `aster-bridge mcp access claude --mode read-only` |
-| Hide mail from AI apps | `aster-bridge mcp block sender bank@example.com` |
+| Hide mail from AI apps | `aster-bridge mcp block bank@example.com` |
 | Watch what they do | `aster-bridge mcp watch` |
 | Turn them all off | `aster-bridge mcp stop` |
 

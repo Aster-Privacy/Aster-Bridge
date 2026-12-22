@@ -18,9 +18,15 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::ffi::OsString;
 use std::path::PathBuf;
 
-use clap::{Args, Parser, Subcommand, ValueEnum};
+use clap::builder::styling::{Ansi256Color, AnsiColor, RgbColor, Style};
+use clap::builder::Styles;
+use clap::{Args, CommandFactory, Parser, Subcommand, ValueEnum};
+
+use crate::output::error_colors_ready;
+use crate::theme::{detect_appearance, detect_depth, to_ansi256, ColorDepth, Palette, Role};
 
 #[derive(Parser, Debug)]
 #[command(
@@ -36,6 +42,69 @@ pub struct Cli {
     pub global: GlobalArgs,
     #[command(subcommand)]
     pub command: Command,
+}
+
+pub fn explain(error: clap::Error, args: &[OsString]) -> clap::Error {
+    let palette = palette_for(args, error_colors_ready());
+    let color = match palette.depth {
+        ColorDepth::None => clap::ColorChoice::Never,
+        _ => clap::ColorChoice::Auto,
+    };
+    command(palette).color(color).try_get_matches_from(args).err().unwrap_or(error)
+}
+
+fn command(palette: Palette) -> clap::Command {
+    let style = |role| style_of(&palette, role);
+    let styles = Styles::plain()
+        .header(style(Role::Muted))
+        .usage(style(Role::Muted))
+        .literal(style(Role::Accent))
+        .valid(style(Role::Accent))
+        .invalid(style(Role::AccentSoft))
+        .placeholder(style(Role::Muted))
+        .error(style(Role::Bad));
+    Cli::command().styles(styles)
+}
+
+fn style_of(palette: &Palette, role: Role) -> Style {
+    let color = palette.rgb(role);
+    let shade = match palette.depth {
+        ColorDepth::None => return Style::new(),
+        ColorDepth::TrueColor => RgbColor(color.0, color.1, color.2).into(),
+        ColorDepth::Ansi256 => Ansi256Color(to_ansi256(color)).into(),
+        ColorDepth::Ansi16 => basic_color(palette, role).into(),
+    };
+    Style::new().fg_color(Some(shade))
+}
+
+fn basic_color(palette: &Palette, role: Role) -> AnsiColor {
+    match palette.sequence(role).as_str() {
+        "34" => AnsiColor::Blue,
+        "94" => AnsiColor::BrightBlue,
+        "31" => AnsiColor::Red,
+        "90" => AnsiColor::BrightBlack,
+        _ => AnsiColor::White,
+    }
+}
+
+fn palette_for(args: &[OsString], vt_ready: bool) -> Palette {
+    let color = asked(args, "--color", "ASTER_BRIDGE_COLOR").unwrap_or(ColorChoice::Auto);
+    let theme = asked(args, "--theme", "ASTER_BRIDGE_THEME").unwrap_or_default();
+    Palette::new(detect_appearance(theme), detect_depth(color, true, vt_ready))
+}
+
+fn asked<T: ValueEnum>(args: &[OsString], flag: &str, variable: &str) -> Option<T> {
+    let mut words = args.iter().filter_map(|arg| arg.to_str());
+    let given = words.find_map(|word| match word.strip_prefix(flag)? {
+        "" => Some(None),
+        rest => rest.strip_prefix('=').map(|value| Some(value.to_string())),
+    });
+    let value = match given {
+        Some(Some(value)) => Some(value),
+        Some(None) => words.next().map(str::to_string),
+        None => std::env::var(variable).ok(),
+    };
+    T::from_str(&value?, true).ok()
 }
 
 #[derive(Args, Debug, Clone)]
@@ -194,8 +263,8 @@ pub enum McpCommand {
     },
     #[command(about = "Hide mail from AI apps, or list what's hidden")]
     Block {
-        #[arg(value_enum, value_name = "TYPE")]
-        kind: Option<BlockKind>,
+        #[arg(value_parser = block_target, value_name = "TYPE", help = "An email address, or sender, folder, label, or codes")]
+        kind: Option<BlockTarget>,
         #[arg(value_name = "NAME", help = "The address, folder, or label")]
         value: Option<String>,
         #[arg(long, value_name = "APP", help = "Hide it from one app only")]
@@ -203,8 +272,8 @@ pub enum McpCommand {
     },
     #[command(about = "Let AI apps see hidden mail again")]
     Unblock {
-        #[arg(value_enum, value_name = "TYPE")]
-        kind: BlockKind,
+        #[arg(value_parser = block_target, value_name = "TYPE", help = "An email address, or sender, folder, label, or codes")]
+        kind: BlockTarget,
         #[arg(value_name = "NAME", help = "The address, folder, or label")]
         value: Option<String>,
         #[arg(long, value_name = "APP", help = "The app that it's hidden from")]
@@ -273,6 +342,21 @@ impl BlockKind {
             BlockKind::Codes => "codes",
         }
     }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BlockTarget {
+    Kind(BlockKind),
+    Address(String),
+}
+
+fn block_target(text: &str) -> Result<BlockTarget, String> {
+    if text.contains('@') {
+        return Ok(BlockTarget::Address(text.to_string()));
+    }
+    BlockKind::from_str(text, true)
+        .map(BlockTarget::Kind)
+        .map_err(|_| "Enter an email address, or one of these: sender, folder, label, codes.".to_string())
 }
 
 #[derive(Subcommand, Debug)]
@@ -376,11 +460,48 @@ pub enum ServiceCommand {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use clap::CommandFactory;
+    use crate::theme::Appearance;
 
     #[test]
     fn cli_definition_is_valid() {
         Cli::command().debug_assert();
+    }
+
+    fn mistake(depth: ColorDepth, args: &[&str]) -> String {
+        let palette = Palette::new(Appearance::Dark, depth);
+        command(palette).try_get_matches_from(args).unwrap_err().render().ansi().to_string()
+    }
+
+    #[test]
+    fn a_mistyped_command_is_answered_in_our_colors() {
+        for args in [["aster-bridge", "mpc"].as_slice(), &["aster-bridge", "mcp", "block", "nothing"]] {
+            let words = mistake(ColorDepth::TrueColor, args);
+            assert!(words.contains("38;2;248;113;113"), "{words:?}");
+            assert!(words.contains("38;2;96;165;250"), "{words:?}");
+            for stock in ["\x1b[32m", "\x1b[33m", "\x1b[31m"] {
+                assert!(!words.contains(stock), "{words:?}");
+            }
+        }
+        assert!(!mistake(ColorDepth::Ansi256, &["aster-bridge", "mpc"]).contains("38;2;"));
+        assert!(!mistake(ColorDepth::None, &["aster-bridge", "mpc"]).contains('\x1b'));
+    }
+
+    #[test]
+    fn a_mistake_keeps_the_colors_you_asked_for() {
+        let depth = |args: &[&str]| {
+            let args: Vec<OsString> = args.iter().map(OsString::from).collect();
+            palette_for(&args, true).depth
+        };
+        assert_eq!(depth(&["aster-bridge", "--color", "never", "mpc"]), ColorDepth::None);
+        assert_eq!(depth(&["aster-bridge", "mpc", "--color=never"]), ColorDepth::None);
+        assert_ne!(depth(&["aster-bridge", "--color", "always", "mpc"]), ColorDepth::None);
+        assert_ne!(depth(&["aster-bridge", "--color=always", "mpc"]), ColorDepth::None);
+    }
+
+    #[test]
+    fn a_wrong_thing_to_block_is_explained() {
+        let words = mistake(ColorDepth::None, &["aster-bridge", "mcp", "block", "nothing"]);
+        assert!(words.contains("Enter an email address, or one of these: sender, folder, label, codes."), "{words}");
     }
 
     #[test]

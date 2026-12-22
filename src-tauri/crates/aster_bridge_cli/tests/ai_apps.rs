@@ -309,6 +309,19 @@ fn only_a_person_gives_an_app_with_an_odd_name_more_access() {
 }
 
 #[test]
+fn an_address_on_its_own_is_blocked_as_a_sender() {
+    let env = Env::new();
+    env.login();
+    let blocked = env.json(&["mcp", "block", "News@Shop.example"]);
+    blocked.expect(0);
+    assert_eq!(blocked.json()["block"]["kind"], "sender");
+    assert_eq!(blocked.json()["block"]["name"], "news@shop.example");
+    env.json(&["mcp", "block", "news@shop.example", "Archive"]).expect(2);
+    env.at_terminal(&["mcp", "unblock", "news@shop.example"], "y").expect(0);
+    assert_eq!(overview(&env)["blocks"], json!([]));
+}
+
+#[test]
 fn only_a_person_removes_a_block() {
     let env = Env::new();
     env.login();
