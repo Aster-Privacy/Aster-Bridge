@@ -101,7 +101,8 @@ fn failure_reason(err: &BridgeError) -> String {
         BridgeError::PlanUpgradeRequired(msg)
         | BridgeError::MessageTooLarge(msg)
         | BridgeError::RecipientKey(msg)
-        | BridgeError::SendingDisabled(msg) => msg.clone(),
+        | BridgeError::SendingDisabled(msg)
+        | BridgeError::SendingLimited(msg) => msg.clone(),
         BridgeError::Network(_) | BridgeError::Io(_) => {
             "Aster Bridge couldn't reach the Aster server.".to_string()
         }
@@ -776,6 +777,47 @@ mod tests {
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.status, "sent");
         assert_eq!(row.attempts, 0);
+    }
+
+    #[tokio::test]
+    async fn a_limited_send_is_kept_and_not_retried() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let (_dir, db) = test_db();
+        let raw = b"Message-ID: <held@client.example>\r\nFrom: me@aster.test\r\nTo: bob@example.com\r\nSubject: invoice\r\n\r\nbody";
+        let id = db.outbox_insert(raw, "me@aster.test", "bob@example.com").unwrap();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = calls.clone();
+        let app = axum::Router::new().route(
+            "/bridge/v1/send",
+            axum::routing::post(move || {
+                seen.fetch_add(1, Ordering::SeqCst);
+                async {
+                    (
+                        axum::http::StatusCode::FORBIDDEN,
+                        axum::Json(serde_json::json!({
+                            "error": "Sending is limited",
+                            "code": "SENDING_LIMITED",
+                            "details": {"can_verify_by_upgrade": true}
+                        })),
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        let row = db.outbox_get(id).unwrap().unwrap();
+        process_one(&row, &stub_session(), &client, &db).await;
+
+        let kept = db.outbox_get(id).unwrap().unwrap();
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(kept.status, "failed");
+        assert_eq!(kept.raw_mime, raw.to_vec());
+        assert_eq!(kept.last_error.as_deref(), Some(crate::error::SENDING_LIMITED_VERIFY_TEXT));
+        assert!(!due_for_automatic_send(&kept));
     }
 
     fn notice_envelope(row: &OutboxRow, reason: &str) -> serde_json::Value {

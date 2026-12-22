@@ -345,6 +345,75 @@ async fn imap_cmd(
 }
 
 #[tokio::test]
+async fn smtp_answers_a_limited_send_with_a_permanent_reply() {
+    use axum::{http::StatusCode, routing::post, Json, Router};
+    for (can_verify, expected) in [
+        (
+            true,
+            "550 5.7.1 Sending is limited. Upgrade to a paid plan to verify your account.\r\n",
+        ),
+        (false, "550 5.7.1 Sending is limited.\r\n"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        db.seed_jmap_mailboxes().unwrap();
+        let passwords = Arc::new(AppPasswords::new(db.clone()));
+        passwords.store("harness", APP_PW).unwrap();
+        let app = Router::new()
+            .route(
+                "/bridge/v1/send",
+                post(move || async move {
+                    (
+                        StatusCode::FORBIDDEN,
+                        Json(serde_json::json!({
+                            "error": "Sending is limited",
+                            "code": "SENDING_LIMITED",
+                            "details": {"can_verify_by_upgrade": can_verify}
+                        })),
+                    )
+                }),
+            )
+            .merge(mock_contacts_routes());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        let port = free_port().await;
+        let addr = format!("127.0.0.1:{}", port);
+        let store = db.clone();
+        tokio::spawn(async move {
+            let _ = crate::smtp::server::run(&addr, stub_session(), client, passwords, store, None).await;
+        });
+        wait_listening(port).await;
+
+        let (r, mut w) = TcpStream::connect(("127.0.0.1", port)).await.unwrap().into_split();
+        let mut reader = BufReader::new(r);
+        smtp_read_reply(&mut reader).await;
+        let auth = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("\0{}\0{}", EMAIL, APP_PW),
+        );
+        let mut reply = String::new();
+        for line in [
+            "EHLO test".to_string(),
+            format!("AUTH PLAIN {}", auth),
+            format!("MAIL FROM:<{}>", EMAIL),
+            "RCPT TO:<bob@example.com>".to_string(),
+            "DATA".to_string(),
+            format!("From: {}\r\nTo: bob@example.com\r\nSubject: hello\r\n\r\nbody\r\n.", EMAIL),
+        ] {
+            w.write_all(format!("{}\r\n", line).as_bytes()).await.unwrap();
+            w.flush().await.unwrap();
+            reply = smtp_read_reply(&mut reader).await;
+        }
+        assert_eq!(reply, expected);
+        assert!(db.outbox_list_pending().unwrap().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn protocol_feature_matrix() {
     let mut cl = Checklist::new();
 

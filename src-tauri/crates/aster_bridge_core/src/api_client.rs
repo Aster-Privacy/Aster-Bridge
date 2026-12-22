@@ -164,6 +164,19 @@ fn legacy_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
             if parsed.get("code").and_then(|v| v.as_str()) == Some(crate::error::SENDING_DISABLED_CODE) {
                 return BridgeError::SendingDisabled(crate::error::SENDING_DISABLED_TEXT.to_string());
             }
+            if parsed.get("code").and_then(|v| v.as_str()) == Some(crate::error::SENDING_LIMITED_CODE) {
+                let can_verify = parsed
+                    .get("details")
+                    .and_then(|details| details.get("can_verify_by_upgrade"))
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(true);
+                let text = if can_verify {
+                    crate::error::SENDING_LIMITED_VERIFY_TEXT
+                } else {
+                    crate::error::SENDING_LIMITED_TEXT
+                };
+                return BridgeError::SendingLimited(text.to_string());
+            }
             if parsed.get("error").and_then(|v| v.as_str()) == Some("plan_upgrade_required") {
                 let msg = parsed
                     .get("message")
@@ -2719,6 +2732,54 @@ mod tests {
             other => panic!("expected SendingDisabled, got {:?}", other),
         }
         assert_eq!(err.to_string(), "Sending from this alias is disabled. First enable it.");
+    }
+
+    async fn limited_send_error(details: serde_json::Value) -> BridgeError {
+        let mut body = serde_json::json!({
+            "error": "Sending is limited",
+            "code": "SENDING_LIMITED"
+        });
+        if !details.is_null() {
+            body["details"] = details;
+        }
+        let app = Router::new().route(
+            "/bridge/v1/send",
+            post(move || {
+                let body = body.clone();
+                async move { (StatusCode::FORBIDDEN, Json(body)).into_response() }
+            }),
+        );
+        let base = spawn(app).await;
+        ApiClient::new_with_base_url(&base)
+            .send_mail("token", &serde_json::json!({"to": ["a@example.com"]}))
+            .await
+            .unwrap_err()
+    }
+
+    #[tokio::test]
+    async fn a_limited_send_explains_how_to_continue() {
+        for details in [
+            serde_json::Value::Null,
+            serde_json::json!({
+                "upgrade_url": "https://app.astermail.org/settings/billing",
+                "can_verify_by_upgrade": true
+            }),
+        ] {
+            let err = limited_send_error(details).await;
+            assert!(matches!(err, BridgeError::SendingLimited(_)), "{:?}", err);
+            assert_eq!(
+                err.to_string(),
+                "Sending is limited. Upgrade to a paid plan to verify your account."
+            );
+            assert!(crate::account_state::classify_error(&err).is_none());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_limited_send_never_suggests_an_upgrade_that_does_not_apply() {
+        let err = limited_send_error(serde_json::json!({"can_verify_by_upgrade": false})).await;
+        assert!(matches!(err, BridgeError::SendingLimited(_)), "{:?}", err);
+        assert_eq!(err.to_string(), "Sending is limited.");
     }
 
     #[tokio::test]
