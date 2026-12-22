@@ -104,12 +104,13 @@ const SENDS_TO_ALLOWED: [Action; 1] = [
     Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written),
 ];
 
-const RISKY_CHANGES: [(Action, AskReason); 18] = [
+const RISKY_CHANGES: [(Action, AskReason); 19] = [
     (Action::ChangeContact(Edit::Removes), AskReason::PermanentDelete),
     (Action::ChangeEvent(Edit::Removes), AskReason::PermanentDelete),
     (Action::ChangeRule(RuleEffect::SortsOldMail), AskReason::OldMail),
     (Action::ChangeAlias(AliasEffect::TurnsOff), AskReason::StopsMail),
     (Action::BlockSender(BlockEffect::Contact), AskReason::StopsMail),
+    (Action::Unsubscribe, AskReason::LeavesAccount),
     (
         Action::SendMail(Recipients::AllKnown, MailContent::WithFiles),
         AskReason::LeavesAccount,

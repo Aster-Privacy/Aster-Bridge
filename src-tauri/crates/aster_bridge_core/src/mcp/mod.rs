@@ -44,6 +44,7 @@ pub mod requests;
 mod senders;
 pub mod setup;
 pub mod text;
+mod unsubscribe;
 
 #[cfg(test)]
 mod aliases_tests;
@@ -147,3 +148,5 @@ pub(crate) fn save_setting(conn: &Connection, key: &str, value: &str) -> rusqlit
     )
     .map(|_| ())
 }
+#[cfg(test)]
+mod unsubscribe_tests;

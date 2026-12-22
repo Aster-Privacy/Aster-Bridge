@@ -2761,6 +2761,27 @@ impl ApiClient {
         Ok(())
     }
 
+    pub async fn one_click_unsubscribe(&self, access_token: &str, url: &str) -> Result<bool> {
+        let resp = self
+            .client
+            .post(format!("{}/mail/v1/subscriptions/proxy-unsubscribe", self.base_url))
+            .bearer_auth(access_token)
+            .json(&serde_json::json!({
+                "method": "one-click",
+                "url": url,
+                "list_unsubscribe_post": "List-Unsubscribe=One-Click",
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let answer: serde_json::Value = resp.json().await?;
+        Ok(answer["success"] == true)
+    }
+
     pub async fn list_blocked_senders(&self, access_token: &str) -> Result<Vec<BlockedSender>> {
         let resp = self
             .client

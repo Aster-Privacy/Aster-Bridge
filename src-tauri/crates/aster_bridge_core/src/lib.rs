@@ -41,6 +41,7 @@ pub mod http_listener;
 pub mod ics;
 pub mod imap;
 pub mod jmap;
+pub mod list_unsubscribe;
 pub mod mcp;
 pub mod message_render;
 pub mod network;

@@ -212,6 +212,11 @@ async fn answer(
         }
         return (StatusCode::OK, Json(json!({"success": true})));
     }
+    if path.ends_with("/subscriptions/proxy-unsubscribe") {
+        let answer = backend.refusal.lock().unwrap().clone();
+        let (status, body) = answer.unwrap_or((200, json!({"success": true, "method": "one-click"})));
+        return (StatusCode::from_u16(status).unwrap(), Json(body));
+    }
     if path.ends_with("/mail/v1/drafts") {
         return (
             StatusCode::OK,
@@ -791,6 +796,7 @@ async fn read_only_and_abilities_refuse_before_anything_happens() {
         ("not_spam", json!({"message_ids": ["m1"]})),
         ("block_mail_from", json!({"addresses": ["ads@shop.test"]})),
         ("unblock_mail_from", json!({"addresses": ["ads@shop.test"]})),
+        ("unsubscribe", json!({"message_id": "m1"})),
         ("delete_forever", json!({"message_ids": ["m1"]})),
     ] {
         let text = office.refused(tool, args).await;
@@ -920,6 +926,7 @@ async fn blocked_mail_is_refused_by_every_change() {
         ("send_mail", json!({"reply_to": "m1", "body": "Hi"})),
         ("save_draft", json!({"reply_to": "m1", "body": "Hi"})),
         ("send_draft", json!({"message_id": "m1"})),
+        ("unsubscribe", json!({"message_id": "m1"})),
     ] {
         let text = office.refused(tool, args).await;
         assert!(text.contains("no message with the ID \"m1\""), "{tool}: {text}");
@@ -1287,7 +1294,7 @@ async fn tools_say_what_they_change() {
             .unwrap_or_else(|| panic!("{name} is missing"));
         (tool.read_only, tool.destructive)
     };
-    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail", "report_spam", "not_spam", "block_mail_from", "unblock_mail_from"] {
+    for name in ["save_draft", "send_mail", "send_draft", "forward_message", "move_mail", "label_mail", "mark_mail", "trash_mail", "report_spam", "not_spam", "block_mail_from", "unblock_mail_from", "unsubscribe"] {
         assert_eq!(hints(name), (false, false), "{name}");
     }
     assert_eq!(hints("delete_forever"), (false, true));

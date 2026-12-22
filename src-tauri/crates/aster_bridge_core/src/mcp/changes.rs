@@ -41,6 +41,7 @@ use super::requests::Preview;
 use super::rules::{self, SavedRule};
 use super::senders::{self, Blocked, SenderBlocks};
 use super::text;
+use super::unsubscribe::{self, Link};
 use crate::address::{meta_address_text, split_address_list};
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -86,6 +87,7 @@ pub(super) enum Job {
     Place(Place),
     BlockSenders(Vec<String>),
     UnblockSenders(Vec<Blocked>),
+    Unsubscribe(Link),
     Tell { text: String, items: usize },
 }
 
@@ -178,6 +180,13 @@ fn message_ids(args: &mut Args) -> Result<Vec<String>, Stop> {
 fn first_own(own: &Own, addresses: &[String]) -> Option<String> {
     let mine = addresses.iter().find(|address| own.holds(address))?;
     own_address(own, mine)
+}
+
+pub(super) fn default_sender(desk: &Desk<'_>, message: &CachedMessage) -> String {
+    let received = addresses_of(message.recipients.as_deref().unwrap_or_default());
+    first_own(desk.own, &received)
+        .or_else(|| first_own(desk.own, &header_people(message, "cc")))
+        .unwrap_or_else(|| desk.own.default.clone())
 }
 
 fn own_address(own: &Own, address: &str) -> Option<String> {
@@ -361,7 +370,7 @@ fn preview(desk: &Desk<'_>, shown: Shown<'_>) -> Result<Preview, Stop> {
     })
 }
 
-fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<String>) -> Result<Preview, Stop> {
+pub(super) fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<String>) -> Result<Preview, Stop> {
     let shown = Shown {
         title,
         from: &letter.from,
@@ -943,6 +952,7 @@ pub(super) async fn carry_out(
         Job::Place(place) => places::carry_out(ctx, place).await,
         Job::BlockSenders(addresses) => senders::save_blocks(ctx, addresses, may_go_on).await,
         Job::UnblockSenders(list) => senders::remove_blocks(ctx, list, may_go_on).await,
+        Job::Unsubscribe(link) => unsubscribe::ask_to_stop(ctx, link).await,
         Job::DeleteAlias { id, address } => aliases::delete(ctx, id, address).await,
         Job::Tell { text, items } => Ok(Answer { text: text.clone(), items: *items }),
     }

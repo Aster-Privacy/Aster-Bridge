@@ -113,6 +113,7 @@ pub enum Action {
     NotSpam,
     BlockSender(BlockEffect),
     UnblockSender,
+    Unsubscribe,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -244,6 +245,7 @@ impl Action {
             Action::NotSpam => "not_spam",
             Action::BlockSender(_) => "block_sender",
             Action::UnblockSender => "unblock_sender",
+            Action::Unsubscribe => "unsubscribe",
         }
     }
 
@@ -253,7 +255,7 @@ impl Action {
             | Action::SearchMail
             | Action::ReadMessage
             | Action::ReadConversation => Ability::ReadMail,
-            Action::SaveDraft | Action::SendMail(..) => Ability::WriteMail,
+            Action::SaveDraft | Action::SendMail(..) | Action::Unsubscribe => Ability::WriteMail,
             Action::MoveMail
             | Action::LabelMail
             | Action::MarkMail
@@ -300,6 +302,7 @@ impl Action {
     pub fn sends_to(self) -> Option<Recipients> {
         match self {
             Action::SendMail(recipients, _) => Some(recipients),
+            Action::Unsubscribe => Some(Recipients::SomeNew),
             _ => None,
         }
     }
@@ -317,6 +320,7 @@ impl Action {
                 | Action::ChangeLabel
                 | Action::BlockSender(_)
                 | Action::UnblockSender
+                | Action::Unsubscribe
         )
     }
 
@@ -339,7 +343,8 @@ impl Action {
             }
             Action::ChangeRule(RuleEffect::TouchesBlocked) => Some(AskReason::OpensBlocked),
             Action::SendMail(_, MailContent::Forwarded | MailContent::WithFiles)
-            | Action::ChangeRule(RuleEffect::ForwardsOrDeletes) => Some(AskReason::LeavesAccount),
+            | Action::ChangeRule(RuleEffect::ForwardsOrDeletes)
+            | Action::Unsubscribe => Some(AskReason::LeavesAccount),
             Action::SendMail(Recipients::SomeNew, _) => Some(AskReason::NewRecipient),
             _ => None,
         }
