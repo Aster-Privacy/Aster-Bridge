@@ -60,7 +60,11 @@ fn changed(from: &str, to: &str) -> String {
 }
 
 fn invited(diary: &Diary, sender: &str, file: &str) {
-    diary.put_letter(Letter { sender, subject: "Invitation: Review", ..LETTER });
+    invited_by(diary, Letter { sender, ..LETTER }, json!({"is_html": false}), file);
+}
+
+fn invited_by(diary: &Diary, letter: Letter<'_>, meta: Value, file: &str) {
+    diary.put_with(Letter { subject: "Invitation: Review", ..letter }, meta);
     diary
         .db
         .replace_message_attachments("m1", &[CachedAttachment {
@@ -579,4 +583,75 @@ async fn a_guest_who_was_not_reached_is_named_and_can_be_invited_alone() {
     diary.ok("send_invitation", json!({"event_id": id, "people": ["lee@else.test"]})).await;
     let sent: Vec<String> = diary.sent()[tried..].iter().map(|one| one["to"].to_string()).collect();
     assert_eq!(sent, [r#"["lee@else.test"]"#]);
+}
+
+fn suspicious_invitations() -> [(&'static str, Value); 3] {
+    let checked = |failed: bool| json!({"is_html": false, "unsubscribe": {"failed_checks": failed}});
+    [
+        ("inbox", checked(true)),
+        ("spam", checked(false)),
+        ("inbox", json!({"is_html": false, "sender_unverified": true})),
+    ]
+}
+
+fn is_warned(question: &Value) -> bool {
+    let shown = question.to_string();
+    shown.contains("Check this") && shown.contains("may be spam or from someone pretending to be the sender")
+}
+
+#[tokio::test]
+async fn a_suspicious_invitation_never_rewrites_a_stored_event() {
+    for (folder, meta) in suspicious_invitations() {
+        let diary = diary().await;
+        diary.add(
+            "Old review",
+            "2025-12-20",
+            json!({"uid": "review@friends.test", "sequence": 1, "organizer_email": ROSA,
+                   "attendees": [{"email": "maya@aster.test", "response": "tentative"}]}),
+        );
+        let before = diary.stored();
+        invited_by(&diary, Letter { folder, ..LETTER }, meta.clone(), &file("REQUEST", &REVIEW));
+        trust(&diary, &[ROSA]);
+        let call = diary.start("respond_to_invitation", answer("accepted"));
+        let question = diary.question().await;
+        assert!(is_warned(&question), "{folder} {meta}: {question}");
+        assert_eq!((diary.stored(), diary.sent().len()), (before, 0));
+        diary.reply_to_question(true, false).await;
+        let reply = finish(call).await;
+        assert!(!reply.failed && reply.text.contains("may be spam"), "{}", reply.text);
+        let event = diary.named("Old review");
+        assert_eq!(event["starts_at"], "2025-12-20T09:00:00.000Z");
+        assert_eq!(event["sequence"], 1);
+        assert_eq!(answer_of(&event, "maya@aster.test"), "accepted");
+        assert_eq!((diary.stored().len(), diary.sent().len()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn a_new_event_from_a_suspicious_invitation_waits_for_the_user() {
+    let diary = diary().await;
+    let [(folder, meta), ..] = suspicious_invitations();
+    invited_by(&diary, Letter { folder, ..LETTER }, meta, &file("REQUEST", &REVIEW));
+    trust(&diary, &[ROSA]);
+    let call = diary.start("respond_to_invitation", answer("accepted"));
+    let question = diary.reply_to_question(false, false).await;
+    assert!(is_warned(&question), "{question}");
+    assert!(finish(call).await.failed);
+    assert_eq!((diary.stored().len(), diary.sent().len()), (0, 0));
+
+    let call = diary.start("respond_to_invitation", answer("accepted"));
+    diary.reply_to_question(true, false).await;
+    assert!(!finish(call).await.failed);
+    assert_eq!((diary.stored().len(), diary.sent().len()), (1, 1));
+}
+
+#[tokio::test]
+async fn an_invitation_that_passed_its_checks_or_has_none_saved_does_not_ask() {
+    for meta in [json!({"is_html": false}), json!({"is_html": false, "unsubscribe": {"failed_checks": false}})] {
+        let diary = diary().await;
+        invited_by(&diary, LETTER, meta, &file("REQUEST", &REVIEW));
+        trust(&diary, &[ROSA]);
+        diary.ok("respond_to_invitation", answer("accepted")).await;
+        assert_eq!((diary.stored().len(), diary.sent().len()), (1, 1));
+    }
 }

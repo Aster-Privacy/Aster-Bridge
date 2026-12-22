@@ -33,6 +33,7 @@ use super::{quotes, text};
 use crate::db::{CachedMessage, Database, JmapMailboxRow};
 use crate::folders::is_custom_label;
 use crate::ics;
+use crate::list_unsubscribe::UnsubscribeHeaders;
 use crate::message_render::{detect_html, sender_unverified};
 use crate::sync::poller::RATCHET_PLACEHOLDER;
 
@@ -575,6 +576,12 @@ pub(super) fn meta_of(message: &CachedMessage) -> serde_json::Value {
         .as_deref()
         .and_then(|raw| serde_json::from_str(raw).ok())
         .unwrap_or_default()
+}
+
+pub(super) fn is_suspicious(message: &CachedMessage) -> bool {
+    let meta = meta_of(message);
+    let failed_checks = UnsubscribeHeaders::from_meta(&meta).is_some_and(|headers| headers.failed_checks);
+    message.folder == "spam" || failed_checks || sender_unverified(&meta)
 }
 
 pub(super) fn body_of(message: &CachedMessage, max_bytes: usize) -> Result<String, &'static str> {

@@ -24,6 +24,7 @@ use super::super::changes::{
     letter_preview, names_sender, own_address, people, send_file, standing, still_allowed,
 };
 use super::super::compose::{self, Attached, Letter};
+use super::super::mail::is_suspicious;
 use super::super::people::addresses_of;
 use super::super::policy::MailContent;
 use super::*;
@@ -212,11 +213,28 @@ struct Answered {
     from: String,
     response: &'static str,
     label: &'static str,
+    is_suspicious: bool,
 }
 
 impl Answered {
     fn is_from_organizer(&self) -> bool {
         self.sender == self.organizer
+    }
+
+    fn can_change_event(&self) -> bool {
+        self.is_from_organizer() && !self.is_suspicious
+    }
+
+    fn warning(&self) -> Option<String> {
+        let mut warnings = Vec::new();
+        if self.is_suspicious {
+            warnings.push("This email may be spam or from someone pretending to be the sender.".to_string());
+        }
+        if !self.is_from_organizer() {
+            let sender = if self.sender.is_empty() { "an unknown sender" } else { &self.sender };
+            warnings.push(format!("This email came from {sender}, but the reply goes to {}.", self.organizer));
+        }
+        (!warnings.is_empty()).then(|| warnings.join(" "))
     }
 }
 
@@ -248,7 +266,7 @@ fn who_answers(
     };
     let senders = addresses_of(message.sender.as_deref().unwrap_or_default());
     let sender = senders.first().map(|one| one.to_lowercase()).unwrap_or_default();
-    Ok(Answered { organizer, sender, me, from, response, label })
+    Ok(Answered { organizer, sender, me, from, response, label, is_suspicious: is_suspicious(message) })
 }
 
 fn new_event(desk: &Desk<'_>, invitation: &Invitation, event: &Event) -> Result<SavedEvent, Stop> {
@@ -286,7 +304,7 @@ fn answered_entry(
     }
     let mut members: Vec<Event> = entry.members().into_iter().cloned().collect();
     let is_newer = sequence_of(incoming) > sequence_of(entry.base());
-    let note = match (is_newer, who.is_from_organizer()) {
+    let note = match (is_newer, who.can_change_event()) {
         (true, true) if members.len() > 1 => {
             return explain(
                 "This invitation changes a repeating event that has its own changes on some dates. The user can \
@@ -357,9 +375,7 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
     preview.fields.push(("Calendar".to_string(), change.to_string()));
     let mut note = format!("The answer to {title} is {}.", who.label);
     let mut content = MailContent::Written;
-    if !who.is_from_organizer() {
-        let sender = if who.sender.is_empty() { "an unknown sender" } else { &who.sender };
-        let warning = format!("This email came from {sender}, but the reply goes to {}.", who.organizer);
+    if let Some(warning) = who.warning() {
         note.push_str(&format!(" {warning}"));
         preview.fields.push(("Check this".to_string(), warning));
         content = MailContent::WithFiles;

@@ -33,7 +33,6 @@ use crate::db::CachedMessage;
 use crate::error::BridgeError;
 use crate::jmap::state::JmapContext;
 use crate::list_unsubscribe::UnsubscribeHeaders;
-use crate::message_render::sender_unverified;
 
 const ONE_CLICK: &str = "List-Unsubscribe=One-Click";
 const LONGEST_TEXT: usize = 500;
@@ -131,10 +130,6 @@ fn note(written: &str) -> Option<Note> {
     })
 }
 
-fn is_suspicious(message: &CachedMessage, headers: &UnsubscribeHeaders) -> bool {
-    message.folder == "spam" || headers.failed_checks || sender_unverified(&mail::meta_of(message))
-}
-
 fn unreadable<T>() -> Result<T, Stop> {
     explain(
         "The unsubscribe details in this email are unusual, so Aster Bridge didn't use them. Nothing was sent. To \
@@ -165,7 +160,7 @@ pub(super) fn unsubscribe(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
         return unreadable();
     };
     let is_one_click = headers.post.as_deref().is_some_and(|post| post.eq_ignore_ascii_case(ONE_CLICK));
-    let suspicious = is_suspicious(&message, &headers);
+    let suspicious = mail::is_suspicious(&message);
     match ways {
         Ways { secure: Some(link), .. } if is_one_click => Ok(by_link(&message, link, suspicious)),
         Ways { note: Some(note), .. } => by_mail(desk, &message, note, suspicious),
