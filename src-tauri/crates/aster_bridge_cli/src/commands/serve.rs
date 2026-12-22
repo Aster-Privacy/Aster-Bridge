@@ -484,12 +484,7 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
     if held.is_some() {
         let user_id = session.user_id.to_string();
         if cached.cache_user_id.as_deref().is_some_and(|owner| owner != user_id) {
-            db.clear_all_user_data().map_err(|e| {
-                CliError::coded(
-                    CODE_CACHE_REBUILD,
-                    format!("Couldn't clear the previous account's cache: {}", e),
-                )
-            })?;
+            common::clear_previous_account(&db, &dir)?;
         }
         common::save_state(&dir, |s| s.cache_user_id = Some(user_id));
     }

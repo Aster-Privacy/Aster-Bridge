@@ -32,6 +32,7 @@ pub fn confirm(question: &str) -> CliResult<bool> {
 }
 
 pub fn choose(question: &str, choices: &[String]) -> CliResult<usize> {
+    keyboard::forget_typed();
     let mut listing = format!("  {}\n\n", question);
     for (index, choice) in choices.iter().enumerate() {
         listing.push_str(&format!("  {:>2}. {}\n", index + 1, choice));

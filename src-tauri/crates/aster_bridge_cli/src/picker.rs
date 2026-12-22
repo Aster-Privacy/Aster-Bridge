@@ -22,7 +22,7 @@
 use std::time::Duration;
 
 use crate::exit::CliResult;
-use crate::keyboard::Keyboard;
+use crate::keyboard::{self, Keyboard};
 use crate::output::{self, terminal_height, terminal_width, truncate_visible, visible_len, Output};
 use crate::prompt;
 
@@ -224,6 +224,7 @@ impl<'a> List<'a> {
             return None;
         }
         let keyboard = Keyboard::open_for_choosing()?;
+        keyboard::forget_typed();
         output::write_stdout_raw("\x1b[?25l");
         Some(Self { out, question, rows, at, keyboard, drawn: Vec::new() })
     }

@@ -205,10 +205,18 @@ pub fn find_known(known: Vec<KnownApp>, name: &str) -> Option<KnownApp> {
     })
 }
 
-struct Edit {
+pub(super) struct Edit {
     target: PathBuf,
     before: Option<String>,
     text: Option<String>,
+}
+
+impl Edit {
+    pub(super) fn undo(&self) {
+        if let (Some(before), Some(text)) = (&self.before, &self.text) {
+            let _ = replace(&self.target, Some(text), before);
+        }
+    }
 }
 
 pub fn as_text(path: &Path) -> Result<String, String> {
@@ -270,8 +278,15 @@ impl KnownApp {
         for file in &self.files {
             self.prepare(file, |text| add_to(file, text))?;
         }
+        let mut saved = Vec::new();
         for file in &self.files {
-            self.edit(file, |text| add_to(file, text))?;
+            match self.apply(file, |text| add_to(file, text)) {
+                Ok(edit) => saved.extend(edit),
+                Err(problem) => {
+                    saved.iter().rev().for_each(Edit::undo);
+                    return Err(problem);
+                }
+            }
         }
         Ok(())
     }
@@ -306,12 +321,20 @@ impl KnownApp {
         file: &Path,
         change: impl Fn(&str) -> Option<Option<String>>,
     ) -> Result<bool, String> {
+        self.apply(file, change).map(|edit| edit.is_some())
+    }
+
+    pub(super) fn apply(
+        &self,
+        file: &Path,
+        change: impl Fn(&str) -> Option<Option<String>>,
+    ) -> Result<Option<Edit>, String> {
         for _ in 0..EDIT_TRIES {
             let Some(edit) = self.prepare(file, &change)? else {
-                return Ok(false);
+                return Ok(None);
             };
             if self.save(&edit)? {
-                return Ok(true);
+                return Ok(Some(edit));
             }
         }
         Err(format!(

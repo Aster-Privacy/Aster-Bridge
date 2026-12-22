@@ -759,12 +759,16 @@ impl Window {
     }
 
     fn run(&self, env: &Env, args: &[&str]) -> Child {
+        self.run_in(env, args, "xterm-256color")
+    }
+
+    fn run_in(&self, env: &Env, args: &[&str], terminal: &str) -> Child {
         let side = || Stdio::from(self.keys.try_clone().unwrap());
         let child = env
             .command(args)
             .env_remove("NO_COLOR")
             .env_remove("CI")
-            .env("TERM", "xterm-256color")
+            .env("TERM", terminal)
             .stdin(side())
             .stdout(side())
             .stderr(side())
@@ -806,6 +810,65 @@ fn keys_pressed_before_a_question_do_not_answer_it() {
     window.press("y\n");
     assert!(child.wait().unwrap().success());
     assert_eq!(overview(&env)["on"], true);
+}
+
+#[cfg(unix)]
+fn choose_an_app_after_early_keys(terminal: &str, keys: &str) {
+    let env = Env::new();
+    env.login();
+    let window = Window::open();
+    window.press(keys);
+    let mut child = window.run_in(&env, &["mcp", "connect"], terminal);
+    let answered = support::wait_until(std::time::Duration::from_secs(4), || child.try_wait().unwrap().is_some());
+    assert!(!answered, "an app was chosen by keys from before the list");
+    assert_eq!(overview(&env)["apps"], json!([]));
+    window.press(keys);
+    assert!(child.wait().unwrap().success());
+    assert_eq!(overview(&env)["apps"].as_array().unwrap().len(), 1);
+}
+
+#[cfg(unix)]
+#[test]
+fn keys_pressed_before_a_list_do_not_choose_an_app() {
+    choose_an_app_after_early_keys("xterm-256color", "\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn keys_pressed_before_a_numbered_list_do_not_choose_an_app() {
+    choose_an_app_after_early_keys("dumb", "1\n");
+}
+
+fn saved_keys(env: &Env) -> usize {
+    std::fs::read_dir(env.data.join("ai_apps")).map_or(0, |files| files.count())
+}
+
+#[test]
+fn signing_out_deletes_the_keys_of_ai_apps_with_the_mail_cache() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    assert_eq!(saved_keys(&env), 1);
+    env.json(&["logout", "--keep-cache"]).expect(0);
+    assert_eq!(saved_keys(&env), 1);
+    env.login();
+    env.json(&["logout"]).expect(0);
+    assert_eq!(saved_keys(&env), 0);
+}
+
+#[test]
+fn signing_in_to_another_account_deletes_the_keys_of_ai_apps() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    env.json(&["logout", "--keep-cache"]).expect(0);
+    let path = env.data.join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    state["cache_user_id"] = json!("8d4f2b1e-3c6a-4e5f-9a7b-1c2d3e4f5a6b");
+    std::fs::write(&path, state.to_string()).unwrap();
+    env.login();
+    assert_eq!(overview(&env)["apps"], json!([]));
+    assert_eq!(saved_keys(&env), 0);
 }
 
 #[cfg(unix)]

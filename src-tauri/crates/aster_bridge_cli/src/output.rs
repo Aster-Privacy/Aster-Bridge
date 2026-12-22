@@ -573,6 +573,10 @@ fn fit_columns(widths: &mut [usize], terminal: Option<usize>) {
     }
 }
 
+const JOINER: char = '\u{200d}';
+const EMOJI_STYLE: char = '\u{fe0f}';
+const DRAWN_NARROW: [char; 3] = ['\u{2713}', '\u{2717}', '\u{2726}'];
+
 pub fn truncate_visible(text: &str, width: usize) -> String {
     if visible_len(text) <= width {
         return text.to_string();
@@ -581,6 +585,7 @@ pub fn truncate_visible(text: &str, width: usize) -> String {
     let mut visible = 0usize;
     let mut inside = false;
     let mut colored = false;
+    let mut before = None;
     for character in text.chars() {
         if character == '\x1b' {
             inside = true;
@@ -595,13 +600,15 @@ pub fn truncate_visible(text: &str, width: usize) -> String {
             }
             continue;
         }
-        let columns = char_columns(character);
+        let columns = columns_after(before, character);
         if visible + columns + 1 > width {
+            kept.truncate(kept.trim_end_matches(JOINER).len());
             kept.push('\u{2026}');
             break;
         }
         kept.push(character);
         visible += columns;
+        before = Some(character);
     }
     if colored {
         kept.push_str("\x1b[0m");
@@ -724,6 +731,7 @@ pub fn envelope(value: Value) -> String {
 pub fn visible_len(text: &str) -> usize {
     let mut count = 0;
     let mut in_escape = false;
+    let mut before = None;
     for c in text.chars() {
         if in_escape {
             if c == 'm' {
@@ -732,20 +740,45 @@ pub fn visible_len(text: &str) -> usize {
         } else if c == '\x1b' {
             in_escape = true;
         } else {
-            count += char_columns(c);
+            count += columns_after(before, c);
+            before = Some(c);
         }
     }
     count
 }
 
-pub fn char_columns(character: char) -> usize {
+fn columns_after(before: Option<char>, character: char) -> usize {
+    match before {
+        Some(before) if character == EMOJI_STYLE && char_columns(before) == 1 => 1,
+        _ => char_columns(character),
+    }
+}
+
+fn char_columns(character: char) -> usize {
     let point = u32::from(character);
-    if character == '\u{200d}' || (0x0300..=0x036f).contains(&point) {
+    if character == JOINER || matches!(point, 0x0300..=0x036f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f) {
         return 0;
+    }
+    if DRAWN_NARROW.contains(&character) {
+        return 1;
     }
     let wide = matches!(
         point,
         0x1100..=0x115f
+            | 0x231a..=0x231b
+            | 0x2328..=0x232a
+            | 0x23cf
+            | 0x23e9..=0x23fa
+            | 0x25aa..=0x25ab
+            | 0x25b6
+            | 0x25c0
+            | 0x25fb..=0x25fe
+            | 0x2600..=0x27bf
+            | 0x2934..=0x2935
+            | 0x2b05..=0x2b07
+            | 0x2b1b..=0x2b1c
+            | 0x2b50
+            | 0x2b55
             | 0x2e80..=0x303e
             | 0x3041..=0x33ff
             | 0x3400..=0x4dbf
@@ -756,8 +789,7 @@ pub fn char_columns(character: char) -> usize {
             | 0xfe30..=0xfe6f
             | 0xff00..=0xff60
             | 0xffe0..=0xffe6
-            | 0x1f300..=0x1f64f
-            | 0x1f680..=0x1f9ff
+            | 0x1f000..=0x1faff
             | 0x20000..=0x3fffd
     );
     if wide {
@@ -767,13 +799,43 @@ pub fn char_columns(character: char) -> usize {
     }
 }
 
+fn belongs_with(before: char, character: char, keeps_emoji_whole: bool) -> bool {
+    let is_skin_tone = ('\u{1f3fb}'..='\u{1f3ff}').contains(&character);
+    char_columns(character) == 0
+        || (keeps_emoji_whole && (before == JOINER || (is_skin_tone && char_columns(before) == 2)))
+}
+
+fn pieces(text: &str, keeps_emoji_whole: bool) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut before = None;
+    for (at, character) in text.char_indices() {
+        if before.is_some_and(|before| !belongs_with(before, character, keeps_emoji_whole)) {
+            found.push(&text[start..at]);
+            start = at;
+        }
+        before = Some(character);
+    }
+    if start < text.len() {
+        found.push(&text[start..]);
+    }
+    found
+}
+
 pub fn wrapped(line: &str, room: usize) -> Vec<String> {
     let mut rows = Vec::new();
     let mut row = String::new();
     let mut used = 0;
-    for letter in line.chars() {
-        let columns = char_columns(letter);
-        if used + columns > room {
+    let fitting = pieces(line, true).into_iter().flat_map(|piece| {
+        if visible_len(piece) > room {
+            pieces(piece, false)
+        } else {
+            vec![piece]
+        }
+    });
+    for piece in fitting {
+        let columns = visible_len(piece);
+        while used > 0 && used + columns > room {
             let rest = match row.rfind(' ') {
                 Some(space) if space > 0 => row.split_off(space + 1),
                 _ => String::new(),
@@ -781,7 +843,7 @@ pub fn wrapped(line: &str, room: usize) -> Vec<String> {
             rows.push(std::mem::replace(&mut row, rest).trim_end().to_string());
             used = visible_len(&row);
         }
-        row.push(letter);
+        row.push_str(piece);
         used += columns;
     }
     rows.push(row);
@@ -995,6 +1057,45 @@ mod tests {
         assert_eq!(truncate_visible("hello", 4), "hel\u{2026}");
         assert_eq!(visible_len(&truncate_visible("hello world", 6)), 6);
         assert_eq!(truncate_visible("hello", 0), "\u{2026}");
+    }
+
+    #[test]
+    fn emoji_take_the_room_a_terminal_may_give_them() {
+        for wide in ["\u{2705}", "\u{1fa77}", "\u{26a0}\u{fe0f}", "\u{a9}\u{fe0f}", "1\u{fe0f}\u{20e3}", "\u{4f60}", "\u{1f7e2}", "\u{2b50}", "\u{231a}"] {
+            assert!(visible_len(wide) >= 2, "{wide}");
+        }
+        assert_eq!(visible_len("\u{2705} \u{4f60}\u{597d}"), 7);
+        assert_eq!(visible_len("\u{2764}\u{fe0f}"), 2);
+        assert_eq!(visible_len("e\u{301}"), 1);
+        for drawn in ["\u{2713}", "\u{2717}", "\u{2726}", "\u{25cf}", "\u{203a}", "\u{2191}", "\u{2502}"] {
+            assert_eq!(visible_len(drawn), 1, "{drawn}");
+        }
+    }
+
+    #[test]
+    fn wrapped_text_stays_inside_its_room() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let endless = "\u{1f468}\u{200d}".repeat(20);
+        for piece in ["\u{2705}", "\u{1fa77}", "\u{26a0}\u{fe0f}", "\u{a9}\u{fe0f}", "\u{4f60}", "\u{1f44d}\u{1f3fd}", family, &endless] {
+            for text in [piece.repeat(15), format!("To {}", format!("{piece} ").repeat(15))] {
+                let rows = wrapped(&text, 11);
+                assert!(rows.len() > 1);
+                let without_spaces = |text: &str| text.replace(' ', "");
+                assert_eq!(without_spaces(&rows.concat()), without_spaces(&text));
+                for row in rows {
+                    assert!(visible_len(&row) <= 11, "{row}");
+                    assert!(!row.starts_with(['\u{fe0f}', '\u{200d}', '\u{1f3fd}']), "{row:?}");
+                }
+            }
+        }
+        assert_eq!(wrapped(&"\u{2705}".repeat(4), 4), ["\u{2705}\u{2705}", "\u{2705}\u{2705}"]);
+    }
+
+    #[test]
+    fn a_joined_emoji_moves_to_the_next_line_in_one_piece() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(wrapped(&format!("abcdefgh{family}"), 10), ["abcdefgh", family]);
+        assert_eq!(truncate_visible(&format!("ab{family}cd"), 6), "ab\u{1f468}\u{2026}");
     }
 
     #[test]

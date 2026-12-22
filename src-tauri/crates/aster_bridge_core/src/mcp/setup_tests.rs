@@ -304,6 +304,38 @@ fn the_file_from_before_the_change_is_kept() {
     assert_eq!(read(&backup), "{\"theme\": \"light\"}");
 }
 
+fn with_a_second_file_that_cannot_be_saved(computer: &Computer) -> (KnownApp, PathBuf) {
+    let mut app = computer.app("cursor");
+    let second = computer.dir.path().join("second.json");
+    fs::write(&second, "{}").unwrap();
+    fs::create_dir_all(computer.dir.path().join("second.json.aster-backup")).unwrap();
+    app.files.push(second.clone());
+    (app, second)
+}
+
+#[test]
+fn a_setup_that_fails_halfway_brings_back_the_earlier_entry() {
+    let computer = computer();
+    let path = computer.seed("cursor", "{\"theme\": \"dark\"}");
+    computer.app("cursor").add(&entry(OTHER_ID)).unwrap();
+    let before = read(&path);
+    let (app, second) = with_a_second_file_that_cannot_be_saved(&computer);
+    assert!(app.add(&entry(ID)).unwrap_err().contains("second.json"));
+    assert_eq!(read(&path), before);
+    assert_eq!(read(&second), "{}");
+}
+
+#[test]
+fn undoing_a_setup_keeps_what_the_app_wrote_since() {
+    let computer = computer();
+    let path = computer.seed("cursor", "{}");
+    let app = computer.app("cursor");
+    let edit = app.apply(&path, |_| Some(Some("{\"ours\": true}".to_string()))).unwrap().unwrap();
+    fs::write(&path, "{\"theme\": \"light\"}").unwrap();
+    edit.undo();
+    assert_eq!(read(&path), "{\"theme\": \"light\"}");
+}
+
 #[test]
 fn a_change_the_app_makes_at_the_same_moment_is_kept() {
     let computer = computer();
