@@ -237,8 +237,15 @@ pub(in crate::mcp) fn find_free_time(desk: &Desk<'_>, mut args: Args) -> Result<
         }
     };
     text.push_str(&format!("\nTimes are in {}.", zone.name()));
-    if let Some((next, _)) = free.get(items) {
-        text.push_str(&format!("\nThere is more. To continue, use \"from\": \"{}\".", local(*next, zone).date()));
+    if let Some(&(next, _)) = free.get(items) {
+        let next = local(next, zone).date();
+        text.push_str(&match next > local(free[0].0, zone).date() {
+            true => format!("\nThere is more. To continue, use \"from\": \"{next}\"."),
+            false => format!(
+                "\nThere is more on {next}. To see it, use a higher \"limit\", up to {MOST_SLOTS}, or a later \
+                 \"day_start\"."
+            ),
+        });
     }
     if is_unsure {
         text.push_str("\nSome events couldn't be checked, so a slot may not be free.");

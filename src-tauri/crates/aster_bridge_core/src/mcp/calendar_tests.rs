@@ -1087,6 +1087,19 @@ async fn an_unclear_search_for_free_time_is_explained() {
 }
 
 #[tokio::test]
+async fn more_free_time_on_the_same_day_needs_a_higher_limit() {
+    let diary = diary().await;
+    diary.add("Standup", "2025-12-22", json!({
+        "starts_at": "2025-12-22T10:00:00.000Z", "ends_at": "2025-12-22T10:30:00.000Z"
+    }));
+    let args = json!({"minutes": 30, "from": "2025-12-22", "to": "2025-12-22", "limit": 1});
+    let text = diary.ok("find_free_time", args).await;
+    assert_eq!(slots(&text).len(), 1, "{text}");
+    assert!(text.contains("There is more") && text.contains("\"limit\"") && text.contains("\"day_start\""), "{text}");
+    assert!(!text.contains("\"from\""), "{text}");
+}
+
+#[tokio::test]
 async fn a_long_list_of_free_time_says_where_to_continue() {
     let diary = diary().await;
     let args = json!({"minutes": 60, "from": "2025-12-22", "to": "2026-01-30", "limit": 3});
