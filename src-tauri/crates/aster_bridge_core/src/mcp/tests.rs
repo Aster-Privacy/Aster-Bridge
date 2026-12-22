@@ -923,3 +923,96 @@ fn signing_out_forgets_everything() {
         assert!(activity::since(&db, 0, 0, 50).unwrap().is_empty());
     }
 }
+
+#[test]
+fn codes_are_recognized_in_many_languages() {
+    for text in [
+        "Enter 482913 to sign in",
+        "Enter 482-913 on the sign-in page",
+        "Use 4829 to log in to Example",
+        "Type A7K9Q2 to verify your account",
+        "Introduce 482913 para iniciar sesión",
+        "Saisissez 482913 pour vous connecter",
+        "Tu código es 482913",
+        "Contraseña de un solo uso: 482913",
+        "Votre code est 482 913",
+        "Mot de passe à usage unique : 482913",
+        "Ihr Einmalpasswort lautet 482913",
+        "482913 ist dein Anmeldecode",
+        "Il tuo codice è 482913",
+        "Password monouso: 482913",
+        "Seu código é 482913",
+        "Código de verificação: 482913",
+        "Je verificatiecode is 482913",
+        "Eenmalig wachtwoord: 482913",
+        "Twój kod to 482913",
+        "Hasło jednorazowe: 482913",
+        "Din kod är 482913",
+        "Ditt engångslösenord: 482913",
+        "Doğrulama kodunuz: 482913",
+        "Tek kullanımlık şifre: 482913",
+        "Ваш код: 482913",
+        "Одноразовый пароль 482913",
+        "Ваш код підтвердження: 482913",
+        "Одноразовий пароль: 482913",
+        "ワンタイムパスワードは482913です",
+        "コード：４８２９１３",
+        "动态密码482913，5分钟内有效",
+        "一次性密碼為482913",
+        "인증번호는 482913입니다",
+        "일회용 비밀번호: 482913",
+        "رمز التحقق هو 482913",
+        "رمزك هو ٤٨٢٩١٣",
+        "आपका कोड 482913 है",
+        "सत्यापन कोड: ४८२९१३",
+    ] {
+        assert!(blocks::looks_like_code("Hello", text), "{text}");
+    }
+}
+
+#[test]
+fn ordinary_numbers_are_not_codes_in_any_language() {
+    for text in [
+        "Enter 2026 with a smile",
+        "Use 4829 bricks to build the wall",
+        "Enter the draw to win 5000 points",
+        "Your order 482913 has shipped to 90210",
+        "Our postal code is 90210",
+        "Use promo code 482913 at checkout",
+        "Factura 482913, código postal 28013 Madrid",
+        "Código de descuento 2026 para tu pedido 482913",
+        "Código promocional VERANO2026",
+        "Commande 482913, code postal 75011 Paris",
+        "Code promo 2026, -20 % sur la facture 482913",
+        "Code de réduction 4829",
+        "Rechnung 482913 vom 18.12.2026, PLZ 10115 Berlin",
+        "Gutscheincode SOMMER2026 bis 31.12.2026",
+        "Fattura 482913, codice postale 00184 Roma",
+        "Codice sconto 2026",
+        "Código de rastreio 482913",
+        "Factuur 482913, postcode 1012 AB",
+        "Faktura 482913, kod pocztowy 00-950",
+        "Kod rabatowy 2026",
+        "Faktura 482913, postnummer 11122, rabattkod 2026",
+        "Posta kodu 34000, fatura 482913",
+        "İndirim kodu 2026",
+        "Заказ 482913, промокод 2026, индекс 101000",
+        "Код товара 482913",
+        "Рахунок 482913, код знижки 2026",
+        "ご注文番号 482913、合計 12800円",
+        "クーポンコード 2026",
+        "コードレス掃除機 12800円",
+        "订单482913，邮政编码100000",
+        "할인 코드 2026, 주문 482913",
+        "우편번호 04524",
+        "الرمز البريدي 11564",
+        "रसीद 482913, पिन कोड 110001",
+        "प्रोमो कोड 482913",
+        "Dein Code gilt bis 31.12.2026",
+        "Tu código vence el 2026-12-31",
+        "Votre code est utile, appelez le +33 1 42 68 53 00",
+        "Twój kod daje rabat, zapłacisz 1299 zł",
+    ] {
+        assert!(!blocks::looks_like_code("Hello", text), "{text}");
+    }
+}
