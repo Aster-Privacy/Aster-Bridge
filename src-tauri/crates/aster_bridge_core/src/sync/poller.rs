@@ -2445,25 +2445,42 @@ fn open_with_sets(
     account: &[crate::crypto::ratchet::RatchetReceiverKeys],
     derived: &[crate::crypto::ratchet::RatchetReceiverKeys],
     msg: &crate::crypto::ratchet::RatchetMessage,
-) -> Option<OpenedBootstrap> {
-    if let Some(plaintext) = crate::crypto::ratchet::decrypt_with_key_sets(account, msg) {
-        return Some(OpenedBootstrap {
-            plaintext,
-            account_keys: true,
-            account_bound: false,
-        });
-    }
-    crate::crypto::ratchet::decrypt_with_key_sets(derived, msg).map(|plaintext| OpenedBootstrap {
-        plaintext,
-        account_keys: false,
-        account_bound: false,
-    })
+) -> BootstrapOpening {
+    crate::crypto::ratchet::single_opening(
+        [(account, true), (derived, false)],
+        |(sets, account_keys)| {
+            let opened = crate::crypto::ratchet::decrypt_with_every_key_set(sets, msg)?;
+            Ok(opened.map(|plaintext| OpenedBootstrap {
+                plaintext,
+                account_keys,
+                account_bound: false,
+            }))
+        },
+        same_opened_text,
+    )
+}
+
+type BootstrapOpening = std::result::Result<Option<OpenedBootstrap>, crate::crypto::ratchet::AmbiguousOpening>;
+
+fn same_opened_text(first: &OpenedBootstrap, next: &OpenedBootstrap) -> bool {
+    first.plaintext == next.plaintext
 }
 
 enum BootstrapOutcome {
     Opened(OpenedBootstrap),
     Sealed,
     SenderKeyUnverified,
+    Ambiguous,
+}
+
+impl From<BootstrapOpening> for BootstrapOutcome {
+    fn from(opening: BootstrapOpening) -> Self {
+        match opening {
+            Ok(Some(opened)) => Self::Opened(opened),
+            Ok(None) => Self::Sealed,
+            Err(crate::crypto::ratchet::AmbiguousOpening) => Self::Ambiguous,
+        }
+    }
 }
 
 fn fingerprint_bytes(fingerprint: &str) -> Option<Vec<u8>> {
@@ -2566,16 +2583,25 @@ async fn open_account_bound(
     }
     let responders = own_owner_fingerprints(ctx);
     let pq_identities = own_pq_identities(ctx, address).await;
-    for binding in account_bound_candidates(&initiator, &responders, &pq_identities) {
-        msg.binding = Some(binding);
-        if let Some(mut opened) = open_bootstrap(ctx, msg, address).await {
-            msg.binding = None;
-            opened.account_bound = true;
-            return BootstrapOutcome::Opened(opened);
-        }
-    }
+    let bindings = account_bound_candidates(&initiator, &responders, &pq_identities);
+    let pq_secrets = bootstrap_pq_secrets(ctx, msg.pq_key_id, address).await;
+    let opened = crate::crypto::ratchet::single_opening(
+        bindings,
+        |binding| {
+            msg.binding = Some(binding);
+            open_bootstrap(ctx, msg, address, pq_secrets.as_deref())
+        },
+        same_opened_text,
+    );
     msg.binding = None;
-    BootstrapOutcome::Sealed
+    opened
+        .map(|opened| {
+            opened.map(|opened| OpenedBootstrap {
+                account_bound: true,
+                ..opened
+            })
+        })
+        .into()
 }
 
 async fn try_bootstrap(
@@ -2593,9 +2619,7 @@ async fn try_bootstrap(
         return BootstrapOutcome::Sealed;
     };
     if msg.x3dh_version != Some(crate::crypto::ratchet::X3DH_VERSION_ACCOUNT_BOUND) {
-        return try_bootstrap_unbound(ctx, msg, address, consume_one_time)
-            .await
-            .map_or(BootstrapOutcome::Sealed, BootstrapOutcome::Opened);
+        return try_bootstrap_unbound(ctx, msg, address, consume_one_time).await;
     }
     let Some(one_time_key_id) = msg.opk_id else {
         return open_account_bound(ctx, &mut msg, address, sender_email).await;
@@ -2634,12 +2658,15 @@ async fn try_bootstrap_unbound(
     mut msg: crate::crypto::ratchet::RatchetMessage,
     address: &str,
     consume_one_time: bool,
-) -> Option<OpenedBootstrap> {
+) -> BootstrapOutcome {
     if msg.x3dh_version != Some(crate::crypto::ratchet::X3DH_VERSION_ONE_TIME_BOUND) {
-        return open_bootstrap(ctx, &mut msg, address).await;
+        let pq_secrets = bootstrap_pq_secrets(ctx, msg.pq_key_id, address).await;
+        return open_bootstrap(ctx, &mut msg, address, pq_secrets.as_deref()).into();
     }
-    let one_time_key_id = msg.opk_id?;
-    let one_time_secret = crate::crypto::one_time_prekeys::load_one_time_secret(
+    let Some(one_time_key_id) = msg.opk_id else {
+        return BootstrapOutcome::Sealed;
+    };
+    let Some(one_time_secret) = crate::crypto::one_time_prekeys::load_one_time_secret(
         ctx.client,
         ctx.access_token,
         ctx.our_email,
@@ -2647,13 +2674,17 @@ async fn try_bootstrap_unbound(
         ctx.sync_keys,
         one_time_key_id,
     )
-    .await?;
+    .await
+    else {
+        return BootstrapOutcome::Sealed;
+    };
+    let pq_secrets = bootstrap_pq_secrets(ctx, msg.pq_key_id, address).await;
     msg.opk_secret = Some(one_time_secret.to_vec());
-    let opened = open_bootstrap(ctx, &mut msg, address).await;
+    let outcome = BootstrapOutcome::from(open_bootstrap(ctx, &mut msg, address, pq_secrets.as_deref()));
     if let Some(mut s) = msg.opk_secret.take() {
         s.zeroize();
     }
-    if consume_one_time && opened.is_some() {
+    if consume_one_time && matches!(outcome, BootstrapOutcome::Opened(_)) {
         crate::crypto::one_time_prekeys::consume_one_time_secret(
             ctx.client,
             ctx.access_token,
@@ -2662,39 +2693,47 @@ async fn try_bootstrap_unbound(
         )
         .await;
     }
-    opened
+    outcome
 }
 
-async fn open_bootstrap(
+async fn bootstrap_pq_secrets(
+    ctx: &InternalDecryptContext<'_>,
+    key_id: Option<i32>,
+    address: &str,
+) -> Option<Vec<Zeroizing<Vec<u8>>>> {
+    let key_id = key_id?;
+    let mut secrets = fetch_pq_secrets(ctx, key_id).await;
+    if key_id == crate::crypto::ratchet::PQ_IDENTITY_KEY_ID {
+        for secret in ctx.recovery.address_keys.pq_secrets(address) {
+            if !secrets.iter().any(|s| s.as_slice() == secret.as_slice()) {
+                secrets.push(secret);
+            }
+        }
+    }
+    Some(secrets)
+}
+
+fn open_bootstrap(
     ctx: &InternalDecryptContext<'_>,
     msg: &mut crate::crypto::ratchet::RatchetMessage,
     address: &str,
-) -> Option<OpenedBootstrap> {
+    pq_secrets: Option<&[Zeroizing<Vec<u8>>]>,
+) -> BootstrapOpening {
     let mut derived = ctx.recovery.address_keys.receiver_key_sets(address);
-    let opened = match msg.pq_key_id {
+    let opened = match pq_secrets {
         None => open_with_sets(ctx.ratchet_keys, &derived, &*msg),
-        Some(key_id) => {
-            let mut secrets = fetch_pq_secrets(ctx, key_id).await;
-            if key_id == crate::crypto::ratchet::PQ_IDENTITY_KEY_ID {
-                for secret in ctx.recovery.address_keys.pq_secrets(address) {
-                    if !secrets.iter().any(|s| s.as_slice() == secret.as_slice()) {
-                        secrets.push(secret);
-                    }
-                }
-            }
-            let mut opened = None;
-            for secret in secrets {
+        Some(secrets) => crate::crypto::ratchet::single_opening(
+            secrets,
+            |secret| {
                 msg.pq_secret = Some(secret.to_vec());
-                opened = open_with_sets(ctx.ratchet_keys, &derived, &*msg);
+                let opened = open_with_sets(ctx.ratchet_keys, &derived, &*msg);
                 if let Some(mut s) = msg.pq_secret.take() {
                     s.zeroize();
                 }
-                if opened.is_some() {
-                    break;
-                }
-            }
-            opened
-        }
+                opened
+            },
+            same_opened_text,
+        ),
     };
     for set in derived.iter_mut() {
         set.zeroize();
@@ -3394,6 +3433,10 @@ async fn try_decrypt_internal_mail(
                     );
                     return None;
                 }
+                BootstrapOutcome::Ambiguous => {
+                    tracing::warn!("ratchet message {} does not open to one text; left sealed", item.id);
+                    return None;
+                }
                 BootstrapOutcome::Sealed => failed_steps.push("bootstrap"),
             }
         }
@@ -3403,26 +3446,27 @@ async fn try_decrypt_internal_mail(
         if !sender_identity.is_empty() && attempt.data.get("recovery").is_some() {
             let conversation =
                 crate::crypto::ratchet_recovery::conversation_id(&attempt.address, &sender_email);
-            let lane = crate::crypto::ratchet_recovery::decrypt_via_recovery_lane(
-                attempt.data,
-                &conversation,
-                sender_identity,
-                &ctx.recovery.lane_candidates,
-            )
-            .map(|plaintext| (plaintext, true))
-            .or_else(|| {
-                let mut derived = ctx.recovery.address_keys.lane_candidates(&attempt.address);
-                let result = crate::crypto::ratchet_recovery::decrypt_via_recovery_lane(
-                    attempt.data,
-                    &conversation,
-                    sender_identity,
-                    &derived,
-                );
-                for candidate in derived.iter_mut() {
-                    candidate.zeroize();
-                }
-                result.map(|plaintext| (plaintext, false))
-            });
+            let mut derived = ctx.recovery.address_keys.lane_candidates(&attempt.address);
+            let lane = crate::crypto::ratchet::single_opening(
+                [(ctx.recovery.lane_candidates.as_slice(), true), (derived.as_slice(), false)],
+                |(candidates, account_keys)| {
+                    let opened = crate::crypto::ratchet_recovery::decrypt_via_every_recovery_lane(
+                        attempt.data,
+                        &conversation,
+                        sender_identity,
+                        candidates,
+                    )?;
+                    Ok(opened.map(|plaintext| (plaintext, account_keys)))
+                },
+                |first, next| first.0 == next.0,
+            );
+            for candidate in derived.iter_mut() {
+                candidate.zeroize();
+            }
+            let Ok(lane) = lane else {
+                tracing::warn!("ratchet message {} does not open to one text; left sealed", item.id);
+                return None;
+            };
             if let Some((plaintext, account_keys)) = lane {
                 let accepted = recovery_copy_key(attempt.data)
                     .is_some_and(|key| matches!(ctx.db.claim_recovery_copy(ctx.account_id, &key, &item.id), Ok(true)));
@@ -7322,6 +7366,59 @@ mod tests {
         let opened = fetch_pq_secret_with(&recovery, &client, 4105).await;
         assert_eq!(opened.len(), 1);
         assert_eq!(opened[0].as_slice(), secret.as_slice());
+    }
+
+    #[test]
+    fn a_message_is_left_sealed_unless_it_opens_to_one_text() {
+        let opened = |text: &str, account_keys: bool| OpenedBootstrap {
+            plaintext: text.to_string(),
+            account_keys,
+            account_bound: false,
+        };
+        let outcome = |openings: Vec<Option<OpenedBootstrap>>| {
+            BootstrapOutcome::from(crate::crypto::ratchet::single_opening(openings, Ok, same_opened_text))
+        };
+
+        assert!(matches!(outcome(vec![None]), BootstrapOutcome::Sealed));
+        assert!(matches!(
+            outcome(vec![Some(opened("a", true)), Some(opened("b", false))]),
+            BootstrapOutcome::Ambiguous
+        ));
+        assert!(matches!(
+            outcome(vec![Some(opened("a", true)), None, Some(opened("a", false))]),
+            BootstrapOutcome::Opened(OpenedBootstrap { account_keys: true, .. })
+        ));
+    }
+
+    #[test]
+    fn keys_held_by_the_account_and_an_address_open_the_same_message() {
+        use p256::elliptic_curve::sec1::ToSec1Point;
+
+        let public = |key: &p256::SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
+        let identity = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let prekey = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let sender = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let keys = [crate::crypto::ratchet::RatchetReceiverKeys {
+            identity_secret_d: identity.to_bytes().to_vec(),
+            signed_prekey_secret_d: prekey.to_bytes().to_vec(),
+            signed_prekey_public: public(&prekey),
+        }];
+        let message = crate::crypto::ratchet::encrypt_bootstrap_versioned(
+            sender.to_bytes().as_slice(),
+            &public(&identity),
+            &public(&prekey),
+            None,
+            None,
+            crate::crypto::ratchet::X3DH_VERSION_KEY_BOUND,
+            "hello",
+        )
+        .unwrap();
+
+        for (account, derived, account_keys) in [(&keys[..], &keys[..], true), (&keys[..0], &keys[..], false)] {
+            let opened = open_with_sets(account, derived, &message).unwrap().unwrap();
+            assert_eq!(opened.plaintext, "hello");
+            assert_eq!(opened.account_keys, account_keys);
+        }
     }
 
     async fn open_one_time_bound_with(

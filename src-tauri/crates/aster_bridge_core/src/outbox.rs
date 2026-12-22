@@ -825,7 +825,7 @@ mod tests {
             .unwrap()
             .with_timezone(&chrono::Utc);
         let notice = failed_send_notice(row, reason, now);
-        let message = crate::imap::append::build_imported_message(&notice, "inbox", None, now)
+        let message = crate::imap::append::build_imported_message(&notice, "inbox", None, now, "identity-key-for-notice")
             .expect("the failure notice did not parse");
         assert!(message.message_id.starts_with("failed-send-1-"));
         assert_eq!(message.item_type, "received");

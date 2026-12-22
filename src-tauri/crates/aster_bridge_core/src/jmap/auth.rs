@@ -32,15 +32,26 @@ const PEER_TABLE_MAX: usize = 4096;
 const PEER_SLOT_WAIT: Duration = Duration::from_secs(5);
 const BASIC_REALM: &str = r#"Basic realm="Aster Bridge", charset="UTF-8""#;
 
+#[cfg(not(test))]
 fn auth_throttle() -> &'static Mutex<(u32, Instant)> {
     static STATE: OnceLock<Mutex<(u32, Instant)>> = OnceLock::new();
     STATE.get_or_init(|| Mutex::new((0, Instant::now())))
+}
+
+#[cfg(test)]
+fn auth_throttle() -> &'static Mutex<(u32, Instant)> {
+    thread_local! {
+        static STATE: &'static Mutex<(u32, Instant)> =
+            Box::leak(Box::new(Mutex::new((0, Instant::now()))));
+    }
+    STATE.with(|state| *state)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum FailureKey {
     Peer(IpAddr),
     Local([u8; 16]),
+    Repeat(IpAddr, [u8; 16]),
 }
 
 fn is_local_peer(peer: IpAddr) -> bool {
@@ -89,6 +100,10 @@ fn failure_key(peer: IpAddr, user: &str, pass: &str) -> FailureKey {
     } else {
         FailureKey::Peer(peer_bucket(peer))
     }
+}
+
+fn repeat_key(peer: IpAddr, user: &str, pass: &str) -> Option<FailureKey> {
+    (!is_local_peer(peer)).then(|| FailureKey::Repeat(peer_bucket(peer), credential_tag(user, pass)))
 }
 
 struct PeerEntry {
@@ -167,7 +182,6 @@ fn make_room(table: &mut HashMap<FailureKey, PeerEntry>, key: FailureKey) -> boo
     }
 }
 
-#[cfg(test)]
 fn register_peer_failure(key: FailureKey) -> u32 {
     let mut table = peer_table();
     if !make_room(&mut table, key) {
@@ -207,21 +221,36 @@ tokio::task_local! {
 }
 
 pub(crate) async fn check_mail_attempt(
+    user: &str,
+    pass: &str,
     verify: impl std::future::Future<Output = VerifyOutcome>,
 ) -> VerifyOutcome {
     let Ok(peer) = MAIL_PEER.try_with(|ip| *ip) else {
         return verify.await;
     };
-    let Reservation::Granted(slot) = try_reserve(FailureKey::Peer(peer_bucket(peer))) else {
-        return VerifyOutcome::Busy;
+    let key = failure_key(peer, user, pass);
+    let repeat = repeat_key(peer, user, pass);
+    if !peer_blocked(key) && repeat.is_some_and(peer_blocked) {
+        return VerifyOutcome::NoMatch;
+    }
+    let slot = match wait_for_slot(key).await {
+        Ok(slot) => slot,
+        Err(Refusal::Limit) if matches!(key, FailureKey::Local(_)) => return VerifyOutcome::NoMatch,
+        Err(_) => return VerifyOutcome::Busy,
     };
     let outcome = verify.await;
     match &outcome {
         VerifyOutcome::Matched(_) => slot.matched(),
-        VerifyOutcome::NoMatch => slot.failed(),
+        VerifyOutcome::NoMatch => slot.failed_with(repeat),
         VerifyOutcome::Busy => slot.released(),
     }
     outcome
+}
+
+pub(crate) async fn pause_after_mail_failure(connection_failures: u32) {
+    let (_, shared) = note_auth_failure();
+    let own = Duration::from_millis(AUTH_FAIL_STEP_MS.saturating_mul(1u64 << connection_failures.min(5)));
+    tokio::time::sleep(shared.map_or(own, |shared| shared.max(own))).await;
 }
 
 enum Reservation {
@@ -248,18 +277,30 @@ fn try_reserve(key: FailureKey) -> Reservation {
     Reservation::Granted(AttemptSlot { key, settled: false })
 }
 
+enum Refusal {
+    Limit,
+    Busy,
+}
+
 async fn reserve_attempt(key: FailureKey) -> Result<AttemptSlot, Response> {
+    wait_for_slot(key).await.map_err(|refusal| match refusal {
+        Refusal::Limit => too_many_failures(),
+        Refusal::Busy => busy(),
+    })
+}
+
+async fn wait_for_slot(key: FailureKey) -> Result<AttemptSlot, Refusal> {
     let deadline = tokio::time::Instant::now() + PEER_SLOT_WAIT;
     loop {
         let mut settled = std::pin::pin!(peer_settled().notified());
         settled.as_mut().enable();
         match try_reserve(key) {
             Reservation::Granted(slot) => return Ok(slot),
-            Reservation::Blocked => return Err(too_many_failures()),
-            Reservation::Full => return Err(busy()),
+            Reservation::Blocked => return Err(Refusal::Limit),
+            Reservation::Full => return Err(Refusal::Busy),
             Reservation::Wait => {
                 if tokio::time::timeout_at(deadline, settled).await.is_err() {
-                    return Err(busy());
+                    return Err(Refusal::Busy);
                 }
             }
         }
@@ -284,6 +325,14 @@ impl AttemptSlot {
 
     fn failed(mut self) {
         self.settle(Settle::Failed);
+    }
+
+    fn failed_with(self, repeat: Option<FailureKey>) {
+        if repeat.is_some_and(|key| register_peer_failure(key) > 1) {
+            self.released();
+        } else {
+            self.failed();
+        }
     }
 
     fn released(mut self) {
@@ -336,23 +385,25 @@ fn basic_credentials(value: &str) -> Option<(String, Zeroizing<String>)> {
     Some((user.to_string(), Zeroizing::new(pass.to_string())))
 }
 
-async fn register_auth_failure() -> u32 {
-    let (total, delay) = {
-        let mut guard = auth_throttle().lock().unwrap_or_else(|e| e.into_inner());
-        let (count, start) = &mut *guard;
-        if start.elapsed() > AUTH_FAIL_WINDOW {
-            *count = 0;
-            *start = Instant::now();
-        }
-        *count = count.saturating_add(1);
-        let delay = if *count > AUTH_FAIL_FREE {
-            let steps = (*count - AUTH_FAIL_FREE).min(AUTH_FAIL_MAX_STEPS) as u64;
-            Some(Duration::from_millis(AUTH_FAIL_STEP_MS * steps))
-        } else {
-            None
-        };
-        (*count, delay)
+fn note_auth_failure() -> (u32, Option<Duration>) {
+    let mut guard = auth_throttle().lock().unwrap_or_else(|e| e.into_inner());
+    let (count, start) = &mut *guard;
+    if start.elapsed() > AUTH_FAIL_WINDOW {
+        *count = 0;
+        *start = Instant::now();
+    }
+    *count = count.saturating_add(1);
+    let delay = if *count > AUTH_FAIL_FREE {
+        let steps = (*count - AUTH_FAIL_FREE).min(AUTH_FAIL_MAX_STEPS) as u64;
+        Some(Duration::from_millis(AUTH_FAIL_STEP_MS * steps))
+    } else {
+        None
     };
+    (*count, delay)
+}
+
+async fn register_auth_failure() -> u32 {
+    let (total, delay) = note_auth_failure();
     if let Some(d) = delay {
         tokio::time::sleep(d).await;
     }
@@ -365,9 +416,9 @@ fn reset_auth_throttle() {
     *guard = (0, Instant::now());
 }
 
-async fn reject_credentials(slot: Option<AttemptSlot>) -> Response {
+async fn reject_credentials(slot: Option<AttemptSlot>, repeat: Option<FailureKey>) -> Response {
     if let Some(slot) = slot {
-        slot.failed();
+        slot.failed_with(repeat);
     }
     let failures = register_auth_failure().await;
     tracing::info!(failures, "dav auth failed");
@@ -415,7 +466,10 @@ where
             return Err(unauthorized());
         };
         let key = peer.map(|ip| failure_key(ip, &user, &pass));
-        if key.is_some_and(|key| matches!(key, FailureKey::Local(_)) && peer_blocked(key)) {
+        let repeat = peer.and_then(|ip| repeat_key(ip, &user, &pass));
+        if key.is_some_and(|key| matches!(key, FailureKey::Local(_)) && peer_blocked(key))
+            || repeat.is_some_and(peer_blocked)
+        {
             return Err(too_many_failures());
         }
 
@@ -434,7 +488,7 @@ where
                 }
                 return Err(busy());
             }
-            return Err(reject_credentials(slot).await);
+            return Err(reject_credentials(slot, repeat).await);
         }
 
         let password_id = match auth_state.passwords.verify_outcome(&user, &pass).await {
@@ -445,7 +499,7 @@ where
                 }
                 return Err(busy());
             }
-            VerifyOutcome::NoMatch => return Err(reject_credentials(slot).await),
+            VerifyOutcome::NoMatch => return Err(reject_credentials(slot, repeat).await),
         };
         if let Some(slot) = slot {
             slot.matched();
@@ -726,17 +780,78 @@ mod tests {
         let peer: IpAddr = "192.0.2.61".parse().unwrap();
         let key = FailureKey::Peer(peer_bucket(peer));
         clear_peer_failures(key);
-        let attempt = |ip| MAIL_PEER.scope(ip, check_mail_attempt(async { VerifyOutcome::NoMatch }));
-        tokio::runtime::Builder::new_current_thread().build().unwrap().block_on(async {
-            for _ in 0..PEER_FAIL_LIMIT {
-                assert!(matches!(attempt(peer).await, VerifyOutcome::NoMatch));
+        let attempt = |ip, n: u32| async move {
+            let pass = format!("typed-{n}");
+            MAIL_PEER
+                .scope(ip, check_mail_attempt("me@aster.test", &pass, async { VerifyOutcome::NoMatch }))
+                .await
+        };
+        tokio::runtime::Builder::new_current_thread().enable_time().build().unwrap().block_on(async {
+            for n in 0..PEER_FAIL_LIMIT {
+                assert!(matches!(attempt(peer, n).await, VerifyOutcome::NoMatch));
             }
-            assert!(matches!(attempt(peer).await, VerifyOutcome::Busy));
+            assert!(matches!(attempt(peer, PEER_FAIL_LIMIT).await, VerifyOutcome::Busy));
             let other = "198.51.100.42".parse().unwrap();
-            assert!(matches!(attempt(other).await, VerifyOutcome::NoMatch));
+            assert!(matches!(attempt(other, 0).await, VerifyOutcome::NoMatch));
             clear_peer_failures(FailureKey::Peer(peer_bucket(other)));
         });
         clear_peer_failures(key);
+    }
+
+    async fn mail_attempt(peer: IpAddr, pass: &str, outcome: VerifyOutcome) -> VerifyOutcome {
+        MAIL_PEER
+            .scope(peer, check_mail_attempt("me@aster.test", pass, async move { outcome }))
+            .await
+    }
+
+    #[tokio::test]
+    async fn an_outdated_mail_app_leaves_the_others_signed_in() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        for ip in ["127.0.0.1", "192.0.2.62"] {
+            let peer: IpAddr = ip.parse().unwrap();
+            for _ in 0..PEER_FAIL_LIMIT * 2 {
+                assert_eq!(
+                    mail_attempt(peer, "outdated-mail-password", VerifyOutcome::NoMatch).await,
+                    VerifyOutcome::NoMatch
+                );
+            }
+            let good = VerifyOutcome::Matched("current".to_string());
+            assert_eq!(mail_attempt(peer, "current-mail-password", good.clone()).await, good);
+        }
+    }
+
+    #[tokio::test]
+    async fn many_connections_with_the_right_password_all_sign_in() {
+        let _g = throttle_test_lock().lock().unwrap_or_else(|e| e.into_inner());
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let mut tasks = Vec::new();
+        for _ in 0..PEER_FAIL_LIMIT * 4 {
+            tasks.push(tokio::spawn(MAIL_PEER.scope(peer, async {
+                check_mail_attempt("me@aster.test", "many-connections", async {
+                    tokio::time::sleep(Duration::from_millis(20)).await;
+                    VerifyOutcome::Matched("current".to_string())
+                })
+                .await
+            })));
+        }
+        for task in tasks {
+            assert_eq!(task.await.unwrap(), VerifyOutcome::Matched("current".to_string()));
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn the_mail_delay_keeps_growing_across_connections() {
+        reset_auth_throttle();
+        let mut waits = Vec::new();
+        for _ in 0..30 {
+            let started = tokio::time::Instant::now();
+            pause_after_mail_failure(1).await;
+            waits.push(started.elapsed());
+        }
+        assert!(waits[0] < Duration::from_millis(500), "{waits:?}");
+        assert!(waits[15] > waits[8], "{waits:?}");
+        assert!(waits[29] >= Duration::from_millis(AUTH_FAIL_STEP_MS * u64::from(AUTH_FAIL_MAX_STEPS)), "{waits:?}");
+        reset_auth_throttle();
     }
 
     #[test]

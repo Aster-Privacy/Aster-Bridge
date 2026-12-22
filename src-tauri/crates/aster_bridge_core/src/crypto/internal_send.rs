@@ -51,21 +51,25 @@ const INTERNAL_DOMAINS: [&str; 6] = [
     "aster.cx",
     "astermail.me",
     "astermail.net",
-    "gs-cloud.space",
+    "aster.me",
     "realiased.me",
 ];
 
 const LOOKUP_USERNAME_MAX: usize = 64;
 
-const ASTER_SYSTEM_ADDRESSES: [&str; 8] = [
+const ASTER_SYSTEM_ADDRESSES: [&str; 12] = [
     "noreply@astermail.org",
     "no-reply@astermail.org",
     "noreply@aster.cx",
     "no-reply@aster.cx",
+    "noreply@aster.me",
+    "no-reply@aster.me",
     "system@astermail.org",
     "system@aster.cx",
+    "system@aster.me",
     "updates@astermail.org",
     "updates@aster.cx",
+    "updates@aster.me",
 ];
 
 pub fn is_aster_system_address(address: &str) -> bool {
@@ -1546,10 +1550,22 @@ mod tests {
         assert!(is_internal_address("A@ASTER.CX"));
         assert!(is_internal_address("a@astermail.me"));
         assert!(is_internal_address("a@astermail.net"));
-        assert!(is_internal_address("a@gs-cloud.space"));
+        assert!(is_internal_address("a@aster.me"));
         assert!(is_internal_address("a@realiased.me"));
         assert!(!is_internal_address("a@example.com"));
         assert!(!is_internal_address("a@notastermail.org.example.com"));
+        assert!(!is_internal_address("a@gs-cloud.space"));
+        assert!(!is_internal_address("a@notaster.me"));
+    }
+
+    #[test]
+    fn system_addresses_cover_every_primary_domain() {
+        for domain in ["astermail.org", "aster.cx", "aster.me"] {
+            for local in ["noreply", "no-reply", "system", "updates"] {
+                assert!(is_aster_system_address(&format!("{local}@{domain}")), "{local}@{domain}");
+            }
+        }
+        assert!(!is_aster_system_address("someone@aster.me"));
     }
 
     #[test]

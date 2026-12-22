@@ -1759,11 +1759,9 @@ where
                     write_no(&mut writer, &tag, &format!("[PRIVACYREQUIRED] {}", crate::sign_in_notice::TLS_REQUIRED_TEXT)).await?;
                     continue;
                 }
-                let ok = handle_login(&mut writer, &session, &passwords, &mut conn, &tag, &args).await?;
+                let ok = handle_login(&mut writer, &session, &passwords, &mut conn, &tag, &args, failed_auth).await?;
                 if !ok {
                     failed_auth = failed_auth.saturating_add(1);
-                    let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     if failed_auth >= MAX_FAILED_AUTH {
                         writer
                             .write_all(b"* BYE Too many failed attempts\r\n")
@@ -1849,8 +1847,7 @@ where
                     }
                     if !ok {
                         failed_auth = failed_auth.saturating_add(1);
-                        let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        crate::jmap::auth::pause_after_mail_failure(failed_auth).await;
                         write_no(&mut writer, &tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT))
                             .await?;
                         if failed_auth >= MAX_FAILED_AUTH {
@@ -3459,13 +3456,16 @@ async fn handle_login(
     conn: &mut ImapConnection,
     tag: &str,
     args: &str,
+    failed_auth: u32,
 ) -> std::io::Result<bool> {
     if conn.state != ImapState::NotAuthenticated {
+        crate::jmap::auth::pause_after_mail_failure(failed_auth.saturating_add(1)).await;
         write_bad(writer, tag, "already authenticated").await?;
         return Ok(false);
     }
 
     let Some((username, password)) = parse_login_args(args) else {
+        crate::jmap::auth::pause_after_mail_failure(failed_auth.saturating_add(1)).await;
         write_bad(writer, tag, "LOGIN requires user and password").await?;
         return Ok(false);
     };
@@ -3493,6 +3493,7 @@ async fn handle_login(
             Ok(true)
         }
         VerifyOutcome::NoMatch => {
+            crate::jmap::auth::pause_after_mail_failure(failed_auth.saturating_add(1)).await;
             write_no(writer, tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT)).await?;
             Ok(false)
         }
