@@ -1575,6 +1575,7 @@ struct PreparedMessage {
     expected_attachments: usize,
     unencrypted: bool,
     sender_unverified: bool,
+    own_copy: bool,
     sealed_ratchet: bool,
     attachments_unlisted: bool,
     external_key_allowed: bool,
@@ -1817,6 +1818,7 @@ fn prepare_mail_item(
         expected_attachments,
         unencrypted,
         sender_unverified,
+        own_copy: authenticated && !is_ratchet_envelope && !has_transit_headers(&parsed),
         sealed_ratchet: is_ratchet_envelope,
         attachments_unlisted,
         external_key_allowed,
@@ -2014,8 +2016,23 @@ fn embed_images_in_body(
     }
 }
 
-fn is_server_echo_of_own_send(db: &Database, folder: &str, prepared: &PreparedMessage) -> bool {
-    if folder != "inbox" {
+const TRANSIT_HEADERS: [&str; 8] = [
+    "received",
+    "return-path",
+    "delivered-to",
+    "authentication-results",
+    "list-id",
+    "list-post",
+    "list-unsubscribe",
+    "mailing-list",
+];
+
+fn has_transit_headers(envelope: &serde_json::Value) -> bool {
+    TRANSIT_HEADERS.iter().any(|name| envelope_header(envelope, name).is_some())
+}
+
+fn may_echo_own_send(db: &Database, folder: &str, prepared: &PreparedMessage) -> bool {
+    if folder != "inbox" || !prepared.own_copy || prepared.sender_unverified {
         return false;
     }
     let Some(scope) = db.aster_sender_scope() else {
@@ -2042,7 +2059,7 @@ fn commit_prepared(
     downloaded: Option<Vec<CachedAttachment>>,
     on_demand: bool,
 ) -> CacheOutcome {
-    if is_server_echo_of_own_send(db, folder, &prepared) {
+    if may_echo_own_send(db, folder, &prepared) {
         let recorded = db.note_server_echo(
             &item.id,
             prepared.message_id.as_deref().unwrap_or_default(),
@@ -2051,7 +2068,8 @@ fn commit_prepared(
             prepared.date.as_deref(),
         );
         match recorded {
-            Ok(()) => return CacheOutcome::default(),
+            Ok(true) => return CacheOutcome::default(),
+            Ok(false) => {}
             Err(e) => tracing::warn!("echo of a sent mail not recorded for {}: {}", item.id, e),
         }
     }
@@ -5983,9 +6001,82 @@ mod tests {
 
         let (_dir, db) = temp_db();
         own_scope(&db);
+        let sent = item_with_envelope("sent-alias", &outgoing("alias@mail.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+        assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
         assert!(!cache_mail_item(&db, "inbox", &alias_echo, b"pass", IK, &[], &[]).was_new);
         assert!(cached_in(&db, "inbox").is_empty());
         assert!(db.is_server_echo("echo-alias"));
+    }
+
+    #[test]
+    fn a_copy_is_listed_until_its_sent_mail_arrives() {
+        let (_dir, db) = temp_db();
+        own_scope(&db);
+        let echo = item_with_envelope(
+            "echo-1",
+            &outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:03Z"),
+        );
+        assert!(cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()]);
+        assert!(!db.is_server_echo("echo-1"));
+
+        let other = item_with_envelope("sent-other", &outgoing("alice@example.test", "carol@example.test", None, "2026-03-02T09:00:01Z"));
+        assert!(cache_mail_item(&db, "sent", &other, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()]);
+
+        let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+        assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        assert!(cached_in(&db, "inbox").is_empty());
+        assert!(db.is_server_echo("echo-1"));
+    }
+
+    #[test]
+    fn delivered_mail_under_an_own_address_is_listed_beside_its_sent_copy() {
+        let recipient = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let keys = [inbound_candidate(&recipient)];
+        let at = "2026-03-02T09:00:03Z";
+        let mut list_copy = outgoing("alice@example.test", "list@lists.test", Some("<list@example.test>"), at);
+        list_copy["raw_headers"] = serde_json::json!([{"name": "List-Id", "value": "<list.lists.test>"}]);
+        let cases = [
+            ("list-copy", "list@lists.test", list_copy),
+            ("own-from", "bob@example.test", outgoing("alice@example.test", "bob@example.test", Some("<own@example.test>"), at)),
+            ("bcc-self", "bob@example.test", outgoing("alice@example.test", "bob@example.test", Some("<bcc@example.test>"), at)),
+            ("other-alias", "unlisted@mail.test", outgoing("alice@example.test", "unlisted@mail.test", Some("<alias@example.test>"), at)),
+        ];
+        for (id, to, envelope) in &cases {
+            for sent_first in [true, false] {
+                let (_dir, db) = temp_db();
+                own_scope(&db);
+                let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", to, None, "2026-03-02T09:00:00Z"));
+                let delivered = inbound_item(id, envelope, &recipient);
+                let order = if sent_first {
+                    [("sent", &sent), ("inbox", &delivered)]
+                } else {
+                    [("inbox", &delivered), ("sent", &sent)]
+                };
+                for (folder, item) in order {
+                    assert!(cache_mail_item(&db, folder, item, b"pass", IK, &[], &keys).was_new, "{id}");
+                }
+                assert_eq!(cached_in(&db, "inbox"), vec![id.to_string()], "{id}");
+                assert!(!db.is_server_echo(id), "{id}");
+                assert!(cached_meta(&db, "sent-1")["message_id"].is_null(), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_mail_that_travelled_through_a_list_is_listed() {
+        for header in ["Received", "List-Id"] {
+            let (_dir, db) = temp_db();
+            own_scope(&db);
+            let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "list@lists.test", None, "2026-03-02T09:00:00Z"));
+            assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+            let mut copy = outgoing("alice@example.test", "list@lists.test", Some("<list@example.test>"), "2026-03-02T09:00:03Z");
+            copy["raw_headers"] = serde_json::json!([{"name": header, "value": "lists.test"}]);
+            let copy = item_with_envelope("list-copy", &copy);
+            assert!(cache_mail_item(&db, "inbox", &copy, b"pass", IK, &[], &[]).was_new, "{header}");
+            assert_eq!(cached_in(&db, "inbox"), vec!["list-copy".to_string()], "{header}");
+        }
     }
 
     #[test]
@@ -12414,6 +12505,7 @@ mod tests {
             expected_attachments,
             unencrypted: false,
             sender_unverified: false,
+            own_copy: false,
             sealed_ratchet: false,
             attachments_unlisted: false,
             external_key_allowed: false,

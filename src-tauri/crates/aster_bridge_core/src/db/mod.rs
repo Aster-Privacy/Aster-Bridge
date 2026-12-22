@@ -1769,7 +1769,7 @@ impl Database {
     pub fn is_server_echo(&self, aster_id: &str) -> bool {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM server_echo WHERE aster_id = ?1)",
+                "SELECT EXISTS(SELECT 1 FROM server_echo WHERE aster_id = ?1 AND adopted_to IS NOT NULL)",
                 [aster_id],
                 |r| r.get::<_, bool>(0),
             )
@@ -1784,7 +1784,7 @@ impl Database {
         subject: Option<&str>,
         recipients: Option<&str>,
         sent_at: Option<&str>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         self.with_conn(|conn| {
             conn.execute(
                 "INSERT OR IGNORE INTO server_echo (aster_id, message_id, subject, recipients, sent_at)
@@ -1792,7 +1792,7 @@ impl Database {
                 rusqlite::params![aster_id, message_id, subject, recipients, sent_at],
             )?;
             let Some(echo) = SendFacts::new(subject, recipients, sent_at) else {
-                return Ok(());
+                return Ok(false);
             };
             let mut stmt = conn.prepare(
                 "SELECT m.aster_id, m.subject, m.recipients, m.date FROM message_cache m
@@ -1818,10 +1818,13 @@ impl Database {
             }
             drop(rows);
             drop(stmt);
-            if let Some((_, sent_id)) = best {
-                adopt_echo_on(conn, aster_id, message_id, &sent_id)?;
+            match best {
+                Some((_, sent_id)) => {
+                    adopt_echo_on(conn, aster_id, message_id, &sent_id)?;
+                    Ok(true)
+                }
+                None => Ok(false),
             }
-            Ok(())
         })
     }
 
@@ -1844,7 +1847,10 @@ impl Database {
             };
             let mut stmt = conn.prepare(
                 "SELECT aster_id, message_id, subject, recipients, sent_at FROM server_echo
-                 WHERE adopted_to IS NULL ORDER BY rowid DESC LIMIT ?1",
+                 WHERE adopted_to IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM message_cache m
+                                   WHERE m.aster_id = server_echo.aster_id AND m.folder <> 'inbox')
+                 ORDER BY rowid DESC LIMIT ?1",
             )?;
             let mut rows = stmt.query([ECHO_CANDIDATE_LIMIT])?;
             let mut best: Option<(i64, String, String)> = None;
@@ -2136,7 +2142,7 @@ struct SendFacts {
 
 impl SendFacts {
     fn new(subject: Option<&str>, recipients: Option<&str>, at: Option<&str>) -> Option<Self> {
-        let subject = crate::threading::base_subject(subject.unwrap_or(""));
+        let subject = subject.unwrap_or("").trim().to_string();
         let mut recipients = crate::threading::addresses_in(recipients.unwrap_or(""));
         recipients.sort();
         recipients.dedup();
@@ -2161,6 +2167,7 @@ fn adopt_echo_on(conn: &Connection, echo_id: &str, message_id: &str, sent_id: &s
         "UPDATE server_echo SET adopted_to = ?2 WHERE aster_id = ?1",
         rusqlite::params![echo_id, sent_id],
     )?;
+    drop_listed_echo_on(conn, echo_id, sent_id)?;
     let Some(bare) = crate::smtp::reply_thread::message_ids(message_id).into_iter().next() else {
         return Ok(());
     };
@@ -2178,6 +2185,24 @@ fn adopt_echo_on(conn: &Connection, echo_id: &str, message_id: &str, sent_id: &s
     let keys = crate::threading::thread_keys(Some(message_id), None, None);
     store_thread_keys_on(conn, sent_id, &keys)?;
     record_jmap_changes_on(conn, "Email", &[sent_id], "updated")?;
+    Ok(())
+}
+
+fn drop_listed_echo_on(conn: &Connection, echo_id: &str, sent_id: &str) -> rusqlite::Result<()> {
+    if effective_thread_on(conn, echo_id)?.is_none() {
+        return Ok(());
+    }
+    if let Some(thread) = effective_thread_on(conn, sent_id)?.filter(|thread| thread != echo_id) {
+        let moved = conn.execute(
+            "UPDATE message_cache SET thread_id = ?2 WHERE thread_id = ?1 AND aster_id <> ?1",
+            rusqlite::params![echo_id, thread],
+        )?;
+        if moved > 0 {
+            record_jmap_changes_on(conn, "Thread", &[thread.as_str()], "updated")?;
+        }
+    }
+    delete_message_by_aster_id_on(conn, echo_id)?;
+    record_jmap_changes_on(conn, "Email", &[echo_id], "destroyed")?;
     Ok(())
 }
 
@@ -6619,7 +6644,7 @@ mod db_tests {
     }
 
     fn note_echo(db: &Database, id: &str, message_id: &str, to: &str, date: &str) {
-        db.note_server_echo(id, message_id, Some(TOPIC), Some(to), Some(date)).unwrap();
+        let _ = db.note_server_echo(id, message_id, Some(TOPIC), Some(to), Some(date)).unwrap();
     }
 
     fn message_id_of(db: &Database, id: &str) -> (Option<String>, Option<String>) {
@@ -6662,8 +6687,10 @@ mod db_tests {
         note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
         sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
         assert_eq!(message_id_of(&db, "sent-1").0, None);
+        assert!(!db.is_server_echo("echo-1"));
 
         assert!(db.adopt_server_echo_for("sent-1").unwrap());
+        assert!(db.is_server_echo("echo-1"));
         assert_eq!(message_id_of(&db, "sent-1").0.as_deref(), Some("sent-1-id@example.test"));
         assert!(!db.adopt_server_echo_for("sent-1").unwrap(), "a sent copy takes one echo only");
     }
@@ -6692,12 +6719,14 @@ mod db_tests {
         let cases = [
             ("another recipient", TOPIC, "carol@example.test", "2026-03-02T09:00:03Z"),
             ("another subject", "Something else", THEM, "2026-03-02T09:00:03Z"),
+            ("a reply under the subject", "Re: Project question", THEM, "2026-03-02T09:00:03Z"),
             ("sent long before", TOPIC, THEM, "2026-03-02T09:10:00Z"),
         ];
         for (label, subject, to, at) in cases {
             let (_d, db) = open_db();
             sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
-            db.note_server_echo("echo-1", "<other@example.test>", Some(subject), Some(to), Some(at)).unwrap();
+            assert!(!db.note_server_echo("echo-1", "<other@example.test>", Some(subject), Some(to), Some(at)).unwrap());
+            assert!(!db.is_server_echo("echo-1"), "{}", label);
             assert_eq!(message_id_of(&db, "sent-1").0, None, "{}", label);
         }
     }
@@ -6715,8 +6744,41 @@ mod db_tests {
     }
 
     #[test]
+    fn a_listed_echo_leaves_the_inbox_and_its_replies_join_the_sent_copy() {
+        let (_d, db) = open_db();
+        thread_msg(&db, "echo-1", "inbox", TOPIC, ME, THEM, "2026-03-02T09:00:03Z", serde_json::json!({"message_id": "<sent-1-id@example.test>"}));
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        received(
+            &db,
+            "reply-1",
+            "2026-03-02T09:30:00Z",
+            serde_json::json!({"message_id": "<reply-1@mail.test>", "in_reply_to": "<sent-1-id@example.test>"}),
+        );
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+
+        assert!(db.adopt_server_echo_for("sent-1").unwrap());
+        assert!(db.get_cached_message("echo-1").unwrap().is_none());
+        assert_eq!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"));
+        let (entries, _, _, _) = db.jmap_changes_since("Email", 0).unwrap();
+        assert!(entries.iter().any(|entry| entry.0 == "echo-1" && entry.1 == "destroyed"));
+    }
+
+    #[test]
+    fn an_echo_filed_in_another_folder_stays_there() {
+        let (_d, db) = open_db();
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        thread_msg(&db, "echo-1", "archive", TOPIC, ME, THEM, "2026-03-02T09:00:03Z", serde_json::json!({}));
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+
+        assert!(!db.adopt_server_echo_for("sent-1").unwrap());
+        assert!(!db.is_server_echo("echo-1"));
+        assert!(db.get_cached_message("echo-1").unwrap().is_some());
+    }
+
+    #[test]
     fn clearing_the_account_forgets_the_echoes() {
         let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
         note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
         assert!(db.is_server_echo("echo-1"));
         db.clear_user_data().unwrap();
