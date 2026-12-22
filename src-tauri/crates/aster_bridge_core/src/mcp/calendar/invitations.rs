@@ -267,6 +267,8 @@ impl Answered {
     }
 }
 
+const MAYBE_TWICE: &str = "Some events couldn't be opened, so this one may now be in the calendar twice.";
+
 fn chosen_response(args: &mut Args) -> Result<(&'static str, &'static str), Stop> {
     match args.required("response").map_err(Stop::Explain)?.trim() {
         "accepted" => Ok(("accepted", "Going")),
@@ -331,8 +333,14 @@ fn answered_entry(
              check it in Aster Mail.",
         );
     }
+    let (sent, held) = (sequence_of(incoming), sequence_of(entry.base()));
+    if held > sent {
+        return explain(
+            "This invitation was changed later, so nothing was sent. Answer the newest invitation to this event.",
+        );
+    }
     let mut members: Vec<Event> = entry.members().into_iter().cloned().collect();
-    let is_newer = sequence_of(incoming) > sequence_of(entry.base());
+    let is_newer = sent > held;
     let note = match (is_newer, who.can_change_event()) {
         (true, true) if members.len() > 1 => {
             return explain(
@@ -408,6 +416,10 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
         note.push_str(&format!(" {warning}"));
         preview.fields.push(("Check this".to_string(), warning));
         content = MailContent::WithFiles;
+    }
+    if stored.is_none() && first.is_some() && desk.calendar.is_incomplete() {
+        note.push_str(&format!(" {MAYBE_TWICE}"));
+        preview.fields.push(("Check this".to_string(), MAYBE_TWICE.to_string()));
     }
     let trouble = match first.is_some() {
         true => "The answer is saved in the calendar, but the organizer wasn't told. To try again, use respond_to_invitation the same way.",
@@ -679,7 +691,9 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
             method: Method::Cancel.name(),
             after,
             note: about(&title, note),
-            trouble: "The event wasn't changed. To try again, use cancel_invitation the same way.".to_string(),
+            trouble: "The event is still in the calendar and wasn't changed. To try again, use cancel_invitation the \
+                      same way."
+                .to_string(),
         }),
     })
 }
@@ -720,9 +734,17 @@ pub(in crate::mcp) async fn deliver(
             }
         }
     }
+    let is_cut_short = !missed.is_empty() && !may_go_on();
+    if is_cut_short {
+        last_reason = "This app's access ended or changed.".to_string();
+    }
     let missed = missed.join(", ");
     if lines.is_empty() {
         return explain(format!("{last_reason} This didn't reach {missed}. {}", mailing.trouble));
+    }
+    if is_cut_short && mailing.after != After::Nothing {
+        lines.push(format!("This didn't reach {missed}. {last_reason} {}", mailing.trouble));
+        return explain(lines.join("\n"));
     }
     let items = lines.len();
     let finished = match &mailing.after {

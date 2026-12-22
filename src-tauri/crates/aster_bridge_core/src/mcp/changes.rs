@@ -1446,9 +1446,13 @@ async fn send(
             if smtp::session_stores_sent_copy(&ctx.session).await {
                 crate::imap::append::note_outgoing_message(&raw);
             }
-            let text = format!(
-                "Aster can't be reached right now. The email to {names} is in the outbox, and Aster Bridge sends it when it's back online."
-            );
+            let (reason, next) = match error {
+                BridgeError::Network(_) | BridgeError::Io(_) => {
+                    ("Aster can't be reached right now.", "sends it when it's back online")
+                }
+                _ => ("Aster couldn't finish sending right now.", "tries again soon"),
+            };
+            let text = format!("{reason} The email to {names} is in the outbox, and Aster Bridge {next}.");
             Ok(Sent { text, sealed: Sealed::NotSentYet })
         }
         Err(error) => explain(send_problem(&error)),

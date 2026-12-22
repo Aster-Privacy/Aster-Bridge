@@ -183,6 +183,9 @@ impl Backend {
                 for (name, value) in body.as_object().unwrap() {
                     records[place][name] = value.clone();
                 }
+                if let Some(then) = self.after_change.lock().unwrap().take() {
+                    then();
+                }
                 (StatusCode::OK, Json(records[place].clone()))
             }
             ("DELETE", Some(place)) => {
@@ -240,6 +243,9 @@ async fn answer(
         }
         if body["to"][0].as_str() == Some(backend.unreachable.lock().unwrap().as_str()) {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "no"})));
+        }
+        if let Some(then) = backend.after_change.lock().unwrap().take() {
+            then();
         }
         return (StatusCode::OK, Json(json!({"success": true})));
     }
@@ -555,6 +561,16 @@ impl Office {
         let backend = self.backend.clone();
         let refuse = move || *backend.refusal.lock().unwrap() = Some((400, json!({"error": "not allowed"})));
         *self.backend.after_change.lock().unwrap() = Some(Box::new(refuse));
+    }
+
+    pub(super) fn access_ends_after_one_change(&self) {
+        let db = self.db.clone();
+        let turn_off = move || apps::set_turned_on(&db, false).unwrap();
+        *self.backend.after_change.lock().unwrap() = Some(Box::new(turn_off));
+    }
+
+    pub(super) fn access_returns(&self) {
+        apps::set_turned_on(&self.db, true).unwrap();
     }
 
     pub(super) fn changes_take_a_while(&self) {
@@ -1321,11 +1337,25 @@ async fn a_send_without_a_connection_waits_in_the_outbox() {
     let office = office_at("http://127.0.0.1:1", Arc::new(Backend::default()));
     people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
     let text = office.ok("send_mail", hello()).await;
-    assert!(text.contains("back online"), "{text}");
+    assert!(text.contains("can't be reached") && text.contains("back online"), "{text}");
     assert!(text.contains("From: maya@aster.test") && !text.contains("Encrypted"), "{text}");
     assert_eq!(office.db.outbox_list_pending().unwrap().len(), 1);
     office.refused("send_mail", hello()).await;
     assert_eq!(office.db.outbox_list_pending().unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn a_send_that_a_reachable_server_puts_off_does_not_blame_the_connection() {
+    for status in [429, 500, 503] {
+        let office = office().await;
+        people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+        office.fail_sends(status);
+        let text = office.ok("send_mail", hello()).await;
+        assert!(text.contains("rosa@friends.test") && text.contains("outbox"), "{status}: {text}");
+        assert!(text.contains("tries again"), "{status}: {text}");
+        assert!(!text.contains("can't be reached") && !text.contains("back online"), "{status}: {text}");
+        assert_eq!(office.db.outbox_list_pending().unwrap().len(), 1);
+    }
 }
 
 #[tokio::test]

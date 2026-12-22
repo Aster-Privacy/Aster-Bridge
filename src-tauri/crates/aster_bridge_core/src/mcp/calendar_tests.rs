@@ -68,6 +68,12 @@ impl Diary {
         backend.calendars = vec![named_calendar(&ring_with(KEY), self.work, name, &at)];
     }
 
+    pub(super) fn add_locked_calendar(&self) {
+        let mut backend = self.calendars.lock().unwrap();
+        let at = backend.tick();
+        backend.calendars.push(sealed_calendar(&ring_with([42; 32]), Uuid::new_v4(), &at));
+    }
+
     pub(super) fn put(&self, id: Uuid, blob: &BlobMap) {
         let mut backend = self.calendars.lock().unwrap();
         let at = backend.tick();
@@ -880,6 +886,17 @@ async fn an_event_that_cannot_be_opened_is_mentioned() {
     let text = diary.ok("find_events", args).await;
     assert!(text.contains("Dentist") && !text.contains("Concert"), "{text}");
     assert!(text.contains("Some events couldn't be opened"), "{text}");
+}
+
+#[tokio::test]
+async fn a_calendar_that_cannot_be_opened_is_mentioned() {
+    let diary = diary().await;
+    diary.add("Dentist", "2025-12-22", json!({}));
+    diary.add_locked_calendar();
+    let shown = diary.ok("find_events", json!({"from": "2025-12-01", "to": "2025-12-31"})).await;
+    assert!(shown.contains("Dentist") && shown.contains("Some events couldn't be opened"), "{shown}");
+    let none = diary.ok("find_events", json!({"from": "2026-03-01", "to": "2026-03-31"})).await;
+    assert!(none.contains("No events") && none.contains("Some events couldn't be opened"), "{none}");
 }
 
 #[tokio::test]

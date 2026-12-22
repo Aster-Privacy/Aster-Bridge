@@ -189,7 +189,7 @@ async fn an_answer_keeps_the_details_the_user_added() {
                "tags": ["work"], "reminder_minutes": 10,
                "attendees": [{"email": "maya@aster.test", "response": "needs_action"}]}),
     );
-    invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW).replace("SEQUENCE:2", "SEQUENCE:1"));
+    invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW));
     trust(&diary, &[ROSA]);
     diary.ok("respond_to_invitation", answer("tentative")).await;
     let saved = diary.named("My review");
@@ -717,4 +717,104 @@ async fn titles_of_invitations_are_marked_as_information() {
     let id = diary.id_of("Picnic").await;
     let text = diary.ok("cancel_invitation", json!({"event_id": id, "people": [ROSA]})).await;
     assert!(!outside_frames(&text).contains("Picnic") && text.contains("Picnic"), "{text}");
+}
+
+fn moved_review(more: Value) -> Value {
+    let mut event = json!({"uid": "review@friends.test", "sequence": 3, "organizer_email": ROSA,
+        "starts_at": "2025-12-22T15:00:00.000Z", "ends_at": "2025-12-22T16:00:00.000Z",
+        "attendees": [{"email": "maya@aster.test", "response": "needs_action"}]});
+    for (name, value) in more.as_object().unwrap() {
+        event[name] = value.clone();
+    }
+    event
+}
+
+#[tokio::test]
+async fn an_invitation_that_was_changed_later_is_not_answered() {
+    let diary = diary().await;
+    diary.add("Review", "2025-12-22", moved_review(json!({})));
+    invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW));
+    trust(&diary, &[ROSA]);
+    for response in ["accepted", "declined"] {
+        let text = diary.refused("respond_to_invitation", answer(response)).await;
+        assert!(text.contains("changed later") && text.contains("newest"), "{text}");
+    }
+    assert!(diary.sent().is_empty());
+    assert_eq!(answer_of(&diary.named("Review"), "maya@aster.test"), "needs_action");
+    invited(&diary, LETTER.sender, &changed("SEQUENCE:2", "SEQUENCE:3").replace("T090000Z", "T150000Z").replace("T100000Z", "T160000Z"));
+    diary.ok("respond_to_invitation", answer("accepted")).await;
+    diary.ok("respond_to_invitation", answer("declined")).await;
+    assert_eq!(answer_of(&diary.named("Review"), "maya@aster.test"), "declined");
+    assert_eq!(files_in(&diary).len(), 2);
+}
+
+#[tokio::test]
+async fn an_answer_says_when_the_event_may_already_be_in_a_calendar_that_did_not_open() {
+    let diary = diary().await;
+    invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW));
+    trust(&diary, &[ROSA]);
+    diary.add_locked_calendar();
+    let declined = diary.ok("respond_to_invitation", answer("declined")).await;
+    assert!(!declined.contains("couldn't be opened"), "{declined}");
+    let added = diary.ok("respond_to_invitation", answer("accepted")).await;
+    assert!(added.contains("Some events couldn't be opened, so this one may now be in the calendar twice."), "{added}");
+    let again = diary.ok("respond_to_invitation", answer("tentative")).await;
+    assert!(!again.contains("twice"), "{again}");
+}
+
+#[tokio::test]
+async fn a_change_to_one_date_does_not_make_the_invitation_outdated() {
+    let diary = diary().await;
+    let weekly = json!({"frequency": "weekly", "interval": 1, "count": 4});
+    let usual = json!({"sequence": 2, "recurrence": weekly, "starts_at": "2025-12-22T09:00:00.000Z",
+                       "ends_at": "2025-12-22T10:00:00.000Z"});
+    diary.add("Review", "2025-12-22", moved_review(usual));
+    let moved = json!({"sequence": 4, "recurrence_id": "2025-12-29T09:00:00.000Z",
+                       "starts_at": "2025-12-29T15:00:00.000Z", "ends_at": "2025-12-29T16:00:00.000Z"});
+    diary.add("Review", "2025-12-29", moved_review(moved));
+    invited(&diary, LETTER.sender, &changed("SUMMARY:", "RRULE:FREQ=WEEKLY;COUNT=4\r\nSUMMARY:"));
+    trust(&diary, &[ROSA]);
+    diary.ok("respond_to_invitation", answer("accepted")).await;
+    diary.ok("respond_to_invitation", answer("tentative")).await;
+    let answers: Vec<String> = diary.stored().iter().map(|event| answer_of(event, "maya@aster.test")).collect();
+    assert_eq!(answers, ["tentative", "tentative"]);
+}
+
+#[tokio::test]
+async fn a_cancellation_that_is_cut_short_keeps_the_event_and_can_be_repeated() {
+    for people in [json!([]), json!([ROSA, "lee@else.test"])] {
+        let diary = diary().await;
+        let guests = [(ROSA, "accepted"), ("lee@else.test", "accepted"), ("kim@else.test", "accepted")];
+        diary.add("Party", "2025-12-22", party(&guests));
+        let before = diary.named("Party");
+        let mut args = json!({"event_id": diary.id_of("Party").await});
+        if people != json!([]) {
+            args["people"] = people;
+        }
+        trust(&diary, &[ROSA, "lee@else.test", "kim@else.test"]);
+        diary.access_ends_after_one_change();
+        let text = finish(diary.start("cancel_invitation", args.clone())).await.text;
+        assert_eq!(diary.sent().len(), 1, "{text}");
+        assert_eq!(diary.named("Party"), before, "{text}");
+        assert!(text.contains("Sent to rosa@friends.test.") && text.contains("This didn't reach lee@else.test"), "{text}");
+        assert!(text.contains("still in the calendar") && text.contains("access ended"), "{text}");
+        assert!(!text.contains("Nothing was done") && !text.contains("trash"), "{text}");
+        diary.access_returns();
+        diary.ok("cancel_invitation", args).await;
+        assert_ne!(diary.stored().first(), Some(&before));
+    }
+}
+
+#[tokio::test]
+async fn a_cancellation_that_reached_everyone_is_finished_after_access_ends() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted")]));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA]);
+    diary.access_ends_after_one_change();
+    let text = finish(diary.start("cancel_invitation", json!({"event_id": id}))).await.text;
+    assert!(text.contains("Sent to rosa@friends.test.") && text.contains("in the trash"), "{text}");
+    diary.access_returns();
+    let left = diary.ok("find_events", json!({"query": "party"})).await;
+    assert!(left.contains("No events"), "{left}");
 }

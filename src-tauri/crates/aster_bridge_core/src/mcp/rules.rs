@@ -917,6 +917,11 @@ pub(super) async fn save(
     if !rule.run {
         return done(format!("Changed the rule \"{name}\"."));
     }
+    if changed && !may_go_on() {
+        return done(format!(
+            "Changed the rule \"{name}\", but it didn't run on existing mail, because this app's access ended or changed."
+        ));
+    }
     match ctx.client.run_mail_rule(&access_token, id).await {
         Ok(()) if changed => done(format!("Changed the rule \"{name}\". It's now running on existing mail.")),
         Ok(()) => done(format!("The rule \"{name}\" is now running on existing mail.")),
