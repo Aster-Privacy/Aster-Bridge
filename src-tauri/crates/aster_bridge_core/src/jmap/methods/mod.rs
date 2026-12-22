@@ -12,3 +12,6 @@ pub mod mailbox;
 pub mod snippet;
 pub mod submission;
 pub mod thread;
+
+pub const MAX_OBJECTS_IN_GET: usize = 500;
+pub const MAX_OBJECTS_IN_SET: usize = 500;

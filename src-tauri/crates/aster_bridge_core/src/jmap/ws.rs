@@ -19,13 +19,13 @@ use tokio::sync::{mpsc, Mutex};
 
 #[derive(Default)]
 struct PushFilter {
-    configured: bool,
     enabled: bool,
-    types: HashSet<String>,
+    types: Option<HashSet<String>>,
 }
 
 use super::auth::AuthedAccount;
 use super::dispatcher::{dispatch_request, DispatchError};
+use super::push::{push_state, StateTracker};
 use super::server::AppState;
 use super::state::snapshot_all_states;
 
@@ -108,6 +108,7 @@ async fn send_loop(
 ) {
     use tokio::sync::broadcast::error::RecvError;
     let mut bcast = state.ctx.broadcaster.subscribe();
+    let mut tracker = StateTracker::new(snapshot_all_states(&state.ctx.db));
     loop {
         tokio::select! {
             Some(msg) = out_rx.recv() => {
@@ -117,8 +118,8 @@ async fn send_loop(
             }
             ev = bcast.recv() => {
                 let changed = match ev {
-                    Ok(ch) => ch.changed,
-                    Err(RecvError::Lagged(_)) => snapshot_all_states(&state.ctx.db),
+                    Ok(ch) => tracker.observe(ch.changed),
+                    Err(RecvError::Lagged(_)) => tracker.resync(&mut bcast, &state.ctx.db),
                     Err(RecvError::Closed) => return,
                 };
                 let decision = {
@@ -131,6 +132,7 @@ async fn send_loop(
                 let payload = json!({
                     "@type": "StateChange",
                     "changed": { account_id.clone(): changed },
+                    "pushState": tracker.push_state(),
                 });
                 if sender
                     .send(Message::Text(payload.to_string()))
@@ -158,12 +160,9 @@ async fn recv_loop(
         match msg {
             Message::Text(text) => {
                 let Ok(parsed): Result<Value, _> = serde_json::from_str(&text) else {
-                    let _ = out_tx
-                        .send(Message::Text(
-                            json!({"@type":"RequestError","type":"invalidJson"})
-                                .to_string(),
-                        ))
-                        .await;
+                    let error = DispatchError::NotJson("the message did not parse as JSON".into());
+                    let envelope = request_error(&error, None);
+                    let _ = out_tx.send(Message::Text(envelope.to_string())).await;
                     continue;
                 };
                 let typ = parsed.get("@type").and_then(|v| v.as_str()).unwrap_or("");
@@ -174,35 +173,18 @@ async fn recv_loop(
 
                 match typ {
                     "Request" | "WebSocketRequest" => {
-                        let resp = match dispatch_request(&ctx, parsed.clone()).await {
+                        let envelope = match dispatch_request(&ctx, parsed.clone()).await {
                             Ok(mut v) => {
                                 if let Some(obj) = v.as_object_mut() {
                                     obj.insert("@type".to_string(), json!("Response"));
+                                    if let Some(id) = &request_id {
+                                        obj.insert("requestId".to_string(), json!(id));
+                                    }
                                 }
                                 v
                             }
-                            Err(DispatchError::UnknownCapability(cap)) => json!({
-                                "@type": "RequestError",
-                                "type": "urn:ietf:params:jmap:error:unknownCapability",
-                                "detail": format!("unknown capability: {}", cap),
-                            }),
-                            Err(DispatchError::BadRequest(m)) => json!({
-                                "@type": "RequestError",
-                                "type": "urn:ietf:params:jmap:error:notRequest",
-                                "detail": m,
-                            }),
-                            Err(DispatchError::TooLarge(m)) => json!({
-                                "@type": "RequestError",
-                                "type": "urn:ietf:params:jmap:error:limit",
-                                "detail": m,
-                            }),
+                            Err(e) => request_error(&e, request_id.as_deref()),
                         };
-                        let mut envelope = resp;
-                        if let Some(id) = request_id {
-                            if let Some(obj) = envelope.as_object_mut() {
-                                obj.insert("requestId".to_string(), json!(id));
-                            }
-                        }
                         if out_tx
                             .send(Message::Text(envelope.to_string()))
                             .await
@@ -212,48 +194,43 @@ async fn recv_loop(
                         }
                     }
                     "WebSocketPushEnable" => {
-                        let types: HashSet<String> = parsed
-                            .get("dataTypes")
-                            .and_then(|v| v.as_array())
-                            .map(|a| {
+                        let types: Option<HashSet<String>> =
+                            parsed.get("dataTypes").and_then(|v| v.as_array()).map(|a| {
                                 a.iter()
                                     .filter_map(|x| x.as_str().map(String::from))
                                     .collect()
-                            })
-                            .unwrap_or_default();
+                            });
                         {
                             let mut f = push_filter.lock().await;
-                            f.configured = true;
                             f.enabled = true;
                             f.types = types.clone();
                         }
+                        let resume = parsed.get("pushState").and_then(|v| v.as_str());
                         let mut initial = snapshot_all_states(&ctx.db);
-                        if !types.is_empty() {
-                            initial.retain(|k, _| types.contains(k));
+                        let current = push_state(&initial);
+                        if resume != Some(current.as_str()) {
+                            if let Some(types) = &types {
+                                initial.retain(|k, _| types.contains(k));
+                            }
+                            if !initial.is_empty() {
+                                let payload = json!({
+                                    "@type": "StateChange",
+                                    "changed": { account_id.clone(): initial },
+                                    "pushState": current,
+                                });
+                                let _ = out_tx.send(Message::Text(payload.to_string())).await;
+                            }
                         }
-                        let payload = json!({
-                            "@type": "StateChange",
-                            "changed": { account_id.clone(): initial },
-                        });
-                        let _ = out_tx.send(Message::Text(payload.to_string())).await;
                     }
                     "WebSocketPushDisable" => {
                         let mut f = push_filter.lock().await;
-                        f.configured = true;
                         f.enabled = false;
-                        f.types.clear();
+                        f.types = None;
                     }
                     _ => {
-                        let _ = out_tx
-                            .send(Message::Text(
-                                json!({
-                                    "@type": "RequestError",
-                                    "type": "urn:ietf:params:jmap:error:notRequest",
-                                    "detail": format!("unknown @type: {}", typ),
-                                })
-                                .to_string(),
-                            ))
-                            .await;
+                        let error = DispatchError::NotRequest(format!("unknown @type: {}", typ));
+                        let envelope = request_error(&error, request_id.as_deref());
+                        let _ = out_tx.send(Message::Text(envelope.to_string())).await;
                     }
                 }
             }
@@ -266,15 +243,22 @@ async fn recv_loop(
     }
 }
 
+fn request_error(error: &DispatchError, request_id: Option<&str>) -> Value {
+    let mut envelope = error.problem();
+    envelope["@type"] = json!("RequestError");
+    envelope["requestId"] = json!(request_id);
+    envelope
+}
+
 fn apply_push_filter(
     filter: &PushFilter,
     mut changed: std::collections::HashMap<String, String>,
 ) -> Option<std::collections::HashMap<String, String>> {
-    if filter.configured && !filter.enabled {
+    if !filter.enabled {
         return None;
     }
-    if filter.configured && !filter.types.is_empty() {
-        changed.retain(|k, _| filter.types.contains(k));
+    if let Some(types) = &filter.types {
+        changed.retain(|k, _| types.contains(k));
     }
     if changed.is_empty() {
         None
@@ -296,29 +280,35 @@ mod tests {
     }
 
     #[test]
-    fn unconfigured_filter_passes_everything() {
+    fn push_is_off_until_enabled() {
         let f = PushFilter::default();
-        let out = apply_push_filter(&f, changed_email_mailbox()).unwrap();
-        assert_eq!(out.len(), 2);
+        assert!(apply_push_filter(&f, changed_email_mailbox()).is_none());
     }
 
     #[test]
-    fn enabled_without_types_passes_everything() {
+    fn enabled_with_null_types_passes_everything() {
         let f = PushFilter {
-            configured: true,
             enabled: true,
-            types: HashSet::new(),
+            types: None,
         };
         let out = apply_push_filter(&f, changed_email_mailbox()).unwrap();
         assert_eq!(out.len(), 2);
     }
 
     #[test]
+    fn enabled_with_an_empty_type_list_passes_nothing() {
+        let f = PushFilter {
+            enabled: true,
+            types: Some(HashSet::new()),
+        };
+        assert!(apply_push_filter(&f, changed_email_mailbox()).is_none());
+    }
+
+    #[test]
     fn enabled_with_types_retains_only_subscribed() {
         let f = PushFilter {
-            configured: true,
             enabled: true,
-            types: ["Email".to_string()].into_iter().collect(),
+            types: Some(["Email".to_string()].into_iter().collect()),
         };
         let out = apply_push_filter(&f, changed_email_mailbox()).unwrap();
         assert_eq!(out.len(), 1);
@@ -329,9 +319,8 @@ mod tests {
     #[test]
     fn disabled_drops_all_pushes() {
         let f = PushFilter {
-            configured: true,
             enabled: false,
-            types: HashSet::new(),
+            types: None,
         };
         assert!(apply_push_filter(&f, changed_email_mailbox()).is_none());
     }
@@ -339,10 +328,31 @@ mod tests {
     #[test]
     fn filter_removing_everything_yields_none() {
         let f = PushFilter {
-            configured: true,
             enabled: true,
-            types: ["Thread".to_string()].into_iter().collect(),
+            types: Some(["Thread".to_string()].into_iter().collect()),
         };
         assert!(apply_push_filter(&f, changed_email_mailbox()).is_none());
+    }
+
+    #[test]
+    fn request_errors_are_problem_details_with_the_websocket_members() {
+        let error = DispatchError::Limit {
+            name: "maxCallsInRequest",
+            detail: "too many".into(),
+        };
+        let v = request_error(&error, Some("r1"));
+        assert_eq!(v["@type"], "RequestError");
+        assert_eq!(v["requestId"], "r1");
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:limit");
+        assert_eq!(v["limit"], "maxCallsInRequest");
+        assert_eq!(v["status"], 400);
+    }
+
+    #[test]
+    fn a_request_error_without_an_id_has_a_null_request_id() {
+        let v = request_error(&DispatchError::NotJson("x".into()), None);
+        assert_eq!(v["type"], "urn:ietf:params:jmap:error:notJSON");
+        assert!(v.as_object().unwrap().contains_key("requestId"));
+        assert!(v["requestId"].is_null());
     }
 }

@@ -714,6 +714,8 @@ fn mark_attachments_unverified(raw_headers: Option<&str>) -> String {
 }
 
 const ADDRESS_META_VERSION_KEY: &str = "addresses_v";
+const SENDER_META_VERSION_KEY: &str = "sender_v";
+const SENDER_META_VERSION: i64 = 1;
 
 #[derive(Debug, Clone, Default, PartialEq)]
 struct EnvelopeAddresses {
@@ -757,6 +759,126 @@ fn meta_map_of(msg: &CachedMessage) -> Option<serde_json::Map<String, serde_json
     }
 }
 
+fn sender_needs_notice(
+    db: &Database,
+    origin: crate::crypto::envelope::EnvelopeOrigin,
+    sender_address: &str,
+    opened: Option<&crate::crypto::pgp_mime::DecryptedMime>,
+) -> bool {
+    use crate::crypto::envelope::EnvelopeOrigin;
+    use crate::crypto::internal_send::{
+        claims_aster_identity, is_aster_system_address, unsigned_sender_needs_notice,
+    };
+
+    let outer = match origin {
+        EnvelopeOrigin::SelfAuthored => false,
+        EnvelopeOrigin::UnsignedPgp => unsigned_sender_needs_notice(db, sender_address),
+        EnvelopeOrigin::Inbound => {
+            !is_aster_system_address(sender_address) && claims_aster_identity(db, sender_address)
+        }
+        EnvelopeOrigin::UnprotectedKey => claims_aster_identity(db, sender_address),
+    };
+    let inner = opened.is_some_and(|opened| {
+        if origin.authenticated() {
+            !opened.confirms_sender(sender_address)
+        } else {
+            unsigned_sender_needs_notice(db, sender_address)
+        }
+    });
+    outer || inner
+}
+
+fn envelope_body(parsed: &serde_json::Value) -> (Option<String>, bool) {
+    let html = json_str(parsed, "body_html")
+        .or_else(|| json_str(parsed, "html_body"))
+        .or_else(|| json_str(parsed, "html"));
+    let is_html = html.is_some();
+    let body = html
+        .or_else(|| json_str(parsed, "body_text"))
+        .or_else(|| json_str(parsed, "text_body"))
+        .or_else(|| json_str(parsed, "body"))
+        .or_else(|| json_str(parsed, "text"));
+    (body, is_html)
+}
+
+fn sender_verdict_outdated(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
+    let is_set = |key: &str| meta.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
+    is_set("sender_unverified")
+        && !is_set(crate::db::SENDER_HELD_META_KEY)
+        && !meta.contains_key(SENDER_META_VERSION_KEY)
+        && !meta.contains_key("draft_api")
+}
+
+#[allow(clippy::too_many_arguments)]
+fn rejudge_cached_sender(
+    db: &Database,
+    folder: &str,
+    item: &MailItem,
+    passphrase: &[u8],
+    identity_key: Option<&str>,
+    previous_keys: &[String],
+    inbound_keys: &[crate::crypto::inbound::InboundKeyCandidate],
+    external_key: Option<&ExternalPgpKey>,
+) -> bool {
+    let Ok(Some(cached)) = db.get_cached_message(&item.id) else {
+        return false;
+    };
+    let Some(mut meta) = meta_map_of(&cached) else {
+        return false;
+    };
+    if !sender_verdict_outdated(&meta) || db.aster_sender_scope().is_none() {
+        return false;
+    }
+    let Some(cached_body) = cached.body_text.as_deref() else {
+        return false;
+    };
+    let Ok((plaintext, origin)) = decrypt_envelope_noting_origin_with_external_key(
+        &item.encrypted_envelope,
+        Some(&item.envelope_nonce),
+        passphrase,
+        identity_key,
+        previous_keys,
+        inbound_keys,
+        external_key,
+    ) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&plaintext) else {
+        return false;
+    };
+    let same_sender = crate::threading::addresses_in(cached.sender.as_deref().unwrap_or(""))
+        == crate::threading::addresses_in(extract_from_field(&parsed).as_deref().unwrap_or(""));
+    let keeps_notice = !same_sender || crate::crypto::ratchet::find_ratchet_object(&parsed).is_some() || {
+        let opened = envelope_body(&parsed).0.and_then(|body| {
+            crate::crypto::pgp_mime::open_armored_body(&body, identity_key, previous_keys, passphrase, external_key)
+        });
+        sender_needs_notice(db, origin, &envelope_sender_address(&parsed), opened.as_ref())
+    };
+    meta.insert(SENDER_META_VERSION_KEY.to_string(), serde_json::json!(SENDER_META_VERSION));
+    if !keeps_notice {
+        meta.remove("sender_unverified");
+    }
+    let raw = serde_json::Value::Object(meta).to_string();
+    let written = if keeps_notice {
+        db.set_cached_raw_headers(&item.id, &raw)
+    } else {
+        db.update_opened_body(&item.id, cached_body, &raw)
+    };
+    if let Err(e) = written {
+        tracing::warn!("sender check not saved for {}: {}", item.id, e);
+        return false;
+    }
+    if keeps_notice {
+        return false;
+    }
+    if cached.imap_uid > 0 {
+        let _ = db.remove_uid_mapping(cached.imap_uid as i64, folder);
+    }
+    let _ = db.assign_uid_if_missing(folder, &item.id);
+    true
+}
+
+#[allow(clippy::too_many_arguments)]
 fn backfill_cached_addresses(
     db: &Database,
     folder: &str,
@@ -1551,6 +1673,9 @@ fn cached_shortcut(
         if !meta.contains_key(ADDRESS_META_VERSION_KEY) && !meta.contains_key("draft_api") {
             return None;
         }
+        if sender_verdict_outdated(&meta) {
+            return None;
+        }
     }
     let new_flags = server_flags(state.flags, item);
     if new_flags == state.flags {
@@ -1575,6 +1700,7 @@ struct PreparedMessage {
     expected_attachments: usize,
     unencrypted: bool,
     sender_unverified: bool,
+    own_copy: bool,
     sealed_ratchet: bool,
     attachments_unlisted: bool,
     external_key_allowed: bool,
@@ -1609,6 +1735,13 @@ fn prepare_mail_item(
         return Prepared::Done(CacheOutcome::default());
     }
 
+    if db.is_server_echo(&item.id) {
+        if folder == "inbox" {
+            return Prepared::Done(CacheOutcome::default());
+        }
+        let _ = db.forget_server_echo(&item.id);
+    }
+
     if db.body_cached(&item.id) {
         let _ = db.set_folder_if_changed(&item.id, folder);
         let _ = db.assign_uid_if_missing(folder, &item.id);
@@ -1622,10 +1755,20 @@ fn prepare_mail_item(
             inbound_keys,
             external_key,
         );
+        let sender_cleared = rejudge_cached_sender(
+            db,
+            folder,
+            item,
+            passphrase,
+            identity_key,
+            previous_keys,
+            inbound_keys,
+            external_key,
+        );
         let flags_changed = reconcile_server_flags(db, item);
         return Prepared::Done(CacheOutcome {
             was_new: false,
-            flags_changed: flags_changed || addresses_added,
+            flags_changed: flags_changed || addresses_added || sender_cleared,
             inbound_decrypt_failed: false,
             decrypt_failed: false,
         });
@@ -1714,13 +1857,6 @@ fn prepare_mail_item(
 
     let sender_address = envelope_sender_address(&parsed);
     let authenticated = origin_kind.is_some_and(crate::crypto::envelope::EnvelopeOrigin::authenticated);
-    let server_delivered_system_mail = origin_kind == Some(crate::crypto::envelope::EnvelopeOrigin::Inbound)
-        && crate::crypto::internal_send::is_aster_system_address(&sender_address);
-    let mut sender_unverified = !is_ratchet_envelope
-        && (origin == crate::crypto::envelope::EnvelopeOrigin::UnsignedPgp
-        || (!authenticated
-        && !server_delivered_system_mail
-        && crate::crypto::internal_send::claims_aster_identity(db, &sender_address)));
 
     let subject = json_str(&parsed, "subject");
     let sender = extract_from_field(&parsed);
@@ -1728,15 +1864,7 @@ fn prepare_mail_item(
     let date = json_str(&parsed, "date")
         .map(|d| normalize_date_rfc3339(&d))
         .or_else(|| Some(normalize_date_rfc3339(&item.created_at)));
-    let body_html = json_str(&parsed, "body_html")
-        .or_else(|| json_str(&parsed, "html_body"))
-        .or_else(|| json_str(&parsed, "html"));
-    let body_plain = json_str(&parsed, "body_text")
-        .or_else(|| json_str(&parsed, "text_body"))
-        .or_else(|| json_str(&parsed, "body"))
-        .or_else(|| json_str(&parsed, "text"));
-    let mut is_html = body_html.is_some();
-    let mut body_text = body_html.or(body_plain);
+    let (mut body_text, mut is_html) = envelope_body(&parsed);
     if is_ratchet_envelope {
         body_text = Some(RATCHET_PLACEHOLDER.to_string());
         is_html = false;
@@ -1748,8 +1876,9 @@ fn prepare_mail_item(
         .and_then(|armored| {
             crate::crypto::pgp_mime::open_armored_body(armored, identity_key, previous_keys, passphrase, external_key)
         });
+    let sender_unverified =
+        !is_ratchet_envelope && sender_needs_notice(db, origin, &sender_address, opened.as_ref());
     if let Some(opened) = opened {
-        sender_unverified |= !authenticated || !opened.confirms_sender(&sender_address);
         let (body, html) = opened.body().unwrap_or_default();
         body_text = Some(body);
         is_html = html;
@@ -1813,6 +1942,10 @@ fn prepare_mail_item(
         expected_attachments,
         unencrypted,
         sender_unverified,
+        own_copy: authenticated
+            && !is_ratchet_envelope
+            && !has_transit_headers(&parsed)
+            && json_str(&parsed, "source").is_none(),
         sealed_ratchet: is_ratchet_envelope,
         attachments_unlisted,
         external_key_allowed,
@@ -2010,6 +2143,41 @@ fn embed_images_in_body(
     }
 }
 
+const TRANSIT_HEADERS: [&str; 8] = [
+    "received",
+    "return-path",
+    "delivered-to",
+    "authentication-results",
+    "list-id",
+    "list-post",
+    "list-unsubscribe",
+    "mailing-list",
+];
+
+fn has_transit_headers(envelope: &serde_json::Value) -> bool {
+    TRANSIT_HEADERS.iter().any(|name| envelope_header(envelope, name).is_some())
+}
+
+fn may_echo_own_send(db: &Database, folder: &str, prepared: &PreparedMessage) -> bool {
+    if folder != "inbox" || !prepared.own_copy || prepared.sender_unverified {
+        return false;
+    }
+    let Some(scope) = db.aster_sender_scope() else {
+        return false;
+    };
+    if prepared.message_id.as_deref().is_none_or(|id| id.trim().is_empty()) {
+        return false;
+    }
+    let senders = crate::threading::addresses_in(prepared.sender.as_deref().unwrap_or(""));
+    if senders.is_empty() || !senders.iter().all(|sender| scope.is_own_address(sender)) {
+        return false;
+    }
+    let mut recipients = crate::threading::addresses_in(prepared.recipients.as_deref().unwrap_or(""));
+    recipients.extend(crate::threading::addresses_in(prepared.addresses.cc.as_deref().unwrap_or("")));
+    recipients.extend(crate::threading::addresses_in(prepared.addresses.bcc.as_deref().unwrap_or("")));
+    !recipients.is_empty() && !recipients.iter().any(|recipient| scope.is_own_address(recipient))
+}
+
 fn commit_prepared(
     db: &Database,
     folder: &str,
@@ -2018,6 +2186,20 @@ fn commit_prepared(
     downloaded: Option<Vec<CachedAttachment>>,
     on_demand: bool,
 ) -> CacheOutcome {
+    if may_echo_own_send(db, folder, &prepared) {
+        let recorded = db.note_server_echo(
+            &item.id,
+            prepared.message_id.as_deref().unwrap_or_default(),
+            prepared.subject.as_deref(),
+            prepared.recipients.as_deref(),
+            prepared.date.as_deref(),
+        );
+        match recorded {
+            Ok(true) => return CacheOutcome::default(),
+            Ok(false) => {}
+            Err(e) => tracing::warn!("echo of a sent mail not recorded for {}: {}", item.id, e),
+        }
+    }
     let local_parts = std::mem::take(&mut prepared.decrypted_parts);
     let (mut downloaded, attachment_count) =
         merge_decrypted_parts(downloaded, local_parts, prepared.expected_attachments);
@@ -2053,6 +2235,9 @@ fn commit_prepared(
     }
     if prepared.sender_unverified {
         raw_headers_map.insert("sender_unverified".to_string(), serde_json::json!(true));
+        if db.aster_sender_scope().is_some() {
+            raw_headers_map.insert(SENDER_META_VERSION_KEY.to_string(), serde_json::json!(SENDER_META_VERSION));
+        }
     }
     if prepared.none_listed {
         raw_headers_map.insert(NO_ATTACHMENTS_LISTED_META_KEY.to_string(), serde_json::json!(true));
@@ -2099,6 +2284,11 @@ fn commit_prepared(
     if bare_message_id.is_some() {
         if let Err(e) = db.update_message_thread_and_msgid(&item.id, None, bare_message_id.as_deref()) {
             tracing::warn!("message id index failed for {}: {}", item.id, e);
+        }
+    }
+    if was_new && folder == "sent" {
+        if let Err(e) = db.adopt_server_echo_for(&item.id) {
+            tracing::warn!("message id of the server's copy not adopted for {}: {}", item.id, e);
         }
     }
     let stored = match downloaded {
@@ -5844,6 +6034,254 @@ mod tests {
         }
     }
 
+    fn own_scope(db: &Database) {
+        db.set_aster_sender_scope(crate::crypto::internal_send::AsterSenderScope {
+            account_id: "account-1".to_string(),
+            own_addresses: vec!["alice@example.test".to_string(), "alias@mail.test".to_string()],
+            ..Default::default()
+        });
+    }
+
+    fn outgoing(from: &str, to: &str, message_id: Option<&str>, at: &str) -> serde_json::Value {
+        let mut json = serde_json::json!({
+            "subject": "Project question",
+            "from": {"name": "", "email": from},
+            "to": [{"name": "", "email": to}],
+            "date": at,
+            "body_text": "hi",
+        });
+        if let Some(id) = message_id {
+            json["message_id"] = serde_json::json!(id);
+        }
+        json
+    }
+
+    fn cached_in(db: &Database, folder: &str) -> Vec<String> {
+        db.list_cached_messages(folder).unwrap().into_iter().map(|m| m.aster_id).collect()
+    }
+
+    #[test]
+    fn the_servers_copy_of_a_sent_mail_is_not_listed_and_the_sent_copy_takes_its_message_id() {
+        let reply = serde_json::json!({
+            "subject": "Re: Project question",
+            "from": {"name": "Bob", "email": "bob@example.test"},
+            "to": ["alice@example.test"],
+            "date": "2026-03-02T09:30:00Z",
+            "body_text": "hello",
+            "message_id": "<reply-1@mail.test>",
+            "in_reply_to": "<server-id-1@example.test>",
+            "references": "<server-id-1@example.test>",
+        });
+        for echo_first in [false, true] {
+            let (_dir, db) = temp_db();
+            own_scope(&db);
+            let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+            let echo = item_with_envelope(
+                "echo-1",
+                &outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:03Z"),
+            );
+            let order = if echo_first { [("inbox", &echo), ("sent", &sent)] } else { [("sent", &sent), ("inbox", &echo)] };
+            for (folder, item) in order {
+                cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]);
+            }
+            assert!(cached_in(&db, "inbox").is_empty(), "echo first: {}", echo_first);
+            assert_eq!(cached_in(&db, "sent"), vec!["sent-1".to_string()], "echo first: {}", echo_first);
+
+            let seen_again = cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]);
+            assert!(!seen_again.was_new && !seen_again.decrypt_failed);
+            assert!(cached_in(&db, "inbox").is_empty());
+
+            let reply = item_with_envelope("reply-1", &reply);
+            assert!(cache_mail_item(&db, "inbox", &reply, b"pass", IK, &[], &[]).was_new);
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            assert_eq!(thread("reply-1"), thread("sent-1"), "echo first: {}", echo_first);
+            assert!(cached_in(&db, "sent").len() == 1);
+            let raw = crate::message_render::render(&db.get_cached_message("sent-1").unwrap().unwrap(), &[], true);
+            assert!(raw.text.contains("Message-ID: <server-id-1@example.test>"), "echo first: {}", echo_first);
+        }
+    }
+
+    fn hidden_echo(db: &Database) -> (MailItem, MailItem) {
+        own_scope(db);
+        let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+        let echo = item_with_envelope(
+            "echo-1",
+            &outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:03Z"),
+        );
+        assert!(cache_mail_item(db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        for _ in 0..3 {
+            assert!(!cache_mail_item(db, "inbox", &echo, b"pass", IK, &[], &[]).was_new);
+            assert!(!cache_mail_item(db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+            assert!(cached_in(db, "inbox").is_empty());
+        }
+        assert!(db.is_server_echo("echo-1"));
+        (sent, echo)
+    }
+
+    #[test]
+    fn imported_mail_is_listed_beside_its_sent_copy_on_every_sync() {
+        for source in ["eml", "mbox"] {
+            for sent_first in [true, false] {
+                let (_dir, db) = temp_db();
+                own_scope(&db);
+                let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+                let mut envelope = outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:00Z");
+                envelope["source"] = serde_json::json!(source);
+                let imported = item_with_envelope("imported-1", &envelope);
+                let order = if sent_first { [("sent", &sent), ("inbox", &imported)] } else { [("inbox", &imported), ("sent", &sent)] };
+                for (folder, item) in order {
+                    assert!(cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]).was_new, "{source} {folder}");
+                }
+                for _ in 0..2 {
+                    for (folder, item) in order {
+                        cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]);
+                    }
+                    assert_eq!(cached_in(&db, "inbox"), vec!["imported-1".to_string()], "{source} {sent_first}");
+                    assert_eq!(cached_in(&db, "sent"), vec!["sent-1".to_string()], "{source} {sent_first}");
+                }
+                assert!(!db.is_server_echo("imported-1"));
+            }
+        }
+    }
+
+    #[test]
+    fn an_echo_is_listed_once_its_sent_mail_is_gone_and_hidden_again_if_it_returns() {
+        let (_dir, db) = temp_db();
+        let (sent, echo) = hidden_echo(&db);
+        db.delete_message_by_aster_id("sent-1").unwrap();
+        assert!(cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()]);
+
+        assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]);
+        assert!(cached_in(&db, "inbox").is_empty());
+    }
+
+    #[test]
+    fn an_echo_moved_out_of_the_inbox_is_listed_there_and_stays_listed_when_moved_back() {
+        for folder in ["archive", "trash", "folder:tok_a"] {
+            let (_dir, db) = temp_db();
+            let (sent, echo) = hidden_echo(&db);
+            assert!(cache_mail_item(&db, folder, &echo, b"pass", IK, &[], &[]).was_new, "{folder}");
+            assert_eq!(cached_in(&db, folder), vec!["echo-1".to_string()]);
+
+            for _ in 0..2 {
+                cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]);
+                cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]);
+                assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()], "{folder}");
+                assert_eq!(cached_in(&db, "sent"), vec!["sent-1".to_string()], "{folder}");
+            }
+        }
+    }
+
+    #[test]
+    fn mail_from_the_account_to_itself_or_from_someone_else_is_still_listed() {
+        let (_dir, db) = temp_db();
+        own_scope(&db);
+        let cases = [
+            ("to-self", outgoing("alice@example.test", "alice@example.test", Some("<a@example.test>"), "2026-03-02T09:00:03Z")),
+            ("from-other", outgoing("bob@example.test", "alice@example.test", Some("<b@example.test>"), "2026-03-02T09:00:03Z")),
+            ("without-id", outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:03Z")),
+        ];
+        for (id, envelope) in &cases {
+            let item = item_with_envelope(id, envelope);
+            assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]).was_new, "{}", id);
+        }
+        assert_eq!(cached_in(&db, "inbox").len(), 3);
+    }
+
+    #[test]
+    fn a_send_under_an_alias_is_recognised_and_nothing_is_skipped_before_the_account_is_known() {
+        let alias_echo = item_with_envelope(
+            "echo-alias",
+            &outgoing("alias@mail.test", "bob@example.test", Some("<alias-id@mail.test>"), "2026-03-02T09:00:03Z"),
+        );
+        let (_dir, db) = temp_db();
+        assert!(cache_mail_item(&db, "inbox", &alias_echo, b"pass", IK, &[], &[]).was_new);
+
+        let (_dir, db) = temp_db();
+        own_scope(&db);
+        let sent = item_with_envelope("sent-alias", &outgoing("alias@mail.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+        assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        assert!(!cache_mail_item(&db, "inbox", &alias_echo, b"pass", IK, &[], &[]).was_new);
+        assert!(cached_in(&db, "inbox").is_empty());
+        assert!(db.is_server_echo("echo-alias"));
+    }
+
+    #[test]
+    fn a_copy_is_listed_until_its_sent_mail_arrives() {
+        let (_dir, db) = temp_db();
+        own_scope(&db);
+        let echo = item_with_envelope(
+            "echo-1",
+            &outgoing("alice@example.test", "bob@example.test", Some("<server-id-1@example.test>"), "2026-03-02T09:00:03Z"),
+        );
+        assert!(cache_mail_item(&db, "inbox", &echo, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()]);
+        assert!(!db.is_server_echo("echo-1"));
+
+        let other = item_with_envelope("sent-other", &outgoing("alice@example.test", "carol@example.test", None, "2026-03-02T09:00:01Z"));
+        assert!(cache_mail_item(&db, "sent", &other, b"pass", IK, &[], &[]).was_new);
+        assert_eq!(cached_in(&db, "inbox"), vec!["echo-1".to_string()]);
+
+        let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "bob@example.test", None, "2026-03-02T09:00:00Z"));
+        assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+        assert!(cached_in(&db, "inbox").is_empty());
+        assert!(db.is_server_echo("echo-1"));
+    }
+
+    #[test]
+    fn delivered_mail_under_an_own_address_is_listed_beside_its_sent_copy() {
+        let recipient = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let keys = [inbound_candidate(&recipient)];
+        let at = "2026-03-02T09:00:03Z";
+        let mut list_copy = outgoing("alice@example.test", "list@lists.test", Some("<list@example.test>"), at);
+        list_copy["raw_headers"] = serde_json::json!([{"name": "List-Id", "value": "<list.lists.test>"}]);
+        let cases = [
+            ("list-copy", "list@lists.test", list_copy),
+            ("own-from", "bob@example.test", outgoing("alice@example.test", "bob@example.test", Some("<own@example.test>"), at)),
+            ("bcc-self", "bob@example.test", outgoing("alice@example.test", "bob@example.test", Some("<bcc@example.test>"), at)),
+            ("other-alias", "unlisted@mail.test", outgoing("alice@example.test", "unlisted@mail.test", Some("<alias@example.test>"), at)),
+        ];
+        for (id, to, envelope) in &cases {
+            for sent_first in [true, false] {
+                let (_dir, db) = temp_db();
+                own_scope(&db);
+                let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", to, None, "2026-03-02T09:00:00Z"));
+                let delivered = inbound_item(id, envelope, &recipient);
+                let order = if sent_first {
+                    [("sent", &sent), ("inbox", &delivered)]
+                } else {
+                    [("inbox", &delivered), ("sent", &sent)]
+                };
+                for (folder, item) in order {
+                    assert!(cache_mail_item(&db, folder, item, b"pass", IK, &[], &keys).was_new, "{id}");
+                }
+                assert_eq!(cached_in(&db, "inbox"), vec![id.to_string()], "{id}");
+                assert!(!db.is_server_echo(id), "{id}");
+                assert!(cached_meta(&db, "sent-1")["message_id"].is_null(), "{id}");
+            }
+        }
+    }
+
+    #[test]
+    fn stored_mail_that_travelled_through_a_list_is_listed() {
+        for header in ["Received", "List-Id"] {
+            let (_dir, db) = temp_db();
+            own_scope(&db);
+            let sent = item_with_envelope("sent-1", &outgoing("alice@example.test", "list@lists.test", None, "2026-03-02T09:00:00Z"));
+            assert!(cache_mail_item(&db, "sent", &sent, b"pass", IK, &[], &[]).was_new);
+            let mut copy = outgoing("alice@example.test", "list@lists.test", Some("<list@example.test>"), "2026-03-02T09:00:03Z");
+            copy["raw_headers"] = serde_json::json!([{"name": header, "value": "lists.test"}]);
+            let copy = item_with_envelope("list-copy", &copy);
+            assert!(cache_mail_item(&db, "inbox", &copy, b"pass", IK, &[], &[]).was_new, "{header}");
+            assert_eq!(cached_in(&db, "inbox"), vec!["list-copy".to_string()], "{header}");
+        }
+    }
+
     #[test]
     fn recaching_a_message_keeps_its_thread_id() {
         let (_dir, db) = temp_db();
@@ -6543,6 +6981,127 @@ mod tests {
             let item = inbound_item(id, &json, &recipient);
             assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &keys).was_new);
             assert_eq!(crate::message_render::sender_unverified(&cached_meta(&db, id)), expected, "{id}");
+        }
+
+        hosted_scope(&db);
+        let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
+        let owner_armored = owner.to_armored().unwrap();
+        let cases = [
+            ("un-outside", serde_json::json!({"from": "Carol <carol@example.com>", "body_text": "b"}), false),
+            ("un-outside-obj", serde_json::json!({"from": {"name": "Carol", "email": "carol@example.com"}, "body_text": "b"}), false),
+            ("un-aster", serde_json::json!({"from": "Bob <bob@astermail.org>", "body_text": "b"}), true),
+            ("un-system", serde_json::json!({"from": "Aster Mail <no-reply@astermail.org>", "body_text": "b"}), true),
+            ("un-custom", serde_json::json!({"from": "colleague@mydomain.example", "body_text": "b"}), true),
+            ("un-pinned", serde_json::json!({"from": "dana@hosted.example", "body_text": "b"}), true),
+            ("un-empty", serde_json::json!({"from": "", "body_text": "b"}), true),
+            ("un-missing", serde_json::json!({"body_text": "b"}), true),
+            ("un-unparsable", serde_json::json!({"from": "broken > <order", "body_text": "b"}), true),
+        ];
+        for (id, json, expected) in cases {
+            let item = pgp_item(id, aster_crypto::encrypt_message(json.to_string().as_bytes(), &[&owner.public_key()]).unwrap());
+            assert!(cache_mail_item(&db, "inbox", &item, b"pass", Some(&owner_armored), &[], &[]).was_new, "{id}");
+            assert_eq!(crate::message_render::sender_unverified(&cached_meta(&db, id)), expected, "{id}");
+        }
+    }
+
+    fn hosted_scope(db: &Database) {
+        db.set_aster_sender_scope(crate::crypto::internal_send::AsterSenderScope {
+            account_id: "account-1".to_string(),
+            custom_domains: vec!["mydomain.example".to_string()],
+            ..Default::default()
+        });
+        db.recipient_pin_put(
+            &crate::crypto::recipient_trust::pin_id("account-1", "dana@hosted.example"),
+            &crate::crypto::recipient_trust::RecipientPin { hosted: true, ..Default::default() },
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn outside_html_mail_is_shown_as_html() {
+        let (_dir, db) = temp_db();
+        hosted_scope(&db);
+        let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
+        let owner_armored = owner.to_armored().unwrap();
+        let json = serde_json::json!({"from": "carol@example.com", "subject": "s", "body_html": "<p>hello</p>"});
+        let item = pgp_item("html-outside", aster_crypto::encrypt_message(json.to_string().as_bytes(), &[&owner.public_key()]).unwrap());
+        assert!(cache_mail_item(&db, "inbox", &item, b"pass", Some(&owner_armored), &[], &[]).was_new);
+        let cached = db.get_cached_message("html-outside").unwrap().unwrap();
+        let rendered = crate::message_render::render_text(&cached, &[]);
+        assert!(rendered.contains("text/html"), "{rendered}");
+        assert!(crate::message_render::trust_notice(&cached_meta(&db, "html-outside")).is_empty());
+    }
+
+    #[test]
+    fn encrypted_bodies_from_outside_senders_are_shown_without_a_notice() {
+        let (_dir, db) = temp_db();
+        hosted_scope(&db);
+        let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
+        let owner_armored = owner.to_armored().unwrap();
+        let recipient = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let keys = [inbound_candidate(&recipient)];
+        let inner = aster_crypto::encrypt_message(b"Content-Type: text/plain\r\n\r\nhello\r\n", &[&owner.public_key()]).unwrap();
+        let inner = String::from_utf8(inner).unwrap();
+        for (id, from, expected) in [
+            ("inner-outside", "carol@example.com", false),
+            ("inner-aster", "bob@astermail.org", true),
+            ("inner-system", "no-reply@astermail.org", true),
+            ("inner-pinned", "dana@hosted.example", true),
+        ] {
+            let json = serde_json::json!({"from": from, "subject": "s", "body_text": inner.clone()});
+            let item = inbound_item(id, &json, &recipient);
+            assert!(cache_mail_item(&db, "inbox", &item, b"pass", Some(&owner_armored), &[], &keys).was_new, "{id}");
+            let body = db.get_cached_message(id).unwrap().unwrap().body_text.unwrap();
+            assert!(body.contains("hello"), "{id}");
+            assert_eq!(crate::message_render::sender_unverified(&cached_meta(&db, id)), expected, "{id}");
+        }
+    }
+
+    #[test]
+    fn a_cached_notice_is_checked_again_once() {
+        let (_dir, db) = temp_db();
+        let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
+        let owner_armored = owner.to_armored().unwrap();
+        let sealed = |id: &str, from: &str| {
+            let json = serde_json::json!({"from": from, "subject": "s", "body_html": "<p>hello</p>"});
+            pgp_item(id, aster_crypto::encrypt_message(json.to_string().as_bytes(), &[&owner.public_key()]).unwrap())
+        };
+        let list = |item: &MailItem| cache_mail_item(&db, "inbox", item, b"pass", Some(&owner_armored), &[], &[]);
+        let shortcut = |item: &MailItem| {
+            let states = db.cached_sync_states(&[item.id.as_str()]).unwrap();
+            cached_shortcut(states.get(&item.id), "inbox", item).is_some()
+        };
+
+        let outside = sealed("again-outside", "carol@example.com");
+        let aster = sealed("again-aster", "bob@astermail.org");
+        let held = sealed("again-held", "erin@example.com");
+        let replaced = sealed("again-replaced", "bob@astermail.org");
+        for item in [&outside, &aster, &held, &replaced] {
+            assert!(list(item).was_new);
+            assert!(crate::message_render::sender_unverified(&cached_meta(&db, &item.id)));
+            assert!(!shortcut(item), "{}", item.id);
+        }
+        let mut held_meta = cached_meta(&db, "again-held");
+        held_meta[crate::db::SENDER_HELD_META_KEY] = serde_json::json!(true);
+        db.set_cached_raw_headers("again-held", &held_meta.to_string()).unwrap();
+        assert!(!list(&outside).flags_changed);
+
+        hosted_scope(&db);
+        let old_uid = db.get_cached_message("again-outside").unwrap().unwrap().imap_uid;
+        assert!(list(&outside).flags_changed);
+        let cleared = db.get_cached_message("again-outside").unwrap().unwrap();
+        assert!(!crate::message_render::sender_unverified(&cached_meta(&db, "again-outside")));
+        assert_eq!(cleared.body_text.as_deref(), Some("<p>hello</p>"));
+        assert_ne!(cleared.imap_uid, old_uid);
+        assert!(shortcut(&outside));
+        assert!(!list(&outside).flags_changed);
+
+        assert!(!list(&aster).flags_changed);
+        assert!(!list(&held).flags_changed);
+        assert!(!list(&sealed("again-replaced", "carol@example.com")).flags_changed);
+        for item in [&aster, &held, &replaced] {
+            assert!(crate::message_render::sender_unverified(&cached_meta(&db, &item.id)), "{}", item.id);
+            assert!(shortcut(item), "{}", item.id);
         }
     }
 
@@ -10155,13 +10714,14 @@ mod tests {
     #[test]
     fn pgp_mail_claiming_an_aster_sender_is_marked_unverified() {
         let (_dir, db) = temp_db();
+        hosted_scope(&db);
         let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
         let owner_armored = owner.to_armored().unwrap();
         let owner_public = owner.public_key();
         let cases = [
             ("pgp-aster", "Bob <bob@astermail.org>", true),
             ("pgp-aster-cx", "BOB@aster.cx", true),
-            ("pgp-outside", "carol@example.com", true),
+            ("pgp-outside", "carol@example.com", false),
             ("pgp-noreply", "Aster <noreply@astermail.org>", true),
             ("pgp-no-reply", "no-reply@aster.cx", true),
             ("pgp-system", "system@astermail.org", true),
@@ -10219,6 +10779,7 @@ mod tests {
         db.set_aster_sender_scope(crate::crypto::internal_send::AsterSenderScope {
             account_id: "account-1".to_string(),
             custom_domains: vec!["mydomain.example".to_string()],
+            ..Default::default()
         });
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "dana@hosted.example"),
@@ -12269,6 +12830,7 @@ mod tests {
             expected_attachments,
             unencrypted: false,
             sender_unverified: false,
+            own_copy: false,
             sealed_ratchet: false,
             attachments_unlisted: false,
             external_key_allowed: false,

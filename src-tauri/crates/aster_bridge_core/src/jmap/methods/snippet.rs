@@ -23,7 +23,7 @@ pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodErr
                 .collect()
         })
         .unwrap_or_default();
-    if email_ids.len() > 500 {
+    if email_ids.len() > super::MAX_OBJECTS_IN_GET {
         return Err(MethodError::new("requestTooLarge", "too many emailIds"));
     }
     let filter = args.get("filter").cloned().unwrap_or(Value::Null);

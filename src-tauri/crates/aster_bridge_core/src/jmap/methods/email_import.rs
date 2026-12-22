@@ -16,7 +16,7 @@ use crate::jmap::dispatcher::MethodError;
 use crate::jmap::state::{JmapContext, StateChange};
 use crate::jmap::store;
 
-const MAX_IMPORTS: usize = 100;
+const MAX_IMPORTS: usize = super::MAX_OBJECTS_IN_SET;
 const MAX_IMPORT_BYTES: i64 = 50_000_000;
 const MAX_KEYWORD_CHARS: usize = 255;
 const FLAG_SEEN: i64 = 1;
@@ -661,6 +661,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_sent_message_imported_to_the_inbox_is_listed() {
+        use crate::imap::server::tests::{spawn_mock_backend_full, MockOpts};
+        let (base, _calls) = spawn_mock_backend_full(MockOpts::default()).await;
+        let (ctx, _d) = test_ctx_with(
+            crate::api_client::ApiClient::new_with_base_url(&base),
+            Some("identity-key-for-import"),
+        );
+        ctx.db
+            .upsert_cached_message(
+                "sent-src",
+                "sent",
+                Some("Project question"),
+                Some("tester@aster.test"),
+                Some("bob@example.com"),
+                Some("2026-05-21T10:00:00+00:00"),
+                0,
+                Some("hi"),
+                None,
+            )
+            .unwrap();
+        put_blob(
+            &ctx,
+            "blob-s",
+            b"From: tester@aster.test\r\nTo: bob@example.com\r\nSubject: Project question\r\nDate: Thu, 21 May 2026 10:00:00 +0000\r\nMessage-ID: <own-1@aster.test>\r\n\r\nhi\r\n",
+        );
+        let res = run(
+            &ctx,
+            json!({"emails": {"s": {"blobId": "blob-s", "mailboxIds": {"mbx_inbox": true}}}}),
+        )
+        .await;
+        let id = res["created"]["s"]["id"].as_str().unwrap_or_else(|| panic!("{}", res)).to_string();
+        let stored = ctx.db.get_cached_message(&id).unwrap().expect("the import is not listed");
+        assert_eq!(stored.folder, "inbox");
+        assert!(ctx.db.get_cached_message("sent-src").unwrap().is_some());
+    }
+
+    #[tokio::test]
     async fn a_draft_import_without_the_draft_keyword_is_still_a_draft() {
         let (base, _calls) = spawn_drafts_backend().await;
         let (ctx, _d) = test_ctx_with(
@@ -709,9 +746,10 @@ mod tests {
     #[tokio::test]
     async fn the_dispatcher_routes_email_import() {
         let (ctx, _d) = test_ctx();
+        let account = ctx.account_id().await;
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail"],
-            "methodCalls": [["Email/import", {"emails": {"d": {"blobId": "blob-nope", "mailboxIds": {"mbx_drafts": true}}}}, "i"]],
+            "methodCalls": [["Email/import", {"accountId": account, "emails": {"d": {"blobId": "blob-nope", "mailboxIds": {"mbx_drafts": true}}}}, "i"]],
         });
         let Ok(resp) = crate::jmap::dispatcher::dispatch_request(&ctx, body).await else {
             panic!("the request was refused");
@@ -739,11 +777,12 @@ mod tests {
         let (ctx, _d) = test_ctx();
         let account = ctx.account_id().await;
         ctx.db
-            .upsert_cached_message("e9", "inbox", Some("S"), Some("a@b.com"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 4, Some("body"), Some("{}"))
+            .upsert_cached_message("e9", "inbox", Some("S"), Some("tester@aster.test"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 4, Some("body"), Some("{}"))
             .unwrap();
         let body = json!({
             "using": ["urn:ietf:params:jmap:core", "urn:ietf:params:jmap:mail", "urn:ietf:params:jmap:submission"],
             "methodCalls": [["EmailSubmission/set", {
+                "accountId": account,
                 "create": {"s": {"emailId": "e9", "identityId": format!("identity-{}", account)}},
                 "onSuccessUpdateEmail": {"#s": {"keywords/$seen": true}},
             }, "send"]],

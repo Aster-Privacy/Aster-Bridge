@@ -19,24 +19,351 @@ fn strip_header_chars(s: &str) -> String {
         .collect()
 }
 
+const SUBMISSION_PROPERTIES: &[&str] = &[
+    "id",
+    "identityId",
+    "emailId",
+    "threadId",
+    "envelope",
+    "sendAt",
+    "undoStatus",
+    "deliveryStatus",
+    "dsnBlobIds",
+    "mdnBlobIds",
+];
+const MAX_CHANGES: usize = 500;
+const SUBMISSIONS_KEPT: usize = 1_000;
+const DEFAULT_QUERY_LIMIT: i64 = 50;
+const MAX_QUERY_LIMIT: i64 = 500;
+const UTC_DATE_FORMAT: &str = "%Y-%m-%dT%H:%M:%SZ";
+
+fn utc_now() -> String {
+    chrono::Utc::now().format(UTC_DATE_FORMAT).to_string()
+}
+
+pub(crate) fn requested_properties(
+    args: &Value,
+    known: &[&str],
+) -> Result<Option<Vec<String>>, MethodError> {
+    let list = match args.get("properties") {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::Array(list)) => list,
+        Some(_) => return Err(MethodError::invalid_args("properties must be a list of names")),
+    };
+    let mut names: Vec<String> = Vec::new();
+    for entry in list {
+        let name = entry
+            .as_str()
+            .ok_or_else(|| MethodError::invalid_args("properties must be a list of names"))?;
+        if !known.contains(&name) {
+            return Err(MethodError::invalid_args(format!("unknown property: {}", name)));
+        }
+        names.push(name.to_string());
+    }
+    Ok(Some(names))
+}
+
+pub(crate) fn project(value: Value, properties: &Option<Vec<String>>) -> Value {
+    let (Some(properties), Value::Object(map)) = (properties, &value) else {
+        return value;
+    };
+    let kept: serde_json::Map<String, Value> = map
+        .iter()
+        .filter(|(key, _)| key.as_str() == "id" || properties.iter().any(|p| p == *key))
+        .map(|(key, v)| (key.clone(), v.clone()))
+        .collect();
+    Value::Object(kept)
+}
+
+fn submission_json(row: &crate::db::JmapSubmissionRow) -> Value {
+    json!({
+        "id": row.id,
+        "identityId": row.identity_id,
+        "emailId": row.email_id,
+        "threadId": row.thread_id,
+        "envelope": serde_json::from_str::<Value>(&row.envelope).unwrap_or(Value::Null),
+        "sendAt": row.send_at,
+        "undoStatus": row.undo_status,
+        "deliveryStatus": null,
+        "dsnBlobIds": [],
+        "mdnBlobIds": [],
+    })
+}
+
 pub async fn get(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
-    let want = args
-        .get("ids")
-        .and_then(|v| v.as_array())
-        .map(|a| {
-            a.iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .collect::<Vec<_>>()
-        })
-        .unwrap_or_default();
+    let properties = requested_properties(&args, SUBMISSION_PROPERTIES)?;
+    let rows = ctx
+        .db
+        .jmap_submission_list()
+        .map_err(|e| MethodError::new("serverError", e))?;
+    let mut list: Vec<Value> = Vec::new();
+    let mut not_found: Vec<String> = Vec::new();
+    match args.get("ids") {
+        None | Some(Value::Null) => list.extend(rows.iter().map(submission_json)),
+        Some(Value::Array(ids)) => {
+            if ids.len() > super::MAX_OBJECTS_IN_GET {
+                return Err(MethodError::new(
+                    "requestTooLarge",
+                    format!("ids exceeds maxObjectsInGet ({})", super::MAX_OBJECTS_IN_GET),
+                ));
+            }
+            for id in ids {
+                let id = id
+                    .as_str()
+                    .ok_or_else(|| MethodError::invalid_args("ids must be a list of strings"))?;
+                match rows.iter().find(|row| row.id == id) {
+                    Some(row) => list.push(submission_json(row)),
+                    None => not_found.push(id.to_string()),
+                }
+            }
+        }
+        Some(_) => return Err(MethodError::invalid_args("ids must be a list of strings")),
+    }
     let state = ctx.db.jmap_state_get("EmailSubmission").unwrap_or(0);
     Ok(json!({
         "accountId": account_id,
         "state": state.to_string(),
-        "list": [],
-        "notFound": want,
+        "list": list.into_iter().map(|v| project(v, &properties)).collect::<Vec<_>>(),
+        "notFound": not_found,
     }))
+}
+
+pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
+    let account_id = ctx.require_account(&args).await?;
+    let since_state = args
+        .get("sinceState")
+        .and_then(|v| v.as_str())
+        .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
+    let max_changes = match args.get("maxChanges") {
+        None | Some(Value::Null) => MAX_CHANGES,
+        Some(v) => match v.as_u64() {
+            Some(n) if n >= 1 => n.min(MAX_CHANGES as u64) as usize,
+            _ => return Err(MethodError::invalid_args("maxChanges must be a positive integer")),
+        },
+    };
+    let current = ctx
+        .db
+        .jmap_state_get("EmailSubmission")
+        .map_err(|e| MethodError::new("serverError", e))?;
+    let since = match since_state.parse::<i64>() {
+        Ok(n) if (0..=current).contains(&n) => n,
+        _ => {
+            return Err(MethodError::new(
+                "cannotCalculateChanges",
+                "sinceState is not a state this server knows",
+            ))
+        }
+    };
+    let (entries, partial_state, too_old, has_more) = ctx
+        .db
+        .jmap_changes_since_limited("EmailSubmission", since, max_changes)
+        .map_err(|e| MethodError::new("serverError", e))?;
+    if too_old {
+        return Err(MethodError::new("cannotCalculateChanges", "sinceState too old"));
+    }
+    let new_state = if has_more { partial_state } else { partial_state.max(current) };
+    let (created, updated, destroyed) = crate::jmap::methods::mailbox::partition_ops(entries);
+    Ok(json!({
+        "accountId": account_id,
+        "oldState": since.to_string(),
+        "newState": new_state.to_string(),
+        "hasMoreChanges": has_more,
+        "created": created,
+        "updated": updated,
+        "destroyed": destroyed,
+    }))
+}
+
+fn utc_date_value(filter: &Value, key: &str) -> Result<chrono::DateTime<chrono::Utc>, MethodError> {
+    filter
+        .get(key)
+        .and_then(|v| v.as_str())
+        .and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok())
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .ok_or_else(|| MethodError::invalid_args(format!("{} must be a UTCDate", key)))
+}
+
+fn id_list(filter: &Value, key: &str) -> Result<Vec<String>, MethodError> {
+    filter
+        .get(key)
+        .and_then(|v| v.as_array())
+        .and_then(|list| list.iter().map(|v| v.as_str().map(String::from)).collect())
+        .ok_or_else(|| MethodError::invalid_args(format!("{} must be a list of ids", key)))
+}
+
+fn submission_matches(row: &crate::db::JmapSubmissionRow, filter: &Value) -> Result<bool, MethodError> {
+    let Some(map) = filter.as_object() else {
+        return Err(MethodError::invalid_args("a filter must be an object"));
+    };
+    if let Some(operator) = map.get("operator") {
+        let conditions = map
+            .get("conditions")
+            .and_then(|v| v.as_array())
+            .ok_or_else(|| MethodError::invalid_args("a filter operator needs conditions"))?;
+        let mut hits = Vec::with_capacity(conditions.len());
+        for condition in conditions {
+            hits.push(submission_matches(row, condition)?);
+        }
+        return match operator.as_str() {
+            Some("AND") => Ok(hits.iter().all(|h| *h)),
+            Some("OR") => Ok(hits.iter().any(|h| *h)),
+            Some("NOT") => Ok(!hits.iter().any(|h| *h)),
+            _ => Err(MethodError::invalid_args("operator must be AND, OR or NOT")),
+        };
+    }
+    for key in map.keys() {
+        let known = ["identityIds", "emailIds", "threadIds", "undoStatus", "before", "after"];
+        if !known.contains(&key.as_str()) {
+            return Err(MethodError::new(
+                "unsupportedFilter",
+                format!("unknown filter property: {}", key),
+            ));
+        }
+    }
+    let sent = chrono::DateTime::parse_from_rfc3339(&row.send_at)
+        .map(|d| d.with_timezone(&chrono::Utc))
+        .ok();
+    let mut holds = true;
+    if map.contains_key("identityIds") {
+        holds &= id_list(filter, "identityIds")?.contains(&row.identity_id);
+    }
+    if map.contains_key("emailIds") {
+        holds &= id_list(filter, "emailIds")?.contains(&row.email_id);
+    }
+    if map.contains_key("threadIds") {
+        holds &= id_list(filter, "threadIds")?.contains(&row.thread_id);
+    }
+    if let Some(status) = map.get("undoStatus") {
+        let status = status
+            .as_str()
+            .ok_or_else(|| MethodError::invalid_args("undoStatus must be a string"))?;
+        holds &= row.undo_status == status;
+    }
+    if map.contains_key("before") {
+        let before = utc_date_value(filter, "before")?;
+        holds &= sent.is_some_and(|at| at < before);
+    }
+    if map.contains_key("after") {
+        let after = utc_date_value(filter, "after")?;
+        holds &= sent.is_some_and(|at| at >= after);
+    }
+    Ok(holds)
+}
+
+fn sort_submissions(rows: &mut [crate::db::JmapSubmissionRow], sort: Option<&Value>) -> Result<(), MethodError> {
+    let comparators: Vec<(String, bool)> = match sort {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(list)) => {
+            let mut out = Vec::new();
+            for entry in list {
+                let property = entry
+                    .get("property")
+                    .and_then(|v| v.as_str())
+                    .ok_or_else(|| MethodError::invalid_args("a sort needs a property"))?;
+                if !["emailId", "threadId", "sentAt"].contains(&property) {
+                    return Err(MethodError::new(
+                        "unsupportedSort",
+                        format!("cannot sort by {}", property),
+                    ));
+                }
+                let ascending = entry.get("isAscending").and_then(|v| v.as_bool()).unwrap_or(true);
+                out.push((property.to_string(), ascending));
+            }
+            out
+        }
+        Some(_) => return Err(MethodError::invalid_args("sort must be a list")),
+    };
+    rows.sort_by(|a, b| {
+        for (property, ascending) in &comparators {
+            let order = match property.as_str() {
+                "emailId" => a.email_id.cmp(&b.email_id),
+                "threadId" => a.thread_id.cmp(&b.thread_id),
+                _ => a.send_at.cmp(&b.send_at),
+            };
+            let order = if *ascending { order } else { order.reverse() };
+            if order != std::cmp::Ordering::Equal {
+                return order;
+            }
+        }
+        a.id.cmp(&b.id)
+    });
+    Ok(())
+}
+
+pub async fn query(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
+    let account_id = ctx.require_account(&args).await?;
+    let limit = match args.get("limit").and_then(|v| v.as_i64()) {
+        Some(n) if n < 0 => return Err(MethodError::invalid_args("limit must not be negative")),
+        Some(n) => n.min(MAX_QUERY_LIMIT),
+        None => DEFAULT_QUERY_LIMIT,
+    };
+    let mut rows = ctx
+        .db
+        .jmap_submission_list()
+        .map_err(|e| MethodError::new("serverError", e))?;
+    if let Some(filter) = args.get("filter").filter(|f| !f.is_null()) {
+        let probe = crate::db::JmapSubmissionRow {
+            id: String::new(),
+            email_id: String::new(),
+            thread_id: String::new(),
+            identity_id: String::new(),
+            envelope: String::new(),
+            send_at: String::new(),
+            undo_status: String::new(),
+        };
+        submission_matches(&probe, filter)?;
+        let mut kept = Vec::with_capacity(rows.len());
+        for row in rows {
+            if submission_matches(&row, filter)? {
+                kept.push(row);
+            }
+        }
+        rows = kept;
+    }
+    sort_submissions(&mut rows, args.get("sort"))?;
+    let total = rows.len() as i64;
+    let position = match args.get("anchor").and_then(|v| v.as_str()) {
+        Some(anchor) => {
+            let offset = args.get("anchorOffset").and_then(|v| v.as_i64()).unwrap_or(0);
+            let index = rows
+                .iter()
+                .position(|row| row.id == anchor)
+                .ok_or_else(|| MethodError::new("anchorNotFound", "anchor is not in the results"))?;
+            (index as i64).saturating_add(offset).max(0)
+        }
+        None => match args.get("position").and_then(|v| v.as_i64()).unwrap_or(0) {
+            p if p < 0 => total.saturating_add(p).max(0),
+            p => p,
+        },
+    };
+    let ids: Vec<String> = rows
+        .into_iter()
+        .skip(position as usize)
+        .take(limit as usize)
+        .map(|row| row.id)
+        .collect();
+    let state = ctx.db.jmap_state_get("EmailSubmission").unwrap_or(0);
+    let mut out = json!({
+        "accountId": account_id,
+        "queryState": state.to_string(),
+        "canCalculateChanges": false,
+        "position": position,
+        "ids": ids,
+        "limit": limit,
+    });
+    if args.get("calculateTotal").and_then(|v| v.as_bool()).unwrap_or(false) {
+        out["total"] = json!(total);
+    }
+    Ok(out)
+}
+
+pub async fn query_changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, MethodError> {
+    ctx.require_account(&args).await?;
+    Err(MethodError::new(
+        "cannotCalculateChanges",
+        "queryChanges not supported; re-query",
+    ))
 }
 
 async fn submission_body(
@@ -415,6 +742,81 @@ fn apply_envelope(body: &mut Value, rcpt_to: &[String]) -> Result<(), Value> {
     Ok(())
 }
 
+fn create_properties_error(sub: &Value) -> Option<Value> {
+    let invalid = |properties: Vec<String>, description: &str| {
+        Some(json!({
+            "type": "invalidProperties",
+            "properties": properties,
+            "description": description,
+        }))
+    };
+    let Some(map) = sub.as_object() else {
+        return invalid(Vec::new(), "an EmailSubmission must be an object");
+    };
+    const SERVER_SET: [&str; 6] = ["id", "threadId", "undoStatus", "deliveryStatus", "dsnBlobIds", "mdnBlobIds"];
+    let unknown: Vec<String> = map
+        .keys()
+        .filter(|key| {
+            !["identityId", "emailId", "envelope", "sendAt"].contains(&key.as_str())
+                && !SERVER_SET.contains(&key.as_str())
+        })
+        .cloned()
+        .collect();
+    if !unknown.is_empty() {
+        return invalid(unknown, "unknown EmailSubmission property");
+    }
+    match map.get("sendAt") {
+        None | Some(Value::Null) => None,
+        Some(value) => match value.as_str().and_then(|s| chrono::DateTime::parse_from_rfc3339(s).ok()) {
+            Some(at) if at.with_timezone(&chrono::Utc) <= chrono::Utc::now() + chrono::Duration::seconds(60) => None,
+            Some(_) => invalid(
+                vec!["sendAt".to_string()],
+                "delayed send is not supported (maxDelayedSend is 0)",
+            ),
+            None => invalid(vec!["sendAt".to_string()], "sendAt must be a UTCDate"),
+        },
+    }
+}
+
+fn forbidden_from(sender: Option<&str>, own: &[String]) -> bool {
+    let address = bare_address(sender.unwrap_or_default());
+    address.contains('@') && !own.iter().any(|mine| mine.eq_ignore_ascii_case(address))
+}
+
+fn envelope_json(mail_from: &str, body: &Value) -> Value {
+    let mut rcpt_to: Vec<String> = Vec::new();
+    for key in ["to", "cc", "bcc"] {
+        for entry in string_list(body, key) {
+            let address = bare_address(&entry);
+            if !names(&rcpt_to, address) {
+                rcpt_to.push(address.to_string());
+            }
+        }
+    }
+    json!({
+        "mailFrom": {"email": mail_from, "parameters": null},
+        "rcptTo": rcpt_to.iter().map(|a| json!({"email": a, "parameters": null})).collect::<Vec<_>>(),
+    })
+}
+
+fn fresh_submission_id(ctx: &Arc<JmapContext>, email_id: &str) -> String {
+    let first = format!("{}{}", SUBMISSION_ID_PREFIX, email_id);
+    let mut candidate = first.clone();
+    let mut n = 1;
+    while ctx.db.jmap_submission_get(&candidate).ok().flatten().is_some() {
+        n += 1;
+        candidate = format!("{}-{}", first, n);
+    }
+    candidate
+}
+
+fn email_id_of_submission(ctx: &Arc<JmapContext>, submission_id: &str) -> Option<String> {
+    match ctx.db.jmap_submission_get(submission_id) {
+        Ok(Some(row)) => Some(row.email_id),
+        _ => submission_id.strip_prefix(SUBMISSION_ID_PREFIX).map(String::from),
+    }
+}
+
 fn on_success_arguments_error(args: &Value) -> Option<MethodError> {
     match args.get("onSuccessUpdateEmail") {
         None | Some(Value::Null) | Some(Value::Object(_)) => {}
@@ -445,11 +847,11 @@ pub async fn on_success_email_set(
         let Some(submission_id) = entry.get("id").and_then(|v| v.as_str()) else {
             continue;
         };
-        let Some(email_id) = submission_id.strip_prefix(SUBMISSION_ID_PREFIX) else {
+        let Some(email_id) = email_id_of_submission(ctx, submission_id) else {
             continue;
         };
-        email_by_reference.insert(format!("#{}", creation_id), email_id.to_string());
-        email_by_reference.insert(submission_id.to_string(), email_id.to_string());
+        email_by_reference.insert(format!("#{}", creation_id), email_id.clone());
+        email_by_reference.insert(submission_id.to_string(), email_id);
     }
 
     let mut destroy: Vec<String> = Vec::new();
@@ -495,10 +897,23 @@ fn files_draft_as_sent(ctx: &Arc<JmapContext>, email_id: &str, patch: &Value) ->
     let label_of = |id: &str| labels.get(id).map(String::as_str);
     let mut leaves_drafts = false;
     let mut enters_sent = false;
+    let mut clears_draft = false;
+    let mut moves = false;
     for (key, value) in patch {
         let Some(key) = crate::jmap::methods::email::normalize_patch_key(key) else {
             continue;
         };
+        if key == "/keywords/$draft" && matches!(value, Value::Null | Value::Bool(false)) {
+            clears_draft = true;
+        }
+        if key == "keywords" {
+            clears_draft = value
+                .as_object()
+                .is_some_and(|set| set.get("$draft").and_then(|v| v.as_bool()) != Some(true));
+        }
+        if key == "mailboxIds" || key.starts_with("/mailboxIds/") {
+            moves = true;
+        }
         if key == "mailboxIds" {
             let Some(set) = value.as_object() else {
                 return false;
@@ -518,7 +933,7 @@ fn files_draft_as_sent(ctx: &Arc<JmapContext>, email_id: &str, patch: &Value) ->
             _ => {}
         }
     }
-    leaves_drafts && enters_sent
+    (leaves_drafts && enters_sent) || (clears_draft && !moves)
 }
 
 pub async fn set(
@@ -535,14 +950,31 @@ pub async fn set(
         .and_then(|v| v.as_object())
         .cloned()
         .unwrap_or_default();
+    let update_count = args.get("update").and_then(|v| v.as_object()).map_or(0, |v| v.len());
+    let destroy_count = args.get("destroy").and_then(|v| v.as_array()).map_or(0, |v| v.len());
+    if creates.len() + update_count + destroy_count > super::MAX_OBJECTS_IN_SET {
+        return Err(MethodError::new(
+            "requestTooLarge",
+            format!("exceeds maxObjectsInSet ({})", super::MAX_OBJECTS_IN_SET),
+        ));
+    }
 
     let mut created = serde_json::Map::new();
     let mut not_created = serde_json::Map::new();
 
     let old_state = ctx.db.jmap_state_get("EmailSubmission").unwrap_or(0);
+    if let Some(expected) = args.get("ifInState").and_then(|v| v.as_str()) {
+        if expected != old_state.to_string() {
+            return Err(MethodError::new("stateMismatch", "email submission state has changed"));
+        }
+    }
     let access_token = ctx.session.read().await.access_token.clone();
 
     for (creation_id, sub) in creates {
+        if let Some(error) = create_properties_error(&sub) {
+            not_created.insert(creation_id.clone(), error);
+            continue;
+        }
         let resolved_id = match email_id_of(&sub, created_ids_out) {
             Ok(id) => id,
             Err(error) => {
@@ -563,17 +995,24 @@ pub async fn set(
         };
 
         let expected_primary = format!("identity-{}", account_id);
-        let requested_identity_id = sub
+        let Some(requested_identity_id) = sub
             .get("identityId")
             .and_then(|v| v.as_str())
-            .map(|s| s.to_string());
+            .filter(|s| !s.is_empty())
+            .map(|s| s.to_string())
+        else {
+            not_created.insert(
+                creation_id.clone(),
+                json!({"type": "invalidProperties", "properties": ["identityId"], "description": "identityId is required"}),
+            );
+            continue;
+        };
 
-        let resolved_sender: Option<(String, Option<String>, Option<String>)> = {
+        let (resolved_sender, own_addresses) = {
             let s = ctx.session.read().await;
-            match requested_identity_id.as_deref() {
-                None | Some("") => Some((s.email.clone(), None, None)),
-                Some(id) if id == expected_primary => Some((s.email.clone(), None, None)),
-                Some(id) => s
+            let resolved = match requested_identity_id.as_str() {
+                id if id == expected_primary => Some((s.email.clone(), None, None)),
+                id => s
                     .send_identities
                     .iter()
                     .filter(|i| {
@@ -589,7 +1028,10 @@ pub async fn set(
                             i.display_name.clone(),
                         )
                     }),
-            }
+            };
+            let mut own = vec![s.email.clone()];
+            own.extend(s.send_identities.iter().filter(|i| i.enabled).map(|i| i.address.clone()));
+            (resolved, own)
         };
 
         let (sender_email, sender_alias_hash, sender_display_name) = match resolved_sender {
@@ -602,6 +1044,21 @@ pub async fn set(
                 continue;
             }
         };
+
+        if crate::smtp::server::sender_is_blocked(&ctx.session, &ctx.client, &sender_email).await {
+            not_created.insert(
+                creation_id.clone(),
+                json!({"type": "forbiddenToSend", "description": "sending is disabled for this identity"}),
+            );
+            continue;
+        }
+        if forbidden_from(msg.sender.as_deref(), &own_addresses) {
+            not_created.insert(
+                creation_id.clone(),
+                json!({"type": "forbiddenFrom", "description": "the From address of the message is not one of the user's addresses"}),
+            );
+            continue;
+        }
 
         let envelope = match parse_envelope(&sub) {
             Ok(envelope) => envelope,
@@ -623,6 +1080,7 @@ pub async fn set(
             }
         }
 
+        let mail_from = sender_email.clone();
         let body = match submission_body(
             ctx,
             &msg,
@@ -647,6 +1105,7 @@ pub async fn set(
                     );
                     continue;
                 }
+                let stored_envelope = envelope_json(&mail_from, &b);
                 let reply = draft_reply(ctx, &msg);
                 crate::smtp::reply_thread::apply_reply_thread(&mut b, &ctx.client, &access_token, &reply).await;
                 crate::smtp::branding::apply_branding_preference(
@@ -679,7 +1138,7 @@ pub async fn set(
                     );
                     continue;
                 }
-                (b, unsealed)
+                (b, unsealed, stored_envelope)
             }
             Err(description) => {
                 not_created.insert(
@@ -690,7 +1149,7 @@ pub async fn set(
             }
         };
 
-        let (body, unsealed) = body;
+        let (body, unsealed, stored_envelope) = body;
         let mut outcome = ctx.client.send_mail(&access_token, &body).await;
         if let Err(error) = &outcome {
             if crate::crypto::internal_send::learn_self_copy_required(&ctx.session, error).await {
@@ -711,24 +1170,52 @@ pub async fn set(
         }
         match outcome {
             Ok(_) => {
-                let sub_id = format!("{}{}", SUBMISSION_ID_PREFIX, resolved_id);
-                created.insert(
-                    creation_id.clone(),
-                    json!({
-                        "id": sub_id.clone(),
-                        "sendAt": chrono::Utc::now().to_rfc3339(),
-                        "undoStatus": "final",
-                        "deliveryStatus": null,
-                    }),
-                );
+                let sub_id = fresh_submission_id(ctx, &resolved_id);
+                let row = crate::db::JmapSubmissionRow {
+                    id: sub_id.clone(),
+                    email_id: resolved_id.clone(),
+                    thread_id: msg.thread_id.clone().unwrap_or_else(|| resolved_id.clone()),
+                    identity_id: requested_identity_id.clone(),
+                    envelope: stored_envelope.to_string(),
+                    send_at: utc_now(),
+                    undo_status: "final".to_string(),
+                };
+                match ctx.db.jmap_submission_put(&row) {
+                    Ok(()) => {
+                        record_change(ctx, &sub_id, "created");
+                        prune_submissions(ctx, SUBMISSIONS_KEPT);
+                    }
+                    Err(e) => tracing::warn!("could not keep the submission record: {}", e),
+                }
+                created.insert(creation_id.clone(), submission_json(&row));
                 created_ids_out.insert(creation_id, sub_id);
-                let _ = ctx.db.jmap_state_bump("EmailSubmission");
             }
             Err(e) => {
                 not_created.insert(
                     creation_id,
                     json!({"type": "forbiddenToSend", "description": e.to_string()}),
                 );
+            }
+        }
+    }
+
+    let mut not_updated = serde_json::Map::new();
+    if let Some(updates) = args.get("update").and_then(|v| v.as_object()) {
+        for (id, patch) in updates {
+            not_updated.insert(id.clone(), update_error(ctx, id, patch));
+        }
+    }
+    let mut destroyed: Vec<String> = Vec::new();
+    let mut not_destroyed = serde_json::Map::new();
+    for id in args.get("destroy").and_then(|v| v.as_array()).into_iter().flatten() {
+        let Some(id) = id.as_str() else { continue };
+        match ctx.db.jmap_submission_delete(id) {
+            Ok(true) => {
+                record_change(ctx, id, "destroyed");
+                destroyed.push(id.to_string());
+            }
+            _ => {
+                not_destroyed.insert(id.to_string(), json!({"type": "notFound"}));
             }
         }
     }
@@ -741,10 +1228,55 @@ pub async fn set(
         "created": created,
         "notCreated": not_created,
         "updated": null,
-        "notUpdated": null,
-        "destroyed": [],
-        "notDestroyed": null,
+        "notUpdated": if not_updated.is_empty() { Value::Null } else { Value::Object(not_updated) },
+        "destroyed": destroyed,
+        "notDestroyed": if not_destroyed.is_empty() { Value::Null } else { Value::Object(not_destroyed) },
     }))
+}
+
+fn record_change(ctx: &Arc<JmapContext>, id: &str, op: &str) {
+    if let Ok(state) = ctx.db.jmap_state_bump("EmailSubmission") {
+        let _ = ctx.db.jmap_change_log_append("EmailSubmission", state, id, op);
+    }
+}
+
+fn prune_submissions(ctx: &Arc<JmapContext>, keep: usize) {
+    match ctx.db.jmap_submission_prune(keep) {
+        Ok(ids) => {
+            for id in ids {
+                record_change(ctx, &id, "destroyed");
+            }
+        }
+        Err(e) => tracing::warn!("could not prune the submission records: {}", e),
+    }
+}
+
+fn update_error(ctx: &Arc<JmapContext>, id: &str, patch: &Value) -> Value {
+    if !matches!(ctx.db.jmap_submission_get(id), Ok(Some(_))) {
+        return json!({"type": "notFound"});
+    }
+    let Some(map) = patch.as_object() else {
+        return json!({"type": "invalidPatch", "description": "the patch must be an object"});
+    };
+    let others: Vec<&String> = map.keys().filter(|key| key.as_str() != "undoStatus").collect();
+    if !others.is_empty() {
+        return json!({
+            "type": "invalidProperties",
+            "properties": others,
+            "description": "only undoStatus can be updated",
+        });
+    }
+    if map.get("undoStatus").and_then(|v| v.as_str()) != Some("canceled") {
+        return json!({
+            "type": "invalidProperties",
+            "properties": ["undoStatus"],
+            "description": "undoStatus can only be set to canceled",
+        });
+    }
+    json!({
+        "type": "cannotUnsendSubmission",
+        "description": "the message has already been handed over for delivery",
+    })
 }
 
 #[cfg(test)]
@@ -801,7 +1333,7 @@ mod tests {
 
     fn add_msg(ctx: &Arc<JmapContext>, id: &str) {
         ctx.db
-            .upsert_cached_message(id, "drafts", Some("Subj"), Some("a@b.com"), Some("to@x.com, two@y.com"), Some("2026-01-01T00:00:00Z"), 10, Some("body"), Some("{}"))
+            .upsert_cached_message(id, "drafts", Some("Subj"), Some("tester@aster.test"), Some("to@x.com, two@y.com"), Some("2026-01-01T00:00:00Z"), 10, Some("body"), Some("{}"))
             .unwrap();
     }
 
@@ -994,11 +1526,388 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn get_always_not_found() {
+    async fn get_reports_unknown_ids_as_not_found() {
         let (ctx, _a, _d) = test_ctx();
         let res = ok(get(&ctx, json!({"ids": ["s1", "s2"]})).await);
         assert!(res["list"].as_array().unwrap().is_empty());
         assert_eq!(res["notFound"], json!(["s1", "s2"]));
+    }
+
+    fn put_submission(ctx: &Arc<JmapContext>, id: &str, email: &str, send_at: &str) {
+        let row = crate::db::JmapSubmissionRow {
+            id: id.to_string(),
+            email_id: email.to_string(),
+            thread_id: format!("t-{}", email),
+            identity_id: "identity-x".to_string(),
+            envelope: json!({"mailFrom": {"email": "tester@aster.test", "parameters": null}, "rcptTo": []}).to_string(),
+            send_at: send_at.to_string(),
+            undo_status: "final".to_string(),
+        };
+        ctx.db.jmap_submission_put(&row).unwrap();
+        record_change(ctx, id, "created");
+    }
+
+    #[tokio::test]
+    async fn get_returns_a_kept_submission_with_every_property() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        let res = ok(get(&ctx, json!({"ids": ["submission-e1", "nope"]})).await);
+        let sub = &res["list"][0];
+        assert_eq!(sub["emailId"], json!("e1"));
+        assert_eq!(sub["threadId"], json!("t-e1"));
+        assert_eq!(sub["identityId"], json!("identity-x"));
+        assert_eq!(sub["undoStatus"], json!("final"));
+        assert_eq!(sub["sendAt"], json!("2026-01-01T00:00:00Z"));
+        assert_eq!(sub["envelope"]["mailFrom"]["email"], json!("tester@aster.test"));
+        assert_eq!(sub["deliveryStatus"], Value::Null);
+        assert_eq!(sub["dsnBlobIds"], json!([]));
+        assert_eq!(sub["mdnBlobIds"], json!([]));
+        assert_eq!(res["notFound"], json!(["nope"]));
+        assert_eq!(res["state"], json!("1"));
+    }
+
+    #[tokio::test]
+    async fn get_honours_properties_and_refuses_unknown_ones() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        let res = ok(get(&ctx, json!({"properties": ["undoStatus"]})).await);
+        assert_eq!(res["list"][0], json!({"id": "submission-e1", "undoStatus": "final"}));
+        assert_eq!(
+            err_kind(get(&ctx, json!({"properties": ["colour"]})).await),
+            "invalidArguments"
+        );
+    }
+
+    #[tokio::test]
+    async fn changes_lists_created_and_destroyed_submissions() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        put_submission(&ctx, "submission-e2", "e2", "2026-01-02T00:00:00Z");
+        let res = ok(set(&ctx, json!({"destroy": ["submission-e1"]}), &mut HashMap::new()).await);
+        assert_eq!(res["destroyed"], json!(["submission-e1"]));
+        let res = ok(changes(&ctx, json!({"sinceState": "0"})).await);
+        assert_eq!(res["created"], json!(["submission-e2"]));
+        assert_eq!(res["destroyed"], json!(["submission-e1"]));
+        assert_eq!(res["newState"], json!("3"));
+        let res = ok(changes(&ctx, json!({"sinceState": "3"})).await);
+        assert_eq!(res["created"], json!([]));
+        assert_eq!(err_kind(changes(&ctx, json!({})).await), "invalidArguments");
+    }
+
+    #[tokio::test]
+    async fn changes_refuses_a_state_it_never_gave_out() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        for since in ["2", "-1", "soon"] {
+            assert_eq!(
+                err_kind(changes(&ctx, json!({"sinceState": since})).await),
+                "cannotCalculateChanges"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn changes_honours_max_changes_and_continues_from_the_new_state() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        put_submission(&ctx, "submission-e2", "e2", "2026-01-02T00:00:00Z");
+        let res = ok(changes(&ctx, json!({"sinceState": "0", "maxChanges": 1})).await);
+        assert_eq!(res["created"], json!(["submission-e1"]));
+        assert_eq!(res["hasMoreChanges"], json!(true));
+        assert_eq!(res["newState"], json!("1"));
+        let res = ok(changes(&ctx, json!({"sinceState": "1", "maxChanges": 1})).await);
+        assert_eq!(res["created"], json!(["submission-e2"]));
+        assert_eq!(res["hasMoreChanges"], json!(false));
+        assert_eq!(res["newState"], json!("2"));
+        for max_changes in [json!(0), json!(-1), json!("5")] {
+            assert_eq!(
+                err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": max_changes})).await),
+                "invalidArguments"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn pruned_submissions_are_reported_as_destroyed() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+        put_submission(&ctx, "submission-e2", "e2", "2026-01-02T00:00:00Z");
+        prune_submissions(&ctx, 1);
+        let res = ok(changes(&ctx, json!({"sinceState": "2"})).await);
+        assert_eq!(res["destroyed"], json!(["submission-e1"]));
+        assert_eq!(res["newState"], json!("3"));
+        assert!(ctx.db.jmap_submission_get("submission-e2").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn query_filters_sorts_and_pages() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "s-a", "e1", "2026-01-01T00:00:00Z");
+        put_submission(&ctx, "s-b", "e2", "2026-01-02T00:00:00Z");
+        put_submission(&ctx, "s-c", "e3", "2026-01-03T00:00:00Z");
+        let res = ok(query(&ctx, json!({"sort": [{"property": "sentAt", "isAscending": false}], "calculateTotal": true})).await);
+        assert_eq!(res["ids"], json!(["s-c", "s-b", "s-a"]));
+        assert_eq!(res["total"], json!(3));
+        assert_eq!(res["canCalculateChanges"], json!(false));
+        let res = ok(query(&ctx, json!({"filter": {"after": "2026-01-02T00:00:00Z"}})).await);
+        assert_eq!(res["ids"], json!(["s-b", "s-c"]));
+        assert!(res.get("total").is_none());
+        let res = ok(query(&ctx, json!({"filter": {"before": "2026-01-02T00:00:00Z"}})).await);
+        assert_eq!(res["ids"], json!(["s-a"]));
+        let res = ok(query(&ctx, json!({"filter": {"operator": "NOT", "conditions": [{"emailIds": ["e2"]}]}})).await);
+        assert_eq!(res["ids"], json!(["s-a", "s-c"]));
+        let res = ok(query(&ctx, json!({"filter": {"threadIds": ["t-e3"], "undoStatus": "final", "identityIds": ["identity-x"]}})).await);
+        assert_eq!(res["ids"], json!(["s-c"]));
+        let res = ok(query(&ctx, json!({"position": 1, "limit": 1})).await);
+        assert_eq!(res["ids"], json!(["s-b"]));
+        let res = ok(query(&ctx, json!({"position": -1})).await);
+        assert_eq!(res["ids"], json!(["s-c"]));
+        let res = ok(query(&ctx, json!({"anchor": "s-b", "anchorOffset": 1, "limit": 5})).await);
+        assert_eq!(res["ids"], json!(["s-c"]));
+        assert_eq!(err_kind(query(&ctx, json!({"anchor": "zz"})).await), "anchorNotFound");
+    }
+
+    #[tokio::test]
+    async fn query_refuses_unknown_filters_and_sorts() {
+        let (ctx, _a, _d) = test_ctx();
+        assert_eq!(err_kind(query(&ctx, json!({"filter": {"colour": "red"}})).await), "unsupportedFilter");
+        assert_eq!(
+            err_kind(query(&ctx, json!({"sort": [{"property": "size"}]})).await),
+            "unsupportedSort"
+        );
+        assert_eq!(err_kind(query(&ctx, json!({"limit": -1})).await), "invalidArguments");
+    }
+
+    #[tokio::test]
+    async fn query_changes_cannot_be_calculated() {
+        let (ctx, _a, _d) = test_ctx();
+        assert_eq!(
+            err_kind(query_changes(&ctx, json!({"sinceQueryState": "0"})).await),
+            "cannotCalculateChanges"
+        );
+    }
+
+    #[tokio::test]
+    async fn set_updates_are_refused_per_object() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "s1", "e1", "2026-01-01T00:00:00Z");
+        let args = json!({"update": {
+            "s1": {"undoStatus": "canceled"},
+            "ghost": {"undoStatus": "canceled"},
+            "s1b": {"undoStatus": "final"},
+        }});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notUpdated"]["s1"]["type"], json!("cannotUnsendSubmission"));
+        assert_eq!(res["notUpdated"]["ghost"]["type"], json!("notFound"));
+        assert_eq!(res["updated"], Value::Null);
+        put_submission(&ctx, "s2", "e2", "2026-01-01T00:00:00Z");
+        let args = json!({"update": {"s2": {"undoStatus": "final"}, "s1": {"emailId": "x"}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notUpdated"]["s2"]["type"], json!("invalidProperties"));
+        assert_eq!(res["notUpdated"]["s1"]["properties"], json!(["emailId"]));
+    }
+
+    #[tokio::test]
+    async fn set_destroys_a_kept_submission_and_reports_unknown_ones() {
+        let (ctx, _a, _d) = test_ctx();
+        put_submission(&ctx, "s1", "e1", "2026-01-01T00:00:00Z");
+        let res = ok(set(&ctx, json!({"destroy": ["s1", "ghost"]}), &mut HashMap::new()).await);
+        assert_eq!(res["destroyed"], json!(["s1"]));
+        assert_eq!(res["notDestroyed"]["ghost"]["type"], json!("notFound"));
+        assert!(ctx.db.jmap_submission_get("s1").unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn set_checks_if_in_state() {
+        let (ctx, _a, _d) = test_ctx();
+        assert_eq!(
+            err_kind(set(&ctx, json!({"ifInState": "9"}), &mut HashMap::new()).await),
+            "stateMismatch"
+        );
+        assert!(set(&ctx, json!({"ifInState": "0"}), &mut HashMap::new()).await.is_ok());
+    }
+
+    #[tokio::test]
+    async fn set_needs_an_identity_id() {
+        let (ctx, _a, _d) = test_ctx();
+        add_msg(&ctx, "e1");
+        for sub in [json!({"emailId": "e1"}), json!({"emailId": "e1", "identityId": ""})] {
+            let res = ok(set(&ctx, json!({"create": {"c1": sub}}), &mut HashMap::new()).await);
+            assert_eq!(res["notCreated"]["c1"]["type"], json!("invalidProperties"));
+            assert_eq!(res["notCreated"]["c1"]["properties"], json!(["identityId"]));
+        }
+    }
+
+    #[tokio::test]
+    async fn set_refuses_unknown_properties_and_a_delayed_send() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e1");
+        let identity = format!("identity-{}", account);
+        let future = (chrono::Utc::now() + chrono::Duration::hours(1)).format(UTC_DATE_FORMAT).to_string();
+        let args = json!({"create": {
+            "c1": {"emailId": "e1", "identityId": identity, "colour": "red"},
+            "c2": {"emailId": "e1", "identityId": identity, "sendAt": future},
+            "c3": {"emailId": "e1", "identityId": identity, "sendAt": "soon"},
+        }});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["properties"], json!(["colour"]));
+        assert_eq!(res["notCreated"]["c2"]["properties"], json!(["sendAt"]));
+        assert_eq!(res["notCreated"]["c3"]["properties"], json!(["sendAt"]));
+    }
+
+    #[tokio::test]
+    async fn set_lets_a_past_send_at_through_to_the_send() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e1");
+        let args = json!({"create": {"c1": {
+            "emailId": "e1",
+            "identityId": format!("identity-{}", account),
+            "sendAt": "2020-01-01T00:00:00Z",
+        }}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenToSend"));
+    }
+
+    #[tokio::test]
+    async fn set_refuses_a_from_address_the_user_does_not_own() {
+        let (ctx, account, _d) = test_ctx();
+        ctx.db
+            .upsert_cached_message("e1", "drafts", Some("S"), Some("Mallory <mallory@example.test>"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 10, Some("body"), Some("{}"))
+            .unwrap();
+        let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenFrom"));
+    }
+
+    #[test]
+    fn forbidden_from_accepts_the_users_addresses_in_any_form() {
+        let own = vec!["tester@aster.test".to_string(), "shop@example.test".to_string()];
+        assert!(!forbidden_from(Some("Tester <TESTER@aster.test>"), &own));
+        assert!(!forbidden_from(Some("shop@example.test"), &own));
+        assert!(forbidden_from(Some("other@example.test"), &own));
+        assert!(!forbidden_from(None, &own));
+        assert!(!forbidden_from(Some(""), &own));
+    }
+
+    async fn ctx_with_disabled_sender(primary_disabled: bool) -> (Arc<JmapContext>, String, tempfile::TempDir) {
+        use crate::auth::session::{SendIdentity, SendIdentityKind};
+        let (ctx, account, dir) = test_ctx();
+        let app = axum::Router::new().route(
+            "/addresses/v1/aliases/sending-blocks",
+            axum::routing::get(move || async move { axum::Json(json!({"primary": primary_disabled})) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        ctx.session.write().await.send_identities = vec![SendIdentity {
+            address: "tester@aster.test".to_string(),
+            auth_hash_b64: None,
+            display_name: None,
+            kind: SendIdentityKind::Primary,
+            enabled: true,
+            sending_disabled: true,
+            sender_id: "primary".to_string(),
+        }];
+        let ctx = JmapContext::new(
+            ctx.session.clone(),
+            ctx.db.clone(),
+            Arc::new(crate::api_client::ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port))),
+            ctx.broadcaster.clone(),
+        );
+        (ctx, account, dir)
+    }
+
+    #[tokio::test]
+    async fn set_refuses_an_identity_that_may_not_send() {
+        let (ctx, account, _d) = ctx_with_disabled_sender(true).await;
+        add_msg(&ctx, "e1");
+        let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenToSend"));
+        assert_eq!(res["notCreated"]["c1"]["description"], json!("sending is disabled for this identity"));
+    }
+
+    #[tokio::test]
+    async fn set_reads_the_current_sending_status_of_an_identity() {
+        let (ctx, account, _d) = ctx_with_disabled_sender(false).await;
+        ctx.db
+            .upsert_cached_message("e1", "drafts", Some("S"), Some("other@example.test"), Some("to@x.com"), Some("2026-01-01T00:00:00Z"), 10, Some("body"), Some("{}"))
+            .unwrap();
+        let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{}", account)}}});
+        let res = ok(set(&ctx, args, &mut HashMap::new()).await);
+        assert_eq!(res["notCreated"]["c1"]["type"], json!("forbiddenFrom"));
+        assert!(!ctx.session.read().await.is_sending_disabled("tester@aster.test"));
+    }
+
+    #[test]
+    fn the_stored_envelope_lists_every_recipient_once() {
+        let body = json!({"to": ["Bob <bob@example.test>"], "cc": ["bob@example.test", "cy@example.test"], "bcc": ["hidden@example.test"]});
+        let envelope = envelope_json("tester@aster.test", &body);
+        assert_eq!(envelope["mailFrom"], json!({"email": "tester@aster.test", "parameters": null}));
+        let rcpt: Vec<&str> = envelope["rcptTo"].as_array().unwrap().iter().map(|r| r["email"].as_str().unwrap()).collect();
+        assert_eq!(rcpt, ["bob@example.test", "cy@example.test", "hidden@example.test"]);
+    }
+
+    #[test]
+    fn a_resubmission_gets_its_own_id_and_still_names_its_email() {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        rt.block_on(async {
+            let (ctx, _a, _d) = test_ctx();
+            put_submission(&ctx, "submission-e1", "e1", "2026-01-01T00:00:00Z");
+            let second = fresh_submission_id(&ctx, "e1");
+            assert_eq!(second, "submission-e1-2");
+            put_submission(&ctx, &second, "e1", "2026-01-02T00:00:00Z");
+            assert_eq!(fresh_submission_id(&ctx, "e1"), "submission-e1-3");
+            assert_eq!(email_id_of_submission(&ctx, &second).as_deref(), Some("e1"));
+            assert_eq!(email_id_of_submission(&ctx, "submission-zz").as_deref(), Some("zz"));
+            assert_eq!(email_id_of_submission(&ctx, "other"), None);
+        });
+    }
+
+    #[test]
+    fn send_at_is_a_utc_date() {
+        let now = utc_now();
+        assert!(now.ends_with('Z') && !now.contains('+') && !now.contains('.'), "{}", now);
+        assert!(chrono::DateTime::parse_from_rfc3339(&now).is_ok());
+    }
+
+    #[tokio::test]
+    async fn follow_up_uses_the_email_a_submission_was_kept_for() {
+        let (ctx, account, _d) = test_ctx();
+        add_msg(&ctx, "e1");
+        put_submission(&ctx, "submission-e1-2", "e1", "2026-01-01T00:00:00Z");
+        let args = json!({
+            "create": {"c1": {"emailId": "e1"}},
+            "onSuccessDestroyEmail": ["#c1"],
+        });
+        let result = json!({"accountId": account, "created": {"c1": {"id": "submission-e1-2"}}});
+        let done = on_success_email_set(&ctx, &args, &result).await.unwrap().unwrap();
+        let touched = done["destroyed"].as_array().unwrap().len()
+            + done["notDestroyed"]["e1"].as_object().map(|_| 1).unwrap_or(0);
+        assert_eq!(touched, 1);
+    }
+
+    #[tokio::test]
+    async fn clearing_draft_alone_files_a_sent_draft() {
+        let (ctx, _account, _d) = test_ctx();
+        add_msg(&ctx, "e7");
+        for patch in [
+            json!({"keywords/$draft": null}),
+            json!({"/keywords/$draft": false}),
+            json!({"keywords": {"$seen": true}}),
+        ] {
+            assert!(files_draft_as_sent(&ctx, "e7", &patch), "{}", patch);
+        }
+        for patch in [
+            json!({"keywords/$draft": true}),
+            json!({"keywords": {"$draft": true}}),
+            json!({"keywords/$draft": null, "mailboxIds/mbx_archive": true}),
+            json!({"keywords/$seen": true}),
+        ] {
+            assert!(!files_draft_as_sent(&ctx, "e7", &patch), "{}", patch);
+        }
     }
 
     #[tokio::test]
@@ -1317,7 +2226,7 @@ mod tests {
     async fn set_refuses_a_message_without_recipients() {
         let (ctx, account, _d) = test_ctx();
         ctx.db
-            .upsert_cached_message("e0", "drafts", Some("S"), Some("a@b.com"), None, Some("2026-01-01T00:00:00Z"), 1, Some("b"), Some("{}"))
+            .upsert_cached_message("e0", "drafts", Some("S"), Some("tester@aster.test"), None, Some("2026-01-01T00:00:00Z"), 1, Some("b"), Some("{}"))
             .unwrap();
         let args = json!({"create": {"c1": {"emailId": "e0", "identityId": format!("identity-{}", account)}}});
         let res = ok(set(&ctx, args, &mut HashMap::new()).await);

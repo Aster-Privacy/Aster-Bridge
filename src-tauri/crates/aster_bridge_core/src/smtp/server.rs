@@ -95,7 +95,7 @@ fn send_failure_reply(err: &BridgeError) -> String {
     }
 }
 
-async fn sender_is_blocked(
+pub(crate) async fn sender_is_blocked(
     session: &Arc<RwLock<Session>>,
     client: &ApiClient,
     address: &str,
