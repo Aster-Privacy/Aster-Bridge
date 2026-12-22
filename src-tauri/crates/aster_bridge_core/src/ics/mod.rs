@@ -11,6 +11,7 @@ use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
 mod civil;
+pub(crate) mod invite;
 mod lexer;
 mod limits;
 mod mapping;

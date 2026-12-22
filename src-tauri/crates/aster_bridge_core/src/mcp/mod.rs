@@ -59,6 +59,8 @@ mod files_tests;
 #[cfg(test)]
 mod hostile_tests;
 #[cfg(test)]
+mod invitation_tests;
+#[cfg(test)]
 mod manage_tests;
 #[cfg(test)]
 mod people_tests;

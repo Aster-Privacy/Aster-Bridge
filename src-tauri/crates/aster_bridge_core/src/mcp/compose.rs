@@ -250,6 +250,11 @@ fn content_type(written: &str) -> String {
                 .all(|b| b.is_ascii_alphanumeric() || b"!#$&^_.+-".contains(&b))
     };
     let written = written.trim().to_ascii_lowercase();
+    if let Some(method) = written.strip_prefix("text/calendar; method=") {
+        if matches!(method, "request" | "cancel" | "reply") {
+            return format!("text/calendar; method={}", method.to_ascii_uppercase());
+        }
+    }
     match written.split_once('/') {
         Some((kind, rest))
             if is_token(kind) && is_token(rest) && !matches!(kind, "multipart" | "message") =>

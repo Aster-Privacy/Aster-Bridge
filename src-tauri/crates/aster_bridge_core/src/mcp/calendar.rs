@@ -35,9 +35,11 @@ use crate::ics;
 
 mod dates;
 mod free_time;
+mod invitations;
 
 pub(super) use dates::{revise, RevisedEvent};
 pub(super) use free_time::find_free_time;
+pub(super) use invitations::{answer_invitation, cancel_invitation, deliver, send_invitation, Mailing};
 
 const DEFAULT_EVENTS: usize = 25;
 const MOST_EVENTS: usize = 100;
@@ -1009,6 +1011,7 @@ fn problem<T>(error: &StoreError) -> Result<T, Stop> {
         StoreError::Quota => "The account is out of storage, so nothing was saved.",
         StoreError::TooLarge => "This event is too large to save.",
         StoreError::Codec(_) => "Aster Calendar can't store this change, so nothing was saved.",
+        StoreError::UidConflict(_) => "This event is already in another calendar, so nothing was saved.",
         _ => "Aster couldn't confirm that the change was saved. Check with find_events before trying again.",
     })
 }

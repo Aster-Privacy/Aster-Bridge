@@ -21,7 +21,7 @@
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
 use chrono_tz::Tz;
 
-use super::{chosen_zone, field, instant, is_hidden, is_sane, local, When, DAY_MS, MOST_DAYS, WEEKDAYS};
+use super::{attendees, chosen_zone, field, instant, is_hidden, is_sane, local, When, DAY_MS, MOST_DAYS, WEEKDAYS};
 use crate::ics;
 use crate::mcp::args::Args;
 use crate::mcp::changes::{finished, Desk, Plan};
@@ -118,6 +118,12 @@ fn takes_time(event: &super::Event) -> bool {
         && field(event, "event_kind") != "working_location"
 }
 
+fn is_declined(desk: &Desk<'_>, event: &super::Event) -> bool {
+    attendees(event).into_iter().any(|person| {
+        field(person, "response") == "declined" && desk.own.holds(&field(person, "email").trim().to_lowercase())
+    })
+}
+
 fn has_times(event: &super::Event) -> bool {
     ["starts_at", "ends_at"]
         .iter()
@@ -135,7 +141,7 @@ fn busy_spans(desk: &Desk<'_>, opens: i64, closes: i64, zone: Tz) -> (Vec<Span>,
         let members = entry.members();
         let dates = ics::occurrences(&members, opens - 2 * DAY_MS, closes + 2 * DAY_MS);
         is_unsure |= dates.partial || members.iter().any(|event| !has_times(event));
-        let taken = dates.found.iter().filter(|date| takes_time(members[date.member]));
+        let taken = dates.found.iter().filter(|date| takes_time(members[date.member]) && !is_declined(desk, members[date.member]));
         busy.extend(taken.map(|date| match When::of(date.starts_ms, date.ends_ms, date.all_day) {
             When::Days { first, last } => (minute_of(first, 0, zone), minute_of(last, DAY_MINUTES, zone)),
             When::Times { start, end } => (start, end),

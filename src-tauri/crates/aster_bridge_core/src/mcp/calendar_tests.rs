@@ -32,7 +32,7 @@ use crate::dav::caldav_flows_tests::{
     named_calendar, ring_with, sealed_calendar, sealed_event, web_event, Backend, Shared, StoredEvent, KEY,
 };
 
-struct Diary {
+pub(super) struct Diary {
     office: Office,
     calendars: Shared,
     work: Uuid,
@@ -46,7 +46,7 @@ impl std::ops::Deref for Diary {
     }
 }
 
-async fn diary() -> Diary {
+pub(super) async fn diary() -> Diary {
     let calendars = Shared::new(std::sync::Mutex::new(Backend::new()));
     let work = Uuid::new_v4();
     {
@@ -68,7 +68,7 @@ impl Diary {
         backend.calendars = vec![named_calendar(&ring_with(KEY), self.work, name, &at)];
     }
 
-    fn put(&self, id: Uuid, blob: &BlobMap) {
+    pub(super) fn put(&self, id: Uuid, blob: &BlobMap) {
         let mut backend = self.calendars.lock().unwrap();
         let at = backend.tick();
         let row = sealed_event(&ring_with(KEY), self.work, id, blob, &at);
@@ -76,7 +76,7 @@ impl Diary {
         backend.events.insert(id, StoredEvent { row, changed_at });
     }
 
-    fn add(&self, title: &str, day: &str, extra: Value) -> Uuid {
+    pub(super) fn add(&self, title: &str, day: &str, extra: Value) -> Uuid {
         let id = Uuid::new_v4();
         let mut blob = web_event(
             &format!("{}@else.test", title.to_lowercase().replace(' ', "-")),
@@ -103,7 +103,7 @@ impl Diary {
         backend.events.insert(lost, StoredEvent { row, changed_at });
     }
 
-    fn stored(&self) -> Vec<BlobMap> {
+    pub(super) fn stored(&self) -> Vec<BlobMap> {
         let backend = self.calendars.lock().unwrap();
         backend
             .events
@@ -124,11 +124,11 @@ impl Diary {
             .collect()
     }
 
-    fn named(&self, title: &str) -> BlobMap {
+    pub(super) fn named(&self, title: &str) -> BlobMap {
         self.stored().into_iter().find(|blob| blob["title"] == title).unwrap()
     }
 
-    async fn id_of(&self, title: &str) -> String {
+    pub(super) async fn id_of(&self, title: &str) -> String {
         let text = self
             .ok("find_events", json!({"query": title, "from": "2025-06-01", "to": "2026-12-31"}))
             .await;

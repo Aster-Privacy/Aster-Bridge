@@ -27,7 +27,7 @@ use sha2::{Digest, Sha256};
 
 use super::aliases::{self, Alias, SavedAlias};
 use super::args::Args;
-use super::calendar::{self, Diary, RevisedEvent, SavedEvent, TrashedEvent};
+use super::calendar::{self, Diary, Mailing, RevisedEvent, SavedEvent, TrashedEvent};
 use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
@@ -77,6 +77,7 @@ pub(super) enum Job {
     SaveEvent(SavedEvent),
     TrashEvent(TrashedEvent),
     ReviseEvent(RevisedEvent),
+    Invite(Mailing),
     SaveRule(SavedRule),
     DeleteRule { id: String, name: String },
     SaveAlias(SavedAlias),
@@ -136,7 +137,7 @@ fn count(items: usize) -> String {
     }
 }
 
-fn people(args: &mut Args, name: &str) -> Result<Vec<String>, Stop> {
+pub(super) fn people(args: &mut Args, name: &str) -> Result<Vec<String>, Stop> {
     let mut addresses = Vec::new();
     for written in args.list(name).map_err(Stop::Explain)? {
         for one in split_address_list(&written) {
@@ -174,7 +175,7 @@ fn first_own(own: &Own, addresses: &[String]) -> Option<String> {
     own_address(own, mine)
 }
 
-fn own_address(own: &Own, address: &str) -> Option<String> {
+pub(super) fn own_address(own: &Own, address: &str) -> Option<String> {
     own.addresses
         .iter()
         .find(|one| addresses_of(one).iter().any(|known| known == address))
@@ -355,7 +356,7 @@ fn preview(desk: &Desk<'_>, shown: Shown<'_>) -> Result<Preview, Stop> {
     })
 }
 
-fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<String>) -> Result<Preview, Stop> {
+pub(super) fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<String>) -> Result<Preview, Stop> {
     let shown = Shown {
         title,
         from: &letter.from,
@@ -369,7 +370,7 @@ fn letter_preview(desk: &Desk<'_>, title: &str, letter: &Letter, files: Option<S
     preview(desk, shown)
 }
 
-fn standing(desk: &Desk<'_>, addresses: &[String]) -> Result<Recipients, Stop> {
+pub(super) fn standing(desk: &Desk<'_>, addresses: &[String]) -> Result<Recipients, Stop> {
     Ok(super::people::standing(desk.db, desk.app_id, desk.own, addresses)?)
 }
 
@@ -885,6 +886,7 @@ pub(super) async fn carry_out(
         Job::SaveEvent(event) => calendar::save(events, event).await,
         Job::TrashEvent(event) => calendar::trash(events, event).await,
         Job::ReviseEvent(event) => calendar::revise(events, event).await,
+        Job::Invite(mailing) => calendar::deliver(ctx, events, mailing, may_go_on).await,
         Job::SaveRule(rule) => rules::save(ctx, rule, may_go_on).await,
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,
         Job::SaveAlias(alias) => aliases::save(ctx, alias).await,
@@ -967,7 +969,7 @@ fn holds_code(blocks: &BlockSet, file: &CachedAttachment) -> bool {
     blocks.hides_codes() && any_text(file, |text| blocks::looks_like_code("", text))
 }
 
-fn names_sender(blocks: &BlockSet, file: &CachedAttachment) -> bool {
+pub(super) fn names_sender(blocks: &BlockSet, file: &CachedAttachment) -> bool {
     let raw = || files::decoded(&file.content_type, &file.data);
     blocks.hides_any_sender()
         && (any_text(file, |text| blocks.names_hidden(text))
@@ -1168,6 +1170,15 @@ async fn send(
         Err(error) => return explain(send_problem(&error)),
     };
     Ok(Answer { text, items: 1 })
+}
+
+pub(super) async fn send_file(
+    ctx: &Arc<JmapContext>,
+    letter: &Letter,
+    file: Attached,
+    may_go_on: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Answer, Stop> {
+    send(ctx, letter, &[file], may_go_on).await
 }
 
 fn send_problem(error: &BridgeError) -> String {

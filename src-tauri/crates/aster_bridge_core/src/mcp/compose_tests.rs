@@ -145,6 +145,26 @@ fn an_odd_attachment_type_cannot_add_headers() {
 }
 
 #[test]
+fn an_invitation_keeps_its_method() {
+    let raw = |content_type: &str| {
+        let file = Attached {
+            name: "invite.ics".to_string(),
+            content_type: content_type.to_string(),
+            data: b"BEGIN:VCALENDAR".to_vec(),
+        };
+        String::from_utf8(letter().to_send("id-1", NOW, &[file])).unwrap()
+    };
+    for method in ["REQUEST", "CANCEL", "REPLY"] {
+        let sent = raw(&format!("text/calendar; method={method}")).replace("\r\n", " ");
+        assert!(sent.contains(&format!("text/calendar; method={method}")), "{sent}");
+    }
+    for odd in ["text/calendar; method=OTHER", "text/html; method=REPLY", "text/calendar; method=REPLY\r\nBcc: eve@evil.test"] {
+        let sent = raw(odd);
+        assert!(sent.contains("application/octet-stream") && !sent.contains("eve@evil.test"), "{sent}");
+    }
+}
+
+#[test]
 fn addresses_are_read_in_the_usual_forms() {
     for (written, read) in [
         ("rosa@friends.test", "rosa@friends.test"),
