@@ -28,7 +28,7 @@ use super::calendar_tests::{diary, Diary};
 use super::gateway::Reply;
 use super::people;
 use super::policy::Mode;
-use super::reading_tests::{Letter, LETTER, NOW};
+use super::reading_tests::{outside_frames, Letter, LETTER, NOW};
 use crate::db::{CachedAttachment, ATTACHMENTS_FAILED};
 
 const ROSA: &str = "rosa@friends.test";
@@ -695,4 +695,26 @@ async fn guests_hear_about_a_second_change() {
     let files = files_in(&diary);
     assert_eq!(files.len(), 2);
     assert!(files[1].2.contains("Garden"), "{files:?}");
+}
+
+#[tokio::test]
+async fn titles_of_invitations_are_marked_as_information() {
+    let diary = invited_diary().await;
+    diary.add("Party", "2025-12-23", json!({}));
+    diary.add("Picnic", "2025-12-23", party(&[(ROSA, "accepted"), ("lee@else.test", "accepted")]));
+    trust(&diary, &[ROSA]);
+    let text = diary.ok("respond_to_invitation", answer("accepted")).await;
+    assert!(!outside_frames(&text).contains("Review") && text.contains("Review"), "{text}");
+    assert!(outside_frames(&text).contains("Going"), "{text}");
+    let id = diary.id_of("Party").await;
+    for args in [json!({"event_id": id, "people": [ROSA]}), json!({"event_id": id})] {
+        let text = match args.get("people") {
+            Some(_) => diary.ok("send_invitation", args).await,
+            None => diary.ok("cancel_invitation", args).await,
+        };
+        assert!(!outside_frames(&text).contains("Party") && text.contains("Party"), "{text}");
+    }
+    let id = diary.id_of("Picnic").await;
+    let text = diary.ok("cancel_invitation", json!({"event_id": id, "people": [ROSA]})).await;
+    assert!(!outside_frames(&text).contains("Picnic") && text.contains("Picnic"), "{text}");
 }

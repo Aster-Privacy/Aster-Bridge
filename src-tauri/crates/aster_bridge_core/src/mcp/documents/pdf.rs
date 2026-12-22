@@ -52,6 +52,7 @@ const BELOW_LINE: f64 = 0.25;
 const MOST_FIELDS: usize = 20_000;
 const DEEPEST_FIELD: usize = 32;
 const OFF_STATE: &[u8] = b"Off";
+const SCAN_NOTE: &str = "This page's text is invisible on the page. It may come from a scan.";
 const NOT_VIEWED: u32 = 1 << 1 | 1 << 5;
 
 struct Letter {
@@ -392,12 +393,13 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
     let has_unread_note = has_unread_note(page);
     output.left_out |= has_unread_note;
     output.is_unchecked |= sight.is_unchecked || has_unread_note;
-    match is_seen {
-        true => {
-            sight.seen.write(output);
-            sight.unseen.hide(output);
-        }
-        false => sight.unseen.write(output),
+    if !is_seen && is_unseen && sight.has_picture {
+        output.push(SCAN_NOTE);
+        output.end_line();
+        sight.unseen.write(output);
+    } else {
+        sight.seen.write(output);
+        sight.unseen.hide(output);
     }
     sight.dropped.hide(output);
 }

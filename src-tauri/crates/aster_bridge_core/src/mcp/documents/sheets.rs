@@ -50,14 +50,23 @@ struct Book {
     sheets: Vec<Sheet>,
     starts_in_1904: bool,
     strings: Vec<String>,
-    date_styles: Vec<bool>,
+    styles: Vec<Format>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Format {
+    is_date: bool,
+    hides_more: bool,
+    hides_less: bool,
+    hides_zero: bool,
+    hides_text: bool,
 }
 
 #[derive(Default)]
 struct Cell {
     column: usize,
     kind: String,
-    is_date: bool,
+    format: Format,
     value: String,
 }
 
@@ -150,6 +159,76 @@ fn shows_date(code: &str) -> bool {
     false
 }
 
+fn sections(code: &str) -> (Vec<bool>, bool) {
+    let mut blank = vec![true];
+    let mut has_condition = false;
+    let mut is_quoted = false;
+    let mut chars = code.chars();
+    while let Some(ch) = chars.next() {
+        let shows = match ch {
+            '"' => {
+                is_quoted = !is_quoted;
+                false
+            }
+            ';' if !is_quoted => {
+                blank.push(true);
+                false
+            }
+            '_' if !is_quoted => {
+                chars.next();
+                false
+            }
+            '\\' | '*' if !is_quoted => chars.next().is_some_and(|ch| !ch.is_whitespace()),
+            '[' if !is_quoted => {
+                let inside: String = chars.by_ref().take_while(|ch| *ch != ']').collect();
+                has_condition |= inside.starts_with(['<', '>', '=']);
+                true
+            }
+            _ => !ch.is_whitespace(),
+        };
+        if let Some(last) = blank.last_mut() {
+            *last &= !shows;
+        }
+    }
+    (blank, has_condition)
+}
+
+impl Format {
+    fn of(code: &str) -> Self {
+        let is_date = shows_date(code);
+        if code.trim().is_empty() {
+            return Self { is_date, ..Self::default() };
+        }
+        let (blank, has_condition) = sections(code);
+        let numbers = &blank[..blank.len().min(3)];
+        let hides = |at: usize| match has_condition {
+            true => numbers.iter().all(|is_blank| *is_blank),
+            false => numbers.get(at).copied().unwrap_or(numbers[0]),
+        };
+        Self {
+            is_date,
+            hides_more: hides(0),
+            hides_less: hides(1),
+            hides_zero: hides(2),
+            hides_text: blank.get(3).copied().unwrap_or_default(),
+        }
+    }
+
+    fn numbered(id: usize) -> Self {
+        Self { is_date: is_date_number(id), ..Self::default() }
+    }
+
+    fn hides(&self, kind: &str, value: &str) -> bool {
+        match (kind, value.trim().parse::<f64>()) {
+            ("e", _) => false,
+            ("n", Ok(number)) if number < 0.0 => self.hides_less,
+            ("n", Ok(0.0)) => self.hides_zero,
+            ("n", Ok(_)) | ("d", _) => self.hides_more,
+            _ => self.hides_text,
+        }
+    }
+}
+
 fn is_date_number(number: usize) -> bool {
     matches!(number, 14..=22 | 27..=36 | 45 | 47 | 50..=58)
 }
@@ -222,19 +301,18 @@ impl Book {
 
     fn read_styles(&mut self, text: &str) -> Result<(), Problem> {
         let mut xml = Xml::new(text);
-        let mut codes: HashMap<usize, bool> = HashMap::new();
+        let mut codes: HashMap<usize, Format> = HashMap::new();
         let number = |tag: &Tag| tag.own("numFmtId").and_then(|id| id.parse::<usize>().ok());
         loop {
             match xml.next()? {
                 Piece::Open(tag) if tag.name == "numFmt" => {
                     if let (Some(id), Some(code)) = (number(&tag), tag.own("formatCode")) {
-                        codes.insert(id, shows_date(code));
+                        codes.insert(id, Format::of(code));
                     }
                 }
                 Piece::Open(tag) if tag.name == "xf" && xml.is_in(&["cellXfs"]) => {
                     let id = number(&tag).unwrap_or_default();
-                    let is_date = codes.get(&id).copied().unwrap_or_else(|| is_date_number(id));
-                    self.date_styles.push(is_date);
+                    self.styles.push(codes.get(&id).copied().unwrap_or_else(|| Format::numbered(id)));
                 }
                 Piece::End => return Ok(()),
                 _ => {}
@@ -267,7 +345,7 @@ impl Reading<'_, '_> {
         self.cell = Cell {
             column,
             kind: tag.own("t").unwrap_or("n").to_string(),
-            is_date: self.book.date_styles.get(style).copied().unwrap_or_default(),
+            format: self.book.styles.get(style).copied().unwrap_or_default(),
             value: String::new(),
         };
     }
@@ -281,7 +359,7 @@ impl Reading<'_, '_> {
             }
             "b" if value == "1" => "TRUE",
             "b" => "FALSE",
-            "n" if self.cell.is_date => {
+            "n" if self.cell.format.is_date => {
                 let serial = value.parse().ok();
                 let date = serial.and_then(|serial| shown_date(serial, self.book.starts_in_1904));
                 return (date.unwrap_or_else(|| value.to_string()), false);
@@ -301,7 +379,8 @@ impl Reading<'_, '_> {
         }
         let column = self.cell.column;
         let is_column_hidden = self.hidden_columns.get(column).copied().unwrap_or_default();
-        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden {
+        let is_blank = self.cell.format.hides(&self.cell.kind, &self.cell.value);
+        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden || is_blank {
             self.output.hide(&shown);
             self.output.hide("\t");
             return;
@@ -403,12 +482,12 @@ fn tell_shapes(package: &mut Package<'_>, part: &str, sheet: &Sheet, output: &mu
     let text = text_part(package, part)?.ok_or(Problem::Damaged)?;
     if sheet.is_hidden {
         let mut hidden = Output::default();
-        let told = slides::tell(&text, &mut hidden);
+        let told = slides::tell(&text, None, &mut hidden);
         output.hide_output(hidden);
         told?;
     } else {
         output.head(format!("Text boxes in {}:", sheet.name));
-        slides::tell(&text, output)?;
+        slides::tell(&text, None, output)?;
     }
     for link in links(package, part)? {
         if UNREAD_IN_DRAWINGS.contains(&link.kind.as_str()) {

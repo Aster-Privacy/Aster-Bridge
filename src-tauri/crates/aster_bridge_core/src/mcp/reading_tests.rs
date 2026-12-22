@@ -984,3 +984,17 @@ async fn the_folder_list_tells_the_current_time() {
     let today = chrono::Utc::now().format("%Y-%m-").to_string();
     assert!(text.starts_with("Now: ") && text.contains(&today) && text.contains("(UTC)"), "{text}");
 }
+
+pub(super) fn outside_frames(text: &str) -> String {
+    let mut is_inside = false;
+    let mut kept = String::new();
+    for line in text.lines() {
+        is_inside |= line.starts_with("--- start of ");
+        if !is_inside {
+            kept.push_str(line);
+            kept.push('\n');
+        }
+        is_inside &= !line.starts_with("--- end of ");
+    }
+    kept
+}

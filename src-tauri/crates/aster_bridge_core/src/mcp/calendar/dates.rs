@@ -24,9 +24,9 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{
-    change_lines, event_id, explain, field, instant, local, moment, moved, not_saved, nothing_new, problem, quiet,
-    title_of, trash_whole, untold, Action, Answer, Args, CalendarStore, Desk, Details, Difference, Edit, Entry, Event,
-    Job, Moment, Plan, Preconditions, Preview, Stop, When, DAY_MS,
+    event_id, explain, field, instant, local, moment, moved, not_saved, nothing_new, problem, quiet, title_of,
+    trash_whole, untold, updated, Action, Answer, Args, CalendarStore, Desk, Details, Difference, Edit, Entry, Event,
+    Job, Moment, Plan, Preconditions, Preview, Report, Stop, When, DAY_MS,
 };
 use crate::calendar::cache::derived_name;
 use crate::calendar::store::Revision;
@@ -73,7 +73,7 @@ pub(in crate::mcp) struct RevisedEvent {
     name: String,
     etag: String,
     writes: Vec<Write>,
-    report: String,
+    report: Report,
     shown_id: Option<String>,
 }
 
@@ -450,7 +450,7 @@ fn write(before: Option<&Event>, after: Option<Event>) -> Write {
     }
 }
 
-fn revised(entry: &Entry, writes: Vec<Write>, report: String, shown_id: Option<String>) -> Job {
+fn revised(entry: &Entry, writes: Vec<Write>, report: Report, shown_id: Option<String>) -> Job {
     Job::ReviseEvent(RevisedEvent {
         calendar: entry.calendar,
         name: entry.resource.href.clone(),
@@ -490,7 +490,7 @@ fn change_plan(
     (writes, note, shown_id): (Vec<Write>, &str, Option<String>),
 ) -> Plan {
     let edit = changes.iter().map(|one| one.edit).max().unwrap_or(Edit::Adds);
-    let report = format!("Updated {title}.{}{note}{}", change_lines(changes), untold(entry));
+    let report = updated(entry, &title, changes, note);
     Plan {
         action: Action::ChangeEvent(edit),
         items: 1,
@@ -529,7 +529,7 @@ fn change_one(desk: &Desk<'_>, entry: &Entry, dates: &Dates, details: Details) -
     changes.extend(details.set_texts(std::slice::from_mut(&mut event), 0));
     let title = title_of(&event);
     if changes.is_empty() {
-        return Ok(nothing_new(&title));
+        return Ok(nothing_new());
     }
     let is_apart = date.changed.is_none() && field(&event, "uid").is_empty();
     let (note, id) = match is_apart {
@@ -581,7 +581,7 @@ fn change_every(entry: &Entry, dates: &Dates, details: Details) -> Result<Plan, 
     let changes = change_all(&mut new, dates, details)?;
     let title = title_of(&new[0]);
     if changes.is_empty() {
-        return Ok(nothing_new(&title));
+        return Ok(nothing_new());
     }
     let writes = members
         .iter()
@@ -622,7 +622,7 @@ fn change_following(entry: &Entry, dates: &Dates, details: Details) -> Result<Pl
     let changes = change_all(&mut new, dates, details)?;
     let title = title_of(&new[0]);
     if changes.is_empty() {
-        return Ok(nothing_new(&title));
+        return Ok(nothing_new());
     }
     let mut writes = vec![write(Some(master), Some(head))];
     let before = std::iter::once(None).chain(later.into_iter().map(Some));
@@ -682,9 +682,13 @@ pub(super) fn remove(entry: &Entry, dates: &Dates) -> Result<Plan, Stop> {
     writes.extend(members.iter().filter(goes).map(|member| write(Some(*member), None)));
     let title = title_of(entry.base());
     let shown = date.when.shown(ics::host_tz());
-    let report = match is_following {
-        true => format!("Removed {title} on {shown} and every date after it. The earlier dates stay."),
-        false => format!("Removed {title} on {shown}. The other dates stay."),
+    let said = match is_following {
+        true => "Removed one date of the event and every date after it. The earlier dates stay.",
+        false => "Removed one date of the event. The other dates stay.",
+    };
+    let report = Report {
+        said: format!("{said}{}", untold(entry)),
+        details: format!("Event: {title}\nDate: {shown}"),
     };
     Ok(Plan {
         action: Action::ChangeEvent(Edit::Removes),
@@ -693,7 +697,7 @@ pub(super) fn remove(entry: &Entry, dates: &Dates) -> Result<Plan, Stop> {
             fields: dates.fields(title, &[]),
             ..quiet("Remove dates from a repeating event".to_string())
         },
-        job: revised(entry, writes, format!("{report}{}", untold(entry)), Some(entry.id.clone())),
+        job: revised(entry, writes, report, Some(entry.id.clone())),
     })
 }
 
@@ -714,7 +718,7 @@ pub(in crate::mcp) async fn revise(store: &CalendarStore, event: &RevisedEvent) 
     match store.revise(event.calendar, &event.name, &revisions, &pre).await {
         Ok(()) => {
             let id = id.map(|id| format!("\nID: {id}")).unwrap_or_default();
-            Ok(Answer { text: format!("{}{id}", event.report), items: 1 })
+            Ok(Answer { text: format!("{}{id}", event.report.shown()), items: 1 })
         }
         Err(error) => problem(&error),
     }

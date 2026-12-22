@@ -150,11 +150,15 @@ fn sheets_with(book: &str, strings: &str, styles: &str, all: &[&str], extra: &[(
 }
 
 fn slides(order: &str, all: &[&str], notes: &str) -> Vec<u8> {
+    slides_sized("", order, all, notes)
+}
+
+fn slides_sized(size: &str, order: &str, all: &[&str], notes: &str) -> Vec<u8> {
     let root = links(&[("r1", "officeDocument", "ppt/presentation.xml")]);
     let names: Vec<_> = (1..=all.len()).map(|at| (format!("s{at}"), format!("slides/slide{at}.xml"))).collect();
     let found: Vec<_> = names.iter().map(|(id, name)| (id.as_str(), "slide", name.as_str())).collect();
     let found = links(&found);
-    let main = format!(r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst>{order}</p:sldIdLst></p:presentation>"#);
+    let main = format!(r#"<p:presentation xmlns:p="p" xmlns:r="r"><p:sldIdLst>{order}</p:sldIdLst>{size}</p:presentation>"#);
     let paths: Vec<_> = names.iter().map(|(_, name)| format!("ppt/{name}")).collect();
     let note_link = links(&[("n", "notesSlide", "../notesSlides/notesSlide1.xml")]);
     let mut parts = vec![
@@ -532,8 +536,98 @@ fn an_ordinary_pdf_with_layers_or_fields_needs_no_note() {
 
 #[test]
 fn text_under_a_scan_is_read() {
-    let data = pdf(&[&format!("BT 3 Tr ET {}", at(50, 600, "Found by a scanner"))]);
-    assert_eq!(text("pdf", &data).0, "Page 1:\nFound by a scanner");
+    let words = format!("BT 3 Tr ET {}", at(50, 600, "Found by a scanner"));
+    let picture = "<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray \
+                   /BitsPerComponent 8 /Length 1 >>\nstream\nA\nendstream";
+    let scan = pdf_page(Page {
+        content: &format!("q 600 0 0 800 0 0 cm /Scan Do Q {words}"),
+        resources: "/XObject << /Scan 6 0 R >>",
+        extra: &[picture],
+        ..Default::default()
+    });
+    let note = "This page's text is invisible on the page. It may come from a scan.";
+    assert_eq!(text("pdf", &scan).0, format!("Page 1:\n{note}\nFound by a scanner"));
+}
+
+#[test]
+fn invisible_text_on_a_page_without_a_picture_is_left_out() {
+    let words = format!("BT 3 Tr ET {}", at(50, 600, "secret"));
+    let contents = reply("pdf", &pdf(&[&at(50, 700, "Seen"), &words])).unwrap();
+    assert!(contents.text.contains("Seen") && !contents.text.contains("secret"), "{contents:?}");
+    assert!(contents.left_out && contents.unseen.contains("secret"), "{contents:?}");
+}
+
+#[test]
+fn cells_with_a_format_that_shows_nothing_are_left_out() {
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let styles = r#"<styleSheet><numFmts><numFmt numFmtId="170" formatCode=";;;"/><numFmt numFmtId="171" formatCode=";;"/><numFmt numFmtId="172" formatCode="0;0;;@"/></numFmts><cellXfs><xf numFmtId="0"/><xf numFmtId="170"/><xf numFmtId="171"/><xf numFmtId="172"/></cellXfs></styleSheet>"#;
+    let word = |style: u8, text: &str| format!("<c s=\"{style}\" t=\"inlineStr\"><is><t>{text}</t></is></c>");
+    let number = |style: u8, value: &str| format!("<c s=\"{style}\"><v>{value}</v></c>");
+    let cells = [word(0, "Seen"), word(1, "secret"), number(1, "4111"), word(2, "Words"), number(2, "4222"),
+        number(3, "4333"), number(3, "0")];
+    let sheet = format!("<worksheet><sheetData><row>{}</row></sheetData></worksheet>", cells.concat());
+    let contents = reply("xlsx", &sheets(book, "<sst/>", styles, &[&sheet])).unwrap();
+    for part in ["Seen", "Words", "4333"] {
+        assert!(contents.text.contains(part), "{part}: {contents:?}");
+    }
+    for part in ["secret", "4111", "4222"] {
+        assert!(!contents.text.contains(part) && contents.unseen.contains(part), "{part}: {contents:?}");
+    }
+    assert!(contents.left_out, "{contents:?}");
+}
+
+fn text_box(place: &str, text: &str) -> String {
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"2\"/></p:nvSpPr><p:spPr>{place}</p:spPr>\
+         <p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+}
+
+fn spot(more: &str, x: i64, y: i64) -> String {
+    format!("<a:xfrm{more}><a:off x=\"{x}\" y=\"{y}\"/><a:ext cx=\"100\" cy=\"50\"/></a:xfrm>")
+}
+
+fn one_slide(shapes: &str) -> Vec<u8> {
+    let slide = format!("<p:sld xmlns:p=\"p\" xmlns:a=\"a\"><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:sld>");
+    let notes = "<p:notes xmlns:p=\"p\" xmlns:a=\"a\"/>";
+    slides_sized("<p:sldSz cx=\"1000\" cy=\"500\"/>", r#"<p:sldId r:id="s1"/>"#, &[&slide], notes)
+}
+
+#[test]
+fn text_boxes_off_the_slide_are_left_out() {
+    for (x, y) in [(-200, 10), (1_001, 10), (10, -60), (10, 501), (5_000_000_000, 10)] {
+        let shapes = text_box(&spot("", 10, 10), "Seen") + &text_box(&spot("", x, y), "secret") + &text_box("", "After");
+        let contents = reply("pptx", &one_slide(&shapes)).unwrap();
+        assert!(contents.text.contains("Seen") && contents.text.contains("After"), "{x} {y}: {contents:?}");
+        assert!(!contents.text.contains("secret") && contents.unseen.contains("secret"), "{x} {y}: {contents:?}");
+        assert!(contents.left_out, "{x} {y}");
+    }
+    let table = "<p:graphicFrame><p:nvGraphicFramePr/><p:xfrm><a:off x=\"2000\" y=\"0\"/><a:ext cx=\"9\" cy=\"9\"/></p:xfrm>\
+                 <a:graphic><a:p><a:r><a:t>secret</a:t></a:r></a:p></a:graphic></p:graphicFrame>";
+    let contents = reply("pptx", &one_slide(&(table.to_string() + &text_box("", "After")))).unwrap();
+    assert!(!contents.text.contains("secret") && contents.text.contains("After"), "{contents:?}");
+}
+
+fn group(x: i64, shapes: &str) -> String {
+    format!(
+        "<p:grpSp><p:nvGrpSpPr/><p:grpSpPr><a:xfrm><a:off x=\"{x}\" y=\"0\"/><a:ext cx=\"1000\" cy=\"500\"/>\
+         <a:chOff x=\"5000\" y=\"0\"/><a:chExt cx=\"1000\" cy=\"500\"/></a:xfrm></p:grpSpPr>{shapes}</p:grpSp>"
+    )
+}
+
+#[test]
+fn text_boxes_that_touch_the_slide_are_read() {
+    for shapes in [
+        text_box(&spot("", -50, 10), "Seen"),
+        text_box(&spot("", 990, 490), "Seen"),
+        text_box(&spot(" rot=\"5400000\"", 10, -60), "Seen"),
+        group(0, &text_box(&spot("", 5_100, 10), "Seen")),
+    ] {
+        assert_eq!(text("pptx", &one_slide(&shapes)), ("Slide 1:\nSeen".to_string(), false), "{shapes}");
+    }
+    let away = group(3_000, &text_box(&spot("", 5_100, 10), "secret")) + &text_box("", "After");
+    let contents = reply("pptx", &one_slide(&away)).unwrap();
+    assert!(!contents.text.contains("secret") && contents.text.contains("After"), "{contents:?}");
 }
 
 #[test]
@@ -809,7 +903,7 @@ async fn office_with(file: CachedAttachment) -> Office {
 async fn a_document_is_shown_as_the_senders_words() {
     let office = office_with(file("plan.docx", WORD_TYPE, &word(&line("buried treasure")))).await;
     let text = office.ok("read_attachment", json!({"message_id": "m1"})).await;
-    assert!(text.starts_with("File: plan.docx\nThe sender wrote the text below."), "{text}");
+    assert!(text.starts_with("The sender wrote the text below.") && text.contains("\nFile: plan.docx\n"), "{text}");
     assert!(text.contains("\nburied treasure\n--- end of file"), "{text}");
     assert!(!text.contains("isn't shown"), "{text}");
 }
