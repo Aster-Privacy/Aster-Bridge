@@ -440,7 +440,7 @@ fn valid_email(email: &str) -> bool {
     cleaned.contains('@') && utf16_len(&cleaned) <= MAX_EMAIL_UNITS
 }
 
-fn partstat(response: &str) -> &'static str {
+pub(crate) fn partstat(response: &str) -> &'static str {
     match response {
         "accepted" => "ACCEPTED",
         "declined" => "DECLINED",

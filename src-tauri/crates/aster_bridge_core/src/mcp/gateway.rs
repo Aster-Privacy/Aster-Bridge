@@ -54,6 +54,7 @@ use crate::dav::store::{ContactEntry, ContactsStore};
 use crate::db::Database;
 use crate::jmap::state::JmapContext;
 use crate::runtime::StopReason;
+use crate::sync::poller::on_demand;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Reply {
@@ -104,6 +105,7 @@ type Read = fn(&Mailbox<'_>, Args) -> Result<Answer, Stop>;
 enum Run {
     Read(Read),
     Change(Prepare),
+    Invite(Prepare),
 }
 
 struct Offer {
@@ -147,6 +149,7 @@ struct Change {
     app: App,
     action: Action,
     prepare: Prepare,
+    with_calendar: bool,
     args: Value,
     key: Key,
     clock: Clock,
@@ -257,8 +260,9 @@ impl Gateway {
             let offered: Vec<Offer> = offers()
                 .into_iter()
                 .filter(|offer| refusal(&app, offer.action).is_none())
+                .filter(|offer| !matches!(offer.run, Run::Invite(_)) || refusal(&app, Action::ReadCalendar).is_none())
                 .collect();
-            let changes = offered.iter().any(|offer| matches!(offer.run, Run::Change(_)));
+            let changes = offered.iter().any(|offer| matches!(offer.run, Run::Change(_) | Run::Invite(_)));
             Ok(offered
                 .into_iter()
                 .map(|offer| offer.tool)
@@ -320,11 +324,12 @@ impl Gateway {
                         note(db, &app, action, items, outcome, now)?;
                         Ok(Step::Done(reply))
                     }
-                    Run::Change(prepare) => Ok(Step::Change(Change {
+                    Run::Change(prepare) | Run::Invite(prepare) => Ok(Step::Change(Change {
                         key: key_of(&tool, &args),
                         app,
                         action,
                         prepare,
+                        with_calendar: matches!(offer.run, Run::Invite(_)),
                         args,
                         clock,
                     })),
@@ -497,6 +502,7 @@ impl Gateway {
         approved: Option<Arc<Plan>>,
     ) -> Result<Considered, Reply> {
         let own = self.own().await;
+        self.fetch_invitation(change).await?;
         let contacts = self.contacts_for(change, approved.is_some()).await;
         let diary = self.calendar_for(change, approved.is_some()).await;
         let rules = self.rules_for(change).await;
@@ -521,7 +527,8 @@ impl Gateway {
                     Err(trouble) => trouble,
                 }
             };
-            if let Some((reply, outcome)) = refusal(&app, change.action) {
+            let calendar = change.with_calendar.then(|| refusal(&app, Action::ReadCalendar)).flatten();
+            if let Some((reply, outcome)) = refusal(&app, change.action).or(calendar) {
                 return Err(refuse(reply, 0, outcome));
             }
             if sent_lately {
@@ -586,6 +593,28 @@ impl Gateway {
             }
         })
         .await
+    }
+
+    async fn fetch_invitation(&self, change: &Change) -> Result<(), Reply> {
+        let Some(id) = change.args["message_id"].as_str().filter(|_| change.with_calendar) else {
+            return Ok(());
+        };
+        if refusal(&change.app, change.action).is_some() || refusal(&change.app, Action::ReadCalendar).is_some() {
+            return Ok(());
+        }
+        let (app_id, wanted) = (change.app.id.clone(), id.to_string());
+        let is_shown = self
+            .with_db(move |db| {
+                let blocks = BlockSet::load(db, &app_id).map_err(|error| Reply::trouble(&error))?;
+                let is_shown = Mailbox::open(db, &blocks).message(&wanted).is_ok();
+                Ok(is_shown)
+            })
+            .await?;
+        if is_shown {
+            let ctx = &self.ctx;
+            on_demand::ensure_attachments(&ctx.db, &ctx.client, &ctx.session, id, Some(&ctx.broadcaster)).await;
+        }
+        Ok(())
     }
 
     async fn contacts_for(
@@ -655,7 +684,7 @@ impl Gateway {
         let needed = matches!(
             change.action,
             Action::ReadCalendar | Action::ChangeEvent(_) | Action::TrashEvent
-        );
+        ) || change.with_calendar;
         if !needed || refusal(&change.app, change.action).is_some() {
             return Ok(Diary::default());
         }
@@ -680,6 +709,7 @@ impl Gateway {
         let may_go_on = || {
             self.ensure_running().is_ok()
                 && still_allows(&self.ctx.db, &app.id, plan.action)
+                && (!change.with_calendar || still_allows(&self.ctx.db, &app.id, Action::ReadCalendar))
                 && blocks.is_some()
                 && in_force(&self.ctx.db) == blocks
         };
@@ -972,6 +1002,13 @@ fn check_request() -> Tool {
         read_only: true,
         destructive: false,
         open_world: false,
+    }
+}
+
+fn invites(offer: Offer) -> Offer {
+    match offer.run {
+        Run::Change(prepare) => Offer { run: Run::Invite(prepare), ..offer },
+        _ => offer,
     }
 }
 
@@ -1343,6 +1380,51 @@ fn offers() -> Vec<Offer> {
                 &["event_id"],
             ),
         ),
+        invites(changes(
+            send,
+            calendar::answer_invitation,
+            "answer_invitation",
+            "Answer an invitation",
+            "Answers the invitation on an email. Aster saves the answer in the calendar and emails it to the \
+             organizer. Use this only when the user chose the answer.",
+            fields(
+                json!({
+                    "message_id": message_id,
+                    "response": {"type": "string", "enum": ["accepted", "tentative", "declined"], "description": "The user's answer"},
+                }),
+                &["message_id", "response"],
+            ),
+        )),
+        invites(changes(
+            send,
+            calendar::send_invitation,
+            "send_invitation",
+            "Invite people to an event",
+            "Emails an event to people and adds them to it. Without people, sends the current details to everyone \
+             already invited, for example after a change.",
+            fields(
+                json!({
+                    "event_id": {"type": "string", "description": "From find_events"},
+                    "people": people("Who to invite."),
+                }),
+                &["event_id"],
+            ),
+        )),
+        invites(changes(
+            send,
+            calendar::cancel_invitation,
+            "cancel_invitation",
+            "Cancel an event with guests",
+            "Emails everyone invited that the event is canceled, and moves it to the trash. With people, takes only \
+             them off the event and tells them.",
+            fields(
+                json!({
+                    "event_id": {"type": "string", "description": "From find_events"},
+                    "people": people("Who to take off."),
+                }),
+                &["event_id"],
+            ),
+        )),
         changes(
             Action::ReadRules,
             rules::find_rules,

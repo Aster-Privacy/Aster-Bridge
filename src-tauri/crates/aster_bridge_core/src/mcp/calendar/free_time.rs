@@ -21,7 +21,7 @@
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
 use chrono_tz::Tz;
 
-use super::{chosen_zone, field, instant, is_hidden, is_sane, local, When, DAY_MS, MOST_DAYS, WEEKDAYS};
+use super::{attendees, chosen_zone, field, instant, is_hidden, is_sane, local, When, DAY_MS, MOST_DAYS, WEEKDAYS};
 use crate::ics;
 use crate::mcp::args::Args;
 use crate::mcp::changes::{finished, Desk, Plan};
@@ -118,6 +118,12 @@ fn takes_time(event: &super::Event) -> bool {
         && field(event, "event_kind") != "working_location"
 }
 
+fn is_declined(desk: &Desk<'_>, event: &super::Event) -> bool {
+    attendees(event).into_iter().any(|person| {
+        field(person, "response") == "declined" && desk.own.holds(&field(person, "email").trim().to_lowercase())
+    })
+}
+
 fn has_times(event: &super::Event) -> bool {
     ["starts_at", "ends_at"]
         .iter()
@@ -135,7 +141,7 @@ fn busy_spans(desk: &Desk<'_>, opens: i64, closes: i64, zone: Tz) -> (Vec<Span>,
         let members = entry.members();
         let dates = ics::occurrences(&members, opens - 2 * DAY_MS, closes + 2 * DAY_MS);
         is_unsure |= dates.partial || members.iter().any(|event| !has_times(event));
-        let taken = dates.found.iter().filter(|date| takes_time(members[date.member]));
+        let taken = dates.found.iter().filter(|date| takes_time(members[date.member]) && !is_declined(desk, members[date.member]));
         busy.extend(taken.map(|date| match When::of(date.starts_ms, date.ends_ms, date.all_day) {
             When::Days { first, last } => (minute_of(first, 0, zone), minute_of(last, DAY_MINUTES, zone)),
             When::Times { start, end } => (start, end),
@@ -231,8 +237,15 @@ pub(in crate::mcp) fn find_free_time(desk: &Desk<'_>, mut args: Args) -> Result<
         }
     };
     text.push_str(&format!("\nTimes are in {}.", zone.name()));
-    if let Some((next, _)) = free.get(items) {
-        text.push_str(&format!("\nThere is more. To continue, use \"from\": \"{}\".", local(*next, zone).date()));
+    if let Some(&(next, _)) = free.get(items) {
+        let next = local(next, zone).date();
+        text.push_str(&match next > local(free[0].0, zone).date() {
+            true => format!("\nThere is more. To continue, use \"from\": \"{next}\"."),
+            false => format!(
+                "\nThere is more on {next}. To see it, use a higher \"limit\", up to {MOST_SLOTS}, or a later \
+                 \"day_start\"."
+            ),
+        });
     }
     if is_unsure {
         text.push_str("\nSome events couldn't be checked, so a slot may not be free.");

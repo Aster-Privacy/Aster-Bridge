@@ -61,6 +61,7 @@ pub(super) struct Backend {
     blocked_senders: Mutex<Vec<Value>>,
     refusal: Mutex<Option<(u16, Value)>>,
     slow: AtomicBool,
+    unreachable: Mutex<String>,
 }
 
 const CONTACTS_KEY: [u8; 32] = [3; 32];
@@ -209,6 +210,9 @@ async fn answer(
         if status != 0 {
             let status = StatusCode::from_u16(status).unwrap();
             return (status, Json(json!({"error": "no"})));
+        }
+        if body["to"][0].as_str() == Some(backend.unreachable.lock().unwrap().as_str()) {
+            return (StatusCode::BAD_REQUEST, Json(json!({"error": "no"})));
         }
         return (StatusCode::OK, Json(json!({"success": true})));
     }
@@ -501,6 +505,29 @@ impl Office {
 
     pub(super) fn asked_the_server(&self, route: &str) -> Vec<Value> {
         self.backend.to(route)
+    }
+
+    pub(super) fn put_letter(&self, letter: Letter<'_>) {
+        self.put(letter);
+    }
+
+    pub(super) fn fail_sends(&self, status: u16) {
+        self.backend.send_status.store(status, Ordering::SeqCst);
+    }
+
+    pub(super) fn fail_sends_to(&self, address: &str) {
+        *self.backend.unreachable.lock().unwrap() = address.to_string();
+    }
+
+    pub(super) fn without_ability(&self, ability: Ability) {
+        let mut access = Access::new(Mode::AskFirst);
+        access.abilities.remove(&ability);
+        apps::set_access(&self.db, &self.app_id, &access).unwrap();
+    }
+
+    pub(super) async fn tool_names(&self) -> Vec<String> {
+        let tools = self.gateway.tools(&self.app_id, &self.token, NOW).await;
+        tools.ok().unwrap().into_iter().map(|tool| tool.name.to_string()).collect()
     }
 
     fn addressed_to(&self, id: &str, recipients: &str) {

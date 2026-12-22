@@ -150,7 +150,11 @@ async fn an_ai_app_connects_and_reads_mail() {
             assert!(tool["annotations"]["readOnlyHint"].is_boolean());
             assert!(tool["annotations"]["destructiveHint"].is_boolean());
             assert!(tool["description"].is_string());
-            let sends = ["send_mail", "send_draft", "forward_message", "unsubscribe"].iter().any(|name| tool["name"] == *name);
+            let sends = [
+                "send_mail", "send_draft", "forward_message", "answer_invitation", "send_invitation",
+                "cancel_invitation", "unsubscribe",
+            ]
+            .iter().any(|name| tool["name"] == *name);
             assert_eq!(tool["annotations"]["openWorldHint"], sends, "{}", tool["name"]);
         }
         let (text, failed) = client.call("search_mail", json!({"text": "lunch"})).await;

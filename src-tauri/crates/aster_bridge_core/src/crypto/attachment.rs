@@ -502,6 +502,16 @@ pub struct SealedAttachment {
     pub plain_meta: Zeroizing<String>,
 }
 
+fn invitation_method(kind: &mail_parser::ContentType<'_>) -> String {
+    let is_calendar = kind.ctype().eq_ignore_ascii_case("text")
+        && kind.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("calendar"));
+    let method = kind.attribute("method").unwrap_or_default().to_ascii_uppercase();
+    match is_calendar && matches!(method.as_str(), "REQUEST" | "CANCEL" | "REPLY") {
+        true => format!("; method={method}"),
+        false => String::new(),
+    }
+}
+
 pub fn mime_attachments(parsed: &mail_parser::Message<'_>, max_bytes: usize) -> Vec<OutgoingAttachment> {
     use mail_parser::MimeHeaders;
 
@@ -519,7 +529,7 @@ pub fn mime_attachments(parsed: &mail_parser::Message<'_>, max_bytes: usize) -> 
         let mime_type = part
             .content_type()
             .map(|ct| match ct.subtype() {
-                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                Some(sub) => format!("{}/{}{}", ct.ctype(), sub, invitation_method(ct)),
                 None => ct.ctype().to_string(),
             })
             .unwrap_or_else(|| DEFAULT_ATTACHMENT_CONTENT_TYPE.to_string());
@@ -873,6 +883,24 @@ mod tests {
         assert_eq!(pdf.mime_type, "application/pdf");
         assert!(!pdf.is_inline);
         assert_eq!(pdf.data, b"hello pdf");
+    }
+
+    #[test]
+    fn mime_attachments_keeps_the_method_of_an_invitation() {
+        let kind = |content_type: &str| {
+            let raw = format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+                 --B\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+                 --B\r\nContent-Type: {content_type}\r\n\
+                 Content-Disposition: attachment; filename=\"invite.ics\"\r\n\r\nBEGIN:VCALENDAR\r\n--B--\r\n"
+            );
+            let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
+            mime_attachments(&parsed, 1024)[0].mime_type.clone()
+        };
+        assert_eq!(kind("text/calendar; method=REPLY; charset=utf-8"), "text/calendar; method=REPLY");
+        assert_eq!(kind("text/calendar; method=\"request\""), "text/calendar; method=REQUEST");
+        assert_eq!(kind("text/calendar; method=OTHER"), "text/calendar");
+        assert_eq!(kind("text/plain; method=REPLY"), "text/plain");
     }
 
     #[test]
