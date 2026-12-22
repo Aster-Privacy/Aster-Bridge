@@ -46,6 +46,7 @@ use super::requests::{Choice, Key, Opened, Requests, Verdict, Waiting};
 use super::rules;
 use super::senders::{self, SenderBlocks};
 use super::text;
+use super::unsubscribe;
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -436,9 +437,12 @@ impl Gateway {
                 return Err(refuse(reply, 0, outcome));
             }
             if sent_lately {
-                let reply = Reply::failure(
-                    "This exact email was already sent a moment ago, so it wasn't sent again.",
-                );
+                let reply = Reply::failure(match change.action {
+                    Action::Unsubscribe => {
+                        "The user already unsubscribed from this email a moment ago, so nothing was sent again."
+                    }
+                    _ => "This exact email was already sent a moment ago, so it wasn't sent again.",
+                });
                 return Err(refuse(reply, 0, Outcome::Failed));
             }
             let prepared = Args::new(change.args.clone())
@@ -826,7 +830,7 @@ fn changes(
                 | Action::DeleteAlias
                 | Action::DeleteFolder
         ),
-        open_world: matches!(action, Action::SendMail(..)),
+        open_world: matches!(action, Action::SendMail(..) | Action::Unsubscribe),
     };
     Offer {
         action,
@@ -1399,6 +1403,18 @@ fn offers() -> Vec<Offer> {
             fields(
                 json!({"addresses": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 20, "description": "Full email addresses to unblock"}}),
                 &["addresses"],
+            ),
+        ),
+        changes(
+            Action::Unsubscribe,
+            unsubscribe::unsubscribe,
+            "unsubscribe",
+            "Unsubscribe from a mailing list",
+            "Unsubscribes with the details in the email's own header. The user always approves it. If the sender only \
+             takes requests on a website, you get its domain and nothing is sent.",
+            fields(
+                json!({"message_id": {"type": "string", "description": "ID from search_mail of an email from the list"}}),
+                &["message_id"],
             ),
         ),
     ]

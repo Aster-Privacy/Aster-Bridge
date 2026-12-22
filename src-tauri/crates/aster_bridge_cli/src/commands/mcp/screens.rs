@@ -355,6 +355,8 @@ fn action_name(event: &Value) -> &'static str {
         "block_sender" => "Block a sender for the whole account",
         "unblock_sender" if happened => "Unblocked a sender for the whole account",
         "unblock_sender" => "Unblock a sender for the whole account",
+        "unsubscribe" if happened => "Unsubscribed from a mailing list",
+        "unsubscribe" => "Unsubscribe from a mailing list",
         _ if happened => "Used your mail",
         _ => "Use your mail",
     }
@@ -649,13 +651,13 @@ mod tests {
     use crate::cli::{ColorChoice, ThemeChoice};
     use serde_json::json;
 
-    const ACTIONS: [&str; 32] = [
+    const ACTIONS: [&str; 33] = [
         "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
         "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment",
         "read_contacts", "change_contact", "delete_contact", "delete_rule", "read_calendar", "change_event",
         "trash_event", "read_rules", "change_rule", "read_aliases", "change_alias", "delete_alias",
         "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender",
-        "unblock_sender",
+        "unblock_sender", "unsubscribe",
     ];
 
     fn name(action: &str, outcome: &str) -> &'static str {

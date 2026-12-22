@@ -760,6 +760,7 @@ async fn every_tool_describes_itself() {
             "not_spam",
             "block_mail_from",
             "unblock_mail_from",
+            "unsubscribe",
             "check_request"
         ]
     );

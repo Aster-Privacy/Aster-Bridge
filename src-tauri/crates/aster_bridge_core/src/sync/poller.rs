@@ -39,6 +39,7 @@ use crate::db::{
 };
 use crate::error::BridgeError;
 use crate::jmap::state::StateChange;
+use crate::list_unsubscribe::UnsubscribeHeaders;
 
 mod history;
 pub mod on_demand;
@@ -1507,6 +1508,7 @@ struct PreparedMessage {
     in_reply_to: Option<String>,
     references: Option<String>,
     addresses: EnvelopeAddresses,
+    unsubscribe: UnsubscribeHeaders,
     attachments: Vec<EnvelopeAttachment>,
     expected_attachments: usize,
     unencrypted: bool,
@@ -1733,6 +1735,7 @@ fn prepare_mail_item(
     let references = json_str(&parsed, "references")
         .or_else(|| envelope_header(&parsed, "references"));
     let addresses = EnvelopeAddresses::from_envelope(&parsed);
+    let unsubscribe = UnsubscribeHeaders::from_envelope(&parsed);
     Prepared::Ready(PreparedMessage {
         subject,
         sender,
@@ -1744,6 +1747,7 @@ fn prepare_mail_item(
         in_reply_to,
         references,
         addresses,
+        unsubscribe,
         attachments,
         expected_attachments,
         unencrypted,
@@ -1979,6 +1983,7 @@ fn commit_prepared(
         raw_headers_map.insert("references".to_string(), serde_json::json!(value));
     }
     prepared.addresses.write_to(&mut raw_headers_map);
+    prepared.unsubscribe.write_to(&mut raw_headers_map);
     if prepared.unencrypted {
         raw_headers_map.insert(
             crate::message_render::NOT_END_TO_END_ENCRYPTED_FLAG.to_string(),
@@ -10319,6 +10324,60 @@ mod tests {
         assert_eq!(db.get_cached_message("msg-legacy-cc").unwrap().unwrap().imap_uid, cached.imap_uid);
     }
 
+    fn cached_unsubscribe(id: &str, headers: &[(&str, &str)]) -> serde_json::Value {
+        let (_dir, db) = temp_db();
+        let headers: Vec<_> =
+            headers.iter().map(|(name, value)| serde_json::json!({"name": name, "value": value})).collect();
+        let json = serde_json::json!({"subject": "s", "body_text": "b", "raw_headers": headers});
+        cache_mail_item(&db, "inbox", &item_with_envelope(id, &json), b"pass", IK, &[], &[]);
+        let raw = db.get_cached_message(id).unwrap().unwrap().raw_headers.unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["unsubscribe"].clone()
+    }
+
+    #[test]
+    fn the_unsubscribe_headers_are_kept() {
+        let one_click = [
+            ("list-unsubscribe", " <https://news.shop.test/u?t=1> "),
+            ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+            ("Authentication-Results", "mx.astermail.org; dkim=pass; spf=fail; dmarc=pass"),
+        ];
+        assert_eq!(
+            cached_unsubscribe("msg-list-1", &one_click),
+            serde_json::json!({"list": "<https://news.shop.test/u?t=1>", "post": "List-Unsubscribe=One-Click"})
+        );
+        assert_eq!(cached_unsubscribe("msg-list-2", &[]), serde_json::json!({}));
+    }
+
+    #[test]
+    fn repeated_or_oversized_unsubscribe_headers_are_not_kept() {
+        let link = ("List-Unsubscribe", "<https://news.shop.test/u>");
+        let long = format!("<https://news.shop.test/{}>", "a".repeat(5000));
+        for headers in [
+            vec![link, link],
+            vec![("List-Unsubscribe", long.as_str())],
+            vec![("List-Unsubscribe", "<mailto:a@shop.test>\r\nBcc: b@shop.test")],
+        ] {
+            assert_eq!(cached_unsubscribe("msg-list-3", &headers), serde_json::json!({"is_unclear": true}));
+        }
+    }
+
+    #[test]
+    fn only_our_own_server_can_report_failed_checks() {
+        let failed = serde_json::json!({"failed_checks": true});
+        for (results, expected) in [
+            ("mx.astermail.org; dkim=pass; spf=pass; dmarc=fail", failed.clone()),
+            ("mx.astermail.org 1; dkim=none, spf=softfail", failed),
+            ("mx.shop.test; dmarc=fail", serde_json::json!({})),
+        ] {
+            assert_eq!(cached_unsubscribe("msg-list-4", &[("Authentication-Results", results)]), expected, "{results}");
+        }
+        let first_wins = [
+            ("Authentication-Results", "mx.astermail.org; dmarc=pass"),
+            ("Authentication-Results", "mx.astermail.org; dmarc=fail"),
+        ];
+        assert_eq!(cached_unsubscribe("msg-list-5", &first_wins), serde_json::json!({}));
+    }
+
     #[test]
     fn a_cached_message_with_no_addresses_keeps_its_uid() {
         let (_dir, db) = temp_db();
@@ -12076,6 +12135,7 @@ mod tests {
             in_reply_to: None,
             references: None,
             addresses: EnvelopeAddresses::default(),
+            unsubscribe: UnsubscribeHeaders::default(),
             attachments,
             expected_attachments,
             unencrypted: false,
