@@ -381,23 +381,33 @@ pub fn open_recovery_lane_with(
     String::from_utf8(plaintext.to_vec()).ok().map(Zeroizing::new)
 }
 
+pub fn open_recovery_lane_with_every(
+    lane: &Value,
+    conversation_id: &str,
+    sender_identity_public: &str,
+    candidates: &[LaneCandidate],
+) -> Result<Option<Zeroizing<String>>, crate::crypto::ratchet::AmbiguousOpening> {
+    let rid = json_str(lane, "rid").unwrap_or("");
+    let ordered = candidates
+        .iter()
+        .filter(|c| c.identity_public == rid)
+        .chain(candidates.iter().filter(|c| c.identity_public != rid));
+    crate::crypto::ratchet::single_opening(
+        ordered,
+        |candidate| Ok(open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate)),
+        |first, next| first.as_str() == next.as_str(),
+    )
+}
+
 pub fn open_recovery_lane(
     lane: &Value,
     conversation_id: &str,
     sender_identity_public: &str,
     candidates: &[LaneCandidate],
 ) -> Option<Zeroizing<String>> {
-    let rid = json_str(lane, "rid").unwrap_or("");
-    let ordered = candidates
-        .iter()
-        .filter(|c| c.identity_public == rid)
-        .chain(candidates.iter().filter(|c| c.identity_public != rid));
-    for candidate in ordered {
-        if let Some(opened) = open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate) {
-            return Some(opened);
-        }
-    }
-    None
+    open_recovery_lane_with_every(lane, conversation_id, sender_identity_public, candidates)
+        .ok()
+        .flatten()
 }
 
 fn header_u32(header: &Value, key: &str) -> Option<u32> {
@@ -451,16 +461,30 @@ pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option
     String::from_utf8(plaintext.to_vec()).ok()
 }
 
+pub fn decrypt_via_every_recovery_lane(
+    recipient: &Value,
+    conversation_id: &str,
+    sender_identity_public: &str,
+    candidates: &[LaneCandidate],
+) -> Result<Option<String>, crate::crypto::ratchet::AmbiguousOpening> {
+    let Some(lane) = recipient.get("recovery") else {
+        return Ok(None);
+    };
+    let message_key = open_recovery_lane_with_every(lane, conversation_id, sender_identity_public, candidates)?
+        .and_then(|encoded| b64_decode(encoded.as_str()).ok())
+        .map(Zeroizing::new);
+    Ok(message_key.and_then(|key| decrypt_with_message_key(recipient, &key)))
+}
+
 pub fn decrypt_via_recovery_lane(
     recipient: &Value,
     conversation_id: &str,
     sender_identity_public: &str,
     candidates: &[LaneCandidate],
 ) -> Option<String> {
-    let lane = recipient.get("recovery")?;
-    let message_key_b64 = open_recovery_lane(lane, conversation_id, sender_identity_public, candidates)?;
-    let message_key = Zeroizing::new(b64_decode(message_key_b64.as_str()).ok()?);
-    decrypt_with_message_key(recipient, &message_key)
+    decrypt_via_every_recovery_lane(recipient, conversation_id, sender_identity_public, candidates)
+        .ok()
+        .flatten()
 }
 
 pub fn valid_escrow_message_id(id: &str) -> bool {
@@ -600,7 +624,9 @@ pub fn normalize_address_ignoring_dots(address: &str) -> String {
 
 fn same_address_ignoring_dots(left: &str, right: &str) -> bool {
     left.rsplit_once('@').is_some_and(|(_, domain)| {
-        domain.eq_ignore_ascii_case("astermail.org") || domain.eq_ignore_ascii_case("aster.cx")
+        ["astermail.org", "aster.cx", "aster.me"]
+            .iter()
+            .any(|shared| domain.eq_ignore_ascii_case(shared))
     })
         && !right.is_empty()
         && normalize_address_ignoring_dots(left) == normalize_address_ignoring_dots(right)
@@ -1164,6 +1190,29 @@ mod tests {
     }
 
     #[test]
+    fn recovery_lane_opens_with_a_repeated_candidate() {
+        let recipient = identity();
+        let other = identity();
+        let message_key = [6u8; 32];
+        let conversation = conversation_id("hello@astermail.org", "alice@astermail.org");
+        let mut data = sealed_recipient(&message_key, Some(2), "lane body");
+        data["recovery"] = seal_classical_lane(&recipient, &conversation, "alice-identity", &b64(&message_key));
+        let candidates = vec![
+            classical_candidate(&recipient),
+            classical_candidate(&other),
+            classical_candidate(&recipient),
+        ];
+        assert_eq!(
+            decrypt_via_every_recovery_lane(&data, &conversation, "alice-identity", &candidates),
+            Ok(Some("lane body".to_string()))
+        );
+        assert_eq!(
+            decrypt_via_every_recovery_lane(&data, &conversation, "alice-identity", &candidates[1..2]),
+            Ok(None)
+        );
+    }
+
+    #[test]
     fn storage_keys_match_webcrypto_vectors() {
         let v: Value = serde_json::from_str(STORAGE_VECTORS).unwrap();
         let pass = v["passphrase"].as_str().unwrap().as_bytes();
@@ -1562,6 +1611,11 @@ mod tests {
         let direct = recipient_attempts(&ratchet, "john@astermail.org", &[]);
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].address, "Jo.Hn@astermail.org");
+
+        let short_domain = json!({ "recipients": { "Jo.Hn@aster.me": { "id": "dotted" } } });
+        let dotted = recipient_attempts(&short_domain, "john@aster.me", &[]);
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(dotted[0].address, "Jo.Hn@aster.me");
 
         let exact = recipient_attempts(&ratchet, "ALIAS@astermail.org", &[]);
         assert_eq!(exact.len(), 1);

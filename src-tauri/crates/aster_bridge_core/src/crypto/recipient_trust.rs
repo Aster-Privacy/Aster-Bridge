@@ -3259,6 +3259,7 @@ X1OEWHpsCOAO
             assert_eq!(pin_id("a", spelling), canonical, "{spelling}");
         }
         assert_eq!(canonical_pin_address("b.ob+x@aster.cx"), "bob@aster.cx");
+        assert_eq!(canonical_pin_address("b.ob+x@aster.me"), "bob@aster.me");
         assert_eq!(canonical_pin_address("j.doe+x@example.com"), "j.doe@example.com");
         assert_ne!(pin_id("a", "j.doe@example.com"), pin_id("a", "jdoe@example.com"));
     }

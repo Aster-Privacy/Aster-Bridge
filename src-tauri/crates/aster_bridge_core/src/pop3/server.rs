@@ -209,12 +209,12 @@ pub async fn serve_with_tls(
         let client = client.clone();
         let tls_config = tls_config.clone();
 
-        shutdown.spawn(async move {
+        shutdown.spawn(crate::jmap::auth::MAIL_PEER.scope(peer.ip(), async move {
             let _permit = permit;
             if let Err(e) = run_session(stream, session, db, client, passwords, tls_config).await {
                 tracing::error!("POP3 connection error: {}", e);
             }
-        });
+        }));
     }
 }
 
@@ -254,7 +254,7 @@ pub async fn run_implicit_tls(
         let client = client.clone();
         let acceptor = acceptor.clone();
 
-        shutdown.spawn(async move {
+        shutdown.spawn(crate::jmap::auth::MAIL_PEER.scope(peer.ip(), async move {
             let _permit = permit;
             let tls_stream = match crate::tls::accept_with_timeout(&acceptor, stream, "POP3S").await {
                 Some(s) => s,
@@ -263,7 +263,7 @@ pub async fn run_implicit_tls(
             if let Err(e) = run_session(tls_stream, session, db, client, passwords, None).await {
                 tracing::error!("POP3S connection error: {}", e);
             }
-        });
+        }));
     }
 }
 
@@ -459,8 +459,7 @@ where
                         writer.write_all(b"+OK maildrop ready\r\n").await?;
                     } else {
                         failed_auth = failed_auth.saturating_add(1);
-                        let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        crate::jmap::auth::pause_after_mail_failure(failed_auth).await;
                         if failed_auth >= MAX_FAILED_AUTH {
                             writer.write_all(b"-ERR too many failed attempts\r\n").await?;
                             break;
@@ -696,6 +695,28 @@ mod tests {
         let m = sample_message("id-1");
         let expected = build_rfc822(&m).len();
         assert_eq!(pop3_size(&m, &[]), expected);
+    }
+
+    #[tokio::test]
+    async fn pop3_reconnect_keeps_the_peer_limit() {
+        use crate::sign_in_notice::test_support::{fixture, transcript, Fixture};
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let peer = "192.0.2.75".parse().unwrap();
+        crate::jmap::auth::peer_with_one_attempt_left(peer);
+        let Fixture { session, db, client, passwords, dir, .. } = fixture();
+        for (pass, expected) in [
+            ("wxyz-wxyz-wxyz-wxyz", "-ERR Sign-in failed."),
+            ("wxyz-wxyz-wxyz-wxya", "-ERR [SYS/TEMP]"),
+        ] {
+            let script = format!("USER tester@aster.test\r\nPASS {pass}\r\nQUIT\r\n");
+            let reply = transcript(&script, |stream| {
+                crate::jmap::auth::MAIL_PEER.scope(peer, run_session(
+                    stream, session.clone(), db.clone(), client.clone(), passwords.clone(), None,
+                ))
+            }).await;
+            assert!(reply.lines().any(|line| line.starts_with(expected)), "{reply:?}");
+        }
+        drop(dir);
     }
 
     async fn pop3_transcript(script: &str, with_tls: bool) -> String {

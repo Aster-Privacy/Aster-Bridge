@@ -24,8 +24,10 @@ use std::sync::{Arc, OnceLock};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use chrono::{DateTime, SecondsFormat, Utc};
+use hmac::{Hmac, Mac};
 use sha2::{Digest, Sha256};
 use tokio::sync::{Mutex, RwLock};
+use zeroize::Zeroizing;
 
 use crate::api_client::{
     ApiClient, CreateAttachmentBody, CreateImportJobBody, ImportedEmail, StoreImportedEmailsBody,
@@ -36,6 +38,7 @@ use crate::db::Database;
 
 pub const IMPORT_SOURCE: &str = "eml";
 pub const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+const IMPORT_DEDUPE_KEY_VERSION: &str = "astermail-import-dedupe-v1";
 const MAX_ENVELOPE_CHARS: usize = 10 * 1024 * 1024;
 const SYNC_LOOKUP_LIMIT: i64 = 200;
 const SCOPED_LOOKUP_LIMIT: i64 = 25;
@@ -193,11 +196,29 @@ fn base64_sha256(input: &str) -> String {
     STANDARD.encode(Sha256::digest(input.as_bytes()))
 }
 
-pub fn compute_message_id_hash(message_id: &str) -> String {
-    base64_sha256(message_id)
+fn received_day(ts: &DateTime<Utc>) -> String {
+    format!("{}T12:00:00.000Z", ts.format("%Y-%m-%d"))
+}
+
+const ACCOUNT_KEYED_HASHES: i32 = 1;
+
+fn import_dedupe_hash(identity_key: &str, domain: &str, value: &str) -> String {
+    let material = Zeroizing::new(format!("{}{}", identity_key, IMPORT_DEDUPE_KEY_VERSION));
+    let key = Zeroizing::new(<[u8; 32]>::from(Sha256::digest(material.as_bytes())));
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(key.as_slice())
+        .expect("hmac accepts a key of any length");
+    mac.update(domain.as_bytes());
+    mac.update(b"\n");
+    mac.update(value.as_bytes());
+    STANDARD.encode(mac.finalize().into_bytes())
+}
+
+pub fn compute_message_id_hash(message_id: &str, identity_key: &str) -> String {
+    import_dedupe_hash(identity_key, "message_id", message_id)
 }
 
 pub fn compute_content_hash(
+    identity_key: &str,
     from: &str,
     to: &[String],
     subject: &str,
@@ -215,7 +236,7 @@ pub fn compute_content_hash(
     ]
     .join("\n");
 
-    base64_sha256(&canonical)
+    import_dedupe_hash(identity_key, "content", &canonical)
 }
 
 const RATE_LIMIT_ATTEMPTS: u32 = 3;
@@ -314,6 +335,7 @@ pub fn build_imported_message(
     folder: &str,
     internal_date: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
+    identity_key: &str,
 ) -> Option<ImportedMessage> {
     use mail_parser::MessageParser;
 
@@ -363,15 +385,12 @@ pub fn build_imported_message(
         (None, None) => (now, false),
     };
 
-    // mail-parser also returns a text/plain body as HTML, converted. Storing
-    // that made a plain text message come back over IMAP as text/html, so
-    // only a real HTML part is stored. The dedupe hash keeps the converted
-    // value, so messages appended by earlier versions are still recognised.
-    let hashed_html = parsed.body_html(0).map(|s| s.to_string());
-    let html_body = hashed_html
-        .clone()
+    let html_body = parsed
+        .body_html(0)
+        .map(|s| s.to_string())
         .filter(|_| parsed.html_part(0).is_some_and(|part| part.is_text_html()));
     let text_body = parsed.body_text(0).map(|s| s.to_string());
+    let text_converted = parsed.text_part(0).is_some_and(|part| part.is_text_html());
 
     let attachments = crate::crypto::attachment::mime_attachments(&parsed, usize::MAX);
 
@@ -383,12 +402,13 @@ pub fn build_imported_message(
 
     let date_iso = iso_millis(&received_at);
     let content_hash = compute_content_hash(
+        identity_key,
         &from,
         &to,
         &subject,
         if date_known { Some(&date_iso) } else { None },
-        text_body.as_deref().unwrap_or(""),
-        hashed_html.as_deref().unwrap_or(""),
+        text_body.as_deref().filter(|_| !text_converted).unwrap_or(""),
+        html_body.as_deref().unwrap_or(""),
     );
 
     let mut preserved_headers: Vec<serde_json::Value> = Vec::new();
@@ -442,7 +462,7 @@ pub fn build_imported_message(
     }
 
     Some(ImportedMessage {
-        message_id_hash: compute_message_id_hash(&message_id),
+        message_id_hash: compute_message_id_hash(&message_id, identity_key),
         message_id,
         content_hash,
         envelope_json: serde_json::Value::Object(envelope).to_string(),
@@ -988,6 +1008,7 @@ async fn import_message(
         )
     };
     let identity_key = identity_key
+        .filter(|key| !key.is_empty())
         .ok_or_else(|| "session has no identity key for envelope encryption".to_string())?;
 
     let (message, encrypted_envelope, envelope_nonce) = {
@@ -996,7 +1017,7 @@ async fn import_message(
         let build_key = identity_key.clone();
         let now = Utc::now();
         tokio::task::spawn_blocking(move || {
-            let mut message = build_imported_message(&raw, &build_folder, internal_date, now)
+            let mut message = build_imported_message(&raw, &build_folder, internal_date, now, &build_key)
                 .ok_or_else(|| "could not parse the appended message".to_string())?;
             if let Some(a) = oversized_attachment(&message.attachments, MAX_ATTACHMENT_BYTES) {
                 return Err(format!("the attachment {} is too large to import", a.name));
@@ -1021,7 +1042,7 @@ async fn import_message(
         return Err("the message body is too large to import".to_string());
     }
 
-    let received_at = message.received_at.to_rfc3339();
+    let received_at = received_day(&message.received_at);
     let attachment_count = message.attachments.len();
 
     note_import_activity();
@@ -1037,6 +1058,7 @@ async fn import_message(
                 &token,
                 &job_id,
                 &StoreImportedEmailsBody {
+                    hash_scheme: ACCOUNT_KEYED_HASHES,
                     emails: vec![ImportedEmail {
                         message_id_hash: &message.message_id_hash,
                         encrypted_envelope: &encrypted_envelope,
@@ -1459,6 +1481,8 @@ mod tests {
         assert!(parse_imap_internal_date("not a date").is_none());
     }
 
+    const TEST_IDENTITY: &str = "identity-key-for-append";
+
     fn sample_eml() -> &'static [u8] {
         concat!(
             "Message-ID: <abc123@old.example>\r\n",
@@ -1478,7 +1502,7 @@ mod tests {
     #[test]
     fn imported_message_preserves_headers_and_date() {
         let msg =
-            build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+            build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_eq!(msg.message_id, "abc123@old.example");
         assert_eq!(msg.item_type, "received");
         assert_eq!(msg.received_at, ts("2024-07-12T13:04:05Z"));
@@ -1502,7 +1526,7 @@ mod tests {
     }
 
     fn envelope_list(raw: &str, key: &str) -> Vec<String> {
-        let msg = build_imported_message(raw.as_bytes(), "inbox", None, ts("2026-08-11T00:00:00Z"))
+        let msg = build_imported_message(raw.as_bytes(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY)
             .unwrap();
         let envelope: serde_json::Value = serde_json::from_str(&msg.envelope_json).unwrap();
         envelope[key]
@@ -1567,15 +1591,15 @@ Cc: dea@old.example
 
     #[test]
     fn imported_message_hash_is_stable_across_runs() {
-        let a = build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
-        let b = build_imported_message(sample_eml(), "inbox", None, ts("2026-09-01T10:00:00Z")).unwrap();
+        let a = build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
+        let b = build_imported_message(sample_eml(), "inbox", None, ts("2026-09-01T10:00:00Z"), TEST_IDENTITY).unwrap();
         assert_eq!(a.content_hash, b.content_hash);
         assert_eq!(a.message_id_hash, b.message_id_hash);
     }
 
     #[test]
     fn imported_message_hash_differs_for_different_content() {
-        let a = build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let a = build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         let other = sample_eml()
             .to_vec()
             .into_iter()
@@ -1586,26 +1610,23 @@ Cc: dea@old.example
             .join("\n")
             .replace("Quarterly report", "Annual report");
         let b =
-            build_imported_message(other.as_bytes(), "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+            build_imported_message(other.as_bytes(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_ne!(a.content_hash, b.content_hash);
     }
 
     #[test]
     fn message_id_hash_matches_the_web_scheme() {
         assert_eq!(
-            compute_message_id_hash("abc123@old.example"),
-            STANDARD.encode(Sha256::digest(b"abc123@old.example"))
+            compute_message_id_hash("abc123@old.example", "key-a"),
+            "25cOAMhA/fkxhmUqtqFXhLdESn6d2dmbZ4AK9krPMvU="
         );
     }
 
     #[test]
     fn content_hash_matches_the_web_canonical_string() {
-        let expected = STANDARD.encode(Sha256::digest(
-            "alice@old.example\nmark@astermail.org\nSubject\n2024-07-12T13:04:05.000Z\ntext\n<p>html</p>"
-                .as_bytes(),
-        ));
         assert_eq!(
             compute_content_hash(
+                "key-a",
                 "  Alice@Old.Example  ",
                 &["Mark@astermail.org".to_string()],
                 " Subject ",
@@ -1613,7 +1634,50 @@ Cc: dea@old.example
                 " text ",
                 " <p>html</p> ",
             ),
-            expected
+            "jpUDpWwfXBFtfLkj3QvV5mzyruGwaPIgmKi7rOuIj8I="
+        );
+    }
+
+    #[test]
+    fn dedupe_hashes_belong_to_one_account() {
+        let now = ts("2026-08-11T00:00:00Z");
+        let mine = build_imported_message(sample_eml(), "inbox", None, now, "key-a").unwrap();
+        let theirs = build_imported_message(sample_eml(), "inbox", None, now, "key-b").unwrap();
+        assert_ne!(mine.message_id_hash, theirs.message_id_hash);
+        assert_ne!(mine.content_hash, theirs.content_hash);
+        assert_ne!(
+            compute_message_id_hash("same", "key-a"),
+            import_dedupe_hash("key-a", "content", "same")
+        );
+    }
+
+    #[test]
+    fn upload_carries_the_day_and_the_envelope_the_exact_time() {
+        let msg =
+            build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY)
+                .unwrap();
+        assert_eq!(received_day(&msg.received_at), "2024-07-12T12:00:00.000Z");
+        assert_eq!(received_day(&ts("2021-11-02T23:59:10Z")), "2021-11-02T12:00:00.000Z");
+        let envelope: serde_json::Value = serde_json::from_str(&msg.envelope_json).unwrap();
+        assert_eq!(envelope["sent_at"], "2024-07-12T13:04:05.000Z");
+        assert_eq!(envelope["date"], "2024-07-12T13:04:05.000Z");
+    }
+
+    #[test]
+    fn html_only_message_hashes_the_html_without_a_text_body() {
+        let raw = concat!(
+            "From: a@b.c\r\n",
+            "Subject: html\r\n",
+            "Content-Type: text/html; charset=utf-8\r\n",
+            "\r\n",
+            "<p>hello</p>\r\n"
+        )
+        .as_bytes();
+        let msg =
+            build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
+        assert_eq!(
+            msg.content_hash,
+            compute_content_hash(TEST_IDENTITY, "a@b.c", &[], "html", None, "", "<p>hello</p>")
         );
     }
 
@@ -1632,6 +1696,7 @@ Cc: dea@old.example
             "inbox",
             Some(ts("2019-03-04T05:06:07Z")),
             ts("2026-08-11T00:00:00Z"),
+            TEST_IDENTITY,
         )
         .unwrap();
         assert_eq!(msg.received_at, ts("2019-03-04T05:06:07Z"));
@@ -1641,6 +1706,7 @@ Cc: dea@old.example
             "inbox",
             Some(ts("2021-06-07T08:09:10Z")),
             ts("2026-08-11T00:00:00Z"),
+            TEST_IDENTITY,
         )
         .unwrap();
         assert_eq!(
@@ -1653,26 +1719,26 @@ Cc: dea@old.example
     fn missing_date_everywhere_uses_now_and_omits_date_from_the_hash() {
         let raw = b"From: alice@old.example\r\nSubject: s\r\n\r\nbody\r\n";
         let now = ts("2026-08-11T00:00:00Z");
-        let msg = build_imported_message(raw, "inbox", None, now).unwrap();
+        let msg = build_imported_message(raw, "inbox", None, now, TEST_IDENTITY).unwrap();
         assert_eq!(msg.received_at, now);
-        let later = build_imported_message(raw, "inbox", None, ts("2027-01-01T00:00:00Z")).unwrap();
+        let later = build_imported_message(raw, "inbox", None, ts("2027-01-01T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_eq!(msg.content_hash, later.content_hash);
     }
 
     #[test]
     fn sent_folder_marks_the_item_as_sent() {
-        let msg = build_imported_message(sample_eml(), "sent", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let msg = build_imported_message(sample_eml(), "sent", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_eq!(msg.item_type, "sent");
         let inbox =
-            build_imported_message(sample_eml(), "archive", None, ts("2026-08-11T00:00:00Z")).unwrap();
+            build_imported_message(sample_eml(), "archive", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_eq!(inbox.item_type, "received");
     }
 
     #[test]
     fn missing_message_id_is_synthesized_uniquely() {
         let raw = b"From: a@b.c\r\nSubject: s\r\n\r\nbody\r\n";
-        let a = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
-        let b = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let a = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
+        let b = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_ne!(a.message_id, b.message_id);
         assert!(a.message_id.ends_with("@append.bridge.aster"));
         assert_eq!(a.content_hash, b.content_hash);
@@ -1701,7 +1767,7 @@ Cc: dea@old.example
             "--BOUND--\r\n"
         )
         .as_bytes();
-        let msg = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let msg = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         assert_eq!(msg.attachments.len(), 1);
         assert_eq!(msg.attachments[0].name, "report.pdf");
         assert_eq!(msg.attachments[0].mime_type, "application/pdf");
@@ -1713,32 +1779,31 @@ Cc: dea@old.example
     #[test]
     fn plain_text_message_is_not_stored_as_html() {
         let raw = sample_eml();
-        let msg = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let msg = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         let envelope: serde_json::Value = serde_json::from_str(&msg.envelope_json).unwrap();
         assert_eq!(envelope["body_text"], "Here is the report.\r\n");
         assert!(envelope["body_html"].is_null(), "{}", envelope["body_html"]);
         assert!(envelope["html_body"].is_null(), "{}", envelope["html_body"]);
 
-        let parsed = mail_parser::MessageParser::default().parse(raw).unwrap();
-        let converted = parsed.body_html(0).unwrap();
         assert_eq!(
             msg.content_hash,
             compute_content_hash(
+                TEST_IDENTITY,
                 "Alice Example <alice@old.example>",
                 &["mark@astermail.org".to_string()],
                 "Quarterly report",
                 Some("2024-07-12T13:04:05.000Z"),
                 "Here is the report.\r\n",
-                &converted,
+                "",
             ),
-            "the dedupe hash of an appended message must not change"
+            "the web importer hashes a plain text message without an HTML body"
         );
     }
 
     #[test]
     fn a_copy_gets_dedupe_hashes_of_its_own_and_keeps_its_headers() {
         let now = ts("2026-08-11T00:00:00Z");
-        let original = build_imported_message(sample_eml(), "inbox", None, now).unwrap();
+        let original = build_imported_message(sample_eml(), "inbox", None, now, TEST_IDENTITY).unwrap();
         let mut first = original.clone();
         let mut second = original.clone();
         rekey_as_copy(&mut first);
@@ -1761,7 +1826,7 @@ Cc: dea@old.example
             "<p>hello</p>\r\n"
         )
         .as_bytes();
-        let msg = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let msg = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         let envelope: serde_json::Value = serde_json::from_str(&msg.envelope_json).unwrap();
         assert_eq!(envelope["body_html"], "<p>hello</p>\r\n");
         assert_eq!(envelope["html_body"], "<p>hello</p>\r\n");
@@ -2187,7 +2252,7 @@ Cc: dea@old.example
 
     #[test]
     fn envelope_encrypts_with_the_import_version() {
-        let msg = build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z")).unwrap();
+        let msg = build_imported_message(sample_eml(), "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
         let ik = "identity-key-for-append";
         let (data, nonce) = crate::crypto::envelope::encrypt_identity_key_envelope_with_version(
             &msg.envelope_json,

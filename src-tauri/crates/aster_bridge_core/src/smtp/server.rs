@@ -715,8 +715,7 @@ where
 
                 if !ok {
                     failed_auth = failed_auth.saturating_add(1);
-                    let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    crate::jmap::auth::pause_after_mail_failure(failed_auth).await;
                     writer
                         .write_all(format!("535 5.7.8 {}\r\n", crate::sign_in_notice::BAD_CREDENTIALS_TEXT).as_bytes())
                         .await?;

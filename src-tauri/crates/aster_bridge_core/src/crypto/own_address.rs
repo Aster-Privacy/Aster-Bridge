@@ -13,11 +13,12 @@ use crate::error::BridgeError;
 
 pub const SELF_COPY_REQUIRED_CODE: &str = "SELF_COPY_REQUIRED";
 
-const SHARED_DOMAINS: [&str; 5] = [
+const SHARED_DOMAINS: [&str; 6] = [
     "astermail.org",
     "aster.cx",
     "astermail.me",
     "astermail.net",
+    "aster.me",
     "realiased.me",
 ];
 
@@ -160,6 +161,7 @@ mod tests {
         assert_eq!(canonical_own_form("a.b+x@custom.example"), "a.b@custom.example");
         assert_ne!(canonical_own_form("a.b@custom.example"), canonical_own_form("ab@custom.example"));
         assert_eq!(canonical_own_form("x.y@REALIASED.me"), "xy@realiased.me");
+        assert_eq!(canonical_own_form("A.B+tag@aster.me"), "ab@aster.me");
     }
 
     #[test]
