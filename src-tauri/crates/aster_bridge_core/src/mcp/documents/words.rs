@@ -42,6 +42,7 @@ struct Style {
 #[derive(Default)]
 struct Styles {
     named: HashMap<String, Style>,
+    default_paragraph: Option<String>,
     is_hidden: bool,
 }
 
@@ -79,6 +80,9 @@ impl Styles {
                 "style" => {
                     current = tag.value("styleId").unwrap_or_default().to_string();
                     styles.named.insert(current.clone(), Style::default());
+                    if tag.value("type") == Some("paragraph") && tag.value("default").is_some_and(|on| is_on(Some(on))) {
+                        styles.default_paragraph = Some(current.clone());
+                    }
                 }
                 "basedOn" if xml.is_in(&["style"]) => {
                     if let Some(style) = styles.named.get_mut(&current) {
@@ -135,7 +139,10 @@ impl Story<'_, '_> {
     fn open(&mut self, tag: &Tag) -> Result<(), Problem> {
         let is_in_run = self.xml.is_in(&["r"]);
         match tag.name.as_str() {
-            "p" => self.paragraphs.push(None),
+            "p" => {
+                let default = self.styles.default_paragraph.as_ref();
+                self.paragraphs.push(default.and_then(|name| self.styles.hides(name)));
+            }
             "r" => self.runs.push(Run::default()),
             "pStyle" if self.xml.is_in(&["p", "pPr"]) => {
                 if let Some(paragraph) = self.paragraphs.last_mut() {

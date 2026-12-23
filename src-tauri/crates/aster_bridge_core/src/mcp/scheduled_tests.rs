@@ -537,3 +537,23 @@ async fn a_scheduled_email_the_server_wants_again_stays_unsent_once_access_ends(
     let text = list(&office).await;
     assert!(text.contains("Not sent") && text.contains("turned off"), "{text}");
 }
+
+#[tokio::test]
+async fn an_email_that_never_left_before_bridge_closed_is_not_called_unsure() {
+    let office = office().await;
+    approved(&office, later()).await;
+    let db = office.db.clone();
+    let is_open = move || {
+        db.with_conn(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM mcp_scheduled WHERE state = 'sending'", [], |row| row.get::<_, i64>(0))
+        })
+        .unwrap()
+            == 0
+    };
+    scheduled::send_due(&office.ctx, &|| DUE, &is_open).await;
+    assert!(office.sent().is_empty());
+    tick(&office, DUE + 3600).await;
+    assert!(office.sent().is_empty());
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && !text.contains("Unsure"), "{text}");
+}

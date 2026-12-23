@@ -628,10 +628,11 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
     within_guest_limit(&guests)?;
     let told = told::people(desk.db, &host.version())?;
     let was_told = to.iter().any(|person| told.contains(person));
-    match (was_told || (was_on_it && !is_update), is_update) {
-        (true, _) => host.set_sequence(sequence_of(&host.event) + 2),
-        (false, true) => host.set_sequence(sequence_of(&host.event) + 1),
-        (false, false) => {}
+    let sequence = sequence_of(&host.event);
+    if was_told || (was_on_it && !is_update) {
+        host.set_sequence(sequence + 2);
+    } else if is_update || sequence > 0 {
+        host.set_sequence(sequence + 1);
     }
 
     let zone = ics::host_tz();

@@ -300,6 +300,13 @@ fn hidden_and_deleted_word_text_is_left_out() {
         let data = word_with(&word_xml(&(line("Seen") + body)), &[("styles", "styles.xml", styles)]);
         assert_eq!(text("docx", &data), ("Seen".to_string(), true), "{body}");
     }
+    let normal = "<w:styles xmlns:w=\"w\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">\
+                  <w:rPr><w:vanish/></w:rPr></w:style><w:style w:type=\"paragraph\" w:styleId=\"Shown\"><w:rPr>\
+                  <w:vanish w:val=\"0\"/></w:rPr></w:style></w:styles>";
+    let body = "<w:p><w:pPr><w:pStyle w:val=\"Shown\"/></w:pPr><w:r><w:t>Seen</w:t></w:r></w:p>".to_string()
+        + &line("secret");
+    let data = word_with(&word_xml(&body), &[("styles", "styles.xml", normal)]);
+    assert_eq!(text("docx", &data), ("Seen".to_string(), true));
     let shown = "<w:p><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t>Seen</w:t></w:r></w:p>";
     assert_eq!(text("docx", &word(shown)), ("Seen".to_string(), false));
 }

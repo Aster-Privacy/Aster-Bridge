@@ -28,7 +28,7 @@ use super::blocks::{self, Target};
 use super::calendar_tests::{diary, Diary};
 use super::gateway::Reply;
 use super::people;
-use super::policy::{Action, MailContent, Mode, Recipients};
+use super::policy::{Access, Action, MailContent, Mode, Recipients};
 use super::reading_tests::{outside_frames, Letter, LETTER, NOW};
 use crate::db::{CachedAttachment, ATTACHMENTS_FAILED};
 
@@ -682,7 +682,10 @@ async fn a_guest_taken_off_can_be_invited_again() {
     assert!(text.contains("already sent"), "{text}");
     diary.ok("cancel_invitation", guest.clone()).await;
     diary.ok("send_invitation", guest).await;
-    assert_eq!(files_in(&diary).len(), 3);
+    let files = files_in(&diary);
+    assert_eq!(files.len(), 3);
+    let (taken_off, invited) = (sequence_in(&files[1].2), sequence_in(&files[2].2));
+    assert!(invited > taken_off, "{invited} after {taken_off}");
 }
 
 #[tokio::test]
@@ -1033,4 +1036,35 @@ async fn a_guest_invited_again_by_name_gets_a_newer_version_after_a_change() {
         .map(|(.., file)| if file.contains("\r\nSEQUENCE:") { sequence_in(file) } else { 0 })
         .collect();
     assert!(versions[1] > versions[0], "{versions:?}");
+}
+
+#[tokio::test]
+async fn switching_to_ask_first_stops_only_a_mailing_nobody_approved() {
+    for is_approved in [false, true] {
+        let diary = diary().await;
+        let guests = ["lee@else.test", "kim@else.test", "sam@else.test"];
+        diary.add("Party", "2025-12-22", party(&guests.map(|guest| (guest, "accepted"))));
+        let id = diary.id_of("Party").await;
+        if !is_approved {
+            diary.put_letter(Letter { id: "s1", folder: "sent", sender: "maya@aster.test", ..LETTER });
+            diary
+                .db
+                .with_conn(|conn| {
+                    conn.execute("UPDATE message_cache SET recipients = ?1 WHERE aster_id = 's1'", [guests.join(", ")])
+                })
+                .unwrap();
+            diary.mode(Mode::Automatic);
+        }
+        let (db, app_id) = (diary.db.clone(), diary.app_id.clone());
+        diary.after_one_change(move || {
+            apps::set_access(&db, &app_id, &Access::new(Mode::AskFirst)).unwrap();
+        });
+        let call = diary.start("send_invitation", json!({"event_id": id}));
+        if is_approved {
+            diary.reply_to_question(true, false).await;
+        }
+        let text = finish(call).await.text;
+        let expected = if is_approved { 3 } else { 1 };
+        assert_eq!(diary.sent().len(), expected, "{text}");
+    }
 }

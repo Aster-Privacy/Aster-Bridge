@@ -18,6 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -596,10 +597,15 @@ async fn settle(
     }
     let recipients = entry.letter.recipients();
     let sender = Some(from.clone());
-    let may_send = || is_running() && matches!(why_not(&ctx.db, entry, &own), Ok(None));
+    let may_have_left = AtomicBool::new(was_tried);
+    let may_send = || {
+        let may_go = is_running() && matches!(why_not(&ctx.db, entry, &own), Ok(None));
+        may_have_left.fetch_or(may_go, Ordering::SeqCst);
+        may_go
+    };
     let sent =
         smtp::deliver(&ctx.session, &ctx.client, &ctx.db, &sender, &recipients, &entry.raw, &may_send).await;
-    Ok(match sent {
+    let end = match sent {
         Ok(None) => match why_not(&ctx.db, entry, &own)? {
             Some(reason) => return stopped(&reason),
             None => None,
@@ -613,7 +619,11 @@ async fn settle(
         Err(error) if is_transient_send_error(&error) || !is_running() => None,
         Err(_) if was_tried => Some(End::Unsure),
         Err(error) => Some(End::NotSent(changes::send_problem(&error))),
-    })
+    };
+    if end.is_none() && !may_have_left.load(Ordering::SeqCst) {
+        release(&ctx.db, entry)?;
+    }
+    Ok(end)
 }
 
 fn why_not(db: &Database, entry: &Entry, own: &Own) -> Result<Option<String>, String> {
@@ -650,6 +660,16 @@ fn claim(db: &Database, entry: &Entry) -> Result<bool, String> {
         )
     })?;
     Ok(claimed == 1)
+}
+
+fn release(db: &Database, entry: &Entry) -> Result<(), String> {
+    db.with_conn(|conn| {
+        conn.execute(
+            "UPDATE mcp_scheduled SET state = 'waiting' WHERE id = ?1 AND state = 'sending' AND due_at = ?2",
+            params![entry.id, entry.due_at],
+        )
+    })?;
+    Ok(())
 }
 
 fn headers_of(raw: &[u8]) -> &[u8] {

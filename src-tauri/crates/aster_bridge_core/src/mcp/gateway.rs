@@ -822,13 +822,14 @@ impl Gateway {
             return reply;
         }
         let sign_in_ended = AtomicBool::new(false);
+        let is_approved = approved.is_some();
         let may_go_on = || {
             if !(self.is_signed_in)() {
                 sign_in_ended.store(true, Ordering::SeqCst);
             }
             self.ensure_running().is_ok()
-                && still_allows(&self.ctx.db, &app.id, plan.action)
-                && (!change.with_calendar || still_allows(&self.ctx.db, &app.id, Action::ReadCalendar))
+                && still_allows(&self.ctx.db, &app.id, plan.action, is_approved)
+                && (!change.with_calendar || still_allows(&self.ctx.db, &app.id, Action::ReadCalendar, is_approved))
                 && blocks.is_some()
                 && in_force(&self.ctx.db) == blocks
         };
@@ -1011,12 +1012,14 @@ fn in_force(db: &Database) -> InForce {
     Some((blocks::list(db).ok()?, blocks::hides_codes(db).ok()?))
 }
 
-fn still_allows(db: &Database, app_id: &str, action: Action) -> bool {
+fn still_allows(db: &Database, app_id: &str, action: Action, is_approved: bool) -> bool {
+    let allows = |app: &App| match decide(&app.access, action, Pace::Usual) {
+        Decision::Allow => true,
+        Decision::Ask(_) => is_approved,
+        Decision::Refuse(_) => false,
+    };
     apps::turned_on(db).unwrap_or(false)
-        && apps::list(db).is_ok_and(|apps| {
-            apps.iter()
-                .any(|app| app.id == app_id && refusal(app, action).is_none())
-        })
+        && apps::list(db).is_ok_and(|apps| apps.iter().any(|app| app.id == app_id && allows(app)))
 }
 
 fn read(db: &Database, app: &App, action: Action, run: Read, args: Value) -> (Reply, usize, Outcome) {
