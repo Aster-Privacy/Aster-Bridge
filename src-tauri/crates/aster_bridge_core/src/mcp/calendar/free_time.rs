@@ -21,7 +21,9 @@
 use chrono::{Datelike, Duration, NaiveDate, NaiveTime, Weekday};
 use chrono_tz::Tz;
 
-use super::{attendees, chosen_zone, field, instant, is_hidden, is_sane, local, When, DAY_MS, MOST_DAYS, WEEKDAYS};
+use super::{
+    attendees, chosen_zone, field, instant, is_hidden, is_sane, local, Allowance, When, DAY_MS, MOST_DAYS, WEEKDAYS,
+};
 use crate::ics;
 use crate::mcp::args::Args;
 use crate::mcp::changes::{finished, Desk, Plan};
@@ -133,13 +135,14 @@ fn has_times(event: &super::Event) -> bool {
 fn busy_spans(desk: &Desk<'_>, opens: i64, closes: i64, zone: Tz) -> (Vec<Span>, bool) {
     let mut busy = Vec::new();
     let mut is_unsure = desk.calendar.is_incomplete();
+    let allowance = Allowance::new();
     for entry in &desk.calendar.events {
         if is_hidden(desk, entry) {
             is_unsure = true;
             continue;
         }
         let members = entry.members();
-        let dates = ics::occurrences(&members, opens - 2 * DAY_MS, closes + 2 * DAY_MS);
+        let dates = ics::occurrences_within(&members, opens - 2 * DAY_MS, closes + 2 * DAY_MS, &mut allowance.next());
         is_unsure |= dates.partial || members.iter().any(|event| !has_times(event));
         let taken = dates.found.iter().filter(|date| takes_time(members[date.member]) && !is_declined(desk, members[date.member]));
         busy.extend(taken.map(|date| match When::of(date.starts_ms, date.ends_ms, date.all_day) {

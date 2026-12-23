@@ -61,6 +61,15 @@ pub(super) async fn diary() -> Diary {
     }
 }
 
+fn put_in(calendars: &Shared, work: Uuid, id: Uuid, blob: &BlobMap) {
+    let mut backend = calendars.lock().unwrap();
+    let at = backend.tick();
+    let mut row = sealed_event(&ring_with(KEY), work, id, blob, &at);
+    row.version += backend.events.get(&id).map_or(0, |event| event.row.version);
+    let changed_at = backend.clock;
+    backend.events.insert(id, StoredEvent { row, changed_at });
+}
+
 impl Diary {
     fn rename_work(&self, name: &str) {
         let mut backend = self.calendars.lock().unwrap();
@@ -75,11 +84,12 @@ impl Diary {
     }
 
     pub(super) fn put(&self, id: Uuid, blob: &BlobMap) {
-        let mut backend = self.calendars.lock().unwrap();
-        let at = backend.tick();
-        let row = sealed_event(&ring_with(KEY), self.work, id, blob, &at);
-        let changed_at = backend.clock;
-        backend.events.insert(id, StoredEvent { row, changed_at });
+        put_in(&self.calendars, self.work, id, blob);
+    }
+
+    pub(super) fn edited_during_the_next_change(&self, id: Uuid, blob: BlobMap) {
+        let (calendars, work) = (self.calendars.clone(), self.work);
+        self.office.after_one_change(move || put_in(&calendars, work, id, &blob));
     }
 
     pub(super) fn add(&self, title: &str, day: &str, extra: Value) -> Uuid {
@@ -1301,4 +1311,143 @@ async fn one_event_or_one_date_takes_a_new_time_zone_at_the_same_moment() {
     let rows = diary.live();
     let one = rows.iter().find(|row| row["starts_at"] == "2026-03-16T14:00:00.000Z").unwrap();
     assert_eq!(one["start_time_zone"], "America/New_York");
+}
+
+async fn repeats_of(recurrence: Value, starts_at: &str, extra: Value) -> String {
+    let diary = diary().await;
+    let start = chrono::DateTime::parse_from_rfc3339(starts_at).unwrap();
+    let ends_at = (start + chrono::Duration::minutes(30)).to_utc().format("%Y-%m-%dT%H:%M:%S.000Z").to_string();
+    let mut event = json!({"starts_at": starts_at, "ends_at": ends_at, "recurrence": recurrence});
+    for (name, value) in extra.as_object().unwrap() {
+        event[name] = value.clone();
+    }
+    diary.add("Review", "2025-12-22", event);
+    let id = diary.id_of("Review").await;
+    let text = diary.ok("find_events", json!({"event_id": id})).await;
+    text.lines().find_map(|line| line.strip_prefix("Repeats: ")).unwrap_or_default().to_string()
+}
+
+#[tokio::test]
+async fn common_repeats_are_described_in_plain_words() {
+    let cases = [
+        (json!({"frequency": "monthly", "by_weekday": [5], "by_set_pos": [-1]}), "2025-12-26", "monthly on the last Friday"),
+        (json!({"frequency": "monthly", "by_weekday": [2], "by_set_pos": [2]}), "2026-01-13", "monthly on the second Tuesday"),
+        (json!({"frequency": "monthly", "by_month_day": [15]}), "2026-01-15", "monthly on day 15"),
+        (json!({"frequency": "monthly", "by_month_day": [1, 15]}), "2026-01-15", "monthly on days 1, 15"),
+        (json!({"frequency": "monthly", "by_month_day": [-1]}), "2025-12-31", "monthly on the last day"),
+        (json!({"frequency": "yearly", "by_month": [3], "by_month_day": [15]}), "2026-03-15", "yearly on March 15"),
+        (
+            json!({"frequency": "yearly", "by_month": [3], "by_weekday": [0], "by_set_pos": [-1]}),
+            "2026-03-29",
+            "yearly on the last Sunday of March",
+        ),
+        (json!({"frequency": "monthly", "interval": 2, "by_month_day": [15], "count": 3}), "2026-01-15", "every 2 months on day 15, 3 times"),
+        (json!({"frequency": "weekly", "by_weekday": [1, 5]}), "2025-12-22", "weekly on Monday, Friday"),
+        (json!({"frequency": "yearly", "by_month": [3]}), "2026-03-15", "yearly"),
+        (json!({"frequency": "daily", "count": 1}), "2025-12-22", "daily, 1 time"),
+    ];
+    let mut wrong = Vec::new();
+    for (rule, day, expected) in cases {
+        let shown = repeats_of(rule, &format!("{day}T09:00:00.000Z"), json!({})).await;
+        if shown != expected {
+            wrong.push(format!("{expected}: {shown}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn other_repeats_are_called_custom_and_list_the_next_dates() {
+    let extra = ["2026-01-08T09:00:00.000Z", "2026-02-03T09:00:00.000Z"];
+    let cases = [
+        (json!({"frequency": "daily", "count": 1, "extra_dates": extra}), "2025-12-22", ["2025-12-22", "2026-01-08", "2026-02-03"]),
+        (
+            json!({"frequency": "monthly", "by_weekday": [1, 2, 3, 4, 5], "by_set_pos": [-1]}),
+            "2025-12-31",
+            ["2025-12-31", "2026-01-30", "2026-02-27"],
+        ),
+        (
+            json!({"frequency": "yearly", "by_month": [1, 6], "by_month_day": [10]}),
+            "2026-01-10",
+            ["2026-01-10", "2026-06-10", "2027-01-10"],
+        ),
+    ];
+    let mut wrong = Vec::new();
+    for (rule, day, dates) in cases {
+        let shown = repeats_of(rule, &format!("{day}T09:00:00.000Z"), json!({})).await;
+        let expected = format!("on a custom pattern, next on {}", dates.join(", "));
+        if shown != expected {
+            wrong.push(format!("{expected}: {shown}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[tokio::test]
+async fn weekdays_of_a_repeat_match_the_dates_that_are_shown() {
+    let tokyo = json!({"frequency": "weekly", "by_weekday": [1], "time_zone": "Asia/Tokyo"});
+    let shown = repeats_of(tokyo, "2025-12-21T16:00:00.000Z", json!({"start_time_zone": "Asia/Tokyo"})).await;
+    assert_eq!(shown, "weekly on Sunday");
+    let tokyo = json!({"frequency": "monthly", "by_month_day": [1], "time_zone": "Asia/Tokyo"});
+    let shown = repeats_of(tokyo, "2025-12-31T16:00:00.000Z", json!({"start_time_zone": "Asia/Tokyo"})).await;
+    assert_eq!(shown, "on a custom pattern, next on 2025-12-31, 2026-01-31, 2026-02-28");
+}
+
+#[tokio::test]
+async fn a_weekday_that_moves_with_the_clocks_is_called_custom() {
+    let rule = json!({"frequency": "weekly", "by_weekday": [1], "time_zone": "Europe/Berlin"});
+    let shown = repeats_of(rule.clone(), "2026-03-23T00:30:00.000Z", json!({"start_time_zone": "Europe/Berlin"})).await;
+    assert_eq!(shown, "on a custom pattern, next on 2026-03-23, 2026-03-29 23:30, 2026-04-05 23:30");
+    let shown = repeats_of(rule, "2026-03-22T23:30:00.000Z", json!({"start_time_zone": "Europe/Berlin"})).await;
+    assert_eq!(shown, "weekly on Sunday");
+}
+
+#[tokio::test]
+async fn a_new_series_in_the_repeated_hour_keeps_its_time_after_the_clocks_change() {
+    let diary = diary().await;
+    let args = |start: &str, end: &str| {
+        json!({"title": "Backup", "start": start, "end": end, "time_zone": "Europe/Berlin", "repeat": "weekly"})
+    };
+    let reply = diary
+        .refused("save_event", args("2026-10-25T02:30:00+01:00", "2026-10-25T03:30:00+01:00"))
+        .await;
+    assert!(reply.contains("happens twice"), "{reply}");
+    assert!(diary.stored().is_empty());
+    diary.ok("save_event", args("2026-10-25T02:30:00+02:00", "2026-10-25T03:30:00+01:00")).await;
+    let text = diary.ok("find_events", json!({"from": "2027-05-02", "to": "2027-05-02"})).await;
+    assert!(text.contains("2027-05-02 00:30"), "{text}");
+}
+
+fn slow_series() -> Value {
+    let days: Vec<i64> = (-31..=31).filter(|day| *day != 0).collect();
+    json!({
+        "starts_at": "1901-01-01T09:00:00.000Z",
+        "ends_at": "1901-01-01T10:00:00.000Z",
+        "recurrence": {"frequency": "yearly", "by_weekday": [0, 1, 2, 3, 4, 5, 6], "by_month_day": days,
+                       "by_set_pos": [366], "count": 10000, "time_zone": "Europe/Berlin"}
+    })
+}
+
+#[tokio::test]
+async fn many_slow_series_share_one_time_limit() {
+    let diary = diary().await;
+    for at in 0..400 {
+        diary.add(&format!("Slow {at}"), "1975-01-01", slow_series());
+    }
+    diary.add("Yoga", "2025-12-22", weekly());
+    let warm = diary.ok("find_events", json!({"query": "zebra", "from": "2025-12-22", "to": "2025-12-22"})).await;
+    assert!(!warm.contains("couldn't be opened"), "{warm}");
+    let mut wrong = Vec::new();
+    for (tool, args, expected) in [
+        ("find_events", json!({}), ["Yoga", "may be missing"]),
+        ("find_free_time", json!({"minutes": 60, "from": "2025-12-22", "to": "2025-12-23"}), ["2025-12-22", "couldn't be checked"]),
+    ] {
+        let begun = std::time::Instant::now();
+        let text = diary.ok(tool, args).await;
+        let took = begun.elapsed().as_millis();
+        if took >= 7_000 || expected.iter().any(|part| !text.contains(part)) {
+            wrong.push(format!("{tool} took {took} ms: {text}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }

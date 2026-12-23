@@ -135,6 +135,15 @@ pub(crate) struct Occurrences {
 }
 
 pub(crate) fn occurrences(members: &[&Map<String, Value>], range_start: i64, range_end: i64) -> Occurrences {
+    occurrences_within(members, range_start, range_end, &mut Budget::new())
+}
+
+pub(crate) fn occurrences_within(
+    members: &[&Map<String, Value>],
+    range_start: i64,
+    range_end: i64,
+    budget: &mut Budget,
+) -> Occurrences {
     let mut out = Occurrences::default();
     if range_end <= range_start {
         return out;
@@ -144,7 +153,6 @@ pub(crate) fn occurrences(members: &[&Map<String, Value>], range_start: i64, ran
         .filter_map(|m| normalize_identifier(m.get("recurrence_id")))
         .filter_map(|id| iso_to_ms(&id))
         .collect();
-    let mut budget = Budget::new();
     for (member, blob) in members.iter().enumerate() {
         let Some(span) = span_of(blob) else {
             continue;
@@ -185,7 +193,7 @@ pub(crate) fn occurrences(members: &[&Map<String, Value>], range_start: i64, ran
             &extra_keys,
             range_start,
             range_end,
-            &mut budget,
+            budget,
             MAX_WINDOW_RESULTS,
         );
         expansion.starts.iter().for_each(|start| add(*start));

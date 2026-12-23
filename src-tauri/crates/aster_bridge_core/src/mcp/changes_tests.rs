@@ -569,6 +569,10 @@ impl Office {
         *self.backend.after_change.lock().unwrap() = Some(Box::new(turn_off));
     }
 
+    pub(super) fn after_one_change(&self, then: impl FnOnce() + Send + 'static) {
+        *self.backend.after_change.lock().unwrap() = Some(Box::new(then));
+    }
+
     pub(super) fn access_returns(&self) {
         apps::set_turned_on(&self.db, true).unwrap();
     }

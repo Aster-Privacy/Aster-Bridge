@@ -103,7 +103,7 @@ fn about(title: &str, said: impl Into<String>) -> Report {
     Report { said: said.into(), details: format!("Event: {title}") }
 }
 
-fn time_line(event: &Event, zone: Tz) -> String {
+fn time_line(event: &Event, zone: Tz, now: i64) -> String {
     let Some(when) = When::of_event(event) else {
         return String::new();
     };
@@ -112,20 +112,20 @@ fn time_line(event: &Event, zone: Tz) -> String {
         When::Days { .. } => shown,
         When::Times { .. } => format!("{shown} ({})", zone.name()),
     };
-    if let Some(repeats) = repeat_line(event, zone) {
+    if let Some(repeats) = repeat_line(event, &[event], zone, now) {
         line.push_str(&format!(", {repeats}"));
     }
     line
 }
 
-fn subject(kind: &str, event: &Event, zone: Tz) -> String {
-    format!("{kind}: {} @ {}", title_of(event), time_line(event, zone))
+fn subject(kind: &str, event: &Event, zone: Tz, now: i64) -> String {
+    format!("{kind}: {} @ {}", title_of(event), time_line(event, zone, now))
 }
 
-fn event_fields(event: &Event, zone: Tz) -> Vec<(String, String)> {
+fn event_fields(event: &Event, zone: Tz, now: i64) -> Vec<(String, String)> {
     let mut fields = vec![
         ("Event".to_string(), title_of(event)),
-        ("When".to_string(), time_line(event, zone)),
+        ("When".to_string(), time_line(event, zone, now)),
     ];
     let place = text::line(field(event, "location"), TITLE_CHARS);
     if !place.is_empty() {
@@ -134,8 +134,8 @@ fn event_fields(event: &Event, zone: Tz) -> Vec<(String, String)> {
     fields
 }
 
-fn letter_text(opening: String, event: &Event, organizer: &str, method: Method, zone: Tz) -> String {
-    let mut lines = vec![opening, String::new(), format!("When: {}", time_line(event, zone))];
+fn letter_text(opening: String, event: &Event, organizer: &str, method: Method, when: &str) -> String {
+    let mut lines = vec![opening, String::new(), format!("When: {when}")];
     for (label, name) in [("Where", "location"), ("Link", "conference_url")] {
         let value = text::line(field(event, name), TITLE_CHARS);
         if !value.is_empty() {
@@ -200,8 +200,18 @@ fn is_calendar_file(file: &CachedAttachment) -> bool {
 }
 
 fn unfolded(data: &[u8]) -> String {
-    let text = String::from_utf8_lossy(data).replace("\r\n", "\n");
-    text.replace("\n ", "").replace("\n\t", "")
+    let mut joined = Vec::with_capacity(data.len());
+    let mut rest = data;
+    while let Some((first, after)) = rest.split_first() {
+        rest = match rest {
+            [b'\r', b'\n', b' ' | b'\t', next @ ..] | [b'\n', b' ' | b'\t', next @ ..] => next,
+            _ => {
+                joined.push(*first);
+                after
+            }
+        };
+    }
+    String::from_utf8_lossy(&joined).into_owned()
 }
 
 fn invitation_file(desk: &Desk<'_>, id: &str) -> Result<CachedAttachment, Stop> {
@@ -417,10 +427,10 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
 
     let zone = ics::host_tz();
     let title = title_of(&event);
-    let body = format!("{} replied {} to {title}.\n\nWhen: {}", who.me, who.label, time_line(&event, zone));
-    let reply = letter(&who.from, vec![who.organizer.clone()], subject(who.label, &event, zone), body);
+    let body = format!("{} replied {} to {title}.\n\nWhen: {}", who.me, who.label, time_line(&event, zone, desk.now));
+    let reply = letter(&who.from, vec![who.organizer.clone()], subject(who.label, &event, zone, desk.now), body);
     let mut preview = letter_preview(desk, "Answer an invitation", &reply, Some(FILE_NAME.to_string()))?;
-    preview.fields.extend(event_fields(&event, zone));
+    preview.fields.extend(event_fields(&event, zone, desk.now));
     preview.fields.push(("Your answer".to_string(), who.label.to_string()));
     preview.fields.push(("Organizer".to_string(), who.organizer.clone()));
     preview.fields.push(("Calendar".to_string(), change.to_string()));
@@ -506,6 +516,11 @@ impl Hosted<'_> {
             }
         }
         guests
+    }
+
+    fn version(&self) -> Version<'_> {
+        let resource = &self.entry.resource;
+        Version { calendar: self.entry.calendar, name: &resource.href, etag: &resource.etag }
     }
 
     fn set_sequence(&mut self, sequence: i64) {
@@ -609,8 +624,12 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
     }
     let guests = host.guests(desk);
     within_guest_limit(&guests)?;
-    if is_update {
-        host.set_sequence(sequence_of(&host.event) + 1);
+    let told = told::people(desk.db, &host.version())?;
+    let was_told = to.iter().any(|person| told.contains(person));
+    match (was_told, is_update) {
+        (true, _) => host.set_sequence(sequence_of(&host.event) + 2),
+        (false, true) => host.set_sequence(sequence_of(&host.event) + 1),
+        (false, false) => {}
     }
 
     let zone = ics::host_tz();
@@ -619,11 +638,11 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
         true => ("Updated invitation", format!("{} updated {title}.", host.me)),
         false => ("Invitation", format!("{} invites you to {title}.", host.me)),
     };
-    let body = letter_text(opening, &host.event, &host.me, Method::Request, zone);
-    let shown = letter(&host.from, to, subject(kind, &host.event, zone), body);
+    let body = letter_text(opening, &host.event, &host.me, Method::Request, &time_line(&host.event, zone, desk.now));
+    let shown = letter(&host.from, to, subject(kind, &host.event, zone, desk.now), body);
     let heading = if is_update { "Send an updated invitation" } else { "Invite people to an event" };
     let mut preview = letter_preview(desk, heading, &shown, Some(FILE_NAME.to_string()))?;
-    preview.fields.extend(event_fields(&host.event, zone));
+    preview.fields.extend(event_fields(&host.event, zone, desk.now));
     preview.fields.push(guests_shown(&host, &guests));
     let mails = host.mails(Method::Request, &shown, false)?;
     Ok(Plan {
@@ -659,9 +678,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
     }
     let is_whole = named.is_empty();
     let to = if is_whole { guests } else { named };
-    let resource = &host.entry.resource;
-    let version = Version { calendar: host.entry.calendar, name: &resource.href, etag: &resource.etag };
-    let told = told::people(desk.db, &version)?;
+    let told = told::people(desk.db, &host.version())?;
     let (already, left): (Vec<String>, Vec<String>) = to.iter().cloned().partition(|person| told.contains(person));
     within_guest_limit(&to)?;
     host.set_sequence(sequence_of(&host.event) + 1);
@@ -672,8 +689,8 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
         true => format!("{} canceled {title}.", host.me),
         false => format!("{} took you off {title}.", host.me),
     };
-    let body = letter_text(opening, &host.event, &host.me, Method::Cancel, zone);
-    let shown = letter(&host.from, left, subject("Canceled", &host.event, zone), body);
+    let body = letter_text(opening, &host.event, &host.me, Method::Cancel, &time_line(&host.event, zone, desk.now));
+    let shown = letter(&host.from, left, subject("Canceled", &host.event, zone, desk.now), body);
     let heading = if is_whole { "Cancel an event" } else { "Take people off an event" };
     let mut preview = match shown.to.is_empty() {
         true => Preview { title: heading.to_string(), fields: Vec::new(), body: None, people: Vec::new() },
@@ -682,7 +699,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
     if !already.is_empty() {
         preview.fields.push(("Already told".to_string(), already.join(", ")));
     }
-    preview.fields.extend(event_fields(&host.event, zone));
+    preview.fields.extend(event_fields(&host.event, zone, desk.now));
     let change = match is_whole {
         true => "Moves the event to the trash",
         false => "Takes these people off the event and keeps it",
@@ -791,8 +808,14 @@ pub(in crate::mcp) async fn deliver(
         After::Save(event) => save(store, event).await.map(|_| ()),
         After::Trash(event) => trash(store, event).await.map(|_| ()),
     };
-    if let (Ok(()), Some(version)) = (&finished, &version) {
-        told::forget(&ctx.db, version);
+    match (&finished, &version) {
+        (Ok(()), Some(version)) => told::forget(&ctx.db, version),
+        (Err(_), Some(version)) => {
+            if let Some(etag) = mailing.version_after(store).await {
+                told::keep(&ctx.db, &Version { etag: &etag, ..*version }, &told);
+            }
+        }
+        _ => {}
     }
     lines.push(match finished {
         Ok(()) => mailing.note.shown(),
