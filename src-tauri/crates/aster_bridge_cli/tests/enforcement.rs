@@ -719,7 +719,7 @@ fn serve_waits_for_activation_and_then_starts() {
     confirm_held_sign_in(&env);
     let ready = serve.wait_event("ready", READY_TIMEOUT);
     assert_eq!(ready["account"], TEST_EMAIL);
-    assert!(port_open(imap));
+    assert!(port_open(env.config_port("imap_port")));
     let status = env.json(&["status"]);
     status.expect(0);
     assert_eq!(status.json()["account_state"], "active");
