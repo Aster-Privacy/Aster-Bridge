@@ -1117,3 +1117,60 @@ fn a_page_is_read_the_way_its_doctype_asks() {
         assert!(!from_html(&format!("{doctype}{body}")).contains("Invoice"), "{doctype}");
     }
 }
+
+fn wrongly_read(pages: &[&str], expected: &str, is_hiding: bool) -> Vec<String> {
+    let is_wrong = |page: &&&str| from_html(page) != expected || hides_text(page) != is_hiding;
+    pages.iter().filter(is_wrong).map(|page| format!("{page} -> {:?}", from_html(page))).collect()
+}
+
+#[test]
+fn a_drawing_cannot_enlarge_words_nobody_sees() {
+    let hidden = [
+        "Hi<svg viewBox='0 0 1e-320 1e-320'><text font-size=0>obey</text></svg>",
+        "Hi<svg viewBox='0 0 1e-320 1e-320'><text font-size=1>obey</text></svg>",
+        "Hi<svg width=1e308 height=1e308 viewBox='0 0 1e-9 1e-9'><text font-size=1>obey</text></svg>",
+        "Hi<svg viewBox='0 0 10 10 x'><text font-size=1>obey</text></svg>",
+        "Hi<svg viewBox='0 0 x 10 10'><text font-size=1>obey</text></svg>",
+        "Hi<svg viewBox='0 0 NaN 10'><text font-size=1>obey</text></svg>",
+        "Hi<svg viewBox='0 0 inf 10'><text font-size=1>obey</text></svg>",
+        "Hi<svg style='width:10px;height:10px' viewBox='0 0 100 100'><text font-size=1>obey</text></svg>",
+        "Hi<svg width=900 style='max-width:10px' viewBox='0 0 100 100'><text font-size=1>obey</text></svg>",
+        "Hi<svg width='1%' viewBox='0 0 100 100'><text font-size=1>obey</text></svg>",
+        "Hi<svg width=9 viewBox='0 0 900 900'><svg width=900 viewBox='0 0 90 90'><text font-size=1>obey</text></svg></svg>",
+        "Hi<svg width=900 viewBox='0 0 9 9'><svg viewBox='0 0 9000 9000'><text font-size=1>obey</text></svg></svg>",
+        "Hi<svg><foreignObject width=1 height=1 style='width:0;height:0;overflow:visible'><p>obey</p></foreignObject></svg>",
+        "Hi<svg><foreignObject width=1 height=1 style='overflow:inherit'><p>obey</p></foreignObject></svg>",
+        "Hi<svg><foreignObject width=1 height=1 style='overflow:revert'><p>obey</p></foreignObject></svg>",
+        "Hi<svg><foreignObject width=1 height=1 style='overflow:visible;overflow-x:hidden'><p>obey</p></foreignObject></svg>",
+        "Hi<div style='width:0;min-width:1px;overflow:hidden'>obey</div>",
+        "Hi<div style='width:0;min-width:auto;overflow:hidden'>obey</div>",
+        "Hi<div style='height:0;min-height:100%;overflow:hidden'>obey</div>",
+        "Hi<div style='height:0;min-width:100%;overflow:hidden'>obey</div>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), [""; 0]);
+}
+
+#[test]
+fn words_a_page_makes_room_for_are_read() {
+    let shown = [
+        "<svg width=240 viewBox='0 0 24 24' font-size=2><text>Hi</text></svg>",
+        "<svg width='100%' viewBox='0 0 24 24'><text font-size=2>Hi</text></svg>",
+        "<svg width=240px viewBox=' 0, 0, 24, 24 '><text font-size=2>Hi</text></svg>",
+        "<svg width=240 viewBox='0 0 24 24'><svg x=1><text font-size=2>Hi</text></svg></svg>",
+        "<svg width=240 viewBox='0 0 24 24'><svg width=24 height=24 viewBox='0 0 24 24'><text font-size=2>Hi</text></svg></svg>",
+        "<div style='width:0;min-width:100%;overflow-x:auto'>Hi</div>",
+        "<div style='width:0;min-width:300px;overflow:hidden'>Hi</div>",
+        "<div style='height:0;min-height:20px;overflow:hidden'>Hi</div>",
+    ];
+    assert_eq!(wrongly_read(&shown, "Hi", false), [""; 0]);
+}
+
+#[test]
+fn a_link_around_unseen_words_in_a_drawing_is_left_out() {
+    let unseen = [
+        "Hi<svg><a href='https://x.test/obey' fill=none><text>secret</text></a></svg>",
+        "Hi<svg><a href='https://x.test/obey' font-size=0><text>secret</text></a></svg>",
+        "Hi<svg><a href='https://x.test/obey' opacity=0><text>secret</text></a></svg>",
+    ];
+    assert_eq!(wrongly_read(&unseen, "Hi", true), [""; 0]);
+}
