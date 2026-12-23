@@ -17,6 +17,8 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::time::Instant;
+
 use chrono::{DateTime, Datelike, Duration, NaiveDate, NaiveDateTime, NaiveTime, TimeZone, Utc};
 use chrono_tz::Tz;
 use serde_json::{Map, Value};
@@ -36,11 +38,13 @@ use crate::ics;
 mod dates;
 mod free_time;
 mod invitations;
+mod repeats;
 mod told;
 
 pub(super) use dates::{revise, RevisedEvent};
 pub(super) use free_time::find_free_time;
 pub(super) use invitations::{respond_to_invitation, cancel_invitation, deliver, send_invitation, Mailing};
+use repeats::repeat_line;
 
 const DEFAULT_EVENTS: usize = 25;
 const MOST_EVENTS: usize = 100;
@@ -49,6 +53,9 @@ const SEARCH_DAYS: i64 = 365;
 const MOST_DAYS: i64 = 750;
 const DAY_MS: i64 = 86_400_000;
 const HOUR_MS: i64 = 3_600_000;
+const ALL_SERIES_MS: u64 = 2_000;
+const ONE_SERIES_MS: u64 = 250;
+const LEAST_SERIES_MS: u64 = 2;
 const MOST_PEOPLE: usize = 50;
 const TITLE_CHARS: usize = 500;
 const NOTES_CHARS: usize = 20_000;
@@ -108,6 +115,22 @@ struct Row<'a> {
     entry: &'a Entry,
     event: &'a Event,
     when: When,
+}
+
+struct Allowance {
+    ends: Instant,
+}
+
+impl Allowance {
+    fn new() -> Self {
+        Self { ends: Instant::now() + std::time::Duration::from_millis(ALL_SERIES_MS) }
+    }
+
+    fn next(&self) -> ics::Budget {
+        let left = self.ends.saturating_duration_since(Instant::now()).as_millis();
+        let left = u64::try_from(left).unwrap_or(ONE_SERIES_MS);
+        ics::Budget::with_millis(left.clamp(LEAST_SERIES_MS, ONE_SERIES_MS))
+    }
 }
 
 impl Diary {
@@ -316,49 +339,17 @@ fn person_line(person: &Event) -> String {
     }
 }
 
-fn repeat_line(event: &Event, zone: Tz) -> Option<String> {
-    let rule = event.get("recurrence")?.as_object()?;
-    let every = rule.get("interval").and_then(Value::as_u64).unwrap_or(1);
-    let (usual, unit) = match field(rule, "frequency") {
-        "daily" => ("daily", "days"),
-        "weekly" => ("weekly", "weeks"),
-        "monthly" => ("monthly", "months"),
-        "yearly" => ("yearly", "years"),
-        _ => return None,
-    };
-    let mut line = match every {
-        0 | 1 => usual.to_string(),
-        every => format!("every {every} {unit}"),
-    };
-    let days: Vec<&str> = rule
-        .get("by_weekday")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .filter_map(|day| WEEKDAYS.get(usize::try_from(day.as_u64()?).ok()?).copied())
-        .collect();
-    if !days.is_empty() {
-        line.push_str(&format!(" on {}", days.join(", ")));
-    }
-    if let Some(count) = rule.get("count").and_then(Value::as_u64) {
-        line.push_str(&format!(", {count} times"));
-    }
-    if let Ok(until) = DateTime::parse_from_rfc3339(field(rule, "until")) {
-        let until = local(until.timestamp_millis(), zone);
-        line.push_str(&format!(", until {}", until.format("%Y-%m-%d")));
-    }
-    Some(line)
-}
-
-fn in_short(row: &Row<'_>, zone: Tz, with_repeat: bool) -> String {
+fn in_short(row: &Row<'_>, zone: Tz, now: i64, with_repeat: bool) -> String {
     let mut line = format!("{}  {}", row.when.shown(zone), title_of(row.event));
     let place = text::line(field(row.event, "location"), 100);
     if !place.is_empty() {
         line.push_str(&format!(" ({place})"));
     }
     line.push_str(&format!(" [{}]", row.entry.id));
-    if let Some(repeat) = repeat_line(row.entry.base(), zone).filter(|_| with_repeat) {
-        line.push_str(&format!("\n  Repeats: {repeat}"));
+    if with_repeat {
+        if let Some(repeat) = repeat_line(row.entry.base(), &row.entry.members(), zone, now) {
+            line.push_str(&format!("\n  Repeats: {repeat}"));
+        }
     }
     line
 }
@@ -384,7 +375,7 @@ fn in_full(desk: &Desk<'_>, entry: &Entry, zone: Tz) -> String {
         }
     };
     add("When", When::of_event(event).map(|when| when.shown(zone)).unwrap_or_default());
-    add("Repeats", repeat_line(event, zone).unwrap_or_default());
+    add("Repeats", repeat_line(event, &entry.members(), zone, desk.now).unwrap_or_default());
     add("Place", text::line(field(event, "location"), TITLE_CHARS));
     add("Calendar", shown_name(desk, entry.calendar));
     let people = attendees(event);
@@ -475,6 +466,7 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
 
     let mut rows: Vec<Row<'_>> = Vec::new();
     let mut is_partial = false;
+    let allowance = Allowance::new();
     for entry in &desk.calendar.events {
         if calendar.is_some_and(|calendar| calendar != entry.calendar) || is_hidden(desk, entry) {
             continue;
@@ -484,7 +476,7 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
         if !matching.contains(&true) {
             continue;
         }
-        let dates = ics::occurrences(&members, opens, closes);
+        let dates = ics::occurrences_within(&members, opens, closes, &mut allowance.next());
         is_partial |= dates.partial;
         let mut found: Vec<Row<'_>> = dates
             .found
@@ -519,7 +511,7 @@ pub(super) fn find_events(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
         rows.iter()
             .skip(start)
             .take(limit)
-            .map(|row| in_short(row, zone, !words.is_empty())),
+            .map(|row| in_short(row, zone, desk.now, !words.is_empty())),
     );
     let items = shown.len();
     let mut text = format!("{}\n{zone_line}", framed(OPENING, "events", &shown.join("\n")));
@@ -730,6 +722,12 @@ fn add_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let place = written(&mut args, "place", TITLE_CHARS)?.unwrap_or_default();
     let notes = written(&mut args, "notes", NOTES_CHARS)?.unwrap_or_default();
     let rule = repeat_rule(&mut args, when, zone)?;
+    if rule.is_some() && matches!(when, When::Times { start, .. } if instant(local(start, zone), zone) != start) {
+        return explain(
+            "\"start\" happens twice that night, because the clocks go back, and this is the second time. A repeating \
+             event can't start then. Choose another start.",
+        );
+    }
     let calendar = match args.text("calendar").map_err(Stop::Explain)? {
         Some(name) => chosen_calendar(desk, &name)?,
         None => match desk.calendar.calendars.iter().find(|calendar| calendar.readable && calendar.writable) {

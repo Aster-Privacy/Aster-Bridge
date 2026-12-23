@@ -606,6 +606,8 @@ pub(crate) fn parse_rrule(value: &str, zone: &Zone) -> Result<Rule, IcsError> {
     })
 }
 
+const CLOCK_TICKS: u32 = 16;
+
 pub(crate) struct Budget {
     deadline: Instant,
     ticks: u32,
@@ -630,7 +632,7 @@ impl Budget {
             return false;
         }
         self.ticks = self.ticks.wrapping_add(1);
-        if self.ticks.is_multiple_of(256) && Instant::now() >= self.deadline {
+        if self.ticks.is_multiple_of(CLOCK_TICKS) && Instant::now() >= self.deadline {
             self.spent = true;
         }
         !self.spent

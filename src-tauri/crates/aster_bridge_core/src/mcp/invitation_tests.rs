@@ -134,7 +134,8 @@ fn answer_of(event: &serde_json::Map<String, Value>, email: &str) -> String {
 
 fn party(people: &[(&str, &str)]) -> Value {
     let mut attendees = vec![json!({"email": "maya@aster.test", "response": "accepted", "is_organizer": true})];
-    attendees.extend(people.iter().map(|(email, response)| json!({"email": email, "response": response})));
+    let guest = |(email, response): &(&str, &str)| json!({"email": email, "response": response, "is_organizer": false});
+    attendees.extend(people.iter().map(guest));
     json!({"organizer_email": "maya@aster.test", "attendees": attendees})
 }
 
@@ -928,4 +929,89 @@ async fn a_yes_to_the_call_that_goes_over_starts_the_count_again() {
     assert!(!finish(call).await.failed);
     assert_eq!(diary.sent().len(), 2);
     diary.ok("cancel_invitation", json!({"event_id": dinner})).await;
+}
+
+fn sequence_in(file: &str) -> i64 {
+    file.lines().find_map(|line| line.strip_prefix("SEQUENCE:")).unwrap().trim().parse().unwrap()
+}
+
+#[tokio::test]
+async fn a_guest_invited_again_after_a_cut_short_cancellation_hears_about_the_next_one() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), ("lee@else.test", "accepted")]));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA, "lee@else.test"]);
+    diary.ok("send_invitation", json!({"event_id": id})).await;
+    diary.access_ends_after_one_change();
+    assert!(finish(diary.start("cancel_invitation", json!({"event_id": id}))).await.failed);
+    diary.access_returns();
+    assert_eq!(told(&diary), [ROSA, "lee@else.test", ROSA]);
+    let again = json!({"event_id": id, "people": [ROSA]});
+    diary.ok("send_invitation", again.clone()).await;
+    let text = diary.refused("send_invitation", again).await;
+    assert!(text.contains("already sent"), "{text}");
+    let text = diary.ok("cancel_invitation", json!({"event_id": id})).await;
+    assert_eq!(told(&diary)[3..], [ROSA, ROSA, "lee@else.test"], "{text}");
+    assert!(!text.contains("Already told"), "{text}");
+}
+
+#[tokio::test]
+async fn an_invitation_after_a_cut_short_cancellation_is_newer_than_it() {
+    let mut wrong = Vec::new();
+    for people in [json!([]), json!([ROSA])] {
+        let (diary, args) = cut_short_party(json!([])).await;
+        diary.ok("send_invitation", json!({"event_id": args["event_id"], "people": people})).await;
+        diary.ok("cancel_invitation", args).await;
+        let to_rosa: Vec<i64> =
+            files_in(&diary).iter().filter(|(to, ..)| to == ROSA).map(|(.., file)| sequence_in(file)).collect();
+        if to_rosa.len() != 3 || !to_rosa.is_sorted_by(|one, next| one < next) {
+            wrong.push(format!("{people}: {to_rosa:?}"));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+}
+
+#[tokio::test]
+async fn a_change_elsewhere_while_a_cancellation_goes_out_tells_nobody_twice() {
+    let everyone = [ROSA, "lee@else.test"];
+    let cases = [(json!([]), json!(everyone), "Harbor Hall"), (json!([ROSA]), json!([]), "No events")];
+    for (people, rest, listing) in cases {
+        let diary = diary().await;
+        let row = diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), ("lee@else.test", "accepted")]));
+        let id = diary.id_of("Party").await;
+        trust(&diary, &everyone);
+        let mut edited = diary.named("Party");
+        edited.insert("location".to_string(), json!("Harbor Hall"));
+        diary.edited_during_the_next_change(row, edited);
+        let text = diary.ok("cancel_invitation", json!({"event_id": id, "people": people})).await;
+        assert!(text.contains("the calendar wasn't updated"), "{text}");
+        let text = diary.ok("cancel_invitation", json!({"event_id": id, "people": rest})).await;
+        assert_eq!(told(&diary), everyone, "{text}");
+        let left = diary.ok("find_events", json!({"query": "party"})).await;
+        assert!(left.contains(listing), "{left}");
+    }
+}
+
+#[tokio::test]
+async fn blocks_cover_names_that_are_folded_inside_a_letter() {
+    let diary = invited_diary().await;
+    diary.block_sender("lee@b\u{fc}cher.test");
+    let text = changed("Bring the plan", "Ask lee@b\u{fc}cher.test");
+    for at in [0, 1] {
+        let mut data = text.clone().into_bytes();
+        let letter = text.find('\u{fc}').unwrap() + at;
+        data.splice(letter..letter, *b"\r\n ");
+        let file = CachedAttachment {
+            seq: 0,
+            name: "invite.ics".to_string(),
+            content_type: "text/calendar".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: data.len() as i64,
+            data,
+        };
+        diary.db.replace_message_attachments("m1", &[file]).unwrap();
+        diary.refused("respond_to_invitation", answer("accepted")).await;
+        assert!(diary.sent().is_empty() && diary.stored().is_empty(), "{at}");
+    }
 }

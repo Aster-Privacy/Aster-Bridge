@@ -25,8 +25,8 @@ mod windows_zones;
 mod write;
 
 pub(crate) use civil::{format_iso, wall_from_ms, wall_to_ms};
-pub(crate) use rrule::{displayed_starts, iso_to_ms, rule_from_blob, series_zone, Budget, Rule, Series};
-pub(crate) use timerange::{has_period_dates, occurrences};
+pub(crate) use rrule::{displayed_starts, iso_to_ms, rule_from_blob, series_zone, Budget, Freq, Rule, Series};
+pub(crate) use timerange::{has_period_dates, occurrences, occurrences_within};
 pub(crate) use tz::{host_tz, valid_time_zone, Zone};
 
 #[cfg(test)]
