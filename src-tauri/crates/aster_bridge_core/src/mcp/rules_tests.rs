@@ -615,3 +615,18 @@ async fn a_changed_rule_does_not_run_once_the_app_loses_access() {
     assert!(reply.text.contains("Changed the rule") && reply.text.contains("didn't run"), "{}", reply.text);
     assert!(reply.text.contains("access ended") && !reply.text.contains("Nothing was done"), "{}", reply.text);
 }
+
+#[tokio::test]
+async fn a_rule_with_an_action_bridge_does_not_know_always_asks() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    let unknown = json!([{"type": "resend_to", "to": "someone@else.test"}]);
+    office.rule("r1", "Later", invoices(), unknown);
+    let change = json!({"rule_id": "r1", "conditions": [{"field": "from", "op": "is", "value": "a@b.test"}]});
+    let call = office.start("save_rule", change);
+    let shown = office.reply_to_question(false, false).await.to_string();
+    assert!(shown.contains("can't show"), "{shown}");
+    Office::finish(call).await;
+    assert!(office.asked_the_server("PATCH /mail/v1/mail-rules/r1").is_empty());
+    office.ok("save_rule", json!({"rule_id": "r1", "name": "Renamed"})).await;
+}

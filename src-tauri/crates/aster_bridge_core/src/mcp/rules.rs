@@ -731,10 +731,28 @@ fn does(rule: &Value, kinds: &[&str]) -> bool {
         .any(|action| action["type"].as_str().is_some_and(|kind| kinds.contains(&kind)))
 }
 
+const SORTING: [&str; 9] = [
+    "move_to",
+    "apply_labels",
+    "mark_as",
+    "star",
+    "pin",
+    "skip_inbox",
+    "snooze",
+    "categorize",
+    "notify",
+];
+
+fn only_sorts(rule: &Value) -> bool {
+    list(rule, "actions")
+        .iter()
+        .all(|action| action["type"].as_str().is_some_and(|kind| SORTING.contains(&kind)))
+}
+
 fn effect(blocks: &BlockSet, before: Option<&Value>, after: &Value, new_content: bool, run: bool) -> RuleEffect {
     let turned_on = before.is_some_and(|before| !is_on(before)) && is_on(after);
     let active = new_content || turned_on || run;
-    if active && does(after, &["delete", "forward", "auto_reply"]) {
+    if active && !only_sorts(after) {
         RuleEffect::ForwardsOrDeletes
     } else if active && blocks.has_places() && does(after, &["move_to", "skip_inbox", "snooze"]) {
         RuleEffect::TouchesBlocked
