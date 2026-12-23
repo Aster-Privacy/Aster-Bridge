@@ -51,21 +51,25 @@ const INTERNAL_DOMAINS: [&str; 6] = [
     "aster.cx",
     "astermail.me",
     "astermail.net",
-    "gs-cloud.space",
+    "aster.me",
     "realiased.me",
 ];
 
 const LOOKUP_USERNAME_MAX: usize = 64;
 
-const ASTER_SYSTEM_ADDRESSES: [&str; 8] = [
+const ASTER_SYSTEM_ADDRESSES: [&str; 12] = [
     "noreply@astermail.org",
     "no-reply@astermail.org",
     "noreply@aster.cx",
     "no-reply@aster.cx",
+    "noreply@aster.me",
+    "no-reply@aster.me",
     "system@astermail.org",
     "system@aster.cx",
+    "system@aster.me",
     "updates@astermail.org",
     "updates@aster.cx",
+    "updates@aster.me",
 ];
 
 pub fn is_aster_system_address(address: &str) -> bool {
@@ -84,9 +88,19 @@ pub fn is_internal_address(address: &str) -> bool {
 pub struct AsterSenderScope {
     pub account_id: String,
     pub custom_domains: Vec<String>,
+    pub own_addresses: Vec<String>,
 }
 
 impl AsterSenderScope {
+    pub fn is_own_address(&self, address: &str) -> bool {
+        let wanted = crate::crypto::own_address::canonical_own_form(address);
+        !wanted.is_empty()
+            && self
+                .own_addresses
+                .iter()
+                .any(|own| crate::crypto::own_address::canonical_own_form(own) == wanted)
+    }
+
     pub fn from_session(session: &Session) -> Self {
         let mut custom_domains: Vec<String> = session
             .send_identities
@@ -97,9 +111,16 @@ impl AsterSenderScope {
             .collect();
         custom_domains.sort();
         custom_domains.dedup();
+        let own_addresses = std::iter::once(session.email.as_str())
+            .chain(session.send_identities.iter().map(|identity| identity.address.as_str()))
+            .map(str::trim)
+            .filter(|address| !address.is_empty())
+            .map(str::to_string)
+            .collect();
         Self {
             account_id: session.user_id.to_string(),
             custom_domains,
+            own_addresses,
         }
     }
 }
@@ -132,6 +153,33 @@ pub fn claims_aster_identity(db: &Database, address: &str) -> bool {
         read_recipient_pin(db, &scope.account_id, address),
         Ok(PinRead { pin: Some(pin), .. }) if pin.hosted
     )
+}
+
+fn is_plain_address(address: &str) -> bool {
+    let Some((local, domain)) = address.split_once('@') else {
+        return false;
+    };
+    !local.is_empty()
+        && !domain.is_empty()
+        && !address.chars().any(|c| c.is_whitespace() || c.is_control() || matches!(c, '<' | '>' | ',' | ';' | '"'))
+        && !domain.contains('@')
+}
+
+pub fn unsigned_sender_needs_notice(db: &Database, address: &str) -> bool {
+    let address = address.trim().trim_end_matches('.');
+    if !is_plain_address(address) || is_internal_address(address) {
+        return true;
+    }
+    let Some(scope) = db.aster_sender_scope() else {
+        return true;
+    };
+    if address_domain(address).is_some_and(|domain| scope.custom_domains.contains(&domain)) {
+        return true;
+    }
+    match read_recipient_pin(db, &scope.account_id, address) {
+        Ok(read) => read.pin.as_ref().is_some_and(|pin| pin.hosted),
+        Err(_) => true,
+    }
 }
 
 pub const SELF_TO_PLACEHOLDER: &str = "bridge_self_to_placeholder";
@@ -1546,10 +1594,22 @@ mod tests {
         assert!(is_internal_address("A@ASTER.CX"));
         assert!(is_internal_address("a@astermail.me"));
         assert!(is_internal_address("a@astermail.net"));
-        assert!(is_internal_address("a@gs-cloud.space"));
+        assert!(is_internal_address("a@aster.me"));
         assert!(is_internal_address("a@realiased.me"));
         assert!(!is_internal_address("a@example.com"));
         assert!(!is_internal_address("a@notastermail.org.example.com"));
+        assert!(!is_internal_address("a@gs-cloud.space"));
+        assert!(!is_internal_address("a@notaster.me"));
+    }
+
+    #[test]
+    fn system_addresses_cover_every_primary_domain() {
+        for domain in ["astermail.org", "aster.cx", "aster.me"] {
+            for local in ["noreply", "no-reply", "system", "updates"] {
+                assert!(is_aster_system_address(&format!("{local}@{domain}")), "{local}@{domain}");
+            }
+        }
+        assert!(!is_aster_system_address("someone@aster.me"));
     }
 
     #[test]
@@ -3137,6 +3197,7 @@ secret body
         db.set_aster_sender_scope(AsterSenderScope {
             account_id: "account-1".to_string(),
             custom_domains: vec!["mydomain.example".to_string()],
+            ..Default::default()
         });
         db.recipient_pin_put(
             &pin_id("account-1", "dana@hosted.example"),
@@ -3151,6 +3212,43 @@ secret body
         assert!(!claims_aster_identity(&db, "eve@hosted.example"));
         assert!(!claims_aster_identity(&db, "frank@hosted.example"));
         assert!(!claims_aster_identity(&db, "x@example.com"));
+    }
+
+    #[test]
+    fn an_unsigned_sender_needs_no_notice_only_when_known_to_be_outside() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        assert!(unsigned_sender_needs_notice(&db, "carol@example.com"));
+
+        db.set_aster_sender_scope(AsterSenderScope {
+            account_id: "account-1".to_string(),
+            custom_domains: vec!["mydomain.example".to_string()],
+            ..Default::default()
+        });
+        db.recipient_pin_put(
+            &pin_id("account-1", "dana@hosted.example"),
+            &RecipientPin { hosted: true, ..RecipientPin::default() },
+        )
+        .unwrap();
+        for outside in ["carol@example.com", " Carol@Example.com ", "erin@hosted.example"] {
+            assert!(!unsigned_sender_needs_notice(&db, outside), "{outside}");
+        }
+        for flagged in [
+            "",
+            "   ",
+            "not an address",
+            "@example.com",
+            "carol@",
+            "carol@example.com, bob@astermail.org",
+            "carol@example.com@example.net",
+            "bob@astermail.org",
+            "Bob@Aster.CX.",
+            "noreply@astermail.org",
+            "anyone@MyDomain.example.",
+            "dana@hosted.example",
+        ] {
+            assert!(unsigned_sender_needs_notice(&db, flagged), "{flagged}");
+        }
     }
 
     #[tokio::test]
@@ -3722,14 +3820,14 @@ secret body
             ..Default::default()
         };
         db.recipient_pin_put(&pin_id, &server_minted).unwrap();
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 0);
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
         let sealed = seal().await.unwrap();
         assert_eq!(sealed["is_e2e_encrypted"], json!(true));
         let demoted = read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap();
         assert!(!demoted.address_rooted && !demoted.flagged);
         assert_eq!(demoted.root_evidence, ROOT_EVIDENCE_FIRST_CONTACT);
         assert_eq!(demoted.unverified_notice, UNVERIFIED_NOTICE_PENDING);
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 1);
+        assert_eq!(db.recipient_pin_unverified_notice_marks().unwrap().len(), 1);
         seal().await.unwrap();
         assert_eq!(read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap(), demoted);
 

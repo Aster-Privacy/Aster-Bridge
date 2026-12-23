@@ -15,7 +15,78 @@ use serde_json::json;
 
 use super::auth::AuthedAccount;
 use super::server::AppState;
-use super::state::{compose_session_state, snapshot_all_states, JmapContext};
+use super::methods::{MAX_OBJECTS_IN_GET, MAX_OBJECTS_IN_SET};
+use super::state::JmapContext;
+
+pub const CORE_CAPABILITY: &str = "urn:ietf:params:jmap:core";
+pub const MAIL_CAPABILITY: &str = "urn:ietf:params:jmap:mail";
+pub const SUBMISSION_CAPABILITY: &str = "urn:ietf:params:jmap:submission";
+pub const WEBSOCKET_CAPABILITY: &str = "urn:ietf:params:jmap:websocket";
+
+fn core_capability() -> serde_json::Value {
+    json!({
+        "maxSizeUpload": 50_000_000u64,
+        "maxConcurrentUpload": 4,
+        "maxSizeRequest": 10_000_000u64,
+        "maxConcurrentRequests": 4,
+        "maxCallsInRequest": 32,
+        "maxObjectsInGet": MAX_OBJECTS_IN_GET,
+        "maxObjectsInSet": MAX_OBJECTS_IN_SET,
+        "collationAlgorithms": ["i;ascii-casemap"]
+    })
+}
+
+fn mail_account_capability() -> serde_json::Value {
+    json!({
+        "maxMailboxesPerEmail": 1,
+        "maxMailboxDepth": null,
+        "maxSizeMailboxName": crate::folders::MAX_NAME_CHARS,
+        "maxSizeAttachmentsPerEmail": 50_000_000u64,
+        "emailQuerySortOptions": super::methods::email::QUERY_SORT_PROPERTIES,
+        "mayCreateTopLevelMailbox": true
+    })
+}
+
+fn submission_account_capability() -> serde_json::Value {
+    json!({
+        "maxDelayedSend": 0,
+        "submissionExtensions": {}
+    })
+}
+
+fn stable_session_content(account_id: &str, email: &str) -> serde_json::Value {
+    json!({
+        "capabilities": {
+            CORE_CAPABILITY: core_capability(),
+            MAIL_CAPABILITY: {},
+            SUBMISSION_CAPABILITY: {},
+            WEBSOCKET_CAPABILITY: {"supportsPush": true}
+        },
+        "accounts": {
+            account_id: {
+                "name": email,
+                "isPersonal": true,
+                "isReadOnly": false,
+                "accountCapabilities": {
+                    MAIL_CAPABILITY: mail_account_capability(),
+                    SUBMISSION_CAPABILITY: submission_account_capability()
+                }
+            }
+        },
+        "primaryAccounts": {
+            MAIL_CAPABILITY: account_id,
+            SUBMISSION_CAPABILITY: account_id
+        },
+        "username": email
+    })
+}
+
+pub fn compute_session_state(account_id: &str, email: &str) -> String {
+    use sha2::{Digest, Sha256};
+    let canonical = stable_session_content(account_id, email).to_string();
+    let digest = Sha256::digest(canonical.as_bytes());
+    digest[..8].iter().map(|b| format!("{:02x}", b)).collect()
+}
 
 fn request_authority(headers: &HeaderMap, port: u16) -> String {
     let host = headers.get(header::HOST).and_then(|v| v.to_str().ok());
@@ -36,61 +107,17 @@ pub async fn build_session_for(ctx: &Arc<JmapContext>, authority: &str, use_http
     let ws_scheme = if use_https { "wss" } else { "ws" };
     let account_id = ctx.account_id().await;
     let email = ctx.email().await;
-    let states = snapshot_all_states(&ctx.db);
-    let session_state = compose_session_state(&states);
+    let session_state = compute_session_state(&account_id, &email);
 
-    json!({
-        "@type": "Session",
-        "capabilities": {
-            "urn:ietf:params:jmap:core": {
-                "maxSizeUpload": 50_000_000u64,
-                "maxConcurrentUpload": 4,
-                "maxSizeRequest": 10_000_000u64,
-                "maxConcurrentRequests": 4,
-                "maxCallsInRequest": 32,
-                "maxObjectsInGet": 500,
-                "maxObjectsInSet": 100,
-                "collationAlgorithms": ["i;ascii-casemap"]
-            },
-            "urn:ietf:params:jmap:mail": {
-                "maxMailboxesPerEmail": null,
-                "maxMailboxDepth": null,
-                "maxSizeMailboxName": 200,
-                "maxSizeAttachmentsPerEmail": 50_000_000u64,
-                "emailQuerySortOptions": ["receivedAt", "from", "subject", "size"],
-                "mayCreateTopLevelMailbox": false
-            },
-            "urn:ietf:params:jmap:submission": {
-                "maxDelayedSend": 0,
-                "submissionExtensions": {}
-            },
-            "urn:ietf:params:jmap:websocket": {
-                "url": format!("{}://{}/jmap/ws", ws_scheme, authority),
-                "supportsPush": true
-            }
-        },
-        "accounts": {
-            &account_id: {
-                "name": email,
-                "isPersonal": true,
-                "isReadOnly": false,
-                "accountCapabilities": {
-                    "urn:ietf:params:jmap:mail": {},
-                    "urn:ietf:params:jmap:submission": {}
-                }
-            }
-        },
-        "primaryAccounts": {
-            "urn:ietf:params:jmap:mail": &account_id,
-            "urn:ietf:params:jmap:submission": &account_id
-        },
-        "username": email,
-        "apiUrl": format!("{}://{}/jmap/api", scheme, authority),
-        "downloadUrl": format!("{}://{}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}", scheme, authority),
-        "uploadUrl": format!("{}://{}/jmap/upload/{{accountId}}", scheme, authority),
-        "eventSourceUrl": format!("{}://{}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}", scheme, authority),
-        "state": session_state
-    })
+    let mut session = stable_session_content(&account_id, &email);
+    session["@type"] = json!("Session");
+    session["capabilities"][WEBSOCKET_CAPABILITY]["url"] = json!(format!("{}://{}/jmap/ws", ws_scheme, authority));
+    session["apiUrl"] = json!(format!("{}://{}/jmap/api", scheme, authority));
+    session["downloadUrl"] = json!(format!("{}://{}/jmap/download/{{accountId}}/{{blobId}}/{{name}}?accept={{type}}", scheme, authority));
+    session["uploadUrl"] = json!(format!("{}://{}/jmap/upload/{{accountId}}", scheme, authority));
+    session["eventSourceUrl"] = json!(format!("{}://{}/jmap/eventsource?types={{types}}&closeafter={{closeafter}}&ping={{ping}}", scheme, authority));
+    session["state"] = json!(session_state);
+    session
 }
 
 #[cfg(test)]
@@ -200,19 +227,136 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn build_session_state_starts_at_zeros() {
+    async fn session_state_is_stable_when_mail_changes() {
         let (ctx, _a, _d) = test_ctx("user@aster.test");
-        let s = build_session_for(&ctx, "127.0.0.1:80", false).await;
-        assert_eq!(s["state"], json!("0-0-0"));
+        let before = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        ctx.db.jmap_state_bump("Email").unwrap();
+        ctx.db.jmap_state_bump("Thread").unwrap();
+        ctx.db.jmap_state_bump("Mailbox").unwrap();
+        let after = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        assert!(!before["state"].as_str().unwrap().is_empty());
+        assert_eq!(before["state"], after["state"]);
+        assert_eq!(before, after);
     }
 
     #[tokio::test]
-    async fn build_session_state_reflects_bumps() {
+    async fn session_state_does_not_depend_on_the_request_host() {
         let (ctx, _a, _d) = test_ctx("user@aster.test");
+        let local = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        let lan = build_session_for(&ctx, "192.168.1.5:1080", true).await;
+        assert_ne!(local["apiUrl"], lan["apiUrl"]);
+        assert_eq!(local["state"], lan["state"]);
+    }
+
+    #[test]
+    fn session_state_changes_with_the_account_or_username() {
+        let base = compute_session_state("acct-1", "user@aster.test");
+        assert_eq!(base, compute_session_state("acct-1", "user@aster.test"));
+        assert_ne!(base, compute_session_state("acct-2", "user@aster.test"));
+        assert_ne!(base, compute_session_state("acct-1", "other@aster.test"));
+    }
+
+    #[tokio::test]
+    async fn api_response_session_state_matches_the_session() {
+        let (ctx, _a, _d) = test_ctx("user@aster.test");
+        let session = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        let body = json!({
+            "using": [CORE_CAPABILITY],
+            "methodCalls": [["Core/echo", {}, "c0"]]
+        });
+        let first = crate::jmap::dispatcher::dispatch_request(&ctx, body.clone()).await.ok().unwrap();
         ctx.db.jmap_state_bump("Email").unwrap();
-        ctx.db.jmap_state_bump("Thread").unwrap();
+        let second = crate::jmap::dispatcher::dispatch_request(&ctx, body).await.ok().unwrap();
+        assert_eq!(first["sessionState"], session["state"]);
+        assert_eq!(second["sessionState"], session["state"]);
+    }
+
+    #[tokio::test]
+    async fn mail_and_submission_limits_live_in_the_account_capabilities() {
+        let (ctx, account, _d) = test_ctx("user@aster.test");
         let s = build_session_for(&ctx, "127.0.0.1:80", false).await;
-        assert_eq!(s["state"], json!("1-0-1"));
+        assert_eq!(s["capabilities"][MAIL_CAPABILITY], json!({}));
+        assert_eq!(s["capabilities"][SUBMISSION_CAPABILITY], json!({}));
+        let acct = &s["accounts"][&account]["accountCapabilities"];
+        let mail = &acct[MAIL_CAPABILITY];
+        for key in [
+            "maxMailboxesPerEmail",
+            "maxMailboxDepth",
+            "maxSizeMailboxName",
+            "maxSizeAttachmentsPerEmail",
+            "emailQuerySortOptions",
+            "mayCreateTopLevelMailbox",
+        ] {
+            assert!(mail.get(key).is_some(), "missing {} in the mail account capability", key);
+        }
+        assert_eq!(acct[SUBMISSION_CAPABILITY]["maxDelayedSend"], json!(0));
+        assert_eq!(acct[SUBMISSION_CAPABILITY]["submissionExtensions"], json!({}));
+        assert!(s["capabilities"][CORE_CAPABILITY]["maxObjectsInGet"].is_u64());
+        assert_eq!(s["capabilities"][WEBSOCKET_CAPABILITY]["supportsPush"], json!(true));
+    }
+
+    #[tokio::test]
+    async fn one_mailbox_per_email_is_advertised() {
+        let (ctx, account, _d) = test_ctx("user@aster.test");
+        let s = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        assert_eq!(
+            s["accounts"][&account]["accountCapabilities"][MAIL_CAPABILITY]["maxMailboxesPerEmail"],
+            json!(1)
+        );
+    }
+
+    #[tokio::test]
+    async fn advertised_sort_options_are_the_ones_email_query_honours() {
+        let (ctx, account, _d) = test_ctx("user@aster.test");
+        let s = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        let options = s["accounts"][&account]["accountCapabilities"][MAIL_CAPABILITY]["emailQuerySortOptions"]
+            .as_array()
+            .unwrap();
+        assert!(!options.is_empty());
+        for option in options {
+            assert!(
+                crate::jmap::methods::email::sort_is_honoured(option.as_str().unwrap()),
+                "{} is advertised but Email/query ignores it",
+                option
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn advertised_object_limits_match_what_the_methods_enforce() {
+        let (ctx, account, _d) = test_ctx("user@aster.test");
+        let s = build_session_for(&ctx, "127.0.0.1:80", false).await;
+        let core = &s["capabilities"][CORE_CAPABILITY];
+        assert_eq!(core["maxObjectsInGet"], json!(MAX_OBJECTS_IN_GET));
+        assert_eq!(core["maxObjectsInSet"], json!(MAX_OBJECTS_IN_SET));
+
+        let too_many_get: Vec<String> = (0..=MAX_OBJECTS_IN_GET).map(|i| format!("id-{}", i)).collect();
+        let too_many_set: serde_json::Map<String, serde_json::Value> =
+            (0..=MAX_OBJECTS_IN_SET).map(|i| (format!("c{}", i), json!({}))).collect();
+        let body = json!({
+            "using": [CORE_CAPABILITY, MAIL_CAPABILITY, SUBMISSION_CAPABILITY],
+            "methodCalls": [
+                ["Email/get", {"accountId": account, "ids": too_many_get}, "g1"],
+                ["Mailbox/get", {"accountId": account, "ids": too_many_get}, "g2"],
+                ["Thread/get", {"accountId": account, "ids": too_many_get}, "g3"],
+                ["EmailSubmission/get", {"accountId": account, "ids": too_many_get}, "g4"],
+                ["Mailbox/set", {"accountId": account, "create": too_many_set}, "s1"],
+                ["Email/set", {"accountId": account, "create": too_many_set}, "s2"],
+                ["Email/import", {"accountId": account, "emails": too_many_set}, "s3"],
+                ["EmailSubmission/set", {"accountId": account, "create": too_many_set}, "s4"],
+                ["EmailSubmission/set", {
+                    "accountId": account,
+                    "update": {"one-more": {"undoStatus": "canceled"}},
+                    "destroy": too_many_get[1..]
+                }, "s5"]
+            ]
+        });
+        let res = crate::jmap::dispatcher::dispatch_request(&ctx, body).await.ok().unwrap();
+        assert_eq!(res["methodResponses"].as_array().unwrap().len(), 9);
+        for response in res["methodResponses"].as_array().unwrap() {
+            assert_eq!(response[0], json!("error"), "{:?}", response);
+            assert_eq!(response[1]["type"], json!("requestTooLarge"), "{:?}", response);
+        }
     }
 
     #[tokio::test]

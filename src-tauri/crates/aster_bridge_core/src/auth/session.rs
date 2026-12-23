@@ -630,6 +630,11 @@ fn apply_vault_key_material(session: &mut Session, material: VaultKeyMaterial) -
     Ok(())
 }
 
+pub(crate) async fn use_session_write_key(session: &tokio::sync::RwLock<Session>) {
+    let session = session.read().await;
+    crate::crypto::envelope_v2::begin_envelope_v2_unlock(session.data_kek.as_deref().map(|k| k.as_str()));
+}
+
 pub fn passphrase_load_error(error: String) -> BridgeError {
     if device_identity::is_keystore_unavailable(&error) {
         BridgeError::KeystoreUnavailable(error)
@@ -815,7 +820,6 @@ async fn sign_in_with_passphrase(
         .await
         .unwrap_or(None);
 
-    crate::crypto::envelope_v2::begin_envelope_v2_unlock(data_kek.as_deref().map(|k| k.as_str()));
     Ok(Session {
         user_id: login_resp.user_id,
         username: login_resp.username,
@@ -1693,6 +1697,30 @@ mod tests {
             Err(e) => e.to_string().contains("earlier copy"),
         };
         assert!(refused, "the sign-in went ahead with a retired vault");
+    }
+
+    #[tokio::test]
+    async fn a_sign_in_leaves_the_write_key_to_the_started_bridge() {
+        use crate::crypto::envelope_v2::unadmitted_write_key;
+        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
+        let raw: [u8; 32] = std::array::from_fn(|i| 0xa1 ^ (i as u8));
+        let vault = serde_json::json!({
+            "identity_key": "identity-key",
+            "data_kek": STANDARD.encode(raw),
+        });
+        let (ev, vn) = encrypt_vault_for_test(vault.to_string().as_bytes(), b"passphrase-bytes");
+        let base = spawn_device_login_server(ev, vn).await;
+        let client = ApiClient::new_with_base_url(&base);
+        let identity = crate::auth::device_identity::tests::test_identity();
+
+        let session = login_with_passphrase(&identity, Uuid::new_v4(), b"passphrase-bytes".to_vec(), &client)
+            .await
+            .unwrap();
+        assert!(session.data_kek.is_some());
+        assert_ne!(unadmitted_write_key().map(|k| *k), Some(raw));
+
+        use_session_write_key(&tokio::sync::RwLock::new(session)).await;
+        assert_eq!(unadmitted_write_key().map(|k| *k), Some(raw));
     }
 
     #[tokio::test]

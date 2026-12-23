@@ -356,6 +356,8 @@ impl AppPasswords {
             return VerifyOutcome::NoMatch;
         }
         crate::jmap::auth::check_mail_attempt(
+            username,
+            password,
             self.outcome_through(&self.mail_gate, username, password),
         ).await
     }

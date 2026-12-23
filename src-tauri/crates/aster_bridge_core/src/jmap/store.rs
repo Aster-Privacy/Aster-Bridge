@@ -48,6 +48,50 @@ pub fn folder_counts(db: &Database, folder: &str) -> (u32, u32) {
     (total, unread)
 }
 
+const MAILBOX_PREFS_KEY: &str = "jmap_mailbox_prefs";
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MailboxPrefs {
+    pub sort_order: Option<i32>,
+    pub is_subscribed: Option<bool>,
+}
+
+pub fn mailbox_prefs(db: &Database) -> HashMap<String, MailboxPrefs> {
+    let raw: HashMap<String, serde_json::Value> = db
+        .get_sync_state(MAILBOX_PREFS_KEY)
+        .ok()
+        .flatten()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    raw.into_iter()
+        .map(|(id, v)| {
+            let prefs = MailboxPrefs {
+                sort_order: v.get("sortOrder").and_then(|n| n.as_i64()).map(|n| n as i32),
+                is_subscribed: v.get("isSubscribed").and_then(|b| b.as_bool()),
+            };
+            (id, prefs)
+        })
+        .collect()
+}
+
+pub fn save_mailbox_prefs(db: &Database, prefs: &HashMap<String, MailboxPrefs>) -> Result<(), String> {
+    let raw: serde_json::Map<String, serde_json::Value> = prefs
+        .iter()
+        .filter(|(_, p)| **p != MailboxPrefs::default())
+        .map(|(id, p)| {
+            let mut entry = serde_json::Map::new();
+            if let Some(n) = p.sort_order {
+                entry.insert("sortOrder".to_string(), n.into());
+            }
+            if let Some(b) = p.is_subscribed {
+                entry.insert("isSubscribed".to_string(), b.into());
+            }
+            (id.clone(), serde_json::Value::Object(entry))
+        })
+        .collect();
+    db.set_sync_state(MAILBOX_PREFS_KEY, &serde_json::Value::Object(raw).to_string())
+}
+
 pub fn list_messages_all(db: &Database) -> Vec<CachedMessage> {
     db.with_conn(|conn| {
         let mut stmt = conn.prepare(
@@ -139,6 +183,22 @@ mod tests {
         add(&db, "b", "sent", false);
         assert_eq!(folder_counts(&db, "inbox").0, 1);
         assert_eq!(folder_counts(&db, "sent").0, 1);
+    }
+
+    #[test]
+    fn mailbox_prefs_round_trip_and_drop_empty_entries() {
+        let (db, _d) = test_db();
+        assert!(mailbox_prefs(&db).is_empty());
+        let mut prefs = HashMap::new();
+        prefs.insert(
+            "mbx_inbox".to_string(),
+            MailboxPrefs { sort_order: Some(7), is_subscribed: Some(false) },
+        );
+        prefs.insert("mbx_sent".to_string(), MailboxPrefs::default());
+        save_mailbox_prefs(&db, &prefs).unwrap();
+        let back = mailbox_prefs(&db);
+        assert_eq!(back.len(), 1);
+        assert_eq!(back["mbx_inbox"], prefs["mbx_inbox"]);
     }
 
     #[test]

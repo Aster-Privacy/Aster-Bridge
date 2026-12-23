@@ -1759,11 +1759,9 @@ where
                     write_no(&mut writer, &tag, &format!("[PRIVACYREQUIRED] {}", crate::sign_in_notice::TLS_REQUIRED_TEXT)).await?;
                     continue;
                 }
-                let ok = handle_login(&mut writer, &session, &passwords, &mut conn, &tag, &args).await?;
+                let ok = handle_login(&mut writer, &session, &passwords, &mut conn, &tag, &args, failed_auth).await?;
                 if !ok {
                     failed_auth = failed_auth.saturating_add(1);
-                    let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
                     if failed_auth >= MAX_FAILED_AUTH {
                         writer
                             .write_all(b"* BYE Too many failed attempts\r\n")
@@ -1849,8 +1847,7 @@ where
                     }
                     if !ok {
                         failed_auth = failed_auth.saturating_add(1);
-                        let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                        tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                        crate::jmap::auth::pause_after_mail_failure(failed_auth).await;
                         write_no(&mut writer, &tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT))
                             .await?;
                         if failed_auth >= MAX_FAILED_AUTH {
@@ -3497,13 +3494,16 @@ async fn handle_login(
     conn: &mut ImapConnection,
     tag: &str,
     args: &str,
+    failed_auth: u32,
 ) -> std::io::Result<bool> {
     if conn.state != ImapState::NotAuthenticated {
+        crate::jmap::auth::pause_after_mail_failure(failed_auth.saturating_add(1)).await;
         write_bad(writer, tag, "already authenticated").await?;
         return Ok(false);
     }
 
     let Some((username, password)) = parse_login_args(args) else {
+        crate::jmap::auth::pause_after_mail_failure(failed_auth.saturating_add(1)).await;
         write_bad(writer, tag, "LOGIN requires user and password").await?;
         return Ok(false);
     };
@@ -3531,6 +3531,7 @@ async fn handle_login(
             Ok(true)
         }
         VerifyOutcome::NoMatch => {
+            crate::jmap::auth::pause_after_mail_failure(failed_auth.saturating_add(1)).await;
             write_no(writer, tag, &format!("[AUTHENTICATIONFAILED] {}", crate::sign_in_notice::BAD_CREDENTIALS_TEXT)).await?;
             Ok(false)
         }
@@ -5239,7 +5240,7 @@ async fn handle_fetch(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::auth::session::Session;
     use std::collections::HashMap;
@@ -5248,7 +5249,7 @@ mod tests {
     use tokio::net::TcpStream;
     use uuid::Uuid;
 
-    type BackendCalls = Arc<tokio::sync::Mutex<Vec<(String, String)>>>;
+    pub(crate) type BackendCalls = Arc<tokio::sync::Mutex<Vec<(String, String)>>>;
 
     #[test]
     fn quoted_strings_drop_line_breaks() {
@@ -5880,7 +5881,7 @@ mod tests {
     }
 
     #[derive(Debug, Default, Clone, Copy)]
-    struct MockOpts {
+    pub(crate) struct MockOpts {
         fail: bool,
         job_conflict: bool,
         rate_limit_first_store: bool,
@@ -5893,7 +5894,7 @@ mod tests {
         store_error: Option<&'static str>,
     }
 
-    async fn spawn_mock_backend_full(opts: MockOpts) -> (String, BackendCalls) {
+    pub(crate) async fn spawn_mock_backend_full(opts: MockOpts) -> (String, BackendCalls) {
         let MockOpts {
             fail,
             job_conflict,
@@ -8186,6 +8187,65 @@ mod tests {
 
         let search = imap_cmd_lines(&mut reader, &mut writer, "c2", "UID SEARCH ALL").await;
         assert!(search.contains(&format!("* SEARCH {}", source.imap_uid)), "{}", search);
+    }
+
+    fn seed_own_sent(db: &Database) {
+        db.set_aster_sender_scope(crate::crypto::internal_send::AsterSenderScope {
+            account_id: "account-1".to_string(),
+            own_addresses: vec!["tester@aster.test".to_string()],
+            ..Default::default()
+        });
+        db.upsert_cached_message(
+            "sent-src",
+            "sent",
+            Some("Project question"),
+            Some("tester@aster.test"),
+            Some("bob@example.com"),
+            Some("2026-05-21T10:00:00+00:00"),
+            0,
+            Some("hi"),
+            Some(&serde_json::json!({"is_html": false, "message_id": "<own-1@aster.test>"}).to_string()),
+        )
+        .unwrap();
+        db.assign_uid_if_missing("sent", "sent-src").unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_copied_to_the_inbox_is_listed_and_survives_expunging_the_source() {
+        let (addr, db, _tx, _calls, _dir) =
+            start_test_server_with_backend_opts(false, Some("test-ik")).await;
+        seed_own_sent(&db);
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        imap_cmd_lines(&mut reader, &mut writer, "s1", "SELECT Sent").await;
+
+        let resp = imap_cmd_lines(&mut reader, &mut writer, "c1", "COPY 1 INBOX").await;
+        assert!(resp.contains("c1 OK [COPYUID "), "{}", resp);
+        let listed = db.list_cached_messages("inbox").unwrap();
+        assert_eq!(listed.len(), 1, "{}", resp);
+        assert_eq!(copyuid(&resp).1, vec![listed[0].imap_uid]);
+        assert!(!db.is_server_echo(&listed[0].aster_id));
+
+        imap_cmd_lines(&mut reader, &mut writer, "c2", "STORE 1 +FLAGS (\\Deleted)").await;
+        let gone = imap_cmd_lines(&mut reader, &mut writer, "c3", "EXPUNGE").await;
+        assert!(gone.contains("* 1 EXPUNGE"), "{}", gone);
+        assert!(db.list_cached_messages("sent").unwrap().is_empty());
+        let select = imap_cmd_lines(&mut reader, &mut writer, "c4", "SELECT INBOX").await;
+        assert!(select.contains("* 1 EXISTS"), "{}", select);
+    }
+
+    #[tokio::test]
+    async fn a_sent_message_appended_to_the_inbox_is_listed() {
+        let (addr, db, _tx, _calls, _dir) =
+            start_test_server_with_backend_opts(false, Some("test-ik")).await;
+        seed_own_sent(&db);
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        let raw = b"From: tester@aster.test\r\nTo: bob@example.com\r\nSubject: Project question\r\nDate: Thu, 21 May 2026 10:00:00 +0000\r\nMessage-ID: <own-1@aster.test>\r\n\r\nhi\r\n";
+        let resp = append_literal(&mut reader, &mut writer, "p1", "INBOX", raw).await;
+        assert!(resp.contains("p1 OK"), "{}", resp);
+        let listed = db.list_cached_messages("inbox").unwrap();
+        assert_eq!(listed.len(), 1, "{}", resp);
+        assert_eq!(append_uid(&resp).map(|(_, uid)| uid), Some(listed[0].imap_uid), "{}", resp);
+        assert_eq!(db.list_cached_messages("sent").unwrap().len(), 1);
     }
 
     async fn lines_until_noop(

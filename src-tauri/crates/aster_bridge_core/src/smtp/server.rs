@@ -87,6 +87,10 @@ fn send_failure_reply(err: &BridgeError) -> String {
             crate::protocol_text::response_text(msg)
         ),
         BridgeError::SendingDisabled(_) => sending_disabled_reply(),
+        BridgeError::SendingLimited(msg) => format!(
+            "550 5.7.1 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
         _ => "550 Send rejected\r\n".to_string(),
     }
 }
@@ -711,8 +715,7 @@ where
 
                 if !ok {
                     failed_auth = failed_auth.saturating_add(1);
-                    let backoff_ms = 200u64.saturating_mul(1u64 << failed_auth.min(5));
-                    tokio::time::sleep(std::time::Duration::from_millis(backoff_ms)).await;
+                    crate::jmap::auth::pause_after_mail_failure(failed_auth).await;
                     writer
                         .write_all(format!("535 5.7.8 {}\r\n", crate::sign_in_notice::BAD_CREDENTIALS_TEXT).as_bytes())
                         .await?;
@@ -1654,6 +1657,21 @@ mod tests {
         let (out, _) = mail_from_with_cached_block(None).await;
         assert!(!out.contains("\r\n550 "), "{:?}", out);
         assert!(out.contains("\r\n250 OK\r\n"), "{:?}", out);
+    }
+
+    #[test]
+    fn a_limited_send_is_a_permanent_reply() {
+        for (text, reply) in [
+            (
+                crate::error::SENDING_LIMITED_VERIFY_TEXT,
+                "550 5.7.1 Sending is limited. Upgrade to a paid plan to verify your account.\r\n",
+            ),
+            (crate::error::SENDING_LIMITED_TEXT, "550 5.7.1 Sending is limited.\r\n"),
+        ] {
+            let err = BridgeError::SendingLimited(text.to_string());
+            assert!(!is_transient_send_error(&err));
+            assert_eq!(send_failure_reply(&err), reply);
+        }
     }
 
     #[test]

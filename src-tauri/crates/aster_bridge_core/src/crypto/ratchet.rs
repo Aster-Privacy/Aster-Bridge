@@ -33,7 +33,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use zeroize::Zeroize;
 
-use crate::crypto::key_commitment::message_commitment_holds;
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::vault::VaultContents;
 
 type MlKemDecapKey = <MlKem768 as KemCore>::DecapsulationKey;
@@ -115,6 +115,14 @@ pub fn is_valid_one_time_prekey_id(key_id: u32) -> bool {
 
 pub fn is_p256_public(public: &[u8]) -> bool {
     public.len() == P256_PUBLIC_LEN && public[0] == 0x04 && PublicKey::from_sec1_bytes(public).is_ok()
+}
+
+pub(crate) fn mirrored_point(public: &[u8]) -> Option<Vec<u8>> {
+    let point = PublicKey::from_sec1_bytes(public).ok()?;
+    let mut compressed = point.to_sec1_point(true).as_bytes().to_vec();
+    compressed[0] ^= 1;
+    let mirrored = PublicKey::from_sec1_bytes(&compressed).ok()?;
+    Some(mirrored.to_sec1_point(false).as_bytes().to_vec())
 }
 
 pub fn has_canonical_opening_keys(msg: &RatchetMessage) -> bool {
@@ -569,12 +577,7 @@ pub fn decrypt_bootstrap(keys: &RatchetReceiverKeys, msg: &RatchetMessage) -> Re
     message_key.copy_from_slice(&chain_out[32..64]);
     chain_out.zeroize();
 
-    if !message_commitment_holds(
-        &message_key,
-        msg.key_commitment.as_ref(),
-        u64::from(msg.header_version.unwrap_or(1)),
-        u64::from(msg.x3dh_version.unwrap_or(1)),
-    ) {
+    if !key_commitment_holds(&message_key, msg.key_commitment.as_ref()) {
         message_key.zeroize();
         return Err("ratchet key commitment mismatch".to_string());
     }
@@ -885,13 +888,41 @@ pub(crate) fn key_sets_in_hint_order<'a>(
     hinted
 }
 
-pub fn decrypt_with_key_sets(key_sets: &[RatchetReceiverKeys], msg: &RatchetMessage) -> Option<String> {
-    for keys in key_sets_in_hint_order(key_sets, msg.spk_id.as_deref()) {
-        if let Ok(plaintext) = decrypt_bootstrap(keys, msg) {
-            return Some(plaintext);
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AmbiguousOpening;
+
+pub fn single_opening<C, T>(
+    candidates: impl IntoIterator<Item = C>,
+    mut open: impl FnMut(C) -> Result<Option<T>, AmbiguousOpening>,
+    same: impl Fn(&T, &T) -> bool,
+) -> Result<Option<T>, AmbiguousOpening> {
+    let mut opened: Option<T> = None;
+    for candidate in candidates {
+        let Some(next) = open(candidate)? else {
+            continue;
+        };
+        match &opened {
+            Some(first) if !same(first, &next) => return Err(AmbiguousOpening),
+            Some(_) => {}
+            None => opened = Some(next),
         }
     }
-    None
+    Ok(opened)
+}
+
+pub fn decrypt_with_every_key_set(
+    key_sets: &[RatchetReceiverKeys],
+    msg: &RatchetMessage,
+) -> Result<Option<String>, AmbiguousOpening> {
+    single_opening(
+        key_sets_in_hint_order(key_sets, msg.spk_id.as_deref()),
+        |keys| Ok(decrypt_bootstrap(keys, msg).ok()),
+        |first, next| first == next,
+    )
+}
+
+pub fn decrypt_with_key_sets(key_sets: &[RatchetReceiverKeys], msg: &RatchetMessage) -> Option<String> {
+    decrypt_with_every_key_set(key_sets, msg).ok().flatten()
 }
 
 #[allow(dead_code)]
@@ -1493,6 +1524,44 @@ mod tests {
             serialize_bound_header_ad(version, &sb, &dh, pcl, tampered_mn),
             serialize_bound_header_ad(version, &sb, &dh, pcl, mn)
         );
+    }
+
+    fn opening_of(texts: &[Option<&str>]) -> Result<Option<String>, AmbiguousOpening> {
+        single_opening(
+            texts.iter().copied(),
+            |text| Ok(text.map(str::to_string)),
+            |first, next| first == next,
+        )
+    }
+
+    #[test]
+    fn a_message_opens_only_when_every_key_agrees_on_the_text() {
+        assert_eq!(opening_of(&[]), Ok(None));
+        assert_eq!(opening_of(&[None, None]), Ok(None));
+        assert_eq!(opening_of(&[None, Some("a"), None]), Ok(Some("a".to_string())));
+        assert_eq!(opening_of(&[Some("a"), Some("a")]), Ok(Some("a".to_string())));
+        assert_eq!(opening_of(&[Some("a"), Some("b")]), Err(AmbiguousOpening));
+        assert_eq!(opening_of(&[Some("a"), None, Some("a"), Some("b")]), Err(AmbiguousOpening));
+    }
+
+    #[test]
+    fn a_disagreement_inside_one_group_of_keys_is_kept() {
+        let nested = single_opening(
+            [Ok(Some("a")), Err(AmbiguousOpening)],
+            |group| group,
+            |first, next| first == next,
+        );
+        assert_eq!(nested, Err(AmbiguousOpening));
+    }
+
+    #[test]
+    fn repeated_and_unrelated_key_sets_still_open_a_message() {
+        let (keys, msg) = sealed_v5("hello");
+        let unrelated = peer().keys;
+        let sets = [unrelated.clone(), keys.clone(), keys, unrelated.clone()];
+        assert_eq!(decrypt_with_every_key_set(&sets, &msg), Ok(Some("hello".to_string())));
+        assert_eq!(decrypt_with_key_sets(&sets, &msg).as_deref(), Some("hello"));
+        assert_eq!(decrypt_with_every_key_set(&[unrelated], &msg), Ok(None));
     }
 
     fn sealed_v5(plaintext: &str) -> (RatchetReceiverKeys, RatchetMessage) {

@@ -660,6 +660,10 @@ const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
     ("jmap_state", &["type", "counter"]),
     ("jmap_change_log", &["seq", "type", "state", "object_id", "op", "ts"]),
     ("jmap_blob", &["blob_id", "data", "content_type", "size", "created_ts"]),
+    (
+        "jmap_submission",
+        &["id", "email_id", "thread_id", "identity_id", "envelope", "send_at", "undo_status"],
+    ),
     ("envelope_nonces", &["aster_id", "nonce", "first_seen"]),
     (
         "message_attachment",
@@ -876,6 +880,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "message_thread_key",
     "message_cache",
     "system_message",
+    "server_echo",
     "message_keywords",
     "message_tag",
     "custom_tag",
@@ -891,6 +896,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "jmap_state",
     "jmap_change_log",
     "jmap_blob",
+    "jmap_submission",
     "envelope_nonces",
     "envelope_nonce_superseded",
     "recipient_key_pin",
@@ -1016,6 +1022,27 @@ fn write_pin_row(
         ],
     )?;
     Ok(())
+}
+
+fn read_pending_notices(conn: &Connection) -> rusqlite::Result<Vec<(String, String)>> {
+    let mut stmt = conn.prepare(
+        "SELECT pin_id, identity_fingerprint, owner_fingerprint, pq_fingerprint, pending_identity
+         FROM recipient_key_pin WHERE unverified_notice = ?1 ORDER BY pin_id",
+    )?;
+    let rows = stmt
+        .query_map([crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING], |r| {
+            let pin_id: String = r.get(0)?;
+            let mark = crate::crypto::recipient_trust::notice_mark(
+                &pin_id,
+                &r.get::<_, String>(1)?,
+                &r.get::<_, String>(2)?,
+                &r.get::<_, String>(3)?,
+                &r.get::<_, String>(4)?,
+            );
+            Ok((pin_id, mark))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
 }
 
 const OPENING_RECORD_TABLES: &[&str] = &[
@@ -1319,6 +1346,16 @@ impl Database {
                 size INTEGER NOT NULL,
                 created_ts INTEGER NOT NULL
             );
+
+            CREATE TABLE IF NOT EXISTS jmap_submission (
+                id TEXT PRIMARY KEY,
+                email_id TEXT NOT NULL,
+                thread_id TEXT NOT NULL,
+                identity_id TEXT NOT NULL,
+                envelope TEXT NOT NULL,
+                send_at TEXT NOT NULL,
+                undo_status TEXT NOT NULL
+            );
             ",
         )
         .map_err(|e| e.to_string())?;
@@ -1509,6 +1546,14 @@ impl Database {
         conn.execute_batch(
             "CREATE TABLE IF NOT EXISTS system_message (
                 aster_id TEXT PRIMARY KEY
+             );
+             CREATE TABLE IF NOT EXISTS server_echo (
+                aster_id TEXT PRIMARY KEY,
+                message_id TEXT NOT NULL,
+                subject TEXT,
+                recipients TEXT,
+                sent_at TEXT,
+                adopted_to TEXT
              );
              CREATE TABLE IF NOT EXISTS account_bound_floor (
                 pin_id TEXT NOT NULL,
@@ -1745,6 +1790,128 @@ impl Database {
                 stmt.execute([aster_id])?;
             }
             Ok(())
+        })
+    }
+
+    pub fn is_server_echo(&self, aster_id: &str) -> bool {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM server_echo WHERE aster_id = ?1 AND adopted_to IS NOT NULL)",
+                [aster_id],
+                |r| r.get::<_, bool>(0),
+            )
+        })
+        .unwrap_or(false)
+    }
+
+    pub fn forget_server_echo(&self, aster_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM server_echo WHERE aster_id = ?1", [aster_id])?;
+            Ok(())
+        })
+    }
+
+    pub fn note_server_echo(
+        &self,
+        aster_id: &str,
+        message_id: &str,
+        subject: Option<&str>,
+        recipients: Option<&str>,
+        sent_at: Option<&str>,
+    ) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO server_echo (aster_id, message_id, subject, recipients, sent_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![aster_id, message_id, subject, recipients, sent_at],
+            )?;
+            let Some(echo) = SendFacts::new(subject, recipients, sent_at) else {
+                return Ok(false);
+            };
+            let mut stmt = conn.prepare(
+                "SELECT m.aster_id, m.subject, m.recipients, m.date FROM message_cache m
+                 WHERE m.folder = 'sent'
+                   AND NOT EXISTS (SELECT 1 FROM server_echo e WHERE e.adopted_to = m.aster_id)
+                 ORDER BY m.date DESC LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([ECHO_CANDIDATE_LIMIT])?;
+            let mut best: Option<(i64, String)> = None;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let subject: Option<String> = row.get(1)?;
+                let recipients: Option<String> = row.get(2)?;
+                let date: Option<String> = row.get(3)?;
+                let Some(sent) = SendFacts::new(subject.as_deref(), recipients.as_deref(), date.as_deref()) else {
+                    continue;
+                };
+                if let Some(gap) = echo.gap_to(&sent) {
+                    if best.as_ref().is_none_or(|(held, _)| gap < *held) {
+                        best = Some((gap, id));
+                    }
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            match best {
+                Some((_, sent_id)) => {
+                    adopt_echo_on(conn, aster_id, message_id, &sent_id)?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
+        })
+    }
+
+    pub fn adopt_server_echo_for(&self, sent_aster_id: &str) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let row: Option<(Option<String>, Option<String>, Option<String>)> = conn
+                .query_row(
+                    "SELECT subject, recipients, date FROM message_cache
+                     WHERE aster_id = ?1 AND folder = 'sent'
+                       AND NOT EXISTS (SELECT 1 FROM server_echo e WHERE e.adopted_to = ?1)",
+                    [sent_aster_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let Some((subject, recipients, date)) = row else {
+                return Ok(false);
+            };
+            let Some(sent) = SendFacts::new(subject.as_deref(), recipients.as_deref(), date.as_deref()) else {
+                return Ok(false);
+            };
+            let mut stmt = conn.prepare(
+                "SELECT aster_id, message_id, subject, recipients, sent_at FROM server_echo
+                 WHERE adopted_to IS NULL
+                   AND NOT EXISTS (SELECT 1 FROM message_cache m
+                                   WHERE m.aster_id = server_echo.aster_id AND m.folder <> 'inbox')
+                 ORDER BY rowid DESC LIMIT ?1",
+            )?;
+            let mut rows = stmt.query([ECHO_CANDIDATE_LIMIT])?;
+            let mut best: Option<(i64, String, String)> = None;
+            while let Some(row) = rows.next()? {
+                let id: String = row.get(0)?;
+                let message_id: String = row.get(1)?;
+                let subject: Option<String> = row.get(2)?;
+                let recipients: Option<String> = row.get(3)?;
+                let sent_at: Option<String> = row.get(4)?;
+                let Some(echo) = SendFacts::new(subject.as_deref(), recipients.as_deref(), sent_at.as_deref()) else {
+                    continue;
+                };
+                if let Some(gap) = sent.gap_to(&echo) {
+                    if best.as_ref().is_none_or(|(held, _, _)| gap < *held) {
+                        best = Some((gap, id, message_id));
+                    }
+                }
+            }
+            drop(rows);
+            drop(stmt);
+            match best {
+                Some((_, echo_id, message_id)) => {
+                    adopt_echo_on(conn, &echo_id, &message_id, sent_aster_id)?;
+                    Ok(true)
+                }
+                None => Ok(false),
+            }
         })
     }
 
@@ -1998,6 +2165,81 @@ fn store_thread_keys_on(conn: &Connection, aster_id: &str, keys: &[String]) -> r
     Ok(())
 }
 
+const ECHO_WINDOW_SECONDS: i64 = 120;
+const ECHO_CANDIDATE_LIMIT: i64 = 200;
+
+struct SendFacts {
+    subject: String,
+    recipients: Vec<String>,
+    at: chrono::DateTime<chrono::FixedOffset>,
+}
+
+impl SendFacts {
+    fn new(subject: Option<&str>, recipients: Option<&str>, at: Option<&str>) -> Option<Self> {
+        let subject = subject.unwrap_or("").trim().to_string();
+        let mut recipients = crate::threading::addresses_in(recipients.unwrap_or(""));
+        recipients.sort();
+        recipients.dedup();
+        let at = at.and_then(crate::imap::server::parse_datetime_lenient)?;
+        if subject.is_empty() || recipients.is_empty() {
+            return None;
+        }
+        Some(Self { subject, recipients, at })
+    }
+
+    fn gap_to(&self, other: &SendFacts) -> Option<i64> {
+        if self.subject != other.subject || self.recipients != other.recipients {
+            return None;
+        }
+        let gap = self.at.signed_duration_since(other.at).num_seconds().abs();
+        (gap <= ECHO_WINDOW_SECONDS).then_some(gap)
+    }
+}
+
+fn adopt_echo_on(conn: &Connection, echo_id: &str, message_id: &str, sent_id: &str) -> rusqlite::Result<()> {
+    conn.execute(
+        "UPDATE server_echo SET adopted_to = ?2 WHERE aster_id = ?1",
+        rusqlite::params![echo_id, sent_id],
+    )?;
+    drop_listed_echo_on(conn, echo_id, sent_id)?;
+    let Some(bare) = crate::smtp::reply_thread::message_ids(message_id).into_iter().next() else {
+        return Ok(());
+    };
+    conn.execute(
+        "UPDATE message_cache SET
+             message_id = COALESCE(NULLIF(message_id, ''), ?2),
+             raw_headers = CASE
+                 WHEN raw_headers IS NOT NULL AND json_valid(raw_headers)
+                      AND COALESCE(json_extract(raw_headers, '$.message_id'), '') = ''
+                 THEN json_set(raw_headers, '$.message_id', ?3)
+                 ELSE raw_headers END
+         WHERE aster_id = ?1",
+        rusqlite::params![sent_id, bare, format!("<{}>", bare)],
+    )?;
+    let keys = crate::threading::thread_keys(Some(message_id), None, None);
+    store_thread_keys_on(conn, sent_id, &keys)?;
+    record_jmap_changes_on(conn, "Email", &[sent_id], "updated")?;
+    Ok(())
+}
+
+fn drop_listed_echo_on(conn: &Connection, echo_id: &str, sent_id: &str) -> rusqlite::Result<()> {
+    if effective_thread_on(conn, echo_id)?.is_none() {
+        return Ok(());
+    }
+    if let Some(thread) = effective_thread_on(conn, sent_id)?.filter(|thread| thread != echo_id) {
+        let moved = conn.execute(
+            "UPDATE message_cache SET thread_id = ?2 WHERE thread_id = ?1 AND aster_id <> ?1",
+            rusqlite::params![echo_id, thread],
+        )?;
+        if moved > 0 {
+            record_jmap_changes_on(conn, "Thread", &[thread.as_str()], "updated")?;
+        }
+    }
+    delete_message_by_aster_id_on(conn, echo_id)?;
+    record_jmap_changes_on(conn, "Email", &[echo_id], "destroyed")?;
+    Ok(())
+}
+
 const ALIAS_WINDOW_DAYS: i64 = 30;
 const ALIAS_CANDIDATE_LIMIT: i64 = 200;
 
@@ -2163,6 +2405,108 @@ fn index_thread_keys_on(conn: &Connection) -> rusqlite::Result<usize> {
     Ok(count)
 }
 
+const MAILBOX_COUNTS_KEY: &str = "jmap_mailbox_counts";
+const JMAP_FLOOR_PREFIX: &str = "jmap_floor:";
+const JMAP_STATE_TYPES: [&str; 5] = ["Email", "Mailbox", "Thread", "EmailSubmission", "Identity"];
+
+fn mailbox_counts_on(conn: &Connection) -> rusqlite::Result<HashMap<String, [u32; 4]>> {
+    let mut stmt = conn.prepare(
+        "WITH keyed AS (
+             SELECT folder, flags, COALESCE(thread_id, aster_id) AS k FROM message_cache
+         ), unread AS (
+             SELECT DISTINCT k FROM keyed WHERE (flags & 17) = 0
+         )
+         SELECT folder,
+                COUNT(*),
+                SUM(CASE WHEN (flags & 17) = 0 THEN 1 ELSE 0 END),
+                COUNT(DISTINCT k),
+                COUNT(DISTINCT CASE WHEN k IN (SELECT k FROM unread) THEN k END)
+         FROM keyed GROUP BY folder",
+    )?;
+    let rows = stmt.query_map([], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            [
+                r.get::<_, i64>(1)? as u32,
+                r.get::<_, Option<i64>>(2)?.unwrap_or(0) as u32,
+                r.get::<_, i64>(3)? as u32,
+                r.get::<_, i64>(4)? as u32,
+            ],
+        ))
+    })?;
+    rows.collect()
+}
+
+fn log_mailbox_count_changes_on(conn: &Connection, state: i64) -> rusqlite::Result<()> {
+    let current = mailbox_counts_on(conn)?;
+    let previous: HashMap<String, [u32; 4]> = conn
+        .query_row(
+            "SELECT value FROM sync_state WHERE key = ?1",
+            [MAILBOX_COUNTS_KEY],
+            |r| r.get::<_, String>(0),
+        )
+        .ok()
+        .and_then(|raw| serde_json::from_str(&raw).ok())
+        .unwrap_or_default();
+    if current == previous {
+        return Ok(());
+    }
+    let mut ids: HashMap<String, String> = HashMap::new();
+    {
+        let mut stmt = conn.prepare("SELECT folder_label, id FROM jmap_mailbox")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for row in rows {
+            let (label, id) = row?;
+            ids.insert(label, id);
+        }
+        let mut stmt = conn.prepare("SELECT label_token FROM custom_folder")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for token in rows {
+            let token = token?;
+            ids.insert(crate::folders::folder_label(&token), crate::folders::jmap_mailbox_id(&token));
+        }
+    }
+    let mut changed: Vec<&String> = current
+        .keys()
+        .chain(previous.keys())
+        .filter(|label| current.get(*label) != previous.get(*label))
+        .collect();
+    changed.sort();
+    changed.dedup();
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0) as i64;
+    for label in changed {
+        let Some(id) = ids.get(label) else { continue };
+        conn.execute(
+            "INSERT INTO jmap_change_log (type, state, object_id, op, ts) VALUES ('Mailbox', ?1, ?2, 'updated', ?3)",
+            rusqlite::params![state, id, now],
+        )?;
+    }
+    if let Ok(raw) = serde_json::to_string(&current) {
+        conn.execute(
+            "INSERT INTO sync_state (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            rusqlite::params![MAILBOX_COUNTS_KEY, raw],
+        )?;
+    }
+    Ok(())
+}
+
+fn jmap_submission_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JmapSubmissionRow> {
+    Ok(JmapSubmissionRow {
+        id: r.get(0)?,
+        email_id: r.get(1)?,
+        thread_id: r.get(2)?,
+        identity_id: r.get(3)?,
+        envelope: r.get(4)?,
+        send_at: r.get(5)?,
+        undo_status: r.get(6)?,
+    })
+}
+
 fn record_jmap_changes_on(conn: &Connection, ty: &str, ids: &[&str], op: &str) -> rusqlite::Result<i64> {
     conn.execute(
         "INSERT INTO jmap_state (type, counter) VALUES (?1, 1)
@@ -2232,7 +2576,13 @@ fn delete_message_by_uid_on(conn: &Connection, uid: i64, folder: &str) -> rusqli
             "DELETE FROM uid_map WHERE aster_id = ?1 AND folder = ?2",
             rusqlite::params![id, folder],
         )?;
+        release_echo_of_on(conn, id)?;
     }
+    Ok(())
+}
+
+fn release_echo_of_on(conn: &Connection, sent_id: &str) -> rusqlite::Result<()> {
+    conn.execute("DELETE FROM server_echo WHERE adopted_to = ?1", [sent_id])?;
     Ok(())
 }
 
@@ -2255,7 +2605,7 @@ fn delete_message_by_aster_id_on(conn: &Connection, aster_id: &str) -> rusqlite:
     conn.execute("DELETE FROM listing_member WHERE aster_id = ?1", [aster_id])?;
     conn.execute("DELETE FROM history_prune_queue WHERE aster_id = ?1", [aster_id])?;
     conn.execute("DELETE FROM history_retry WHERE aster_id = ?1", [aster_id])?;
-    Ok(())
+    release_echo_of_on(conn, aster_id)
 }
 
 fn assign_uid_if_missing_on(conn: &Connection, folder: &str, aster_id: &str) -> rusqlite::Result<u32> {
@@ -3899,8 +4249,15 @@ impl Database {
                 [ty],
                 |r| r.get(0),
             )?;
+            if ty == "Mailbox" {
+                let _ = log_mailbox_count_changes_on(conn, new);
+            }
             Ok(new)
         })
+    }
+
+    pub fn mailbox_counts_by_folder(&self) -> Result<HashMap<String, [u32; 4]>, String> {
+        self.with_conn(mailbox_counts_on)
     }
 
     pub fn jmap_change_log_append(
@@ -3935,6 +4292,16 @@ impl Database {
         ty: &str,
         since: i64,
     ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
+        self.jmap_changes_since_limited(ty, since, 500)
+    }
+
+    pub fn jmap_changes_since_limited(
+        &self,
+        ty: &str,
+        since: i64,
+        max_changes: usize,
+    ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
+        let max_changes = max_changes.max(1);
         self.with_conn(|conn| {
             let oldest: Option<i64> = conn
                 .query_row(
@@ -3944,25 +4311,158 @@ impl Database {
                 )
                 .ok()
                 .flatten();
-            let too_old = match oldest {
-                Some(o) => since < o - 1,
-                None => false,
-            };
+            let floor: Option<i64> = conn
+                .query_row(
+                    "SELECT CAST(value AS INTEGER) FROM sync_state WHERE key = ?1",
+                    [format!("{}{}", JMAP_FLOOR_PREFIX, ty)],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let too_old = oldest.is_some_and(|o| since < o - 1) || floor.is_some_and(|f| since < f);
             if too_old {
                 return Ok((Vec::new(), since, true, false));
             }
             let mut stmt = conn.prepare(
                 "SELECT object_id, op, state FROM jmap_change_log
                  WHERE type = ?1 AND state > ?2
-                 ORDER BY seq ASC LIMIT 501",
+                 ORDER BY seq ASC",
             )?;
             let rows = stmt
                 .query_map(rusqlite::params![ty, since], |r| {
                     Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let has_more = rows.len() > 500;
-            let rows: Vec<_> = rows.into_iter().take(500).collect();
+            let mut keep = rows.len().min(max_changes);
+            let has_more = rows.len() > keep;
+            if has_more {
+                while keep > 0 && rows[keep - 1].2 == rows[keep].2 {
+                    keep -= 1;
+                }
+                if keep == 0 {
+                    keep = rows.iter().take_while(|r| r.2 == rows[0].2).count();
+                }
+            }
+            let has_more = rows.len() > keep;
+            let rows: Vec<_> = rows.into_iter().take(keep).collect();
+            let new_state = rows.last().map(|(_, _, s)| *s).unwrap_or(since);
+            let entries = rows.into_iter().map(|(id, op, _)| (id, op)).collect();
+            Ok((entries, new_state, false, has_more))
+        })
+    }
+
+    pub fn jmap_submission_put(&self, row: &JmapSubmissionRow) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "INSERT OR REPLACE INTO jmap_submission
+                 (id, email_id, thread_id, identity_id, envelope, send_at, undo_status)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                rusqlite::params![
+                    row.id,
+                    row.email_id,
+                    row.thread_id,
+                    row.identity_id,
+                    row.envelope,
+                    row.send_at,
+                    row.undo_status
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    pub fn jmap_submission_list(&self) -> Result<Vec<JmapSubmissionRow>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT id, email_id, thread_id, identity_id, envelope, send_at, undo_status
+                 FROM jmap_submission ORDER BY rowid",
+            )?;
+            let rows = stmt
+                .query_map([], jmap_submission_from_row)?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            Ok(rows)
+        })
+    }
+
+    pub fn jmap_submission_get(&self, id: &str) -> Result<Option<JmapSubmissionRow>, String> {
+        self.with_conn(|conn| {
+            conn.query_row(
+                "SELECT id, email_id, thread_id, identity_id, envelope, send_at, undo_status
+                 FROM jmap_submission WHERE id = ?1",
+                [id],
+                jmap_submission_from_row,
+            )
+            .optional()
+        })
+    }
+
+    pub fn jmap_submission_prune(&self, keep: usize) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let ids = {
+                let mut stmt = tx.prepare(
+                    "SELECT id FROM jmap_submission
+                     WHERE undo_status = 'final'
+                       AND rowid NOT IN (SELECT rowid FROM jmap_submission ORDER BY rowid DESC LIMIT ?1)
+                     ORDER BY rowid",
+                )?;
+                let rows = stmt.query_map([keep as i64], |r| r.get::<_, String>(0))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for id in &ids {
+                tx.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])?;
+            }
+            tx.commit()?;
+            Ok(ids)
+        })
+    }
+
+    pub fn jmap_submission_delete(&self, id: &str) -> Result<bool, String> {
+        self.with_conn(|conn| Ok(conn.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])? > 0))
+    }
+
+    pub fn jmap_changes_since_whole_states(
+        &self,
+        ty: &str,
+        since: i64,
+        limit: usize,
+    ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
+        let limit = limit.clamp(1, 500);
+        let (_, _, too_old, _) = self.jmap_changes_since(ty, since)?;
+        if too_old {
+            return Ok((Vec::new(), since, true, false));
+        }
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT object_id, op, state FROM jmap_change_log
+                 WHERE type = ?1 AND state > ?2
+                 ORDER BY seq ASC LIMIT ?3",
+            )?;
+            let mut rows = stmt
+                .query_map(rusqlite::params![ty, since, limit as i64 + 1], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            let has_more = rows.len() > limit;
+            if has_more {
+                let first_dropped = rows[limit].2;
+                rows.truncate(limit);
+                if rows.last().is_some_and(|r| r.2 == first_dropped) {
+                    let keep = rows.iter().take_while(|r| r.2 != first_dropped).count();
+                    if keep > 0 {
+                        rows.truncate(keep);
+                    } else {
+                        let mut all = conn.prepare(
+                            "SELECT object_id, op, state FROM jmap_change_log
+                             WHERE type = ?1 AND state = ?2 ORDER BY seq ASC",
+                        )?;
+                        rows = all
+                            .query_map(rusqlite::params![ty, first_dropped], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                    }
+                }
+            }
             let new_state = rows.last().map(|(_, _, s)| *s).unwrap_or(since);
             let entries = rows.into_iter().map(|(id, op, _)| (id, op)).collect();
             Ok((entries, new_state, false, has_more))
@@ -4117,26 +4617,31 @@ impl Database {
         })
     }
 
-    pub fn recipient_pin_unverified_notice_count(&self) -> Result<i64, String> {
+    pub fn recipient_pin_unverified_notice_marks(&self) -> Result<Vec<String>, String> {
         self.with_conn(|conn| {
-            conn.query_row(
-                "SELECT COUNT(*) FROM recipient_key_pin WHERE unverified_notice = ?1",
-                [crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING],
-                |r| r.get(0),
-            )
+            Ok(read_pending_notices(conn)?
+                .into_iter()
+                .map(|(_, mark)| mark)
+                .collect())
         })
     }
 
-    pub fn recipient_pin_dismiss_unverified_notice(&self) -> Result<(), String> {
+    pub fn recipient_pin_dismiss_unverified_notice(&self, shown_marks: &[String]) -> Result<(), String> {
+        let shown: std::collections::HashSet<&str> = shown_marks.iter().map(String::as_str).collect();
         self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE recipient_key_pin SET unverified_notice = ?1 WHERE unverified_notice = ?2",
-                [
-                    crate::crypto::recipient_trust::UNVERIFIED_NOTICE_SHOWN,
-                    crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING,
-                ],
-            )?;
-            Ok(())
+            let tx = conn.unchecked_transaction()?;
+            for (pin_id, mark) in read_pending_notices(&tx)? {
+                if shown.contains(mark.as_str()) {
+                    tx.execute(
+                        "UPDATE recipient_key_pin SET unverified_notice = ?1 WHERE pin_id = ?2",
+                        rusqlite::params![
+                            crate::crypto::recipient_trust::UNVERIFIED_NOTICE_SHOWN,
+                            pin_id
+                        ],
+                    )?;
+                }
+            }
+            tx.commit()
         })
     }
 
@@ -4402,23 +4907,33 @@ impl Database {
 
     pub fn repair_cache(&self) -> Result<(), String> {
         self.with_conn(|conn| {
-            conn.execute_batch(
+            let tx = conn.unchecked_transaction()?;
+            tx.execute_batch(
                 "DELETE FROM message_thread_key;
                  DELETE FROM message_cache;
                  DELETE FROM message_attachment;
                  DELETE FROM message_fts;
-                 DELETE FROM jmap_state;
                  DELETE FROM jmap_change_log;
                  DELETE FROM jmap_blob;
+                 DELETE FROM jmap_submission;
                  DELETE FROM uid_map;
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM account_unbound_opening;
-                 DELETE FROM system_message;",
+                 DELETE FROM system_message;
+                 DELETE FROM server_echo;",
             )?;
-            conn.execute("DELETE FROM sync_state WHERE key <> ?1", [crate::data_owner::OWNER_KEY])?;
-            conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
-            Ok(())
+            tx.execute("DELETE FROM sync_state WHERE key <> ?1", [crate::data_owner::OWNER_KEY])?;
+            tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
+            for ty in JMAP_STATE_TYPES {
+                tx.execute("INSERT OR IGNORE INTO jmap_state (type, counter) VALUES (?1, 0)", [ty])?;
+            }
+            tx.execute("UPDATE jmap_state SET counter = counter + 1", [])?;
+            tx.execute(
+                "INSERT INTO sync_state (key, value) SELECT ?1 || type, CAST(counter AS TEXT) FROM jmap_state",
+                [JMAP_FLOOR_PREFIX],
+            )?;
+            tx.commit()
         })
     }
 
@@ -4428,6 +4943,7 @@ impl Database {
                 "DELETE FROM message_thread_key;
                  DELETE FROM message_cache;
                  DELETE FROM system_message;
+                 DELETE FROM server_echo;
                  DELETE FROM message_keywords;
                  DELETE FROM message_tag;
                  DELETE FROM custom_tag;
@@ -4441,6 +4957,7 @@ impl Database {
                  DELETE FROM jmap_state;
                  DELETE FROM jmap_change_log;
                  DELETE FROM jmap_blob;
+                 DELETE FROM jmap_submission;
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM outbox;
@@ -5294,8 +5811,14 @@ impl Database {
         Err(last_error)
     }
 
-    pub fn finish_pending_clear(&self, data_dir: &Path) -> Result<bool, String> {
+    pub fn finish_pending_clear(&self, data_dir: &Path, device_linked: bool) -> Result<bool, String> {
         if !Self::clear_pending(data_dir) {
+            return Ok(false);
+        }
+        if device_linked {
+            if let Err(e) = Self::end_pending_clear(data_dir) {
+                tracing::warn!("could not remove the note of an earlier sign-out: {}", e);
+            }
             return Ok(false);
         }
         self.clear_all_user_data()?;
@@ -5371,6 +5894,17 @@ pub struct JmapMailboxRow {
     pub role: Option<String>,
     pub sort_order: i32,
     pub folder_label: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct JmapSubmissionRow {
+    pub id: String,
+    pub email_id: String,
+    pub thread_id: String,
+    pub identity_id: String,
+    pub envelope: String,
+    pub send_at: String,
+    pub undo_status: String,
 }
 
 pub enum AttachmentWrite<'a> {
@@ -6188,6 +6722,177 @@ mod db_tests {
             rows.collect::<Result<Vec<_>, _>>()
         })
         .unwrap()
+    }
+
+    fn note_echo(db: &Database, id: &str, message_id: &str, to: &str, date: &str) {
+        let _ = db.note_server_echo(id, message_id, Some(TOPIC), Some(to), Some(date)).unwrap();
+    }
+
+    fn message_id_of(db: &Database, id: &str) -> (Option<String>, Option<String>) {
+        let msg = db.get_cached_message(id).unwrap().unwrap();
+        let in_headers = msg
+            .raw_headers
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|meta| meta.get("message_id").and_then(|v| v.as_str()).map(str::to_string));
+        let column: Option<String> = db
+            .with_conn(|conn| {
+                conn.query_row("SELECT message_id FROM message_cache WHERE aster_id = ?1", [id], |r| r.get(0))
+            })
+            .unwrap();
+        (column, in_headers)
+    }
+
+    #[test]
+    fn the_servers_copy_of_a_sent_mail_gives_the_sent_copy_its_message_id() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+
+        assert!(db.is_server_echo("echo-1"));
+        let (column, header) = message_id_of(&db, "sent-1");
+        assert_eq!(column.as_deref(), Some("sent-1-id@example.test"));
+        assert_eq!(header.as_deref(), Some("<sent-1-id@example.test>"));
+
+        received(
+            &db,
+            "reply-1",
+            "2026-03-02T09:30:00Z",
+            serde_json::json!({"message_id": "<reply-1@mail.test>", "in_reply_to": "<sent-1-id@example.test>"}),
+        );
+        assert_eq!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"));
+    }
+
+    #[test]
+    fn deleting_the_sent_copy_releases_only_its_own_echo() {
+        for by_uid in [false, true] {
+            let (_d, db) = open_db();
+            for (n, date) in [(1, "2026-03-02T09:00:00Z"), (2, "2026-03-03T09:00:00Z")] {
+                sent(&db, &format!("sent-{n}"), date, serde_json::json!({"message_id": null}));
+                note_echo(&db, &format!("echo-{n}"), &format!("<id-{n}@example.test>"), THEM, date);
+                assert!(db.is_server_echo(&format!("echo-{n}")));
+            }
+            if by_uid {
+                let uid = db.assign_uid_if_missing("sent", "sent-1").unwrap();
+                db.delete_message_by_uid(uid as i64, "sent").unwrap();
+            } else {
+                db.delete_message_by_aster_id("sent-1").unwrap();
+            }
+            assert!(!db.is_server_echo("echo-1"), "by uid: {by_uid}");
+            assert!(db.is_server_echo("echo-2"), "by uid: {by_uid}");
+        }
+    }
+
+    #[test]
+    fn trimming_the_cache_keeps_the_echo_of_a_trimmed_sent_copy_hidden() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        assert_eq!(db.trim_folders_to_newest(0).unwrap(), vec!["sent-1".to_string()]);
+        assert!(db.is_server_echo("echo-1"));
+    }
+
+    #[test]
+    fn an_echo_seen_before_its_sent_copy_is_matched_when_the_sent_copy_arrives() {
+        let (_d, db) = open_db();
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+        assert_eq!(message_id_of(&db, "sent-1").0, None);
+        assert!(!db.is_server_echo("echo-1"));
+
+        assert!(db.adopt_server_echo_for("sent-1").unwrap());
+        assert!(db.is_server_echo("echo-1"));
+        assert_eq!(message_id_of(&db, "sent-1").0.as_deref(), Some("sent-1-id@example.test"));
+        assert!(!db.adopt_server_echo_for("sent-1").unwrap(), "a sent copy takes one echo only");
+    }
+
+    #[test]
+    fn a_sent_copy_that_already_has_a_message_id_keeps_it_and_also_answers_to_the_echoes() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": "<client-chosen@example.test>"}));
+        db.update_message_thread_and_msgid("sent-1", None, Some("client-chosen@example.test")).unwrap();
+        note_echo(&db, "echo-1", "<server-chosen@example.test>", THEM, "2026-03-02T09:00:03Z");
+
+        let (column, header) = message_id_of(&db, "sent-1");
+        assert_eq!(column.as_deref(), Some("client-chosen@example.test"));
+        assert_eq!(header.as_deref(), Some("<client-chosen@example.test>"));
+        received(
+            &db,
+            "reply-1",
+            "2026-03-02T09:30:00Z",
+            serde_json::json!({"message_id": "<reply-1@mail.test>", "in_reply_to": "<server-chosen@example.test>"}),
+        );
+        assert_eq!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"));
+    }
+
+    #[test]
+    fn an_echo_belongs_only_to_the_sent_mail_it_describes() {
+        let cases = [
+            ("another recipient", TOPIC, "carol@example.test", "2026-03-02T09:00:03Z"),
+            ("another subject", "Something else", THEM, "2026-03-02T09:00:03Z"),
+            ("a reply under the subject", "Re: Project question", THEM, "2026-03-02T09:00:03Z"),
+            ("sent long before", TOPIC, THEM, "2026-03-02T09:10:00Z"),
+        ];
+        for (label, subject, to, at) in cases {
+            let (_d, db) = open_db();
+            sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+            assert!(!db.note_server_echo("echo-1", "<other@example.test>", Some(subject), Some(to), Some(at)).unwrap());
+            assert!(!db.is_server_echo("echo-1"), "{}", label);
+            assert_eq!(message_id_of(&db, "sent-1").0, None, "{}", label);
+        }
+    }
+
+    #[test]
+    fn two_echoes_do_not_claim_the_same_sent_copy() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+        sent(&db, "sent-2", "2026-03-02T09:00:50Z", serde_json::json!({"message_id": null}));
+        note_echo(&db, "echo-1", "<first@example.test>", THEM, "2026-03-02T09:00:02Z");
+        note_echo(&db, "echo-2", "<second@example.test>", THEM, "2026-03-02T09:00:52Z");
+
+        assert_eq!(message_id_of(&db, "sent-1").0.as_deref(), Some("first@example.test"));
+        assert_eq!(message_id_of(&db, "sent-2").0.as_deref(), Some("second@example.test"));
+    }
+
+    #[test]
+    fn a_listed_echo_leaves_the_inbox_and_its_replies_join_the_sent_copy() {
+        let (_d, db) = open_db();
+        thread_msg(&db, "echo-1", "inbox", TOPIC, ME, THEM, "2026-03-02T09:00:03Z", serde_json::json!({"message_id": "<sent-1-id@example.test>"}));
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        received(
+            &db,
+            "reply-1",
+            "2026-03-02T09:30:00Z",
+            serde_json::json!({"message_id": "<reply-1@mail.test>", "in_reply_to": "<sent-1-id@example.test>"}),
+        );
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+
+        assert!(db.adopt_server_echo_for("sent-1").unwrap());
+        assert!(db.get_cached_message("echo-1").unwrap().is_none());
+        assert_eq!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"));
+        let (entries, _, _, _) = db.jmap_changes_since("Email", 0).unwrap();
+        assert!(entries.iter().any(|entry| entry.0 == "echo-1" && entry.1 == "destroyed"));
+    }
+
+    #[test]
+    fn an_echo_filed_in_another_folder_stays_there() {
+        let (_d, db) = open_db();
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        thread_msg(&db, "echo-1", "archive", TOPIC, ME, THEM, "2026-03-02T09:00:03Z", serde_json::json!({}));
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+
+        assert!(!db.adopt_server_echo_for("sent-1").unwrap());
+        assert!(!db.is_server_echo("echo-1"));
+        assert!(db.get_cached_message("echo-1").unwrap().is_some());
+    }
+
+    #[test]
+    fn clearing_the_account_forgets_the_echoes() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({"message_id": null}));
+        note_echo(&db, "echo-1", "<sent-1-id@example.test>", THEM, "2026-03-02T09:00:03Z");
+        assert!(db.is_server_echo("echo-1"));
+        db.clear_user_data().unwrap();
+        assert!(!db.is_server_echo("echo-1"));
     }
 
     #[test]
@@ -7678,6 +8383,56 @@ mod db_tests {
         assert!(db.get_sync_state("k").unwrap().is_none());
     }
 
+    #[test]
+    fn repair_cache_moves_every_state_forward() {
+        let (_d, db) = open_db();
+        for _ in 0..3 {
+            let state = db.jmap_state_bump("Email").unwrap();
+            db.jmap_change_log_append("Email", state, "a1", "updated").unwrap();
+        }
+        for _ in 0..2 {
+            let before: Vec<i64> = JMAP_STATE_TYPES.iter().map(|ty| db.jmap_state_get(ty).unwrap()).collect();
+            db.repair_cache().unwrap();
+            for (ty, old) in JMAP_STATE_TYPES.iter().zip(before) {
+                let now = db.jmap_state_get(ty).unwrap();
+                assert!(now > old, "{ty}");
+                assert!(db.jmap_changes_since(ty, old).unwrap().2, "{ty}");
+                assert!(db.jmap_changes_since_whole_states(ty, old, 10).unwrap().2, "{ty}");
+                assert_eq!(db.jmap_changes_since(ty, now).unwrap(), (Vec::new(), now, false, false));
+            }
+        }
+        let repaired = db.jmap_state_get("Email").unwrap();
+        let state = db.jmap_state_bump("Email").unwrap();
+        db.jmap_change_log_append("Email", state, "a2", "created").unwrap();
+        let (entries, _, too_old, _) = db.jmap_changes_since("Email", repaired).unwrap();
+        assert!(!too_old);
+        assert_eq!(entries, vec![("a2".to_string(), "created".to_string())]);
+        assert!(db.jmap_changes_since("Email", repaired - 1).unwrap().2);
+    }
+
+    #[test]
+    fn submissions_are_read_by_id_and_pruned_to_the_newest() {
+        let (_d, db) = open_db();
+        for (id, undo_status) in [("s1", "pending"), ("s2", "final"), ("s3", "final"), ("s4", "final")] {
+            db.jmap_submission_put(&JmapSubmissionRow {
+                id: id.to_string(),
+                email_id: format!("e-{}", id),
+                thread_id: "t".to_string(),
+                identity_id: "i".to_string(),
+                envelope: "{}".to_string(),
+                send_at: "2026-01-01T00:00:00Z".to_string(),
+                undo_status: undo_status.to_string(),
+            })
+            .unwrap();
+        }
+        assert_eq!(db.jmap_submission_get("s3").unwrap().unwrap().email_id, "e-s3");
+        assert!(db.jmap_submission_get("s9").unwrap().is_none());
+        assert!(db.jmap_submission_prune(4).unwrap().is_empty());
+        assert_eq!(db.jmap_submission_prune(2).unwrap(), vec!["s2".to_string()]);
+        let left: Vec<String> = db.jmap_submission_list().unwrap().into_iter().map(|row| row.id).collect();
+        assert_eq!(left, ["s1", "s3", "s4"]);
+    }
+
     fn owner(aster_id: &str, unrecorded: bool) -> OpeningOwner {
         OpeningOwner { aster_id: aster_id.to_string(), unrecorded }
     }
@@ -8058,15 +8813,29 @@ mod db_tests {
         assert!(outcome.is_err());
         assert!(Database::clear_pending(dir.path()));
         assert_eq!(db.count_cached_messages("inbox").unwrap(), 1);
-        assert!(db.finish_pending_clear(dir.path()).is_err());
+        assert!(db.finish_pending_clear(dir.path(), false).is_err());
         assert!(Database::clear_pending(dir.path()));
 
         db.with_conn(|conn| conn.execute_batch("ALTER TABLE outbox_aside RENAME TO outbox;"))
             .unwrap();
-        assert_eq!(db.finish_pending_clear(dir.path()), Ok(true));
+        assert_eq!(db.finish_pending_clear(dir.path(), false), Ok(true));
         assert!(!Database::clear_pending(dir.path()));
         assert_eq!(db.count_cached_messages("inbox").unwrap(), 0);
-        assert_eq!(db.finish_pending_clear(dir.path()), Ok(false));
+        assert_eq!(db.finish_pending_clear(dir.path(), false), Ok(false));
+    }
+
+    #[test]
+    fn a_pending_clear_keeps_the_data_of_a_linked_account() {
+        let (dir, db) = open_db();
+        std::fs::write(dir.path().join(PENDING_CLEAR_MARKER), b"").unwrap();
+        insert(&db, "a1", "inbox");
+
+        assert_eq!(db.finish_pending_clear(dir.path(), true), Ok(false));
+        assert_eq!(db.count_cached_messages("inbox").unwrap(), 1);
+        assert!(!Database::clear_pending(dir.path()));
+
+        assert_eq!(db.finish_pending_clear(dir.path(), false), Ok(false));
+        assert_eq!(db.count_cached_messages("inbox").unwrap(), 1);
     }
 
     #[test]
@@ -8193,12 +8962,12 @@ mod db_tests {
     }
 
     #[test]
-    fn the_not_verified_notice_counts_pending_pins_and_is_shown_once() {
+    fn the_not_verified_notice_lists_pending_pins_and_is_shown_once() {
         use crate::crypto::recipient_trust::{
             RecipientPin, UNVERIFIED_NOTICE_NONE, UNVERIFIED_NOTICE_PENDING, UNVERIFIED_NOTICE_SHOWN,
         };
         let (_d, db) = open_db();
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 0);
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
         for (id, notice) in [
             ("a", UNVERIFIED_NOTICE_PENDING),
             ("b", UNVERIFIED_NOTICE_PENDING),
@@ -8215,11 +8984,91 @@ mod db_tests {
             )
             .unwrap();
         }
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 2);
-        db.recipient_pin_dismiss_unverified_notice().unwrap();
-        assert_eq!(db.recipient_pin_unverified_notice_count().unwrap(), 0);
+        let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+        assert_eq!(shown.len(), 2);
+        db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
         assert_eq!(db.recipient_pin_get("a").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_SHOWN);
         assert_eq!(db.recipient_pin_get("c").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_NONE);
+    }
+
+    fn pin_with_pending_notice(identity: &str) -> crate::crypto::recipient_trust::RecipientPin {
+        crate::crypto::recipient_trust::RecipientPin {
+            identity_fingerprint: identity.to_string(),
+            owner_fingerprint: "owner".to_string(),
+            pq_fingerprint: "pq".to_string(),
+            unverified_notice: crate::crypto::recipient_trust::UNVERIFIED_NOTICE_PENDING,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn dismissing_the_notice_keeps_an_address_added_after_it_was_shown() {
+        use crate::crypto::recipient_trust::{UNVERIFIED_NOTICE_PENDING, UNVERIFIED_NOTICE_SHOWN};
+        let (_d, db) = open_db();
+        db.recipient_pin_put("a", &pin_with_pending_notice("first")).unwrap();
+        let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+        db.recipient_pin_put("b", &pin_with_pending_notice("second")).unwrap();
+
+        db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+        assert_eq!(db.recipient_pin_get("a").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_SHOWN);
+        assert_eq!(db.recipient_pin_get("b").unwrap().unwrap().unverified_notice, UNVERIFIED_NOTICE_PENDING);
+
+        let remaining = db.recipient_pin_unverified_notice_marks().unwrap();
+        assert_eq!(remaining.len(), 1);
+        db.recipient_pin_dismiss_unverified_notice(&[]).unwrap();
+        assert_eq!(db.recipient_pin_unverified_notice_marks().unwrap(), remaining);
+        db.recipient_pin_dismiss_unverified_notice(&remaining).unwrap();
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
+    }
+
+    #[test]
+    fn dismissing_the_notice_keeps_an_address_whose_key_changed_after_it_was_shown() {
+        use crate::crypto::recipient_trust::{RecipientPin, UNVERIFIED_NOTICE_PENDING, UNVERIFIED_NOTICE_SHOWN};
+        let first = pin_with_pending_notice("first");
+        let changes = [
+            RecipientPin { identity_fingerprint: "next".to_string(), ..first.clone() },
+            RecipientPin { owner_fingerprint: "next".to_string(), ..first.clone() },
+            RecipientPin { pq_fingerprint: "next".to_string(), ..first.clone() },
+            RecipientPin { pending_identity: "next".to_string(), ..first.clone() },
+        ];
+        for changed in changes {
+            let (_d, db) = open_db();
+            db.recipient_pin_put("a", &first).unwrap();
+            let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+            db.recipient_pin_put("a", &changed).unwrap();
+
+            db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+            assert_eq!(db.recipient_pin_get("a").unwrap(), Some(changed));
+            assert_eq!(
+                db.recipient_pin_get("a").unwrap().unwrap().unverified_notice,
+                UNVERIFIED_NOTICE_PENDING
+            );
+
+            let shown_again = db.recipient_pin_unverified_notice_marks().unwrap();
+            assert_ne!(shown_again, shown);
+            db.recipient_pin_dismiss_unverified_notice(&shown_again).unwrap();
+            assert_eq!(
+                db.recipient_pin_get("a").unwrap().unwrap().unverified_notice,
+                UNVERIFIED_NOTICE_SHOWN
+            );
+        }
+    }
+
+    #[test]
+    fn sending_with_the_same_keys_does_not_bring_back_a_dismissed_notice() {
+        use crate::crypto::recipient_trust::RecipientPin;
+        let (_d, db) = open_db();
+        let first = pin_with_pending_notice("first");
+        db.recipient_pin_put("a", &first).unwrap();
+        let shown = db.recipient_pin_unverified_notice_marks().unwrap();
+        db.recipient_pin_put(
+            "a",
+            &RecipientPin { opk_seen: true, opk_grace_at: 1_790_000_000, ..first },
+        )
+        .unwrap();
+        db.recipient_pin_dismiss_unverified_notice(&shown).unwrap();
+        assert!(db.recipient_pin_unverified_notice_marks().unwrap().is_empty());
     }
 
     #[test]

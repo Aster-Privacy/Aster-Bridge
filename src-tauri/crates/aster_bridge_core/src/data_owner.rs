@@ -232,7 +232,7 @@ mod tests {
             assert!(!Database::clear_pending(place.dir.path()));
 
             place.db.set_sync_state("cursor", "new").unwrap();
-            assert_eq!(place.db.finish_pending_clear(place.dir.path()), Ok(false));
+            assert_eq!(place.db.finish_pending_clear(place.dir.path(), false), Ok(false));
             assert_eq!(place.take_over(user_id), Ok(false));
             assert_eq!(place.db.get_sync_state("cursor").unwrap().as_deref(), Some("new"));
         }

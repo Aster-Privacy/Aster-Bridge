@@ -25,6 +25,8 @@ use serde_json::{Map, Value};
 use super::vcard_links;
 
 const FOLD_WIDTH: usize = 73;
+const STANDARD_PRONOUNS_PROPERTIES: &[&str] = &["PRONOUNS", "X-PRONOUNS"];
+const BRIDGE_PRONOUNS_PROPERTY: &str = "X-ASTER-PRONOUNS";
 
 pub struct VCardProperty {
     pub group: Option<String>,
@@ -602,9 +604,12 @@ pub fn contact_to_vcard(uid: &str, contact: &Value, revision: &str) -> String {
     );
     push_property(
         &mut out,
-        "X-ASTER-PRONOUNS",
+        BRIDGE_PRONOUNS_PROPERTY,
         &[],
-        &escape_value(string_field(contact, "pronouns")),
+        &escape_value(&vcard_links::clean_text(
+            string_field(contact, "pronouns"),
+            usize::MAX,
+        )),
     );
     if contact
         .get("is_favorite")
@@ -639,6 +644,30 @@ fn set_string(map: &mut Map<String, Value>, key: &str, value: String) {
     }
 }
 
+fn card_pronouns(properties: &[VCardProperty]) -> Option<String> {
+    let values = |names: &[&str]| -> Vec<String> {
+        properties
+            .iter()
+            .filter(|property| names.contains(&property.name.as_str()))
+            .map(|property| vcard_links::clean_text(&unescape_value(&property.value), usize::MAX))
+            .collect()
+    };
+    let mut found = values(STANDARD_PRONOUNS_PROPERTIES);
+    found.extend(values(&[BRIDGE_PRONOUNS_PROPERTY]));
+    let filled = found.iter().position(|value| !value.is_empty());
+    found.into_iter().nth(filled.unwrap_or(0))
+}
+
+pub fn vcard_to_contact_update(text: &str, previous: Option<&str>) -> Map<String, Value> {
+    let mut contact = vcard_to_contact(text);
+    let saved = previous.and_then(|card| card_pronouns(&parse_properties(card)));
+    let received = card_pronouns(&parse_properties(text));
+    if received.is_none() || received == saved {
+        set_string(&mut contact, "pronouns", saved.unwrap_or_default());
+    }
+    contact
+}
+
 pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
     let mut contact = Map::new();
     let mut emails: Vec<Value> = Vec::new();
@@ -654,6 +683,10 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
     let mut formatted_name = String::new();
 
     let properties = parse_properties(text);
+    if let Some(pronouns) = card_pronouns(&properties) {
+        let pronouns = vcard_links::clean_text(&pronouns, vcard_links::MAX_RELATION_VALUE_LENGTH);
+        set_string(&mut contact, "pronouns", pronouns);
+    }
     let mut group_labels: HashMap<String, String> = HashMap::new();
     for property in &properties {
         if property.name != "X-ABLABEL" {
@@ -888,7 +921,6 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
             "X-PHONETIC-LAST-NAME" => {
                 set_string(&mut contact, "phonetic_last_name", value.trim().to_string())
             }
-            "X-ASTER-PRONOUNS" => set_string(&mut contact, "pronouns", value.trim().to_string()),
             "X-ASTER-FAVORITE" => {
                 contact.insert("is_favorite".to_string(), Value::from(value.trim() == "1"));
             }
@@ -1416,5 +1448,145 @@ mod tests {
 
         assert!(!card.contains("\r\nNOTE:pwned"));
         assert!(!parse_properties(&card).iter().any(|p| p.name == "NOTE"));
+    }
+
+    fn pronouns_card(value: &str) -> String {
+        let contact = serde_json::json!({ "first_name": "Ada", "pronouns": value });
+        contact_to_vcard("uid-p", &contact, "rev")
+    }
+
+    #[test]
+    fn pronouns_are_read_from_every_property_name() {
+        for line in [
+            "PRONOUNS:they/them",
+            "X-PRONOUNS:they/them",
+            "X-ASTER-PRONOUNS:they/them",
+            "PRONOUNS;LANGUAGE=en;PREF=1:they/them",
+        ] {
+            let parsed = vcard_to_contact(&card_with(&[line]));
+            assert_eq!(parsed["pronouns"], Value::from("they/them"), "{line}");
+        }
+    }
+
+    #[test]
+    fn standard_pronouns_names_win_over_the_bridge_name() {
+        let parsed = vcard_to_contact(&card_with(&[
+            "PRONOUNS: ",
+            "X-PRONOUNS:she/her",
+            "X-ASTER-PRONOUNS:they/them",
+        ]));
+        assert_eq!(parsed["pronouns"], Value::from("she/her"));
+
+        let previous = pronouns_card("they/them");
+        for edited in ["PRONOUNS:she/her", "X-PRONOUNS:she/her"] {
+            let card = card_with(&["X-ASTER-PRONOUNS:they/them", edited]);
+            assert_eq!(vcard_to_contact(&card)["pronouns"], Value::from("she/her"), "{edited}");
+            let parsed = vcard_to_contact_update(&card, Some(&previous));
+            assert_eq!(parsed["pronouns"], Value::from("she/her"), "{edited}");
+        }
+    }
+
+    #[test]
+    fn a_blank_standard_name_leaves_the_bridge_value() {
+        let card = card_with(&["PRONOUNS:", "X-ASTER-PRONOUNS:they/them"]);
+        let parsed = vcard_to_contact_update(&card, Some(&pronouns_card("they/them")));
+        assert_eq!(parsed["pronouns"], Value::from("they/them"));
+    }
+
+    #[test]
+    fn missing_or_blank_pronouns_stay_absent() {
+        assert!(!vcard_to_contact(&card_with(&[])).contains_key("pronouns"));
+        assert!(!vcard_to_contact(&card_with(&["X-PRONOUNS: \\n "])).contains_key("pronouns"));
+        assert!(!pronouns_card(" \r\n ").contains("PRONOUNS"));
+
+        for previous in [None, Some(pronouns_card(""))] {
+            let parsed = vcard_to_contact_update(&card_with(&[]), previous.as_deref());
+            assert!(!parsed.contains_key("pronouns"));
+        }
+    }
+
+    #[test]
+    fn pronouns_are_kept_when_a_card_has_none_of_the_names() {
+        for saved in ["they/them".to_string(), "a".repeat(260)] {
+            let previous = pronouns_card(&saved);
+            let parsed = vcard_to_contact_update(&card_with(&["NOTE:new"]), Some(&previous));
+            assert_eq!(parsed["pronouns"], Value::from(saved));
+            assert_eq!(parsed["notes"], Value::from("new"));
+        }
+    }
+
+    #[test]
+    fn a_blank_pronouns_field_clears_the_saved_value() {
+        let previous = pronouns_card("they/them");
+        for line in ["PRONOUNS:", "X-PRONOUNS: ", "X-ASTER-PRONOUNS:"] {
+            let parsed = vcard_to_contact_update(&card_with(&[line]), Some(&previous));
+            assert!(!parsed.contains_key("pronouns"), "{line}");
+        }
+    }
+
+    #[test]
+    fn only_pronouns_are_kept_when_a_card_leaves_fields_out() {
+        let contact = serde_json::json!({
+            "first_name": "Ada",
+            "pronouns": "they/them",
+            "company": "Acme",
+            "phonetic_first_name": "Ay-da",
+        });
+        let previous = contact_to_vcard("uid-p", &contact, "rev");
+        let parsed = vcard_to_contact_update(&card_with(&[]), Some(&previous));
+        assert_eq!(parsed["pronouns"], Value::from("they/them"));
+        assert!(!parsed.contains_key("company"));
+        assert!(!parsed.contains_key("phonetic_first_name"));
+    }
+
+    #[test]
+    fn pronouns_round_trip_under_the_current_property_name() {
+        let emoji = "\u{1F308}".repeat(200);
+        for value in [
+            "they/them",
+            "xe, xem; xyr \\ any",
+            "\u{5D4}\u{5D9}\u{5D0}/\u{5D4}\u{5DD}",
+            "they \u{1F3F3}\u{FE0F}\u{200D}\u{1F308}",
+            emoji.as_str(),
+        ] {
+            let card = pronouns_card(value);
+            assert!(card.contains("\r\nX-ASTER-PRONOUNS:"));
+            assert_eq!(vcard_to_contact(&card)["pronouns"], Value::from(value));
+        }
+    }
+
+    #[test]
+    fn pronouns_cannot_add_a_line_or_keep_control_characters() {
+        let card = pronouns_card("they\r\nTEL:+15550100\u{2028}\u{7}x");
+        assert!(!parse_properties(&card).iter().any(|p| p.name == "TEL"));
+        assert!(!card.contains(['\u{2028}', '\u{7}']));
+
+        let parsed = vcard_to_contact(&card_with(&["PRONOUNS:she\\nher\u{7}"]));
+        assert_eq!(parsed["pronouns"], Value::from("she her"));
+    }
+
+    #[test]
+    fn new_pronouns_are_limited_without_splitting_an_emoji() {
+        let line = format!("PRONOUNS:{}", "\u{1F308}".repeat(300));
+        let parsed = vcard_to_contact(&card_with(&[&line]));
+        assert_eq!(parsed["pronouns"], Value::from("\u{1F308}".repeat(200)));
+    }
+
+    #[test]
+    fn longer_saved_pronouns_are_shortened_only_when_edited() {
+        let saved = "a".repeat(260);
+        let previous = pronouns_card(&saved);
+
+        let same = card_with(&[&format!("X-ASTER-PRONOUNS:{saved}"), "NOTE:new"]);
+        let parsed = vcard_to_contact_update(&same, Some(&previous));
+        assert_eq!(parsed["pronouns"], Value::from(saved.clone()));
+        assert_eq!(parsed["notes"], Value::from("new"));
+
+        let edited = card_with(&[&format!("X-ASTER-PRONOUNS:{saved}b")]);
+        let parsed = vcard_to_contact_update(&edited, Some(&previous));
+        assert_eq!(parsed["pronouns"], Value::from("a".repeat(200)));
+
+        let parsed = vcard_to_contact_update(&same, None);
+        assert_eq!(parsed["pronouns"], Value::from("a".repeat(200)));
     }
 }

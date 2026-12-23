@@ -28,7 +28,7 @@ use zeroize::{Zeroize, Zeroizing};
 
 use crate::crypto::address_identity::AddressKeyring;
 use crate::crypto::inbound::decode_pq_decap_key;
-use crate::crypto::key_commitment::message_commitment_holds;
+use crate::crypto::key_commitment::key_commitment_holds;
 use crate::crypto::one_time_prekeys::PrekeySeal;
 use crate::crypto::ratchet::{
     b64_decode, ecdh_p256, hkdf_sha256, jwk_d_bytes, ml_kem768_decapsulate, serialize_bound_header_ad,
@@ -381,23 +381,33 @@ pub fn open_recovery_lane_with(
     String::from_utf8(plaintext.to_vec()).ok().map(Zeroizing::new)
 }
 
+pub fn open_recovery_lane_with_every(
+    lane: &Value,
+    conversation_id: &str,
+    sender_identity_public: &str,
+    candidates: &[LaneCandidate],
+) -> Result<Option<Zeroizing<String>>, crate::crypto::ratchet::AmbiguousOpening> {
+    let rid = json_str(lane, "rid").unwrap_or("");
+    let ordered = candidates
+        .iter()
+        .filter(|c| c.identity_public == rid)
+        .chain(candidates.iter().filter(|c| c.identity_public != rid));
+    crate::crypto::ratchet::single_opening(
+        ordered,
+        |candidate| Ok(open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate)),
+        |first, next| first.as_str() == next.as_str(),
+    )
+}
+
 pub fn open_recovery_lane(
     lane: &Value,
     conversation_id: &str,
     sender_identity_public: &str,
     candidates: &[LaneCandidate],
 ) -> Option<Zeroizing<String>> {
-    let rid = json_str(lane, "rid").unwrap_or("");
-    let ordered = candidates
-        .iter()
-        .filter(|c| c.identity_public == rid)
-        .chain(candidates.iter().filter(|c| c.identity_public != rid));
-    for candidate in ordered {
-        if let Some(opened) = open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate) {
-            return Some(opened);
-        }
-    }
-    None
+    open_recovery_lane_with_every(lane, conversation_id, sender_identity_public, candidates)
+        .ok()
+        .flatten()
 }
 
 fn header_u32(header: &Value, key: &str) -> Option<u32> {
@@ -421,7 +431,7 @@ pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option
         || !(1..=5).contains(&handshake_version)
         || (version < 2 && (handshake_version > 1 || super::mail_legacy_retirement::is_mail_legacy_retired()))
         || (handshake_version == 5 && version < u64::from(RATCHET_HEADER_VERSION_BOUND))
-        || !message_commitment_holds(message_key, recipient.get("kc"), version, handshake_version)
+        || !key_commitment_holds(message_key, recipient.get("kc"))
     {
         return None;
     }
@@ -451,16 +461,30 @@ pub fn decrypt_with_message_key(recipient: &Value, message_key: &[u8]) -> Option
     String::from_utf8(plaintext.to_vec()).ok()
 }
 
+pub fn decrypt_via_every_recovery_lane(
+    recipient: &Value,
+    conversation_id: &str,
+    sender_identity_public: &str,
+    candidates: &[LaneCandidate],
+) -> Result<Option<String>, crate::crypto::ratchet::AmbiguousOpening> {
+    let Some(lane) = recipient.get("recovery") else {
+        return Ok(None);
+    };
+    let message_key = open_recovery_lane_with_every(lane, conversation_id, sender_identity_public, candidates)?
+        .and_then(|encoded| b64_decode(encoded.as_str()).ok())
+        .map(Zeroizing::new);
+    Ok(message_key.and_then(|key| decrypt_with_message_key(recipient, &key)))
+}
+
 pub fn decrypt_via_recovery_lane(
     recipient: &Value,
     conversation_id: &str,
     sender_identity_public: &str,
     candidates: &[LaneCandidate],
 ) -> Option<String> {
-    let lane = recipient.get("recovery")?;
-    let message_key_b64 = open_recovery_lane(lane, conversation_id, sender_identity_public, candidates)?;
-    let message_key = Zeroizing::new(b64_decode(message_key_b64.as_str()).ok()?);
-    decrypt_with_message_key(recipient, &message_key)
+    decrypt_via_every_recovery_lane(recipient, conversation_id, sender_identity_public, candidates)
+        .ok()
+        .flatten()
 }
 
 pub fn valid_escrow_message_id(id: &str) -> bool {
@@ -600,7 +624,9 @@ pub fn normalize_address_ignoring_dots(address: &str) -> String {
 
 fn same_address_ignoring_dots(left: &str, right: &str) -> bool {
     left.rsplit_once('@').is_some_and(|(_, domain)| {
-        domain.eq_ignore_ascii_case("astermail.org") || domain.eq_ignore_ascii_case("aster.cx")
+        ["astermail.org", "aster.cx", "aster.me"]
+            .iter()
+            .any(|shared| domain.eq_ignore_ascii_case(shared))
     })
         && !right.is_empty()
         && normalize_address_ignoring_dots(left) == normalize_address_ignoring_dots(right)
@@ -694,11 +720,16 @@ fn is_bundle_framing(c: char) -> bool {
 
 fn bundle_attachment_manifest(payload: &str) -> Option<Vec<Value>> {
     let Ok(Value::Object(map)) = serde_json::from_str::<Value>(payload) else {
-        return None;
+        return Some(vec![Value::Null]);
     };
+    if map.get("attachment_count").and_then(Value::as_f64) == Some(0.0) {
+        return Some(Vec::new());
+    }
     match map.get(crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD) {
         Some(Value::Array(entries)) => Some(entries.clone()),
-        _ => None,
+        Some(_) => Some(vec![Value::Null]),
+        None if map.contains_key("attachment_count") => Some(vec![Value::Null]),
+        None => None,
     }
 }
 
@@ -807,7 +838,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
             body,
             sender_unverified: false,
             sender_held: false,
-            attachment_manifest: None,
+            attachment_manifest: bundle_payload(decrypted).map(|_| vec![Value::Null]),
             details: None,
         };
     }
@@ -1103,7 +1134,17 @@ mod tests {
         assert!(decrypt_with_message_key(&malformed, &key).is_none());
         let mut null = sealed.clone();
         null["kc"] = Value::Null;
-        assert!(decrypt_with_message_key(&null, &key).is_none());
+        assert_eq!(decrypt_with_message_key(&null, &key).as_deref(), Some("committed"));
+        assert_eq!(decrypt_with_message_key(&sealed, &key).as_deref(), Some("committed"));
+    }
+
+    #[test]
+    fn message_key_decrypt_opens_version_five_messages_without_a_commitment() {
+        let key = [9u8; 32];
+        let mut sealed = sealed_recipient(&key, Some(3), "from a phone");
+        sealed["x3dh_v"] = json!(5);
+        assert_eq!(decrypt_with_message_key(&sealed, &key).as_deref(), Some("from a phone"));
+        sealed["kc"] = json!(b64(&[3u8; 32]));
         assert!(decrypt_with_message_key(&sealed, &key).is_none());
     }
 
@@ -1146,6 +1187,29 @@ mod tests {
         assert!(decrypt_via_recovery_lane(&data, &conversation, "mallory-identity", &candidates).is_none());
         data.as_object_mut().unwrap().remove("recovery");
         assert!(decrypt_via_recovery_lane(&data, &conversation, "alice-identity", &candidates).is_none());
+    }
+
+    #[test]
+    fn recovery_lane_opens_with_a_repeated_candidate() {
+        let recipient = identity();
+        let other = identity();
+        let message_key = [6u8; 32];
+        let conversation = conversation_id("hello@astermail.org", "alice@astermail.org");
+        let mut data = sealed_recipient(&message_key, Some(2), "lane body");
+        data["recovery"] = seal_classical_lane(&recipient, &conversation, "alice-identity", &b64(&message_key));
+        let candidates = vec![
+            classical_candidate(&recipient),
+            classical_candidate(&other),
+            classical_candidate(&recipient),
+        ];
+        assert_eq!(
+            decrypt_via_every_recovery_lane(&data, &conversation, "alice-identity", &candidates),
+            Ok(Some("lane body".to_string()))
+        );
+        assert_eq!(
+            decrypt_via_every_recovery_lane(&data, &conversation, "alice-identity", &candidates[1..2]),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -1548,6 +1612,11 @@ mod tests {
         assert_eq!(direct.len(), 1);
         assert_eq!(direct[0].address, "Jo.Hn@astermail.org");
 
+        let short_domain = json!({ "recipients": { "Jo.Hn@aster.me": { "id": "dotted" } } });
+        let dotted = recipient_attempts(&short_domain, "john@aster.me", &[]);
+        assert_eq!(dotted.len(), 1);
+        assert_eq!(dotted[0].address, "Jo.Hn@aster.me");
+
         let exact = recipient_attempts(&ratchet, "ALIAS@astermail.org", &[]);
         assert_eq!(exact.len(), 1);
         assert_eq!(exact[0].data["id"], "alias");
@@ -1746,7 +1815,16 @@ hello", marked_header).as_bytes(), &escrow_aad_v3(dedupe));
         let wrapped = wrap_subject_bundle("x", "y", &[]);
         assert_eq!(extract_subject_bundle(&wrapped).attachment_manifest, Some(Vec::new()));
         let not_a_list = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_manifest\":{}}");
-        assert_eq!(not_a_list.attachment_manifest, None);
+        assert_eq!(not_a_list.attachment_manifest, Some(vec![Value::Null]));
+        let counted = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_count\":0}");
+        assert_eq!(counted.attachment_manifest, Some(Vec::new()));
+        let unlisted = extract_subject_bundle("\u{1}ASTER_BUNDLE_V2\u{1}{\"s\":\"x\",\"b\":\"y\",\"attachment_count\":2}");
+        assert_eq!(unlisted.attachment_manifest, Some(vec![Value::Null]));
+        for incomplete in ["{\"s\":\"x\"}", "{\"s\":\"x\",\"b\":"] {
+            let opened = extract_subject_bundle(&format!("\u{1}ASTER_BUNDLE_V2\u{1}{incomplete}"));
+            assert_eq!(opened.attachment_manifest, Some(vec![Value::Null]));
+        }
+        assert_eq!(extract_subject_bundle("plain body").attachment_manifest, None);
     }
 
     const DETAILS_FIXTURE: &str = "{\"v\":1,\"from_name\":\"Ana Real\",\"to\":[{\"name\":\"\",\"email\":\"bo@astermail.org\"},{\"name\":\"Cy Real\",\"email\":\"cy@astermail.org\"}],\"cc\":[{\"name\":\"Di Real\",\"email\":\"di@astermail.org\"}],\"sent_at\":\"2026-11-12T10:15:00.000Z\"}";

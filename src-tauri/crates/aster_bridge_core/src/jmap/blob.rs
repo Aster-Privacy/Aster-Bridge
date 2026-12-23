@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 use axum::body::Bytes;
+use axum::extract::rejection::BytesRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -13,20 +14,37 @@ use axum::Json;
 use serde_json::json;
 
 use super::auth::AuthedAccount;
+use super::dispatcher::{limit_problem, problem_details, problem_response};
 use super::mime;
 use super::server::AppState;
+
+pub const MAX_SIZE_UPLOAD: usize = 50_000_000;
+
+fn problem(status: StatusCode, detail: &str) -> Response {
+    let body = problem_details(status, "about:blank", detail);
+    problem_response(status, &body)
+}
 
 pub async fn upload(
     _auth: AuthedAccount,
     Path(account_id): Path<String>,
     State(state): State<AppState>,
     headers: HeaderMap,
-    body: Bytes,
+    body: Result<Bytes, BytesRejection>,
 ) -> Response {
     let expected = state.ctx.account_id().await;
     if account_id != expected {
-        return (StatusCode::NOT_FOUND, "unknown account").into_response();
+        return problem(StatusCode::NOT_FOUND, "unknown account");
     }
+    let body = match body {
+        Ok(body) => body,
+        Err(rejection) if rejection.status() == StatusCode::PAYLOAD_TOO_LARGE => {
+            let status = StatusCode::PAYLOAD_TOO_LARGE;
+            let detail = "the upload is larger than the server is willing to accept";
+            return problem_response(status, &limit_problem(status, "maxSizeUpload", detail));
+        }
+        Err(_) => return problem(StatusCode::BAD_REQUEST, "the upload could not be read"),
+    };
     let requested_type = headers
         .get(header::CONTENT_TYPE)
         .and_then(|v| v.to_str().ok())
@@ -43,7 +61,7 @@ pub async fn upload(
                 .db
                 .jmap_blob_put(&blob_id, &body, Some(requested_type.as_str()))
             {
-                return (StatusCode::INTERNAL_SERVER_ERROR, e).into_response();
+                return problem(StatusCode::INTERNAL_SERVER_ERROR, &e);
             }
             requested_type
         }
@@ -80,7 +98,7 @@ pub async fn download(
 ) -> Response {
     let expected = state.ctx.account_id().await;
     if account_id != expected {
-        return (StatusCode::NOT_FOUND, "unknown account").into_response();
+        return problem(StatusCode::NOT_FOUND, "unknown account");
     }
     let query = query.map(|Query(q)| q).unwrap_or_default();
     let accept = requested_type(&query);
@@ -106,7 +124,7 @@ pub async fn download(
                 return respond(att.data, &ct, &name);
             }
         }
-        return (StatusCode::NOT_FOUND, "blob not found").into_response();
+        return problem(StatusCode::NOT_FOUND, "blob not found");
     }
 
     if let Ok(Some(m)) = state.ctx.db.get_cached_message(&blob_id) {
@@ -114,7 +132,7 @@ pub async fn download(
             return attachments_unavailable();
         }
         let Ok(Some(m)) = state.ctx.db.get_cached_message(&blob_id) else {
-            return (StatusCode::NOT_FOUND, "blob not found").into_response();
+            return problem(StatusCode::NOT_FOUND, "blob not found");
         };
         let attachments = if m.attachments_state == crate::db::ATTACHMENTS_STORED {
             state.ctx.db.get_message_attachments(&m.aster_id).unwrap_or_default()
@@ -125,7 +143,15 @@ pub async fn download(
         return respond(body, "message/rfc822", &name);
     }
 
-    (StatusCode::NOT_FOUND, "blob not found").into_response()
+    if let Some(aster_id) = parse_body_blob_id(&blob_id) {
+        if let Ok(Some(m)) = state.ctx.db.get_cached_message(aster_id) {
+            let (text, is_html) = mime::text_part(&m);
+            let content_type = if is_html { "text/html; charset=utf-8" } else { "text/plain; charset=utf-8" };
+            return respond(text.into_bytes(), content_type, &name);
+        }
+    }
+
+    problem(StatusCode::NOT_FOUND, "blob not found")
 }
 
 async fn attachments_ready(state: &AppState, aster_id: &str) -> bool {
@@ -139,12 +165,15 @@ async fn attachments_ready(state: &AppState, aster_id: &str) -> bool {
 fn attachments_unavailable() -> Response {
     let mut h = HeaderMap::new();
     h.insert(header::RETRY_AFTER, HeaderValue::from_static("60"));
-    (
-        StatusCode::SERVICE_UNAVAILABLE,
-        h,
+    let status = StatusCode::SERVICE_UNAVAILABLE;
+    let body = problem_details(
+        status,
+        "about:blank",
         "the attachments of this message could not be downloaded; try again later",
-    )
-        .into_response()
+    );
+    let mut response = problem_response(status, &body);
+    response.headers_mut().extend(h);
+    response
 }
 
 pub fn attachment_blob_id(aster_id: &str, seq: i64) -> String {
@@ -157,6 +186,14 @@ pub fn parse_attachment_blob_id(blob_id: &str) -> Option<(&str, i64)> {
         return None;
     }
     Some((aster_id, seq.parse().ok()?))
+}
+
+pub fn body_blob_id(aster_id: &str) -> String {
+    format!("{}_body", aster_id)
+}
+
+pub fn parse_body_blob_id(blob_id: &str) -> Option<&str> {
+    blob_id.strip_suffix("_body").filter(|id| !id.is_empty())
 }
 
 fn build_blob_response(data: Vec<u8>, content_type: &str, name: &str) -> Response {
@@ -253,6 +290,15 @@ fn sha256_hex(b: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_body_of_a_message_has_a_blob_id_of_its_own() {
+        assert_eq!(body_blob_id("msg-1"), "msg-1_body");
+        assert_eq!(parse_body_blob_id("msg-1_body"), Some("msg-1"));
+        assert_eq!(parse_body_blob_id("msg-1"), None);
+        assert_eq!(parse_body_blob_id("_body"), None);
+        assert_eq!(parse_attachment_blob_id("msg-1_body"), None);
+    }
 
     #[test]
     fn a_blob_response_cannot_run_as_a_page_on_the_local_origin() {

@@ -2487,3 +2487,11 @@ async fn files_that_are_not_downloaded_yet_still_count() {
     let with = office.ok("search_mail", json!({"has_attachment": true})).await;
     assert!(with.contains("[m1]"), "{with}");
 }
+
+#[test]
+fn a_limited_account_is_told_why_its_email_was_not_sent() {
+    for reason in [crate::error::SENDING_LIMITED_TEXT, crate::error::SENDING_LIMITED_VERIFY_TEXT] {
+        let error = crate::error::BridgeError::SendingLimited(reason.to_string());
+        assert_eq!(changes::send_problem(&error), format!("The email wasn't sent. {reason}"));
+    }
+}

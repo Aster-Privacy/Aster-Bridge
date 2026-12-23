@@ -1486,7 +1486,9 @@ pub(super) async fn send_file(
 pub(super) fn send_problem(error: &BridgeError) -> String {
     match error {
         BridgeError::PlanUpgradeRequired(_) => "Your plan doesn't include this. The email wasn't sent.".into(),
-        BridgeError::MessageTooLarge(reason) | BridgeError::RecipientKey(reason) => {
+        BridgeError::MessageTooLarge(reason)
+        | BridgeError::RecipientKey(reason)
+        | BridgeError::SendingLimited(reason) => {
             let reason = crate::protocol_text::response_text(reason);
             format!("The email wasn't sent. {}", text::line(&reason, 300))
         }

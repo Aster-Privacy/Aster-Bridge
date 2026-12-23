@@ -198,7 +198,7 @@ struct BridgeStatusResponse {
     import_progress: Option<imap::append::ImportProgress>,
     port_conflict: Option<PortConflict>,
     insecure_sign_in: Option<sign_in_notice::InsecureSignIn>,
-    unverified_recipient_keys: i64,
+    unverified_recipient_keys: Vec<String>,
     update_required: bool,
     activates_at: Option<String>,
     activation_pending: bool,
@@ -321,7 +321,7 @@ async fn get_bridge_status(state: State<'_, AppState>) -> Result<BridgeStatusRes
         import_progress: imap::append::current_import_progress(),
         port_conflict: guard.port_conflict.clone(),
         insecure_sign_in: sign_in_notice::last_insecure(),
-        unverified_recipient_keys: guard.db.recipient_pin_unverified_notice_count().unwrap_or(0),
+        unverified_recipient_keys: guard.db.recipient_pin_unverified_notice_marks().unwrap_or_default(),
         update_required: aster_bridge_core::account_state::current()
             == aster_bridge_core::account_state::AccountState::UpdateRequired,
         activates_at: guard_status::held_activation(&guard.config.data_dir, connected),
@@ -666,6 +666,52 @@ async fn clear_signed_out_storage(db: &db::Database, data_dir: &std::path::Path)
     aster_bridge_core::guard::pending::clear(data_dir);
     forget_ai_app_keys(data_dir);
     cleared
+}
+
+fn finish_earlier_sign_out(
+    db: &db::Database,
+    data_dir: &std::path::Path,
+    device_linked: bool,
+) -> Result<(), String> {
+    match db.finish_pending_clear(data_dir, device_linked) {
+        Ok(true) => {
+            tracing::info!("finished clearing user data left by an earlier sign-out");
+            Ok(())
+        }
+        Ok(false) => Ok(()),
+        Err(e) => {
+            tracing::error!("stored user data is still waiting to be cleared: {}", e);
+            Err("user_data_not_cleared".to_string())
+        }
+    }
+}
+
+#[test]
+fn a_new_sign_in_starts_only_after_an_earlier_sign_out_is_finished() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = db::Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+    db.set_sync_state("cursor", "earlier").unwrap();
+    let note = dir.path().join("user_data_clear_pending");
+    std::fs::write(&note, b"").unwrap();
+
+    db.with_conn(|conn| conn.execute_batch("ALTER TABLE outbox RENAME TO outbox_aside;"))
+        .unwrap();
+    assert_eq!(
+        finish_earlier_sign_out(&db, dir.path(), false),
+        Err("user_data_not_cleared".to_string())
+    );
+    assert!(note.exists());
+
+    db.with_conn(|conn| conn.execute_batch("ALTER TABLE outbox_aside RENAME TO outbox;"))
+        .unwrap();
+    assert_eq!(finish_earlier_sign_out(&db, dir.path(), false), Ok(()));
+    assert!(!note.exists());
+    assert!(db.get_sync_state("cursor").unwrap().is_none());
+
+    db.set_sync_state("cursor", "current").unwrap();
+    assert_eq!(finish_earlier_sign_out(&db, dir.path(), true), Ok(()));
+    assert_eq!(finish_earlier_sign_out(&db, dir.path(), false), Ok(()));
+    assert_eq!(db.get_sync_state("cursor").unwrap().as_deref(), Some("current"));
 }
 
 #[tokio::test]
@@ -1054,6 +1100,11 @@ async fn get_setup_code(state: State<'_, AppState>) -> Result<SetupCodeResponse,
     let mut guard = state.0.lock().await;
     guard_status::SIGN_IN_GENERATION.advance();
     guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
+    finish_earlier_sign_out(
+        &guard.db,
+        &guard.config.data_dir,
+        guard.identity.device_id.is_some(),
+    )?;
     let code = ops::request_device_code(
         &guard.client,
         &guard.identity,
@@ -2374,9 +2425,12 @@ fn dismiss_insecure_sign_in(seq: u64) {
 }
 
 #[tauri::command]
-async fn dismiss_unverified_recipient_keys(state: State<'_, AppState>) -> Result<(), String> {
+async fn dismiss_unverified_recipient_keys(
+    state: State<'_, AppState>,
+    shown: Vec<String>,
+) -> Result<(), String> {
     let db = state.0.lock().await.db.clone();
-    db.recipient_pin_dismiss_unverified_notice()
+    db.recipient_pin_dismiss_unverified_notice(&shown)
 }
 
 #[tauri::command]
@@ -2922,17 +2976,6 @@ fn main() {
             }
         };
 
-        match db.finish_pending_clear(&cfg.data_dir) {
-            Ok(true) => tracing::info!("finished clearing user data left by an earlier sign-out"),
-            Ok(false) => {}
-            Err(e) => tracing::error!("stored user data is still waiting to be cleared: {}", e),
-        }
-        if aster_bridge_core::guard::pending::load(&cfg.data_dir).is_some() {
-            if let Err(e) = data_owner::settle(&db, &cfg.data_dir) {
-                tracing::warn!("the owner of the stored data could not be read: {}", e);
-            }
-        }
-
         let mut identity_attempt: u32 = 0;
         let identity = loop {
             identity_attempt = identity_attempt.saturating_add(1);
@@ -2959,6 +3002,13 @@ fn main() {
                 },
             }
         };
+
+        let _ = finish_earlier_sign_out(&db, &cfg.data_dir, identity.device_id.is_some());
+        if aster_bridge_core::guard::pending::load(&cfg.data_dir).is_some() {
+            if let Err(e) = data_owner::settle(&db, &cfg.data_dir) {
+                tracing::warn!("the owner of the stored data could not be read: {}", e);
+            }
+        }
 
         let client = Arc::new(api_client::ApiClient::new());
         let shared_db = Arc::new(db);

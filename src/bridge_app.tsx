@@ -23,12 +23,15 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, ArrowRightStartOnRectangleIcon, QuestionMarkCircleIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, ChatBubbleLeftRightIcon, UserGroupIcon, TagIcon, KeyIcon } from "@heroicons/react/24/outline";
+import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, ChatBubbleLeftRightIcon, UserGroupIcon, TagIcon, KeyIcon } from "@heroicons/react/24/outline";
 import {
   AdjustmentsHorizontalIcon as AdjustmentsHorizontalSolidIcon,
   ChatBubbleLeftRightIcon as ChatBubbleLeftRightSolidIcon,
   Cog6ToothIcon as Cog6ToothSolidIcon,
   KeyIcon as KeySolidIcon,
+  ArrowRightStartOnRectangleIcon as SolidArrowRightStartOnRectangleIcon,
+  ExclamationTriangleIcon as SolidExclamationTriangleIcon,
+  QuestionMarkCircleIcon as SolidQuestionMarkCircleIcon,
 } from "@heroicons/react/24/solid";
 import i18next from "./i18n";
 import * as api from "@/api";
@@ -63,6 +66,7 @@ import { notify_native, should_notify_activation } from "@/notify";
 import { GuardPendingPanel } from "./guard_pending_panel";
 import { ReconnectingPanel } from "./reconnecting_panel";
 import { choose_link_view, type LinkAttention } from "@/lib/link_view";
+import { hide_dismissed_keys } from "@/lib/key_notice";
 import { BridgeWordmark } from "./bridge_wordmark";
 import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
@@ -1089,6 +1093,18 @@ function SidebarNavButton({
   );
 }
 
+function AccountMenuInfoIcon() {
+  return (
+    <svg aria-hidden="true" fill="currentColor" viewBox="0 0 24 24">
+      <path
+        clipRule="evenodd"
+        d="M12 2.25a9.75 9.75 0 1 0 0 19.5 9.75 9.75 0 0 0 0-19.5Zm0 4a1.35 1.35 0 1 0 0 2.7 1.35 1.35 0 0 0 0-2.7Zm0 4a1.1 1.1 0 0 0-1.1 1.1v5.3a1.1 1.1 0 1 0 2.2 0v-5.3a1.1 1.1 0 0 0-1.1-1.1Z"
+        fillRule="evenodd"
+      />
+    </svg>
+  );
+}
+
 function AccountMenu({
   email,
   display_address,
@@ -1110,6 +1126,7 @@ function AccountMenu({
   const [show_menu, set_show_menu] = useState(false);
   const [show_sign_out_modal, set_show_sign_out_modal] = useState(false);
   const [greeting, set_greeting] = useState("");
+  const [app_version, set_app_version] = useState("");
   const menu_ref = useRef<HTMLDivElement>(null);
   const pointer_close_ref = useRef(false);
   const shown_address = display_address?.address ?? email;
@@ -1134,6 +1151,11 @@ function AccountMenu({
     const key = account_menu_greeting_key(new Date().getHours());
     set_greeting(t("greeting_with_comma", { greeting: t(key) }));
   }, [show_menu, t]);
+
+  useEffect(() => {
+    if (!show_menu || app_version) return;
+    import("@tauri-apps/api/app").then(({ getVersion }) => getVersion()).then(set_app_version).catch(() => {});
+  }, [show_menu, app_version]);
 
   const copy_email = (value: string | null) => {
     if (!value) return;
@@ -1180,15 +1202,20 @@ function AccountMenu({
           }}
           onPointerDownOutside={() => { pointer_close_ref.current = true; }}
         >
+          <div className="account_menu_logo">
+            <BridgeWordmark />
+          </div>
           <div className="account_menu_card rounded-[18px] px-4 py-4">
             <div className="flex items-center gap-3.5">
-              <UserAvatar
-                email={email || ""}
-                profile_picture={profile_picture}
-                profile_color={profile_color}
-                display_name={display_name}
-                size={48}
-              />
+              <span className={plan_tier ? "plan_ring" : "inline-flex leading-none flex-shrink-0"}>
+                <UserAvatar
+                  email={email || ""}
+                  profile_picture={profile_picture}
+                  profile_color={profile_color}
+                  display_name={display_name}
+                  size={48}
+                />
+              </span>
               <div className="flex flex-col min-w-0 flex-1 gap-0.5">
                 <span className="text-[12px] leading-tight" style={{ color: "var(--text-muted)" }}>
                   {greeting}
@@ -1209,9 +1236,10 @@ function AccountMenu({
                   />
                 </span>
                 <button
-                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
+                  aria-label={shown_address ? `${shown_address}, ${t("copy")}` : undefined}
+                  className="text-[12px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
                   style={{ color: "var(--text-muted)" }}
-                  title={t("copy_address")}
+                  title={shown_address ?? undefined}
                   type="button"
                   onClick={() => copy_email(shown_address)}
                 >
@@ -1219,9 +1247,10 @@ function AccountMenu({
                 </button>
                 {signs_in_as && (
                   <button
-                    className="text-[11px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)] active:opacity-70"
+                    aria-label={`${t("signs_in_as", { email: signs_in_as })}, ${t("copy")}`}
+                    className="text-[11px] leading-tight truncate text-start transition-colors hover:text-[var(--text-secondary)]"
                     style={{ color: "var(--text-muted)" }}
-                    title={t("copy_address")}
+                    title={t("signs_in_as", { email: signs_in_as })}
                     type="button"
                     onClick={() => copy_email(signs_in_as)}
                   >
@@ -1241,37 +1270,47 @@ function AccountMenu({
           </div>
 
           <div className="mt-2 flex flex-col gap-2">
-            <button
-              className="account_menu_tile"
-              type="button"
-              onClick={() => open_menu_link(HELP_CENTER_URL)}
-            >
-              <span className="account_menu_tile_icon">
-                <QuestionMarkCircleIcon className="w-[18px] h-[18px]" />
-              </span>
-              <span className="account_menu_tile_label">{t("help_center")}</span>
-            </button>
-            <button
-              className="account_menu_tile"
-              type="button"
-              onClick={() => open_menu_link(REPORT_BUG_URL)}
-            >
-              <span className="account_menu_tile_icon">
-                <ExclamationTriangleIcon className="w-[18px] h-[18px]" />
-              </span>
-              <span className="account_menu_tile_label">{t("report_bug")}</span>
-            </button>
-            <button
-              className="account_menu_tile"
-              type="button"
-              onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
-            >
-              <span className="account_menu_tile_icon">
-                <ArrowRightStartOnRectangleIcon className="w-[18px] h-[18px]" />
-              </span>
-              <span className="account_menu_tile_label">{t("sign_out")}</span>
-            </button>
+            <div className="account_menu_group">
+              <button
+                className="account_menu_tile"
+                type="button"
+                onClick={() => open_menu_link(HELP_CENTER_URL)}
+              >
+                <span className="account_menu_tile_icon">
+                  <SolidQuestionMarkCircleIcon className="w-[18px] h-[18px]" />
+                </span>
+                <span className="account_menu_tile_label">{t("help_center")}</span>
+              </button>
+              <button
+                className="account_menu_tile"
+                type="button"
+                onClick={() => open_menu_link(REPORT_BUG_URL)}
+              >
+                <span className="account_menu_tile_icon">
+                  <SolidExclamationTriangleIcon className="w-[18px] h-[18px]" />
+                </span>
+                <span className="account_menu_tile_label">{t("report_bug")}</span>
+              </button>
+            </div>
+            <div className="account_menu_group">
+              <button
+                className="account_menu_tile account_menu_tile_danger"
+                type="button"
+                onClick={() => { set_show_menu(false); set_show_sign_out_modal(true); }}
+              >
+                <span className="account_menu_tile_icon">
+                  <SolidArrowRightStartOnRectangleIcon className="w-[18px] h-[18px] stroke-current stroke-[0.85]" />
+                </span>
+                <span className="account_menu_tile_label">{t("sign_out")}</span>
+              </button>
+            </div>
           </div>
+          {app_version && (
+            <p className="account_menu_version">
+              <AccountMenuInfoIcon />
+              <span dir="ltr">{`${t("app_name")} ${app_version}`}</span>
+            </p>
+          )}
         </PopoverContent>
       </Popover>
       <Modal open={show_sign_out_modal} on_close={() => set_show_sign_out_modal(false)}>
@@ -3232,8 +3271,8 @@ export function BridgeApp() {
   const [port_conflict, set_port_conflict] = useState<PortConflict | null>(null);
   const [insecure_sign_in, set_insecure_sign_in] = useState<InsecureSignIn | null>(null);
   const dismissed_insecure_seq = useRef(0);
-  const [unverified_recipient_keys, set_unverified_recipient_keys] = useState(0);
-  const unverified_keys_dismissed = useRef(false);
+  const [unverified_recipient_keys, set_unverified_recipient_keys] = useState<string[]>([]);
+  const dismissed_recipient_keys = useRef<ReadonlySet<string>>(new Set());
   const update_required_shown = useRef(false);
   const sign_in_again_shown = useRef(false);
   const was_guard_pending = useRef(false);
@@ -3266,10 +3305,10 @@ export function BridgeApp() {
     set_insecure_sign_in(null);
   }, [insecure_sign_in]);
   const handle_dismiss_unverified_recipient_keys = useCallback(() => {
-    unverified_keys_dismissed.current = true;
-    set_unverified_recipient_keys(0);
-    api.dismiss_unverified_recipient_keys().catch(() => {});
-  }, []);
+    dismissed_recipient_keys.current = new Set([...dismissed_recipient_keys.current, ...unverified_recipient_keys]);
+    set_unverified_recipient_keys([]);
+    api.dismiss_unverified_recipient_keys(unverified_recipient_keys).catch(() => {});
+  }, [unverified_recipient_keys]);
   const handle_dismiss_import = useCallback(() => {
     set_import_progress(prev => {
       if (prev) import_dismissed.current = prev.started_at_ms;
@@ -3336,8 +3375,9 @@ export function BridgeApp() {
             ? state.insecure_sign_in
             : null,
         );
-        if (state.unverified_recipient_keys === 0) unverified_keys_dismissed.current = false;
-        set_unverified_recipient_keys(unverified_keys_dismissed.current ? 0 : state.unverified_recipient_keys);
+        const key_notice = hide_dismissed_keys(state.unverified_recipient_keys, dismissed_recipient_keys.current);
+        dismissed_recipient_keys.current = key_notice.dismissed;
+        set_unverified_recipient_keys(key_notice.visible);
         apply_import_progress(state.import_progress);
         set_was_enrolled(true);
         sync_theme();
@@ -3766,7 +3806,7 @@ export function BridgeApp() {
         import_progress={import_progress} on_dismiss_import={handle_dismiss_import}
         port_conflict={port_conflict} on_use_alternate_ports={handle_use_alternate_ports}
         insecure_sign_in={insecure_sign_in} on_dismiss_insecure_sign_in={handle_dismiss_insecure_sign_in}
-        unverified_recipient_keys={unverified_recipient_keys} on_dismiss_unverified_recipient_keys={handle_dismiss_unverified_recipient_keys}
+        unverified_recipient_keys={unverified_recipient_keys.length} on_dismiss_unverified_recipient_keys={handle_dismiss_unverified_recipient_keys}
       />
       <Modal open={!!provision_label} on_close={cancel_provision}>
         <p className="text-base font-semibold text-txt-primary">{i18next.t("provision_title")}</p>
