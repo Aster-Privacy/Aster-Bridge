@@ -417,6 +417,12 @@ pub(super) struct Declared {
     pub(super) valid: bool,
 }
 
+impl Declared {
+    pub(super) fn is_important(&self) -> bool {
+        self.important
+    }
+}
+
 pub(super) type Declarations = HashMap<&'static str, Declared>;
 
 const TOLD_APART: &[&str] = &[
@@ -768,7 +774,7 @@ fn size_in(font: &str) -> &str {
     }
 }
 
-fn measure(value: &str) -> Option<(f64, &str)> {
+pub(super) fn measure(value: &str) -> Option<(f64, &str)> {
     if is_worked_out(value) {
         let mut sum = Sum { rest: value, depth: 0 };
         return sum.value().filter(|_| sum.rest.trim().is_empty());
@@ -848,7 +854,7 @@ fn pixels(value: &str) -> Option<f64> {
     measure(value).map(in_pixels)
 }
 
-fn in_pixels((number, unit): (f64, &str)) -> f64 {
+pub(super) fn in_pixels((number, unit): (f64, &str)) -> f64 {
     let each = match unit {
         "em" | "rem" | "pc" | "lh" | "rlh" | "ic" => 16.0,
         "ex" | "ch" | "cap" => 8.0,

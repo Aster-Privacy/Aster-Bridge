@@ -74,6 +74,7 @@ struct Reading<'b, 'o> {
     book: &'b Book,
     output: &'o mut Output,
     hidden_columns: Vec<bool>,
+    are_columns_hidden: bool,
     column_ranges: usize,
     is_sheet_hidden: bool,
     is_row_hidden: bool,
@@ -322,8 +323,10 @@ impl Book {
 }
 
 impl Reading<'_, '_> {
-    fn hide_columns(&mut self, tag: &Tag) -> Result<(), Problem> {
-        if !is_set(tag, "hidden") && !is_zero(tag, "width") {
+    fn set_columns(&mut self, tag: &Tag) -> Result<(), Problem> {
+        let has_no_width = is_zero(tag, "width") || self.are_columns_hidden && tag.own("width").is_none();
+        let is_hidden = is_set(tag, "hidden") || has_no_width;
+        if is_hidden == self.are_columns_hidden {
             return Ok(());
         }
         self.column_ranges += 1;
@@ -333,7 +336,7 @@ impl Reading<'_, '_> {
         let end = |name: &str| tag.own(name).and_then(|at| at.parse::<usize>().ok()).unwrap_or_default();
         let last = end("max").min(MOST_COLUMNS);
         for column in end("min").max(1)..=last {
-            self.hidden_columns[column - 1] = true;
+            self.hidden_columns[column - 1] = is_hidden;
         }
         Ok(())
     }
@@ -394,7 +397,11 @@ impl Reading<'_, '_> {
 
     fn open(&mut self, tag: &Tag, xml: &mut Xml<'_>) -> Result<(), Problem> {
         match tag.name.as_str() {
-            "col" => self.hide_columns(tag)?,
+            "sheetFormatPr" if !self.are_columns_hidden && is_zero(tag, "defaultColWidth") => {
+                self.are_columns_hidden = true;
+                self.hidden_columns.fill(true);
+            }
+            "col" => self.set_columns(tag)?,
             "row" => {
                 self.is_row_hidden = is_set(tag, "hidden") || is_zero(tag, "ht");
                 self.next_column = 0;
@@ -523,6 +530,7 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             book: &book,
             output: &mut output,
             hidden_columns: vec![false; MOST_COLUMNS],
+            are_columns_hidden: false,
             column_ranges: 0,
             is_sheet_hidden: sheet.is_hidden,
             is_row_hidden: false,
