@@ -2318,7 +2318,8 @@ async fn an_email_the_server_wants_again_stays_unsent_once_access_ends() {
 #[tokio::test]
 async fn a_document_stored_as_part_of_the_text_is_still_forwarded() {
     let office = office().await;
-    office.put(LETTER);
+    let body = "<p>Soup <img src=\"cid:logo.png%40friends.test\"></p>";
+    office.put_with(Letter { body, ..LETTER }, json!({"is_html": true}));
     let file = |seq, name: &str, content_type: &str| CachedAttachment {
         seq,
         name: name.to_string(),
@@ -2353,4 +2354,56 @@ async fn a_document_stored_as_part_of_the_text_is_still_forwarded() {
         .ok("search_mail", json!({"has_attachment": true}))
         .await;
     assert!(found.contains("[m1]"), "{found}");
+}
+
+#[tokio::test]
+async fn a_picture_the_text_never_shows_is_an_attachment() {
+    for content_id in [None, Some("<photo@friends.test>".to_string())] {
+        let office = office().await;
+        office.put(LETTER);
+        let photo = CachedAttachment {
+            seq: 0,
+            name: "photo.jpg".to_string(),
+            content_type: "image/jpeg".to_string(),
+            content_id,
+            is_inline: true,
+            size: 4,
+            data: b"Soup".to_vec(),
+        };
+        office.db.replace_message_attachments("m1", &[photo]).unwrap();
+        let shown = office.ok("read_message", json!({"message_id": "m1"})).await;
+        assert!(shown.contains("photo.jpg"), "{shown}");
+        let found = office.ok("search_mail", json!({"has_attachment": true})).await;
+        assert!(found.contains("[m1]"), "{found}");
+        let call = office.start(
+            "forward_message",
+            json!({"message_id": "m1", "to": ["rosa@friends.test"]}),
+        );
+        let question = office.reply_to_question(true, false).await.to_string();
+        assert!(question.contains("photo.jpg"), "{question}");
+        let reply = Office::finish(call).await;
+        assert!(!reply.failed, "{}", reply.text);
+        assert_eq!(office.sent()[0]["attachments"].as_array().unwrap().len(), 1);
+    }
+}
+
+#[tokio::test]
+async fn a_picture_the_text_shows_is_not_an_attachment() {
+    let office = office().await;
+    let body = "<p>Soup <img src=\"CID:Logo@friends.test\"></p>";
+    office.put_with(Letter { body, ..LETTER }, json!({"is_html": true}));
+    let logo = CachedAttachment {
+        seq: 0,
+        name: "logo.png".to_string(),
+        content_type: "image/png".to_string(),
+        content_id: Some("<logo@friends.test>".to_string()),
+        is_inline: true,
+        size: 4,
+        data: b"Soup".to_vec(),
+    };
+    office.db.replace_message_attachments("m1", &[logo]).unwrap();
+    let shown = office.ok("read_message", json!({"message_id": "m1"})).await;
+    assert!(!shown.contains("logo.png"), "{shown}");
+    let found = office.ok("search_mail", json!({"has_attachment": true})).await;
+    assert!(!found.contains("[m1]"), "{found}");
 }

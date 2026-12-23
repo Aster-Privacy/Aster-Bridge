@@ -56,7 +56,11 @@ const NOT_OPENED: &str =
 const HAS_ATTACHMENT: &str = "(COALESCE(CASE WHEN json_valid(m.raw_headers)
         THEN json_extract(m.raw_headers, '$.attachment_count') END, 0) > 0
     OR EXISTS (SELECT 1 FROM message_attachment a WHERE a.aster_id = m.aster_id
-        AND (a.is_inline = 0 OR a.content_type NOT LIKE 'image/%')))";
+        AND (a.is_inline = 0 OR a.content_type NOT LIKE 'image/%'
+            OR COALESCE(TRIM(a.content_id, ' <>'), '') = ''
+            OR (INSTR(LOWER(COALESCE(m.body_text, '')), 'cid:' || LOWER(TRIM(a.content_id, ' <>'))) = 0
+                AND INSTR(LOWER(COALESCE(m.body_text, '')),
+                    'cid:' || REPLACE(LOWER(TRIM(a.content_id, ' <>')), '@', '%40')) = 0))))";
 const SENT_AT: &str = "COALESCE(julianday(m.date), 0.0)";
 
 pub(super) struct Answer {
@@ -626,18 +630,27 @@ fn kilobytes(size: i64) -> String {
     }
 }
 
-pub(super) fn is_part_of_the_text(file: &CachedAttachment) -> bool {
-    file.is_inline && file.content_type.to_ascii_lowercase().starts_with("image/")
+pub(super) fn is_part_of_the_text(file: &CachedAttachment, body: &str) -> bool {
+    let is_picture = file.is_inline && file.content_type.to_ascii_lowercase().starts_with("image/");
+    let id = file.content_id.as_deref().unwrap_or_default();
+    let id = id.trim_matches([' ', '<', '>']).to_ascii_lowercase();
+    if !is_picture || id.is_empty() {
+        return false;
+    }
+    let body = body.to_ascii_lowercase();
+    [format!("cid:{id}"), format!("cid:{}", id.replace('@', "%40"))]
+        .iter()
+        .any(|shown| body.contains(shown.as_str()))
 }
 
-pub(super) fn attachment_line(db: &Database, id: &str) -> Result<Option<String>, String> {
+pub(super) fn attachment_line(db: &Database, id: &str, body: &str) -> Result<Option<String>, String> {
     let attachments = db
         .get_attachment_meta_for_messages(&[id.to_string()])?
         .remove(id)
         .unwrap_or_default();
     let names: Vec<String> = attachments
         .iter()
-        .filter(|attachment| !is_part_of_the_text(attachment))
+        .filter(|attachment| !is_part_of_the_text(attachment, body))
         .map(|attachment| {
             format!(
                 "{} ({})",
@@ -683,7 +696,8 @@ fn opened(
         ),
         format!("Folder: {}", folder_of(message, folders)),
     ];
-    head.extend(attachment_line(mailbox.db, &message.aster_id)?);
+    let body = message.body_text.as_deref().unwrap_or_default();
+    head.extend(attachment_line(mailbox.db, &message.aster_id, body)?);
     let head = head.join("\n");
     let mut lines = Vec::new();
     if sender_unverified(&meta_of(message)) {

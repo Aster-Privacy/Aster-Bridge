@@ -546,10 +546,15 @@ pub(super) fn files_on(db: &Database, id: &str, with_inline: bool) -> Result<Vec
         }
         _ => {}
     }
+    let body = match with_inline {
+        true => None,
+        false => db.get_cached_message(id)?.and_then(|message| message.body_text),
+    };
+    let body = body.unwrap_or_default();
     Ok(db
         .get_message_attachment_meta(id)?
         .into_iter()
-        .filter(|file| with_inline || !mail::is_part_of_the_text(file))
+        .filter(|file| with_inline || !mail::is_part_of_the_text(file, &body))
         .map(|file| FileRef {
             message: id.to_string(),
             seq: file.seq,
@@ -873,12 +878,12 @@ pub(super) fn label_problem(error: TagOpError) -> Stop {
 fn chosen_files(desk: &Desk<'_>, args: &mut Args) -> Result<Vec<FileRef>, Stop> {
     let id = args.required("message_id").map_err(Stop::Explain)?;
     let wanted = args.text("file").map_err(Stop::Explain)?;
-    desk.mailbox.message(&id)?;
+    let body = desk.mailbox.message(&id)?.body_text.unwrap_or_default();
     let files: Vec<FileRef> = desk
         .db
         .get_message_attachment_meta(&id)?
         .into_iter()
-        .filter(|file| !mail::is_part_of_the_text(file))
+        .filter(|file| !mail::is_part_of_the_text(file, &body))
         .map(|file| FileRef { message: id.clone(), seq: file.seq, name: file.name, is_empty: false })
         .collect();
     if files.is_empty() {
