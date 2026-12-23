@@ -2433,6 +2433,17 @@ async fn a_signature_picture_does_not_make_a_message_count_as_having_files() {
 }
 
 #[tokio::test]
+async fn a_forwarded_message_keeps_the_pictures_its_text_shows() {
+    let office = office().await;
+    let body = "<p>Soup <img src=\"cid:logo@friends.test\"></p>";
+    office.put_with(Letter { body, ..LETTER }, json!({"is_html": true, "attachment_count": 1}));
+    office.db.replace_message_attachments("m1", &[picture(0, "logo.png", "<logo@friends.test>")]).unwrap();
+    let count = |with_inline: bool| changes::files_on(&office.db, "m1", with_inline).unwrap().len();
+    assert_eq!(count(true), 1);
+    assert_eq!(count(false), 0);
+}
+
+#[tokio::test]
 async fn a_picture_whose_id_starts_another_one_is_still_listed() {
     let office = office().await;
     let body = "<p>Soup <img src=\"cid:pic10\"></p>";
