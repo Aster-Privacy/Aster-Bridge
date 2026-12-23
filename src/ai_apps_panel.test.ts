@@ -27,8 +27,8 @@ vi.mock("@aster/ui", () => {
   const plain = ({ children }: { children?: ReactNode }) => createElement("div", null, children);
   const Button = ({ children, disabled, "aria-label": name }: { children?: ReactNode; disabled?: boolean; "aria-label"?: string }) =>
     createElement("button", { disabled, "aria-label": name }, children);
-  const IslandRow = ({ description, label, toggle, trailing }: { description?: ReactNode; label?: ReactNode; toggle?: { aria_label: string }; trailing?: ReactNode }) =>
-    createElement("div", null, label, description, toggle && createElement("input", { "aria-label": toggle.aria_label }), trailing);
+  const IslandRow = ({ className, description, label, toggle, trailing }: { className?: string; description?: ReactNode; label?: ReactNode; toggle?: { aria_label: string }; trailing?: ReactNode }) =>
+    createElement("div", { className }, label, description, toggle && createElement("input", { "aria-label": toggle.aria_label }), trailing);
   const IslandEmpty = ({ description, title }: { description?: ReactNode; title?: ReactNode }) => createElement("div", null, title, description);
   return {
     Button,
@@ -88,6 +88,13 @@ describe("names for screen readers", () => {
     expect(renderToStaticMarkup(details)).toContain('aria-label="Remove rosa@friends.test"');
     expect(blocked_page({})).toContain('aria-label="Remove bank.test"');
     expect(apps_page({})).toContain('aria-label="Connect Cursor"');
+  });
+});
+
+describe("the page of one app", () => {
+  it("keeps the access menu from shrinking over its description", () => {
+    const details = createElement(AppDetails, { app, change, tools, on_back: nothing });
+    expect(renderToStaticMarkup(details)).toMatch(/class="[^"]*:last-child\]:shrink-0[^"]*">Access/);
   });
 });
 

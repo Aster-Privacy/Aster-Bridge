@@ -286,6 +286,7 @@ export function AppDetails({ app, change, tools, on_back }: { app: AiApp; change
       </div>
       <IslandSection className="mb-6" divided>
         <IslandRow
+          className="[&>:last-child]:shrink-0"
           description={t(mode_line_key(app.mode))}
           label={t("ai_access")}
           trailing={
