@@ -505,6 +505,23 @@ async fn canceling_tells_every_guest_and_trashes_the_event() {
 }
 
 #[tokio::test]
+async fn an_event_with_a_broken_guest_address_is_not_sent_to_everyone() {
+    for broken in ["lee@else.test,kim@else.test", "lee@else.test\r\nBcc: kim@else.test", "lee"] {
+        let diary = diary().await;
+        diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), (broken, "accepted")]));
+        let id = diary.id_of("Party").await;
+        trust(&diary, &[ROSA, broken]);
+        for tool in ["send_invitation", "cancel_invitation"] {
+            let refused = diary.refused(tool, json!({"event_id": id})).await;
+            assert!(refused.contains("isn't an email address") && refused.contains("people"), "{refused}");
+        }
+        assert!(files_in(&diary).is_empty());
+        diary.ok("send_invitation", json!({"event_id": id, "people": [ROSA]})).await;
+        assert_eq!(files_in(&diary).len(), 1);
+    }
+}
+
+#[tokio::test]
 async fn one_guest_can_be_taken_off() {
     let diary = diary().await;
     diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), ("lee@else.test", "accepted")]));

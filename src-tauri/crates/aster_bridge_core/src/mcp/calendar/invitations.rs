@@ -598,6 +598,16 @@ fn named_people(desk: &Desk<'_>, args: &mut Args) -> Result<Vec<String>, Stop> {
     Ok(named)
 }
 
+fn can_be_written_to(guests: &[String]) -> Result<(), Stop> {
+    if guests.iter().all(|guest| compose::address(guest).is_ok()) {
+        return Ok(());
+    }
+    explain(
+        "Someone on this event has an address that isn't an email address, so nothing was sent. The user can correct \
+         it in Aster Calendar. To write to the other guests only, give their addresses in \"people\".",
+    )
+}
+
 fn within_guest_limit(guests: &[String]) -> Result<(), Stop> {
     match guests.len() > MOST_PEOPLE {
         true => explain(format!(
@@ -628,6 +638,7 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
     if to.is_empty() {
         return explain("Nobody is on this event yet. To invite someone, give their address in \"people\".");
     }
+    can_be_written_to(&to)?;
     host.lead();
     let before = attendees(&host.event);
     let was_on_it = to.iter().any(|person| before.iter().any(|one| email_of(one) == *person));
@@ -693,6 +704,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
     }
     let is_whole = named.is_empty();
     let to = if is_whole { guests } else { named };
+    can_be_written_to(&to)?;
     let told = told::people(desk.db, &host.version())?;
     let (already, left): (Vec<String>, Vec<String>) = to.iter().cloned().partition(|person| told.contains(person));
     within_guest_limit(&to)?;
