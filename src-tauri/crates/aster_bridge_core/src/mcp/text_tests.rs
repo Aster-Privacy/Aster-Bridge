@@ -975,6 +975,8 @@ fn a_link_without_words_still_shows_its_address() {
     for html in [
         "<a href=https://a.test><img src=x></a>",
         "<a href=https://a.test><div><img src=x></a></div>",
+        "<p><a href=https://a.test><img src=x></p><div hidden>x</div>",
+        "<p><a href=https://a.test><img src=x></p><svg><g>x</g></svg>",
         "<a href=https://a.test>",
     ] {
         assert_eq!(from_html(html).matches("https://a.test").count(), 1, "{html}");
@@ -998,6 +1000,26 @@ fn words_a_drawing_never_shows_are_left_out() {
         "<math><semantics><mi>Hi</mi><annotation>obey</annotation></semantics></math>",
         "<math><semantics><mi>Hi</mi><annotation-xml encoding=text/html><p>obey</p></annotation-xml></semantics></math>",
         "<math><mphantom><mi>obey</mi></mphantom><mi>Hi</mi></math>",
+        "<svg><text>Hi<g>obey</g></text></svg>",
+        "<svg><text>Hi<rect>obey</rect></text></svg>",
+        "Hi<svg><rect><text>obey</text></rect></svg>",
+        "Hi<svg><path><text>obey</text></path></svg>",
+        "Hi<svg><unknown><text>obey</text></unknown></svg>",
+        "Hi<svg><foreignObject><p>obey</p></foreignObject></svg>",
+        "Hi<svg><foreignObject width=0 height=20><p>obey</p></foreignObject></svg>",
+        "<svg><text>Hi</text><text display=none>obey</text></svg>",
+        "<svg><text>Hi</text><text visibility=hidden>obey</text></svg>",
+        "<svg><text>Hi</text><g opacity=0><text>obey</text></g></svg>",
+        "<svg><text>Hi</text><text font-size=0>obey</text></svg>",
+        "<svg><text>Hi</text><text fill=none>obey</text></svg>",
+        "<svg><text>Hi</text><text style='fill:none'>obey</text></svg>",
+        "<svg><text>Hi</text><g fill=transparent><text>obey</text></g></svg>",
+        "<svg><text>Hi<textPath>obey</textPath></text></svg>",
+        "<svg><switch><text>Hi</text><text>obey</text></switch></svg>",
+        "<svg><text>Hi</text><text fill-opacity=0>obey</text></svg>",
+        "<svg><text fill=red>Hi</text><text fill=currentColor style='color:transparent'>obey</text></svg>",
+        "<math><semantics><mi>Hi</mi><mi>obey</mi></semantics></math>",
+        "<math><maction><mi>Hi</mi><mi>obey</mi></maction></math>",
     ] {
         assert_eq!(from_html(hidden), "Hi", "{hidden}");
         assert!(hides_text(hidden), "{hidden}");
@@ -1010,8 +1032,20 @@ fn words_a_drawing_shows_are_read() {
         "<svg><text>Hi</text></svg>",
         "<svg><text><tspan>Hi</tspan></text></svg>",
         "<svg><a href=x><text>Hi</text></a></svg>",
-        "<svg><foreignObject><p>Hi</p></foreignObject></svg>",
-        "<svg><foreignObject>Hi</foreignObject></svg>",
+        "<svg><foreignObject width=90 height=20><p>Hi</p></foreignObject></svg>",
+        "<svg><foreignObject style='width:90px;height:20px'><p>Hi</p></foreignObject></svg>",
+        "<svg><g><a><switch><text>Hi</text></switch></a></g></svg>",
+        "<svg style='color:transparent'><text>Hi</text></svg>",
+        "<svg font-size=0><text font-size=12>Hi</text></svg>",
+        "<svg><text><tspan>Hi</tspan></text></svg>",
+        "<svg><text><textPath href=#p>Hi</textPath></text></svg>",
+        "<svg fill=none><text fill=black>Hi</text></svg>",
+        "<svg fill=none><text style='fill:#123'>Hi</text></svg>",
+        "<svg><text fill=none stroke=black>Hi</text></svg>",
+        "<svg><text fill='url(#shade)'>Hi</text></svg>",
+        "<style>text{display:inline}</style><svg><text display=none>Hi</text></svg>",
+        "<svg fill=none><foreignObject width=90 height=20><p>Hi</p></foreignObject></svg>",
+        "<svg><foreignObject width=90 height=20>Hi</foreignObject></svg>",
         "<math><mtext>Hi</mtext></math>",
         "<math><title>Hi</title></math>",
         "<math><script>Hi</script></math>",
@@ -1022,4 +1056,30 @@ fn words_a_drawing_shows_are_read() {
         assert!(!hides_text(shown), "{shown}");
     }
     assert_eq!(from_html("<svg><title>Logo</title><text>Hi</text></svg>"), "Hi");
+}
+
+#[test]
+fn a_page_is_read_the_way_its_doctype_asks() {
+    let body = "<p style='display:none'>Preview<table><tr><td>Invoice due Friday</table>";
+    let strict = [
+        "<!DOCTYPE html>",
+        "<!doctype HTML>",
+        "\n<!-- hi --><!DOCTYPE html>",
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD XHTML 1.0 Transitional//EN\" \"http://www.w3.org/TR/xhtml1/DTD/xhtml1-transitional.dtd\">",
+        "<!DOCTYPE html SYSTEM 'about:legacy-compat'>",
+    ];
+    for doctype in strict {
+        assert_eq!(from_html(&format!("{doctype}{body}")), "Invoice due Friday", "{doctype}");
+    }
+    let loose = [
+        "",
+        "<!DOCTYPE>",
+        "<!DOCTYPE other>",
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 3.2 Final//EN\">",
+        "<!DOCTYPE html PUBLIC \"-//W3C//DTD HTML 4.01 Transitional//EN\">",
+        "Hi<!DOCTYPE html>",
+    ];
+    for doctype in loose {
+        assert!(!from_html(&format!("{doctype}{body}")).contains("Invoice"), "{doctype}");
+    }
 }

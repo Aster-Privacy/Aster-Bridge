@@ -80,6 +80,12 @@ const NEVER_DRAWN: &[&str] = &[
     "clipPath", "defs", "desc", "filter", "linearGradient", "marker", "mask", "metadata", "pattern", "radialGradient",
     "symbol",
 ];
+const SET_BY_ATTRIBUTE: &[&str] = &[
+    "color", "display", "fill", "fill-opacity", "font-size", "opacity", "stroke", "stroke-opacity", "stroke-width",
+    "transform", "visibility",
+];
+const SIZED_BY_ATTRIBUTE: &[&str] = &["height", "width"];
+const DEPENDS_ON_THE_READER: &[&str] = &["requiredextensions", "requiredfeatures", "systemlanguage"];
 const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
 
@@ -401,9 +407,9 @@ pub(super) type Declarations = HashMap<&'static str, Declared>;
 const TOLD_APART: &[&str] = &[
     "-webkit-background-clip", "-webkit-text-fill-color", "-webkit-text-stroke", "background", "background-clip",
     "background-color", "background-image", "bottom", "clip", "clip-path", "color", "content-visibility", "display",
-    "filter", "font-size", "height", "left", "line-height", "margin-bottom", "margin-left", "margin-right",
+    "fill", "fill-opacity", "filter", "font-size", "height", "left", "line-height", "margin-bottom", "margin-left", "margin-right",
     "margin-top", "max-height", "max-width", "opacity", "overflow", "overflow-x", "overflow-y", "position", "right",
-    "rotate", "scale", "text-indent", "text-shadow", "top", "transform", "translate", "visibility", "white-space",
+    "rotate", "scale", "stroke", "stroke-opacity", "stroke-width", "text-indent", "text-shadow", "top", "transform", "translate", "visibility", "white-space",
     "width", "zoom",
 ];
 
@@ -412,6 +418,17 @@ impl Meaning {
         let hides = match name {
             "color" => return if valid { Self::of_color(value) } else { Self::Resets },
             "-webkit-text-fill-color" => return if valid { Self::of_fill(value) } else { Self::Follows },
+            "fill" | "stroke" => return if valid { Self::of_paint(value) } else { Self::Follows },
+            "fill-opacity" | "stroke-opacity" | "stroke-width" => {
+                return match value {
+                    _ if !valid => Self::Follows,
+                    "inherit" | "unset" => Self::Follows,
+                    size if name == "stroke-width" && has_no_length(size) => Self::Hides,
+                    amount if name != "stroke-width" && is_see_through(amount) => Self::Hides,
+                    _ => Self::Shows,
+                };
+            }
+            "height" | "width" if is_worked_out_later(value) => return Self::Resets,
             "background" | "background-clip" | "-webkit-background-clip" if words(value).contains(&"text") => {
                 return Self::TakesTextShape;
             }
@@ -478,9 +495,23 @@ impl Meaning {
         }
     }
 
+    fn of_paint(value: &str) -> Self {
+        match value {
+            "" | "inherit" | "unset" | "revert" | "revert-layer" => Self::Follows,
+            "initial" => Self::Plain,
+            "currentcolor" => Self::Resets,
+            paint if paint == "none" || is_clear(paint) => Self::Hides,
+            _ => Self::Shows,
+        }
+    }
+
     fn shows_if(shows: bool) -> Self {
         if shows { Self::Shows } else { Self::Plain }
     }
+}
+
+fn is_worked_out_later(size: &str) -> bool {
+    BOX_SIZES.contains(&size) || matches!(size, "inherit" | "initial" | "unset" | "revert" | "revert-layer")
 }
 
 fn is_set(value: &str) -> bool {
@@ -711,7 +742,11 @@ fn is_valid(name: &str, value: &str) -> bool {
         "visibility" => all_in(&["visible", "hidden", "collapse"]),
         "position" => all_in(&["static", "relative", "absolute", "fixed", "sticky", "-webkit-sticky"]),
         "overflow" | "overflow-x" | "overflow-y" => all_in(&["visible", "hidden", "clip", "scroll", "auto", "overlay"]),
-        "opacity" => {
+        "fill" | "stroke" => {
+            value == "none" || is_color(value) || ["url(", "context-"].iter().any(|start| value.starts_with(start))
+        }
+        "stroke-width" => is_length(value),
+        "opacity" | "fill-opacity" | "stroke-opacity" => {
             is_worked_out(value) || measure(value).is_some_and(|(_, unit)| matches!(unit, "" | "%"))
         }
         "font-size" => {
@@ -997,10 +1032,61 @@ const COLORS: &[&str] = &[
 const LABEL_ROOM: usize = 256;
 const DEEPEST_QUOTE: usize = 4;
 
+#[derive(Clone, Copy, Default, PartialEq)]
+enum Drawing {
+    #[default]
+    Page,
+    Shapes,
+    Words,
+    Nothing,
+}
+
+impl Drawing {
+    fn inside(self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
+        let size = |side: &str| style.get(side).filter(|size| size.valid).map(|size| size.meaning);
+        let has_size = SIZED_BY_ATTRIBUTE.iter().all(|side| size(side) == Some(Meaning::Plain));
+        let is_flat = SIZED_BY_ATTRIBUTE.iter().any(|side| size(side) == Some(Meaning::Hides));
+        let has_path = ["href", "xlink:href"].iter().any(|name| attributes.contains_key(*name));
+        match (self, name) {
+            (Self::Page | Self::Shapes, "svg") if !is_flat => Self::Shapes,
+            (Self::Shapes, "a" | "g" | "switch") => Self::Shapes,
+            (Self::Shapes, "text") => Self::Words,
+            (Self::Shapes, "foreignObject") if has_size => Self::Page,
+            (Self::Words, "a" | "tspan") => Self::Words,
+            (Self::Words, "textPath") if has_path => Self::Words,
+            _ => Self::Nothing,
+        }
+    }
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Paint {
+    Nothing,
+    TextColor,
+    Set,
+}
+
+impl Paint {
+    fn after(before: Option<Self>, meaning: Option<Meaning>) -> Option<Self> {
+        match meaning {
+            Some(Meaning::Hides) => Some(Self::Nothing),
+            Some(Meaning::Resets) => Some(Self::TextColor),
+            Some(Meaning::Shows) => Some(Self::Set),
+            Some(Meaning::Plain) => None,
+            _ => before,
+        }
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Look {
     removed: bool,
-    undrawn: bool,
+    drawing: Drawing,
+    fill: Option<Paint>,
+    stroke: Option<Paint>,
+    clear_shape: bool,
+    clear_stroke: bool,
+    thin_stroke: bool,
     invisible: bool,
     tiny: bool,
     preformatted: bool,
@@ -1011,10 +1097,21 @@ struct Look {
 
 impl Look {
     fn is_hidden(self) -> bool {
-        self.removed || self.undrawn || self.invisible || self.tiny || self.is_see_through()
+        self.removed || self.invisible || self.tiny || self.is_undrawn() || self.is_see_through()
+    }
+
+    fn is_undrawn(self) -> bool {
+        matches!(self.drawing, Drawing::Shapes | Drawing::Nothing)
     }
 
     fn is_see_through(self) -> bool {
+        if self.drawing == Drawing::Words {
+            let draws = |paint: Paint| paint == Paint::Set || paint == Paint::TextColor && !self.clear;
+            let is_filled = !self.clear_shape && draws(self.fill.unwrap_or(Paint::Set));
+            let is_outlined =
+                !self.clear_stroke && !self.thin_stroke && draws(self.stroke.unwrap_or(Paint::Nothing));
+            return !is_filled && !is_outlined;
+        }
         !self.painted && self.clear_fill.unwrap_or(self.clear)
     }
 
@@ -1042,18 +1139,24 @@ impl Look {
             any(&["background-clip", "-webkit-background-clip", "background"], Meaning::TakesTextShape);
         self.painted |= is_clipped_to_text && has_background
             || any(&["text-shadow", "-webkit-text-stroke"], Meaning::Shows);
+        self.fill = Paint::after(self.fill, meaning("fill"));
+        self.stroke = Paint::after(self.stroke, meaning("stroke"));
+        let hides = |name: &str, before: bool| match meaning(name) {
+            Some(Meaning::Hides) => true,
+            Some(Meaning::Shows) => false,
+            _ => before,
+        };
+        self.clear_shape = hides("fill-opacity", self.clear_shape);
+        self.clear_stroke = hides("stroke-opacity", self.clear_stroke);
+        self.thin_stroke = hides("stroke-width", self.thin_stroke);
         self
     }
 
-    fn drawn(mut self, name: &QualName) -> Self {
+    fn drawn(mut self, name: &QualName, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
         let local = &*name.local;
         if name.ns == ns!(svg) {
             self.removed |= NEVER_DRAWN.contains(&local);
-            self.undrawn = match local {
-                "svg" => true,
-                "text" | "foreignObject" => false,
-                _ => self.undrawn,
-            };
+            self.drawing = self.drawing.inside(local, attributes, style);
         } else if name.ns == ns!(mathml) {
             self.removed |= NEVER_DRAWN_IN_MATH.contains(&local);
         }
@@ -1113,6 +1216,8 @@ struct Element {
     look: Look,
     link: Option<Link>,
     steps: Vec<usize>,
+    shows_one: bool,
+    has_shown_one: bool,
 }
 
 #[derive(Default)]
@@ -1127,6 +1232,7 @@ struct Reader {
     templates: usize,
     is_cut_short: bool,
     linked: HashSet<usize>,
+    unwritten: HashMap<usize, (usize, String)>,
     copies: HashMap<usize, usize>,
     hides_text: bool,
     styles: Styles,
@@ -1139,13 +1245,68 @@ enum Step {
 }
 
 impl Reader {
-    fn style_of(&mut self, name: &str, attributes: &HashMap<String, String>) -> (Declarations, Vec<usize>) {
+    fn style_of(
+        &mut self,
+        element: &QualName,
+        name: &str,
+        attributes: &HashMap<String, String>,
+    ) -> (Declarations, Vec<usize>) {
         let parent = self.open.last().filter(|parent| parent.name != "html" || name == "body");
         let (mut style, steps) = self.styles.on(name, attributes, parent.map(|parent| parent.steps.as_slice()));
         for (name, declared) in attributes.get("style").map(|own| declarations(own)).unwrap_or_default() {
             declare(&mut style, name, declared);
         }
+        if element.ns == ns!(svg) {
+            let sizes = if matches!(name, "svg" | "foreignobject") { SIZED_BY_ATTRIBUTE } else { &[] };
+            for name in SET_BY_ATTRIBUTE.iter().chain(sizes) {
+                let Some(value) = attributes.get(*name).filter(|_| style.get(name).is_none_or(|set| !set.valid)) else {
+                    continue;
+                };
+                let mut value = value.trim().to_ascii_lowercase();
+                if matches!(*name, "font-size" | "height" | "stroke-width" | "width") && value.parse::<f64>().is_ok() {
+                    value.push_str("px");
+                }
+                if is_valid(name, &value) {
+                    let meaning = Meaning::of(name, &value, true);
+                    style.insert(name, Declared { meaning, important: false, valid: true });
+                }
+            }
+        }
         (style, steps)
+    }
+
+    fn is_passed_over(&mut self, attributes: &HashMap<String, String>) -> bool {
+        let Some(parent) = self.open.last_mut().filter(|parent| parent.shows_one) else {
+            return false;
+        };
+        let is_passed_over = parent.has_shown_one;
+        let may_be_skipped = parent.name == "switch"
+            && DEPENDS_ON_THE_READER.iter().any(|name| attributes.contains_key(*name));
+        parent.has_shown_one |= !may_be_skipped;
+        is_passed_over
+    }
+
+    fn write_missing_links(&mut self) {
+        let mut missing: Vec<(usize, String)> = self.unwritten.drain().map(|(_, link)| link).collect();
+        if missing.is_empty() {
+            return;
+        }
+        missing.sort();
+        let mut whole = String::with_capacity(self.out.len());
+        let mut done = 0;
+        for (at, url) in missing {
+            whole.push_str(&self.out[done..at]);
+            done = at;
+            if whole.chars().next_back().is_some_and(|ch| !ch.is_whitespace()) {
+                whole.push(' ');
+            }
+            whole.push_str(&format!("({url})"));
+            if self.out[at..].starts_with(|ch: char| !ch.is_whitespace()) {
+                whole.push(' ');
+            }
+        }
+        whole.push_str(&self.out[done..]);
+        self.out = whole;
     }
 
     fn look(&self) -> Look {
@@ -1246,6 +1407,7 @@ impl Reader {
         let has_more = self.copies.get(&link.tag).is_some_and(|left| *left > 0);
         if !is_longer && label.is_empty() && has_more {
             self.linked.remove(&link.tag);
+            self.unwritten.insert(link.tag, (self.out.len(), link.url.clone()));
             return;
         }
         if is_longer || !label.is_empty() {
@@ -1267,16 +1429,17 @@ impl Reader {
         if name == "br" && !self.look().is_hidden() {
             self.breaks += 1;
         }
+        let mut attributes = HashMap::new();
+        for tag in tags {
+            add_attributes(page.tags[*tag], &mut attributes);
+        }
+        let is_passed_over = self.is_passed_over(&attributes);
         if is_html && VOID.contains(&name.as_str()) || !is_math && matches!(name.as_str(), "script" | "title") {
             return false;
         }
         if matches!(name.as_str(), "iframe" | "noembed" | "noframes") {
             self.hides_text |= !page.text_of(node).trim().is_empty();
             return false;
-        }
-        let mut attributes = HashMap::new();
-        for tag in tags {
-            add_attributes(page.tags[*tag], &mut attributes);
         }
         if name == "style" && !is_math {
             if self.templates == 0 && is_read(&attributes) {
@@ -1285,8 +1448,9 @@ impl Reader {
             return false;
         }
         let around = self.look();
-        let (style, steps) = self.style_of(&name, &attributes);
-        let look = around.drawn(element).inside(&name, &attributes, &style);
+        let (style, steps) = self.style_of(element, &name, &attributes);
+        let mut look = around.drawn(element, &attributes, &style).inside(&name, &attributes, &style);
+        look.removed |= is_passed_over;
         if name == "li" && !look.is_hidden() {
             self.bullet = true;
         }
@@ -1300,11 +1464,16 @@ impl Reader {
             .and_then(|href| safe_link(href))
             .zip(tag.filter(|tag| self.linked.insert(*tag)))
             .map(|(url, tag)| Link { start: self.out.len(), url, tag });
+        if let Some(link) = &link {
+            self.unwritten.remove(&link.tag);
+        }
         if let Some(count) = self.count(&name) {
             *count += 1;
         }
         self.styles.enter(&steps);
-        self.open.push(Element { name, look, link, steps });
+        let shows_one = element.ns == ns!(svg) && name == "switch"
+            || is_math && matches!(name.as_str(), "maction" | "semantics");
+        self.open.push(Element { name, look, link, steps, shows_one, has_shown_one: false });
         true
     }
 
@@ -1335,6 +1504,7 @@ impl Reader {
                 }
             }
         }
+        self.write_missing_links();
     }
 }
 

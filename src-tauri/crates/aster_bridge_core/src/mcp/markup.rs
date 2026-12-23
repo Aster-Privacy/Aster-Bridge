@@ -24,7 +24,7 @@ use std::rc::Rc;
 use html5ever::interface::tree_builder::Tracer;
 use html5ever::tendril::StrTendril;
 use html5ever::tokenizer::states::RawKind;
-use html5ever::tokenizer::{Tag, TagKind, Token, TokenSink, TokenSinkResult};
+use html5ever::tokenizer::{Doctype, Tag, TagKind, Token, TokenSink, TokenSinkResult};
 use html5ever::tree_builder::{
     ElementFlags, NodeOrText, QuirksMode, TreeBuilder, TreeBuilderOpts, TreeSink,
 };
@@ -524,6 +524,10 @@ impl<'a> Builder<'a> {
                 };
                 rest = self.read_tag(kind, body);
             } else if closing.is_some() || body.starts_with(['!', '?']) {
+                if let Some(inside) = body.get(..8).filter(|start| start.eq_ignore_ascii_case("!doctype")).map(|_| &body[8..]) {
+                    self.send_text();
+                    let _ = self.send(Token::DoctypeToken(doctype(inside)));
+                }
                 rest = body.split_once('>').map_or("", |(_, after)| after);
             } else {
                 self.text("<", false);
@@ -536,6 +540,42 @@ impl<'a> Builder<'a> {
             let _ = self.send(Token::EOFToken);
         }
     }
+}
+
+fn quoted(text: &str) -> Option<(&str, &str)> {
+    let text = text.trim_ascii_start();
+    let mark = text.chars().next().filter(|mark| matches!(mark, '"' | '\''))?;
+    text[1..].split_once(mark)
+}
+
+fn doctype(rest: &str) -> Doctype {
+    let (inside, is_closed) = rest.split_once('>').map_or((rest, false), |(inside, _)| (inside, true));
+    let inside = inside.trim_ascii();
+    let (name, rest) = inside.split_at(inside.find(|ch: char| ch.is_ascii_whitespace()).unwrap_or(inside.len()));
+    let mut doctype = Doctype {
+        name: (!name.is_empty()).then(|| name.to_ascii_lowercase().into()),
+        public_id: None,
+        system_id: None,
+        force_quirks: name.is_empty() || !is_closed,
+    };
+    let rest = rest.trim_ascii_start();
+    if rest.is_empty() {
+        return doctype;
+    }
+    let (keyword, ids) = rest.split_at_checked(6).unwrap_or_default();
+    let is_public = keyword.eq_ignore_ascii_case("public");
+    let Some((first, after)) = quoted(ids).filter(|_| is_public || keyword.eq_ignore_ascii_case("system")) else {
+        doctype.force_quirks = true;
+        return doctype;
+    };
+    if !is_public {
+        doctype.system_id = Some(first.into());
+        return doctype;
+    }
+    doctype.public_id = Some(first.into());
+    doctype.system_id = quoted(after).map(|(second, _)| second.into());
+    doctype.force_quirks |= doctype.system_id.is_none() && !after.trim_ascii().is_empty();
+    doctype
 }
 
 pub(super) struct Page<'a> {
