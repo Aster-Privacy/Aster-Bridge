@@ -135,7 +135,8 @@ pub const SCHEMA_SQL: &str = "CREATE TABLE IF NOT EXISTS mcp_app (
     is_change INTEGER NOT NULL,
     items INTEGER NOT NULL,
     outcome TEXT NOT NULL,
-    answered_in TEXT
+    answered_in TEXT,
+    covers_burst INTEGER NOT NULL DEFAULT 0
  );
  CREATE INDEX IF NOT EXISTS idx_mcp_activity_at ON mcp_activity(at);
  CREATE TABLE IF NOT EXISTS mcp_allowed (

@@ -116,32 +116,39 @@ pub fn record(
     outcome: Outcome,
     now: i64,
 ) -> Result<(), String> {
-    record_answered(db, app, action, items, outcome, None, now)
+    record_result(db, app, action, Ended { items, outcome, covers_burst: false }, None, now)
 }
 
-pub(super) fn record_answered(
+#[derive(Clone, Copy)]
+pub(super) struct Ended {
+    pub items: usize,
+    pub outcome: Outcome,
+    pub covers_burst: bool,
+}
+
+pub(super) fn record_result(
     db: &Database,
     app: &App,
     action: Action,
-    items: usize,
-    outcome: Outcome,
+    ended: Ended,
     answered_in: Option<AnsweredIn>,
     now: i64,
 ) -> Result<(), String> {
     db.with_conn(|conn| {
         let tx = conn.unchecked_transaction()?;
         tx.execute(
-            "INSERT INTO mcp_activity (at, app_id, app_name, action, is_change, items, outcome, answered_in)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            "INSERT INTO mcp_activity (at, app_id, app_name, action, is_change, items, outcome, answered_in, covers_burst)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
             params![
                 now,
                 app.id,
                 app.name,
                 action.code(),
                 action.is_change(),
-                count_of(items),
-                outcome.code(),
-                answered_in.map(AnsweredIn::code)
+                count_of(ended.items),
+                ended.outcome.code(),
+                answered_in.map(AnsweredIn::code),
+                ended.covers_burst && ended.outcome == Outcome::Approved
             ],
         )?;
         tx.execute(
@@ -189,11 +196,10 @@ pub fn pace(db: &Database, app_id: &str, action: Action, emails: usize, now: i64
     }
     let sent: i64 = db.with_conn(|conn| {
         conn.query_row(
-            "SELECT COALESCE(SUM(CASE outcome WHEN 'done' THEN MAX(items, 1) ELSE items END), 0) FROM mcp_activity
-             WHERE at > ?1 AND app_id = ?2 AND outcome IN ('done', 'failed') AND action IN ('send_mail', 'schedule_mail')
-               AND seq > COALESCE((SELECT MAX(seq) FROM mcp_activity
-                                   WHERE app_id = ?2 AND outcome = 'approved'
-                                     AND action IN ('send_mail', 'schedule_mail')), 0)",
+            "SELECT COALESCE(SUM(CASE outcome WHEN 'failed' THEN items ELSE MAX(items, 1) END), 0) FROM mcp_activity
+             WHERE at > ?1 AND app_id = ?2 AND outcome IN ('done', 'approved', 'failed')
+               AND action IN ('send_mail', 'schedule_mail')
+               AND seq > COALESCE((SELECT MAX(seq) FROM mcp_activity WHERE app_id = ?2 AND covers_burst = 1), 0)",
             params![now.saturating_sub(BURST_SECONDS), app_id],
             |row| row.get(0),
         )

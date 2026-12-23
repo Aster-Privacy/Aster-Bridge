@@ -1616,6 +1616,7 @@ impl Database {
         ).map_err(|e| e.to_string())?;
         conn.execute_batch(crate::mcp::SCHEMA_SQL).map_err(|e| e.to_string())?;
         let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN answered_in TEXT", []);
+        let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN covers_burst INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE mcp_scheduled ADD COLUMN accepted_blocks TEXT", []);
 
         conn.execute_batch(

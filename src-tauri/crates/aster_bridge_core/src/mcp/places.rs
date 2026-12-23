@@ -194,8 +194,16 @@ pub(super) fn delete_folder(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Sto
     finished(args)?;
     let folder = one_folder(desk, &wanted)?;
     let token = own_folder(&folder, "it can't be deleted")?;
-    if folder_ops::has_children(&desk.db.list_custom_folders()?, &token) {
-        return Err(folder_problem(FolderOpError::HasChildren));
+    let folders = desk.db.list_custom_folders()?;
+    if folder_ops::has_children(&folders, &token) {
+        let shown = folders
+            .into_iter()
+            .filter(|inner| !desk.blocks.hides_folder(&crate::folders::folder_label(&inner.label_token)))
+            .collect::<Vec<_>>();
+        if folder_ops::has_children(&shown, &token) {
+            return Err(folder_problem(FolderOpError::HasChildren));
+        }
+        return Err(Stop::Blocked(format!("The folder \"{}\" can't be deleted.", folder.path)));
     }
     let result = "Its emails move to the inbox. Mail rules that use this folder stop using it.";
     let fields = vec![("Folder", folder.path.clone()), ("Result", result.to_string())];

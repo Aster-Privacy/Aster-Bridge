@@ -856,8 +856,10 @@ fn approving_a_burst_once_lets_the_work_continue() {
         activity::pace(&db, &a.id, send, 1, 1003).unwrap(),
         Pace::Unusual
     );
-    activity::record(&db, &a, send, 1, Outcome::Approved, 1004).unwrap();
-    assert_eq!(activity::pace(&db, &a.id, send, 1, 1005).unwrap(), Pace::Usual);
+    let ended = activity::Ended { items: 1, outcome: Outcome::Approved, covers_burst: true };
+    activity::record_result(&db, &a, send, ended, None, 1004).unwrap();
+    assert_eq!(activity::pace(&db, &a.id, send, 25, 1005).unwrap(), Pace::Usual);
+    assert_eq!(activity::pace(&db, &a.id, send, 26, 1005).unwrap(), Pace::Unusual);
 }
 
 #[test]
@@ -1039,7 +1041,8 @@ fn a_burst_counts_emails_and_not_calls() {
         (vec![(0, Outcome::Done); 25], Pace::Unusual),
         (vec![(0, Outcome::Failed); 40], Pace::Usual),
         (vec![(40, Outcome::Declined), (40, Outcome::Expired), (40, Outcome::Blocked)], Pace::Usual),
-        (vec![(40, Outcome::Done), (40, Outcome::Approved), (24, Outcome::Done)], Pace::Usual),
+        (vec![(20, Outcome::Done), (4, Outcome::Approved)], Pace::Usual),
+        (vec![(20, Outcome::Done), (5, Outcome::Approved)], Pace::Unusual),
     ] {
         let (_dir, db) = open_db();
         let a = app(&db, "Claude");

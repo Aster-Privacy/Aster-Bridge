@@ -761,7 +761,8 @@ async fn automatic_asks_after_a_burst_and_one_yes_covers_the_next_ones() {
         activity::record(&office.db, &app, send, 1, Outcome::Done, NOW - 5).unwrap();
     }
     let call = office.start("send_mail", hello());
-    office.reply_to_question(true, false).await;
+    let question = office.reply_to_question(true, false).await;
+    assert!(question.to_string().contains("covers the next 25"), "{question}");
     assert!(!Office::finish(call).await.failed);
     office
         .ok(
@@ -770,6 +771,27 @@ async fn automatic_asks_after_a_burst_and_one_yes_covers_the_next_ones() {
         )
         .await;
     assert_eq!(office.backend.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_yes_to_someone_new_counts_toward_a_burst() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    let app = apps::list(&office.db).unwrap().remove(0);
+    let send = Action::SendMail(Recipients::AllKnown, MailContent::Written);
+    for _ in 1..activity::BURST_SENDS {
+        activity::record(&office.db, &app, send, 1, Outcome::Done, NOW - 5).unwrap();
+    }
+    let new = json!({"to": ["lee@else.test"], "subject": "Hi", "body": "Hi"});
+    let call = office.start("send_mail", new);
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+
+    let call = office.start("send_mail", hello());
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+    assert_eq!(office.backend.sent().len(), 1);
 }
 
 #[tokio::test]

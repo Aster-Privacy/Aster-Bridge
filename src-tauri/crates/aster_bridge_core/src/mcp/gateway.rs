@@ -30,7 +30,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::{watch, Mutex, Semaphore};
 use tokio::time::Instant;
 
-use super::activity::{self, Outcome};
+use super::activity::{self, Ended, Outcome};
 use super::apps::{self, App, Entry};
 use super::aliases::{self, Alias};
 use super::args::Args;
@@ -44,7 +44,7 @@ use super::manage;
 use super::news;
 use super::people::{self, Own};
 use super::places;
-use super::policy::{decide, Action, AliasEffect, BlockEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
+use super::policy::{decide, Action, AliasEffect, AskReason, BlockEffect, Decision, Edit, MailContent, Pace, Recipients, RefuseReason, RuleEffect};
 use super::requests::{Choice, Key, Opened, Progress, Requests, Verdict, Waiting};
 use super::rules;
 use super::scheduled;
@@ -202,7 +202,13 @@ type InForce = Option<(Vec<Block>, bool)>;
 
 enum Considered {
     Ready(App, Plan, InForce),
-    Ask(App, Plan),
+    Ask(App, Plan, AskReason),
+}
+
+struct Approval {
+    plan: Arc<Plan>,
+    always: bool,
+    covers_burst: bool,
 }
 
 pub fn catalog() -> Vec<Tool> {
@@ -543,29 +549,42 @@ impl Gateway {
 
     async fn work(self: Arc<Self>, id: String, change: Change) -> Reply {
         let change = Arc::new(change);
-        let mut approved: Option<(Arc<Plan>, bool)> = None;
+        let mut approved: Option<Approval> = None;
         loop {
             let turn = match change.action.takes_turns() {
                 true => Some(self.turns.lock().await),
                 false => None,
             };
-            let before = approved.as_ref().map(|(plan, _)| plan.clone());
-            let (app, plan) = match self.consider(&change, before).await {
+            let before = approved.as_ref().map(|approval| approval.plan.clone());
+            let (app, plan, reason) = match self.consider(&change, before).await {
                 Ok(Considered::Ready(app, plan, blocks)) => {
                     return self.perform(&id, &change, app, plan, blocks, approved).await;
                 }
-                Ok(Considered::Ask(app, plan)) => (app, plan),
+                Ok(Considered::Ask(app, plan, reason)) => (app, plan, reason),
                 Err(reply) => return reply,
             };
             drop(turn);
+            let covers_burst = reason == AskReason::UnusualPace;
+            let mut preview = plan.preview.clone();
+            if covers_burst {
+                let why = format!(
+                    "Many emails in a short time. A yes also covers the next {}.",
+                    activity::BURST_SENDS
+                );
+                preview.fields.push(("Why".to_string(), why));
+            }
             let mut stopped = self.stopped.clone();
             let verdict = tokio::select! {
-                verdict = self.requests.ask(&id, plan.preview.clone()) => verdict,
+                verdict = self.requests.ask(&id, preview) => verdict,
                 _ = async { stopped.wait_for(Option::is_some).await.map(|_| ()) } => Verdict::Cancelled,
             };
             let (reply, outcome) = match verdict {
                 Verdict::Approved | Verdict::AlwaysApproved => {
-                    approved = Some((Arc::new(plan), verdict == Verdict::AlwaysApproved));
+                    approved = Some(Approval {
+                        plan: Arc::new(plan),
+                        always: verdict == Verdict::AlwaysApproved,
+                        covers_burst,
+                    });
                     continue;
                 }
                 Verdict::Declined => (
@@ -583,7 +602,8 @@ impl Gateway {
                     Outcome::Stopped,
                 ),
             };
-            self.note_after(&id, app, plan.action, plan.items, outcome, change.clock).await;
+            let ended = Ended { items: plan.items, outcome, covers_burst: false };
+            self.note_after(&id, app, plan.action, ended, change.clock).await;
             return reply;
         }
     }
@@ -691,7 +711,7 @@ impl Gateway {
             let pace = activity::pace(db, &app.id, plan.action, plan.items, now).map_err(trouble)?;
             match decide(&app.access, plan.action, pace) {
                 Decision::Allow => Ok(Considered::Ready(app, plan, considered_under)),
-                Decision::Ask(_) => Ok(Considered::Ask(app, plan)),
+                Decision::Ask(reason) => Ok(Considered::Ask(app, plan, reason)),
                 Decision::Refuse(reason) => {
                     let (reply, outcome) = refused(reason);
                     Err(refuse(reply, 0, outcome))
@@ -821,7 +841,7 @@ impl Gateway {
         app: App,
         mut plan: Plan,
         blocks: InForce,
-        approved: Option<(Arc<Plan>, bool)>,
+        approved: Option<Approval>,
     ) -> Reply {
         if let Job::Schedule(booking) = &mut plan.job {
             booking.approved = approved.is_some();
@@ -851,8 +871,8 @@ impl Gateway {
                     };
                     self.requests.note_sent(&app.id, change.key, left);
                 }
-                if let Some((shown, true)) = &approved {
-                    self.allow_always(&app, shown, change.clock.now()).await;
+                if let Some(approval) = approved.as_ref().filter(|approval| approval.always) {
+                    self.allow_always(&app, &approval.plan, change.clock.now()).await;
                 }
                 let outcome = if approved.is_some() { Outcome::Approved } else { Outcome::Done };
                 let reply = Reply {
@@ -874,7 +894,8 @@ impl Gateway {
                 false => format!("{}\n{ending}", reply.text),
             };
         }
-        self.note_after(id, app, plan.action, items, outcome, change.clock).await;
+        let covers_burst = approved.is_some_and(|approval| approval.covers_burst);
+        self.note_after(id, app, plan.action, Ended { items, outcome, covers_burst }, change.clock).await;
         reply
     }
 
@@ -902,14 +923,13 @@ impl Gateway {
         id: &str,
         app: App,
         action: Action,
-        items: usize,
-        outcome: Outcome,
+        ended: Ended,
         clock: Clock,
     ) {
         let answered_in = self.requests.answered_in(id);
         let db = self.ctx.db.clone();
         let noted = tokio::task::spawn_blocking(move || {
-            activity::record_answered(&db, &app, action, items, outcome, answered_in, clock.now())
+            activity::record_result(&db, &app, action, ended, answered_in, clock.now())
         })
         .await
         .unwrap_or_else(|error| Err(error.to_string()));

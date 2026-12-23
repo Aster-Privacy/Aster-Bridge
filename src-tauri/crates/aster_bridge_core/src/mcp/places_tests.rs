@@ -277,6 +277,15 @@ async fn a_folder_that_holds_folders_is_not_deleted() {
 }
 
 #[tokio::test]
+async fn a_blocked_folder_is_not_given_away_by_the_one_around_it() {
+    let office = office_with_places().await;
+    block_folder(&office, "taxes");
+    let refusal = office.refused("delete_folder", json!({"folder": "Work"})).await;
+    assert!(!refusal.contains("inside"), "{refusal}");
+    assert_eq!(calls_for_places(&office), 0);
+}
+
+#[tokio::test]
 async fn a_folder_aster_refuses_is_not_kept_here() {
     let office = office_with_places().await;
     office.server_refuses(403, json!({"error": "no"}));
