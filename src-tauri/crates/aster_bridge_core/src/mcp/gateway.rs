@@ -196,8 +196,10 @@ struct Change {
     clock: Clock,
 }
 
+type InForce = Option<(Vec<Block>, bool)>;
+
 enum Considered {
-    Ready(App, Plan),
+    Ready(App, Plan, InForce),
     Ask(App, Plan),
 }
 
@@ -541,8 +543,8 @@ impl Gateway {
             };
             let before = approved.as_ref().map(|(plan, _)| plan.clone());
             let (app, plan) = match self.consider(&change, before).await {
-                Ok(Considered::Ready(app, plan)) => {
-                    return self.perform(&id, &change, app, plan, approved).await;
+                Ok(Considered::Ready(app, plan, blocks)) => {
+                    return self.perform(&id, &change, app, plan, blocks, approved).await;
                 }
                 Ok(Considered::Ask(app, plan)) => (app, plan),
                 Err(reply) => return reply,
@@ -626,6 +628,7 @@ impl Gateway {
             if sent_lately.is_some() && !change.with_calendar {
                 return Err(already_sent());
             }
+            let considered_under = in_force(db);
             let prepared = Args::new(change.args.clone())
                 .map_err(Stop::Explain)
                 .and_then(|args| {
@@ -669,7 +672,7 @@ impl Gateway {
             };
             if let Some(approved) = approved {
                 if plan.is_same_as(&approved) {
-                    return Ok(Considered::Ready(app, plan));
+                    return Ok(Considered::Ready(app, plan, considered_under));
                 }
                 let reply = Reply::failure(
                     "This changed while the user was deciding, so nothing was done. Try again to ask about \
@@ -679,7 +682,7 @@ impl Gateway {
             }
             let pace = activity::pace(db, &app.id, plan.action, plan.items, now).map_err(trouble)?;
             match decide(&app.access, plan.action, pace) {
-                Decision::Allow => Ok(Considered::Ready(app, plan)),
+                Decision::Allow => Ok(Considered::Ready(app, plan, considered_under)),
                 Decision::Ask(_) => Ok(Considered::Ask(app, plan)),
                 Decision::Refuse(reason) => {
                     let (reply, outcome) = refused(reason);
@@ -809,6 +812,7 @@ impl Gateway {
         change: &Change,
         app: App,
         mut plan: Plan,
+        blocks: InForce,
         approved: Option<(Arc<Plan>, bool)>,
     ) -> Reply {
         if let Job::Schedule(booking) = &mut plan.job {
@@ -817,7 +821,6 @@ impl Gateway {
         if let Err(reply) = self.ensure_running() {
             return reply;
         }
-        let blocks = in_force(&self.ctx.db);
         let sign_in_ended = AtomicBool::new(false);
         let may_go_on = || {
             if !(self.is_signed_in)() {
@@ -1004,7 +1007,7 @@ fn admitted(entry: Result<Entry, String>) -> Result<App, Reply> {
     }
 }
 
-fn in_force(db: &Database) -> Option<(Vec<Block>, bool)> {
+fn in_force(db: &Database) -> InForce {
     Some((blocks::list(db).ok()?, blocks::hides_codes(db).ok()?))
 }
 
@@ -1917,4 +1920,44 @@ fn offers() -> Vec<Offer> {
             fields(json!({}), &[]),
         ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::blocks::Target;
+    use super::super::changes_tests::office;
+    use super::super::reading_tests::{Letter, LETTER, NOW};
+    use super::*;
+
+    fn marks_while_the_user_blocks(desk: &Desk<'_>, args: Args) -> Result<Plan, Stop> {
+        let plan = changes::mark_mail(desk, args)?;
+        blocks::add(desk.db, &Target::Sender("rosa@friends.test".to_string()), None, NOW).unwrap();
+        Ok(plan)
+    }
+
+    #[tokio::test]
+    async fn a_block_saved_while_a_change_is_prepared_stops_it() {
+        let office = office().await;
+        office.put(Letter { id: "n1", ..LETTER });
+        let flags = || office.db.get_cached_message("n1").unwrap().unwrap().flags;
+        let before = flags();
+        let app = apps::list(&office.db)
+            .unwrap()
+            .into_iter()
+            .find(|app| app.id == office.app_id)
+            .unwrap();
+        let args = json!({"message_ids": ["n1"], "read": true});
+        let change = Change {
+            key: key_of("mark_mail", &args),
+            app,
+            action: Action::MarkMail,
+            prepare: marks_while_the_user_blocks,
+            with_calendar: false,
+            args,
+            clock: Clock { at: NOW, since: Instant::now() },
+        };
+        let reply = office.gateway.clone().work("r1".to_string(), change).await;
+        assert!(reply.failed, "{}", reply.text);
+        assert_eq!(flags(), before, "{}", reply.text);
+    }
 }
