@@ -85,10 +85,7 @@ const SET_BY_ATTRIBUTE: &[&str] = &[
     "transform", "visibility",
 ];
 const SIZED_BY_ATTRIBUTE: &[&str] = &["height", "width"];
-const BOXED_BY_ATTRIBUTE: &[&str] = &["overflow", "height", "width"];
-const SIZED_BY_STYLE: &[&str] = &["height", "max-height", "max-width", "width"];
-const BOTH_WAYS: &[&str] = &["overflow-x", "overflow-y"];
-const USUAL_DRAWING_WIDTH: f64 = 300.0;
+const THINNEST_OUTLINE: f64 = 0.5;
 const DEPENDS_ON_THE_READER: &[&str] = &["requiredextensions", "requiredfeatures", "systemlanguage"];
 const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
@@ -388,6 +385,7 @@ enum Meaning {
     Follows,
     Resets,
     Placed,
+    Scrolls,
     Shifted,
     TakesTextShape,
     KeepsLines,
@@ -412,7 +410,7 @@ const TOLD_APART: &[&str] = &[
     "-webkit-background-clip", "-webkit-text-fill-color", "-webkit-text-stroke", "background", "background-clip",
     "background-color", "background-image", "bottom", "clip", "clip-path", "color", "content-visibility", "display",
     "fill", "fill-opacity", "filter", "font-size", "height", "left", "line-height", "margin-bottom", "margin-left", "margin-right",
-    "margin-top", "max-height", "max-width", "min-height", "min-width", "opacity", "overflow", "overflow-x", "overflow-y", "position", "right",
+    "margin-top", "max-height", "max-width", "opacity", "overflow", "overflow-x", "overflow-y", "position", "right",
     "rotate", "scale", "stroke", "stroke-opacity", "stroke-width", "text-indent", "text-shadow", "top", "transform", "translate", "visibility", "white-space",
     "width", "zoom",
 ];
@@ -427,7 +425,7 @@ impl Meaning {
                 return match value {
                     _ if !valid => Self::Follows,
                     "inherit" | "unset" => Self::Follows,
-                    size if name == "stroke-width" && pixels(size).is_some_and(|width| width <= 0.0) => Self::Hides,
+                    size if name == "stroke-width" && is_thin_outline(size) => Self::Hides,
                     amount if name != "stroke-width" && is_see_through(amount) => Self::Hides,
                     _ => Self::Shows,
                 };
@@ -459,14 +457,11 @@ impl Meaning {
             }
             "font-size" => true,
             "height" | "max-height" | "width" | "max-width" => has_no_length(value),
-            "min-height" if value.ends_with('%') => return Self::Plain,
-            "min-height" | "min-width" => {
-                return if pixels(value).is_some_and(|size| size > 1.0) { Self::Shows } else { Self::Plain };
-            }
-            "overflow" if value == "visible" => return Self::Shows,
             "line-height" => has_no_line(value),
+            "overflow" | "overflow-x" | "overflow-y" if ["clip", "hidden"].iter().any(|cut| value.contains(cut)) => true,
             "overflow" | "overflow-x" | "overflow-y" => {
-                ["auto", "clip", "hidden", "overlay", "scroll"].iter().any(|cut| value.contains(cut))
+                let scrolls = ["auto", "overlay", "scroll"].iter().any(|way| value.contains(way));
+                return if scrolls { Self::Scrolls } else { Self::Plain };
             }
             "text-indent" | "top" | "right" | "bottom" | "left" => is_far_off(value),
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => is_far_margin(value),
@@ -587,8 +582,6 @@ fn usual_name(name: &str) -> &str {
         "inline-size" => "width",
         "max-block-size" => "max-height",
         "max-inline-size" => "max-width",
-        "min-block-size" => "min-height",
-        "min-inline-size" => "min-width",
         name => name,
     }
 }
@@ -765,7 +758,7 @@ fn is_valid(name: &str, value: &str) -> bool {
         "font-size" => {
             FONT_SIZES.contains(&value) || is_length(value) && (is_worked_out(value) || measure(value).is_none_or(|(number, _)| number >= 0.0))
         }
-        "width" | "height" | "max-width" | "max-height" | "min-width" | "min-height" => {
+        "width" | "height" | "max-width" | "max-height" => {
             BOX_SIZES.contains(&value) || is_length(value) && (is_worked_out(value) || measure(value).is_none_or(|(number, _)| number >= 0.0))
         }
         "left" | "right" | "top" | "bottom" => value == "auto" || is_length(value),
@@ -900,6 +893,10 @@ fn is_far_margin(value: &str) -> bool {
 
 fn has_no_length(value: &str) -> bool {
     pixels(value).is_some_and(|pixels| pixels <= 1.0)
+}
+
+fn is_thin_outline(width: &str) -> bool {
+    width.contains('%') || pixels(width).is_none_or(|width| width < THINNEST_OUTLINE)
 }
 
 fn has_no_line(height: &str) -> bool {
@@ -1072,44 +1069,6 @@ impl Drawing {
     }
 }
 
-fn drawn_length(value: &str) -> Option<f64> {
-    let value = value.trim();
-    let length = match value.strip_suffix('%') {
-        Some(share) => share.parse::<f64>().ok()? / 100.0 * USUAL_DRAWING_WIDTH,
-        None => value.strip_suffix("px").unwrap_or(value).parse().ok()?,
-    };
-    Some(length).filter(|length| length.is_finite())
-}
-
-fn viewed_size(view_box: &str) -> Option<(f64, f64)> {
-    let numbers: Vec<f64> = view_box
-        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
-        .filter(|number| !number.is_empty())
-        .map(str::parse)
-        .collect::<Result<_, _>>()
-        .ok()?;
-    match numbers[..] {
-        [_, _, width, height] if width > 0.0 && height > 0.0 => Some((width, height)),
-        _ => None,
-    }
-}
-
-fn scale_inside(around: Look, attributes: &HashMap<String, String>, style: &Declarations) -> f64 {
-    let outer = around.scale.unwrap_or(1.0);
-    let Some(view_box) = attributes.get("viewbox") else {
-        return outer;
-    };
-    let is_nested = around.drawing == Drawing::Shapes;
-    let is_unclear = SIZED_BY_STYLE.iter().any(|side| style.contains_key(side))
-        || is_nested && SIZED_BY_ATTRIBUTE.iter().any(|side| attributes.get(*side).is_none_or(|size| size.contains('%')));
-    let own = viewed_size(view_box).filter(|_| !is_unclear).and_then(|(width, height)| {
-        let across = attributes.get("width").map_or(Some(USUAL_DRAWING_WIDTH), |wide| drawn_length(wide))? / width;
-        let down = attributes.get("height").map_or(Some(across), |tall| Some(drawn_length(tall)? / height))?;
-        Some(outer * across.min(down))
-    });
-    own.filter(|scale| scale.is_finite()).unwrap_or(outer.min(1.0))
-}
-
 #[derive(Clone, Copy, PartialEq)]
 enum Paint {
     Nothing,
@@ -1133,7 +1092,6 @@ impl Paint {
 struct Look {
     removed: bool,
     drawing: Drawing,
-    scale: Option<f64>,
     fill: Option<Paint>,
     stroke: Option<Paint>,
     clear_shape: bool,
@@ -1235,10 +1193,11 @@ impl Look {
         let hides = |names: &[&str]| names.iter().any(|name| meaning(name) == Some(Meaning::Hides));
         self.preformatted |= meaning("white-space") == Some(Meaning::KeepsLines);
         let grows_with_text = matches!(name, "table" | "td" | "th");
-        let has_no_room = hides(&["line-height"])
-            || hides(&["height", "max-height"]) && meaning("min-height") != Some(Meaning::Shows)
-            || !grows_with_text && hides(&["width", "max-width"]) && meaning("min-width") != Some(Meaning::Shows);
-        let is_cut_off = hides(&["overflow", "overflow-x", "overflow-y"]);
+        let is_flat = hides(&["height", "max-height"]) || !grows_with_text && hides(&["width", "max-width"]);
+        let ways = ["overflow", "overflow-x", "overflow-y"];
+        let is_cut_off = hides(&ways) && (is_flat || hides(&["line-height"]));
+        let scrolls = ways.iter().any(|way| meaning(way) == Some(Meaning::Scrolls));
+        let is_scrolled_away = scrolls && is_flat && !grows_with_text;
         let is_placed = meaning("position") == Some(Meaning::Placed);
         let is_shifted = is_placed || meaning("position") == Some(Meaning::Shifted);
         self.removed |= hides(&["display", "content-visibility", "opacity", "filter", "text-indent"])
@@ -1246,7 +1205,8 @@ impl Look {
             || hides(&MARGINS)
             || (is_shifted && hides(&SIDES))
             || (is_placed && hides(&["clip"]))
-            || (has_no_room && is_cut_off);
+            || is_cut_off
+            || is_scrolled_away;
         self.invisible = match meaning("visibility") {
             Some(Meaning::Hides) => true,
             Some(Meaning::Shows) => false,
@@ -1283,6 +1243,7 @@ struct Element {
 #[derive(Default)]
 struct Reader {
     out: String,
+    seen: usize,
     breaks: usize,
     space: bool,
     bullet: bool,
@@ -1310,46 +1271,29 @@ impl Reader {
         element: &QualName,
         name: &str,
         attributes: &HashMap<String, String>,
-    ) -> (Declarations, Vec<usize>, Option<f64>) {
-        let mut scale = self.look().scale;
+    ) -> (Declarations, Vec<usize>) {
         let parent = self.open.last().filter(|parent| parent.name != "html" || name == "body");
         let (mut style, steps) = self.styles.on(name, attributes, parent.map(|parent| parent.steps.as_slice()));
         for (name, declared) in attributes.get("style").map(|own| declarations(own)).unwrap_or_default() {
             declare(&mut style, name, declared);
         }
         if element.ns == ns!(svg) {
-            let sizes = if matches!(name, "svg" | "foreignobject") { BOXED_BY_ATTRIBUTE } else { &[] };
-            if name == "svg" {
-                scale = Some(scale_inside(self.look(), attributes, &style));
-            }
-            let enlarged = scale.unwrap_or(1.0).max(1.0);
-            let may_be_open = name == "foreignobject";
+            let sizes = if matches!(name, "svg" | "foreignobject") { SIZED_BY_ATTRIBUTE } else { &[] };
             for name in SET_BY_ATTRIBUTE.iter().chain(sizes) {
                 let Some(value) = attributes.get(*name).filter(|_| style.get(name).is_none_or(|set| !set.valid)) else {
                     continue;
                 };
                 let mut value = value.trim().to_ascii_lowercase();
-                if matches!(*name, "font-size" | "height" | "stroke-width" | "width") {
-                    if let Ok(number) = value.parse::<f64>() {
-                        let scale = if *name == "font-size" { enlarged } else { 1.0 };
-                        let scaled = Some(number * scale).filter(|size| size.is_finite()).unwrap_or(number);
-                        value = format!("{scaled}px");
-                    }
+                if matches!(*name, "font-size" | "height" | "stroke-width" | "width") && value.parse::<f64>().is_ok() {
+                    value.push_str("px");
                 }
                 if is_valid(name, &value) {
-                    let is_open = may_be_open
-                        && style.get("overflow").is_some_and(|set| set.meaning == Meaning::Shows)
-                        && !BOTH_WAYS.iter().any(|way| style.get(way).is_some_and(|set| set.meaning == Meaning::Hides));
-                    let has_length = is_open && pixels(&value).is_some_and(|size| size > 0.0);
-                    let meaning = match Meaning::of(name, &value, true) {
-                        Meaning::Hides if has_length && SIZED_BY_ATTRIBUTE.contains(name) => Meaning::Plain,
-                        meaning => meaning,
-                    };
+                    let meaning = Meaning::of(name, &value, true);
                     style.insert(name, Declared { meaning, important: false, valid: true });
                 }
             }
         }
-        (style, steps, scale)
+        (style, steps)
     }
 
     fn is_passed_over(&mut self, attributes: &HashMap<String, String>) -> bool {
@@ -1436,6 +1380,9 @@ impl Reader {
             } else if !is_invisible(ch) || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FE0F}') {
                 self.flush();
                 self.out.push(ch);
+                if !ch.is_whitespace() {
+                    self.seen = self.out.len();
+                }
             }
         }
     }
@@ -1458,7 +1405,7 @@ impl Reader {
             *count -= 1;
         }
         if let Some(link) = &element.link {
-            if element.look.drawing == Drawing::Shapes && self.out[link.start..].trim().is_empty() {
+            if element.look.drawing != Drawing::Page && self.seen <= link.start {
                 self.linked.remove(&link.tag);
             } else {
                 self.finish_link(link);
@@ -1529,10 +1476,9 @@ impl Reader {
             return false;
         }
         let around = self.look();
-        let (style, steps, scale) = self.style_of(element, &name, &attributes);
+        let (style, steps) = self.style_of(element, &name, &attributes);
         let mut look = around.drawn(element, &attributes, &style).inside(&name, &attributes, &style);
         look.removed |= is_passed_over;
-        look.scale = scale;
         if name == "li" && !look.is_hidden() {
             self.bullet = true;
         }

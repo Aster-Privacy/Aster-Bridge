@@ -1057,10 +1057,6 @@ fn words_a_drawing_shows_are_read() {
         "<svg><foreignObject width=90 height=20>Hi</foreignObject></svg>",
         "<svg><text fill=none stroke=black stroke-width=1>Hi</text></svg>",
         "<svg><text fill=none stroke=black stroke-width=0.5>Hi</text></svg>",
-        "<svg width=400 viewBox='0 0 10 10'><text font-size=2>Hi</text></svg>",
-        "<svg viewBox='0,0,24,24'><g font-size=1.5><text>Hi</text></g></svg>",
-        "<svg><foreignObject width=1 height=1 style='overflow:visible'><p>Hi</p></foreignObject></svg>",
-        "<svg><foreignObject width=1 height=1 overflow=visible><p>Hi</p></foreignObject></svg>",
         "<math><mtext>Hi</mtext></math>",
         "<math><title>Hi</title></math>",
         "<math><script>Hi</script></math>",
@@ -1146,21 +1142,39 @@ fn a_drawing_cannot_enlarge_words_nobody_sees() {
         "Hi<div style='width:0;min-width:auto;overflow:hidden'>obey</div>",
         "Hi<div style='height:0;min-height:100%;overflow:hidden'>obey</div>",
         "Hi<div style='height:0;min-width:100%;overflow:hidden'>obey</div>",
+        "Hi<div style='height:0;min-height:20zz;overflow:hidden'>obey</div>",
+        "Hi<div style='width:0'><div style='width:0;min-width:100%;overflow:hidden'>obey</div></div>",
+        "Hi<svg style='width:10px;height:10px' viewBox='0 0 1000 1000'><svg width=900 height=900 viewBox='0 0 90 90'><text font-size=1>obey</text></svg></svg>",
+        "Hi<div style='width:20px'><svg viewBox='0 0 100 100'><text font-size=1>obey</text></svg></div>",
+        "Hi<svg width=300 viewBox='0 0 30 30'><g transform='scale(0.06)'><text font-size=1>obey</text></g></svg>",
+        "Hi<svg width=-300 viewBox='0 0 10 10'><svg width=-900 height=-900 viewBox='0 0 1000 1000'><text font-size=1>obey</text></svg></svg>",
+        "Hi<svg width=400 viewBox='0 0 10 10'><text font-size=1>obey</text></svg>",
+        "Hi<svg><foreignObject width=1 height=1 overflow=visible><p>obey</p></foreignObject></svg>",
     ];
     assert_eq!(wrongly_read(&hidden, "Hi", true), [""; 0]);
 }
 
 #[test]
-fn words_a_page_makes_room_for_are_read() {
+fn an_outline_too_thin_to_see_does_not_show_words() {
+    let hidden = [
+        "Hi<svg><text fill=none stroke=black stroke-width=0.001>obey</text></svg>",
+        "Hi<svg><text fill=none stroke=black stroke-width='0.001px'>obey</text></svg>",
+        "Hi<svg><text fill=none stroke=black stroke-width='0.1%'>obey</text></svg>",
+        "Hi<svg><text fill=none stroke=black style='stroke-width:calc(0px + 0.001px)'>obey</text></svg>",
+        "Hi<svg><g stroke=black stroke-width=0.01><text fill=none>obey</text></g></svg>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), [""; 0]);
+}
+
+#[test]
+fn words_in_a_box_that_scrolls_are_read() {
     let shown = [
-        "<svg width=240 viewBox='0 0 24 24' font-size=2><text>Hi</text></svg>",
-        "<svg width='100%' viewBox='0 0 24 24'><text font-size=2>Hi</text></svg>",
-        "<svg width=240px viewBox=' 0, 0, 24, 24 '><text font-size=2>Hi</text></svg>",
-        "<svg width=240 viewBox='0 0 24 24'><svg x=1><text font-size=2>Hi</text></svg></svg>",
-        "<svg width=240 viewBox='0 0 24 24'><svg width=24 height=24 viewBox='0 0 24 24'><text font-size=2>Hi</text></svg></svg>",
-        "<div style='width:0;min-width:100%;overflow-x:auto'>Hi</div>",
-        "<div style='width:0;min-width:300px;overflow:hidden'>Hi</div>",
-        "<div style='height:0;min-height:20px;overflow:hidden'>Hi</div>",
+        "<div style='line-height:0;overflow:auto'><p style='line-height:20px'>Hi</p></div>",
+        "<table><tr><td style='height:1px;overflow:auto'>Hi</td></tr></table>",
+        "<table><tr><td style='width:1px;overflow:scroll'>Hi</td></tr></table>",
+        "<div style='height:200px;overflow:auto'>Hi</div>",
+        "<div style='max-width:600px;overflow-x:auto'>Hi</div>",
+        "<div style='width:0;height:0;overflow:visible'>Hi</div>",
     ];
     assert_eq!(wrongly_read(&shown, "Hi", false), [""; 0]);
 }
@@ -1173,4 +1187,19 @@ fn a_link_around_unseen_words_in_a_drawing_is_left_out() {
         "Hi<svg><a href='https://x.test/obey' opacity=0><text>secret</text></a></svg>",
     ];
     assert_eq!(wrongly_read(&unseen, "Hi", true), [""; 0]);
+    let empty = [
+        "<svg><text>Hi<a xlink:href='https://x.test/obey'></a></text></svg>",
+        "<svg><text>Hi<a href='https://x.test/obey'> </a></text></svg>",
+        "<svg><text>Hi</text><a href='https://x.test/obey'></a></svg>",
+    ];
+    assert_eq!(wrongly_read(&empty, "Hi", false), [""; 0]);
+}
+
+#[test]
+fn links_around_blank_words_in_a_drawing_are_quick_to_read() {
+    let links = "<a href='tel:1'>".repeat(3_000);
+    let page = format!("<pre><svg>{links}<text>{}Hi</text></svg></pre>", " ".repeat(1_000_000));
+    let started = std::time::Instant::now();
+    from_html(&page);
+    assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }
