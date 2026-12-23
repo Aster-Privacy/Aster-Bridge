@@ -637,6 +637,27 @@ async fn hidden_text_never_reaches_the_app() {
     }
 }
 
+pub(super) fn a_page_too_complex_to_check() -> String {
+    format!(
+        "<style>{}.h{{display:none}}</style>{}<p class=\"h\">Unseen words</p>",
+        ".x{color:red}".repeat(3_000),
+        "<p class=\"x\">a</p>".repeat(1_000)
+    )
+}
+
+#[tokio::test]
+async fn styles_too_complex_to_check_are_pointed_out() {
+    let desk = desk();
+    let body = a_page_too_complex_to_check();
+    for (body, is_noted) in [(body.as_str(), true), ("<style>.x{color:red}</style><p class=\"x\">a</p>", false)] {
+        desk.put_with(Letter { body, ..LETTER }, json!({"is_html": true}));
+        let text = desk.ok("read_message", json!({"message_id": "m1"})).await;
+        let before = text.lines().take_while(|line| !line.contains("--- start"));
+        assert_eq!(before.filter(|line| line.contains("too complex to check")).count(), usize::from(is_noted));
+        assert_eq!(text.matches("too complex").count(), usize::from(is_noted));
+    }
+}
+
 #[tokio::test]
 async fn an_unverified_sender_is_pointed_out() {
     let desk = desk();

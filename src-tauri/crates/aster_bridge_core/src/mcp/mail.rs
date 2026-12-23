@@ -29,6 +29,7 @@ use rusqlite::types::Value as SqlValue;
 
 use super::args::Args;
 use super::blocks::BlockSet;
+use super::text::Seen;
 use super::{quotes, text};
 use crate::db::{CachedMessage, Database, JmapMailboxRow};
 use crate::folders::is_custom_label;
@@ -165,12 +166,15 @@ impl<'a> Mailbox<'a> {
         message: &CachedMessage,
         max_bytes: usize,
     ) -> Result<String, &'static str> {
-        let body = body_of(message, max_bytes)?;
-        Ok(if self.blocks.hides_any_sender() {
-            quotes::without(&body, |line| self.blocks.names_hidden(line))
-        } else {
-            body
-        })
+        self.seen(message, max_bytes).map(|body| body.text)
+    }
+
+    fn seen(&self, message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
+        let mut body = seen(message, max_bytes)?;
+        if self.blocks.hides_any_sender() {
+            body.text = quotes::without(&body.text, |line| self.blocks.names_hidden(line));
+        }
+        Ok(body)
     }
 
     fn matching_as_shown(&self, ids: Vec<String>, words: &str) -> Result<Vec<String>, Stop> {
@@ -183,7 +187,7 @@ impl<'a> Mailbox<'a> {
             let Some(message) = messages.get(&id) else {
                 continue;
             };
-            let whole = body_of(message, usize::MAX).unwrap_or_default();
+            let whole = seen(message, usize::MAX).map(|body| body.text).unwrap_or_default();
             let shown = self.body_of(message, usize::MAX).unwrap_or_default();
             if whole == shown || matches_words(message, &shown, words)? {
                 kept.push(id);
@@ -524,8 +528,8 @@ fn hit(
         parts.push(notes.join(", "));
     }
     let mut entry = format!("[{}] {}\n", message.aster_id, parts.join(" | "));
-    if let Ok(body) = mailbox.body_of(message, PREVIEW_SOURCE_BYTES) {
-        let preview = text::line(&body, PREVIEW_CHARS);
+    if let Some(body) = mailbox.seen(message, PREVIEW_SOURCE_BYTES).ok().filter(|body| !body.unchecked) {
+        let preview = text::line(&body.text, PREVIEW_CHARS);
         if !preview.is_empty() {
             entry.push_str(&format!("  {preview}\n"));
         }
@@ -582,7 +586,7 @@ pub(super) fn is_suspicious(message: &CachedMessage) -> bool {
     message.folder == "spam" || failed_checks || sender_unverified(&meta)
 }
 
-pub(super) fn body_of(message: &CachedMessage, max_bytes: usize) -> Result<String, &'static str> {
+pub(super) fn seen(message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
     let body = message.body_text.as_deref().ok_or(NOT_SYNCED)?;
     if body.trim() == RATCHET_PLACEHOLDER {
         return Err(NOT_OPENED);
@@ -593,15 +597,10 @@ pub(super) fn body_of(message: &CachedMessage, max_bytes: usize) -> Result<Strin
         .unwrap_or(0);
     let part = &body[..end];
     Ok(if detect_html(&meta_of(message), body) {
-        text::from_html(part)
+        Seen::of_html(part)
     } else {
-        text::clean(part)
+        Seen::plain(text::clean(part))
     })
-}
-
-pub(super) fn hides_text(message: &CachedMessage) -> bool {
-    let body = message.body_text.as_deref().unwrap_or_default();
-    detect_html(&meta_of(message), body) && text::hides_text(body)
 }
 
 pub(super) fn as_information(kind: &str, part: &str) -> String {
@@ -684,14 +683,21 @@ fn opened(
     if sender_unverified(&meta_of(message)) {
         lines.push("Warning: the sender could not be verified.".to_string());
     }
-    let body = match mailbox.body_of(message, usize::MAX) {
+    let body = match mailbox.seen(message, usize::MAX) {
         Ok(body) => body,
         Err(reason) => {
             lines.extend([as_information("message", &head), reason.to_string()]);
             return Ok(lines.join("\n"));
         }
     };
-    let (part, next) = text::page(&body, start, max_chars);
+    if body.unchecked {
+        lines.push(
+            "Warning: the styles in this message are too complex to check for hidden text. \
+             The text below can include text the user can't see."
+                .to_string(),
+        );
+    }
+    let (part, next) = text::page(&body.text, start, max_chars);
     lines.push(as_information("message", &format!("{head}\n\n{part}")));
     if let Some(next) = next {
         lines.push(format!(

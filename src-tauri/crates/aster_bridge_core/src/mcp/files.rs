@@ -26,7 +26,7 @@ use mail_parser::decoders::charsets::map::charset_decoder;
 use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
 
 use super::documents::{self, Budget, Contents, Problem};
-use super::text;
+use super::text::{self, Seen};
 
 const LONGEST_NAME: usize = 100;
 const LONGEST_NAME_BYTES: usize = 180;
@@ -282,7 +282,7 @@ fn emails<'d>(name: &str, content_type: &str, data: &'d [u8]) -> Vec<&'d [u8]> {
     found
 }
 
-fn mail_text(mail: &Message<'_>) -> String {
+fn seen_mail(mail: &Message<'_>) -> Seen {
     let people = |list: Option<&mail_parser::Address<'_>>| {
         let list: Vec<String> = list?
             .iter()
@@ -305,16 +305,17 @@ fn mail_text(mail: &Message<'_>) -> String {
         .filter_map(|(name, value)| Some(format!("{name}: {}", text::line(&value?, 1_000))))
         .collect();
     let body = match mail.html_part(0).filter(|part| part.is_text_html()) {
-        Some(_) => mail.body_html(0).map(|page| text::from_html(&page)),
-        None => mail.body_text(0).map(|body| text::clean(&body)),
+        Some(_) => mail.body_html(0).map(|page| Seen::of_html(&page)),
+        None => mail.body_text(0).map(|body| Seen::plain(text::clean(&body))),
     };
+    let body = body.unwrap_or_default();
     shown.push(String::new());
-    shown.push(body.unwrap_or_default());
-    shown.join("\n")
+    shown.push(body.text);
+    Seen { text: shown.join("\n"), ..body }
 }
 
 fn gather_mail(mail: &Message<'_>, depth: usize, found: &mut Found<'_>) -> Result<(), Problem> {
-    found.texts.push(mail_text(mail));
+    found.texts.push(seen_mail(mail).text);
     if depth == 0 {
         return Err(Problem::Failed);
     }
@@ -400,14 +401,21 @@ pub(super) fn document(
 }
 
 pub(super) fn readable(name: &str, content_type: &str, data: &[u8]) -> Option<String> {
+    seen(name, content_type, data).map(|seen| seen.text)
+}
+
+pub(super) fn seen(name: &str, content_type: &str, data: &[u8]) -> Option<Seen> {
     match kind_of(name, content_type) {
         Kind::Other => None,
-        Kind::Text => decoded(content_type, data).map(|text| text::clean(&text)),
-        Kind::Page => decoded(content_type, data).map(|page| text::from_html(&page)),
+        Kind::Text => decoded(content_type, data).map(|text| Seen::plain(text::clean(&text))),
+        Kind::Page => decoded(content_type, data).map(|page| Seen::of_html(&page)),
         Kind::Mail => {
             let parsed = emails(name, content_type, data).into_iter().filter_map(|email| MessageParser::default().parse(email));
-            let texts: Vec<String> = parsed.map(|mail| mail_text(&mail)).collect();
-            (!texts.is_empty()).then(|| texts.join("\n\n"))
+            parsed.map(|mail| seen_mail(&mail)).reduce(|one, next| Seen {
+                text: one.text + "\n\n" + &next.text,
+                hides_text: one.hides_text || next.hides_text,
+                unchecked: one.unchecked || next.unchecked,
+            })
         }
     }
 }

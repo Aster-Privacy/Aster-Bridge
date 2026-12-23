@@ -740,6 +740,13 @@ fn code_and_reset_mail_is_recognized() {
         ("Hello", "Enter 9F3K-2LX8 as the code"),
         ("Your backup codes", ""),
         ("Your recovery code", ""),
+        ("Hello", "<p>Tu c&oacute;digo</p><p>847291</p>"),
+        ("Hello", "<p>Tu c&#243;digo</p><p>847291</p>"),
+        ("Hello", "<p>Tu c&#xF3;digo</p><p>847291</p>"),
+        ("Hello", "<h1>Your code</h1><h2>847&nbsp;291</h2>"),
+        ("Hello", "<h1>Your c&#111;de</h1><h2>&#56;47291</h2>"),
+        ("Tu c&oacute;digo", "847291"),
+        ("Hello", "Tu c&oacute;digo\n847&#160;291"),
     ] {
         assert!(blocks::looks_like_code(subject, body), "{subject} {body}");
     }
@@ -750,6 +757,11 @@ fn code_and_reset_mail_is_recognized() {
         ("Decoder 1234", "A new device"),
         ("Sale", "Use code SAVE20 today"),
         ("Dress code", "The party starts at 10am on the 22nd"),
+        ("Hello", "<p>C&oacute;digo postal</p><p>28013&nbsp;Madrid</p>"),
+        ("Hello", "<p>Use promo code</p><p>SAVE20&nbsp;today</p>"),
+        ("Hello", "<p>Dein Code gilt f&uuml;r dich</p><p>bis 31.12.2026</p>"),
+        ("Hello", "<p>Votre code est arriv&eacute;</p><p>Total 1299 €</p>"),
+        ("Invoice&nbsp;482913", "<p>Thanks for your order</p><p>482913</p>"),
     ] {
         assert!(!blocks::looks_like_code(subject, body), "{subject} {body}");
     }

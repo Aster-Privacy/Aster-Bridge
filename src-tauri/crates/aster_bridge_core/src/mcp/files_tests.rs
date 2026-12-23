@@ -233,6 +233,21 @@ fn a_web_page_is_read_without_its_hidden_text() {
 }
 
 #[tokio::test]
+async fn a_page_with_styles_too_complex_to_check_says_so() {
+    let page = super::reading_tests::a_page_too_complex_to_check();
+    let mail = format!("From: Ann <ann@friends.test>\r\nContent-Type: text/html\r\n\r\n{page}");
+    for (page, is_noted) in [
+        (file("a.html", "text/html", page.as_bytes()), true),
+        (file("a.eml", "message/rfc822", mail.as_bytes()), true),
+        (file("a.html", "text/html", b"<style>.x{color:red}</style><p class=\"x\">a</p>"), false),
+    ] {
+        let office = office_with(&[page]).await;
+        let text = office.ok("read_attachment", json!({"message_id": "m1"})).await;
+        assert_eq!(text.lines().any(|line| line.contains("too complex to check")), is_noted);
+    }
+}
+
+#[tokio::test]
 async fn an_attachment_is_read_as_untrusted_text() {
     let office = office_with(&[file("notes.txt", "text/plain", b"Bring the keys.")]).await;
     let text = office.ok("read_attachment", json!({"message_id": "m1"})).await;
