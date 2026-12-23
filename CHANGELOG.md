@@ -2,6 +2,20 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.23 - 2026-12-23
+
+### What's new
+- Mail apps that connect through JMAP find, sort, and send messages more reliably.
+- Pronouns that you add to a contact stay with the contact in your mail and contacts apps.
+- When sending is limited on your account, your mail app shows the reason.
+
+### Fixed
+- Mail that you copy or import into a folder stays in the list after a sync.
+- Files that you imported with an earlier version open again.
+- Photos that a message doesn't display inline stay in its attachments.
+- Replies stay in the same conversation as the messages you sent.
+- When you sign out and sign in again, the earlier sign-out finishes first.
+
 ## 1.0.22 - 2026-12-17
 
 ### What's new
