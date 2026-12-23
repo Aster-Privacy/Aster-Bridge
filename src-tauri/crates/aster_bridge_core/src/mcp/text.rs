@@ -86,7 +86,7 @@ const SET_BY_ATTRIBUTE: &[&str] = &[
 ];
 const SIZED_BY_ATTRIBUTE: &[&str] = &["height", "width"];
 const THINNEST_OUTLINE: f64 = 1.0;
-const GROWS_WHEN_SCROLLED: &[&str] = &["body", "table", "tbody", "td", "tfoot", "th", "thead", "tr"];
+const GROWS_WHEN_SCROLLED: &[&str] = &["table", "tbody", "td", "tfoot", "th", "thead", "tr"];
 const DEPENDS_ON_THE_READER: &[&str] = &["requiredextensions", "requiredfeatures", "systemlanguage"];
 const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
@@ -387,6 +387,8 @@ enum Meaning {
     Resets,
     Placed,
     Scrolls,
+    Boxed,
+    Tabular,
     Shifted,
     TakesTextShape,
     KeepsLines,
@@ -425,8 +427,8 @@ impl Meaning {
             "fill-opacity" | "stroke-opacity" | "stroke-width" => {
                 return match value {
                     _ if !valid => Self::Follows,
-                    "inherit" | "unset" => Self::Follows,
-                    "initial" | "revert" | "revert-layer" if name == "stroke-width" => Self::Shows,
+                    "inherit" | "revert" | "revert-layer" | "unset" => Self::Follows,
+                    "initial" => Self::Shows,
                     size if name == "stroke-width" && is_thin_outline(size) => Self::Hides,
                     amount if name != "stroke-width" && is_see_through(amount) => Self::Hides,
                     _ => Self::Shows,
@@ -474,7 +476,10 @@ impl Meaning {
             "scale" => words(value).into_iter().take(2).any(is_squashed),
             "zoom" => is_squashed(value),
             "rotate" => is_turned_away(value),
-            "display" => value == "none",
+            "display" if value == "none" => true,
+            "display" if value.contains("table") => return Self::Tabular,
+            "display" if matches!(value, "inline" | "contents") || KEYWORDS.contains(&value) => false,
+            "display" => return Self::Boxed,
             "content-visibility" => value == "hidden",
             "opacity" => is_see_through(value),
             "filter" => functions(value)
@@ -741,7 +746,7 @@ fn is_length(value: &str) -> bool {
 }
 
 fn is_valid(name: &str, value: &str) -> bool {
-    if matches!(value, "inherit" | "initial" | "unset" | "revert" | "revert-layer") || value.starts_with("var(") {
+    if KEYWORDS.contains(&value) || value.starts_with("var(") {
         return true;
     }
     let all_in = |known: &[&str]| !value.is_empty() && value.split_whitespace().all(|word| known.contains(&word));
@@ -753,7 +758,9 @@ fn is_valid(name: &str, value: &str) -> bool {
         "fill" | "stroke" => {
             value == "none" || is_color(value) || ["url(", "context-"].iter().any(|start| value.starts_with(start))
         }
-        "stroke-width" => is_length(value),
+        "stroke-width" => {
+            is_worked_out(value) || measure(value).is_some_and(|(number, unit)| number >= 0.0 && (unit.is_empty() || is_length(value)))
+        }
         "opacity" | "fill-opacity" | "stroke-opacity" => {
             is_worked_out(value) || measure(value).is_some_and(|(_, unit)| matches!(unit, "" | "%"))
         }
@@ -1005,6 +1012,7 @@ const FONT_SIZES: &[&str] = &[
 const BOX_SIZES: &[&str] = &[
     "auto", "none", "min-content", "max-content", "fit-content", "stretch", "-webkit-fill-available", "-moz-available",
 ];
+const KEYWORDS: &[&str] = &["inherit", "initial", "revert", "revert-layer", "unset"];
 const DISPLAYS: &[&str] = &[
     "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "flow", "flow-root",
     "contents", "list-item", "run-in", "ruby", "table", "inline-table", "table-caption", "table-cell", "table-column",
@@ -1199,8 +1207,15 @@ impl Look {
         let ways = ["overflow", "overflow-x", "overflow-y"];
         let is_cut_off = hides(&ways) && (is_flat || hides(&["line-height"]));
         let scrolls = ways.iter().any(|way| meaning(way) == Some(Meaning::Scrolls));
-        let is_scrolled_away = scrolls && is_flat && !GROWS_WHEN_SCROLLED.contains(&name);
         let is_placed = meaning("position") == Some(Meaning::Placed);
+        let is_page = matches!(name, "body" | "html");
+        let grows_when_scrolled = match meaning("display") {
+            _ if is_page => true,
+            Some(Meaning::Boxed) => false,
+            Some(Meaning::Tabular) => !is_placed,
+            _ => !is_placed && GROWS_WHEN_SCROLLED.contains(&name),
+        };
+        let is_scrolled_away = scrolls && is_flat && !grows_when_scrolled;
         let is_shifted = is_placed || meaning("position") == Some(Meaning::Shifted);
         self.removed |= hides(&["display", "content-visibility", "opacity", "filter", "text-indent"])
             || hides(&["clip-path", "transform", "translate", "scale", "zoom", "rotate"])
@@ -1382,7 +1397,7 @@ impl Reader {
             } else if !is_invisible(ch) || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FE0F}') {
                 self.flush();
                 self.out.push(ch);
-                if !ch.is_whitespace() && !is_invisible(ch) {
+                if !ch.is_whitespace() && !ch.is_control() && !is_invisible(ch) {
                     self.seen = self.out.len();
                 }
             }

@@ -1170,6 +1170,28 @@ fn an_outline_too_thin_to_see_does_not_show_words() {
         "Hi<svg><text fill=none stroke=black style='stroke-width:var(--thin)'>obey</text></svg>",
         "Hi<svg><text fill=none stroke=black style='stroke-width:calc(0px + 0.001px)'>obey</text></svg>",
         "Hi<svg><g stroke=black stroke-width=0.01><text fill=none>obey</text></g></svg>",
+        "Hi<svg><text fill=none stroke=black style='stroke-width:0.01'>obey</text></svg>",
+        "<style>text{stroke-width:.01}</style>Hi<svg><text fill=none stroke=black>obey</text></svg>",
+        "Hi<svg><g stroke-width=0.01><text fill=none stroke=black style='stroke-width:revert'>obey</text></g></svg>",
+        "Hi<svg><g stroke-width=0.01><text fill=none stroke=black style='stroke-width:revert-layer'>obey</text></g></svg>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), [""; 0]);
+    let shown = [
+        "<svg><text fill=none stroke=black stroke-width=0 style='stroke-width:2'>Hi</text></svg>",
+        "<svg><text fill=none stroke=black style='stroke-width:1.5'>Hi</text></svg>",
+        "<svg><text fill=none stroke=black stroke-width=2 style='stroke-width:-1'>Hi</text></svg>",
+        "<svg><g stroke-width=0.01><text fill=none stroke=black style='stroke-width:initial'>Hi</text></g></svg>",
+    ];
+    assert_eq!(wrongly_read(&shown, "Hi", false), [""; 0]);
+}
+
+#[test]
+fn table_parts_shown_as_plain_boxes_hide_what_they_cut_off() {
+    let hidden = [
+        "Hi<table><tbody style='display:block;height:0;overflow:auto'><tr><td>obey</td></tr></tbody></table>",
+        "Hi<table><tr><td style='display:block;height:0;overflow:auto'>obey</td></tr></table>",
+        "Hi<table><tr><td style='position:absolute;height:0;overflow:auto'>obey</td></tr></table>",
+        "Hi<table style='display:block;height:0;overflow:auto'><tr><td>obey</td></tr></table>",
     ];
     assert_eq!(wrongly_read(&hidden, "Hi", true), [""; 0]);
 }
@@ -1183,6 +1205,10 @@ fn words_in_a_box_that_scrolls_are_read() {
         "<table><tr style='height:1px;overflow:auto'><td>Hi</td></tr></table>",
         "<table><tbody style='height:1px;overflow:auto'><tr><td>Hi</td></tr></tbody></table>",
         "<body style='height:0;overflow:auto'>Hi</body>",
+        "<body style='display:block;height:0;overflow:auto'>Hi</body>",
+        "<html style='height:1px;overflow:auto'><body>Hi</body></html>",
+        "<div style='display:table-cell;height:1px;overflow:auto'>Hi</div>",
+        "<div style='display:table;height:1px;overflow:auto'>Hi</div>",
         "<div style='height:200px;overflow:auto'>Hi</div>",
         "<div style='max-width:600px;overflow-x:auto'>Hi</div>",
         "<div style='width:0;height:0;overflow:visible'>Hi</div>",
@@ -1205,9 +1231,9 @@ fn a_link_around_unseen_words_in_a_drawing_is_left_out() {
         "Hi<svg><a href='https://x.test/obey'><text>&#8203;</text></a></svg>",
     ];
     assert_eq!(wrongly_read(&empty, "Hi", false), [""; 0]);
-    for joiner in ["&#8204;", "&#8205;", "&#65039;"] {
+    for joiner in ["&#8204;", "&#8205;", "&#65039;", "&#1;", "\u{1}", "\u{7F}", "&#x85;"] {
         let page = format!("Hi<svg><a href='https://x.test/obey'><text>{joiner}</text></a></svg>");
-        assert!(!from_html(&page).contains("obey"), "{joiner}");
+        assert!(!from_html(&page).contains("obey"), "{}", joiner.escape_debug());
     }
 }
 
