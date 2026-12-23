@@ -675,9 +675,9 @@ impl Gateway {
                     "This changed while the user was deciding, so nothing was done. Try again to ask about \
                      the new version.",
                 );
-                return Err(refuse(reply, plan.items, Outcome::Failed));
+                return Err(refuse(reply, 0, Outcome::Failed));
             }
-            let pace = activity::pace(db, &app.id, plan.action, now).map_err(trouble)?;
+            let pace = activity::pace(db, &app.id, plan.action, plan.items, now).map_err(trouble)?;
             match decide(&app.access, plan.action, pace) {
                 Decision::Allow => Ok(Considered::Ready(app, plan)),
                 Decision::Ask(_) => Ok(Considered::Ask(app, plan)),
@@ -850,8 +850,9 @@ impl Gateway {
                 (reply, answer.items, outcome)
             }
             Err(stop) => {
-                let (reply, _, outcome) = stopped_by(stop);
-                (reply, plan.items, outcome)
+                let (reply, sent, outcome) = stopped_by(stop);
+                let items = if plan.action.sends_to().is_some() { sent } else { plan.items };
+                (reply, items, outcome)
             }
         };
         if sign_in_ended.load(Ordering::SeqCst) {
@@ -982,6 +983,7 @@ fn refusal(app: &App, action: Action) -> Option<(Reply, Outcome)> {
 fn stopped_by(stop: Stop) -> (Reply, usize, Outcome) {
     match stop {
         Stop::Explain(text) => (Reply::failure(text), 0, Outcome::Failed),
+        Stop::CutShort { text, sent } => (Reply::failure(text), sent, Outcome::Failed),
         Stop::Blocked(text) => (Reply::failure(text), 1, Outcome::Blocked),
         Stop::Broken(error) => (Reply::trouble(&error), 0, Outcome::Failed),
     }

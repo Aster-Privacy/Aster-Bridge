@@ -65,6 +65,7 @@ pub(super) struct Answer {
 #[derive(Debug)]
 pub(super) enum Stop {
     Explain(String),
+    CutShort { text: String, sent: usize },
     Blocked(String),
     Broken(String),
 }

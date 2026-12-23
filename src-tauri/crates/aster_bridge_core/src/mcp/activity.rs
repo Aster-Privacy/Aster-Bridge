@@ -183,14 +183,14 @@ pub fn since(db: &Database, at: i64, after_seq: i64, limit: usize) -> Result<Vec
     })
 }
 
-pub fn pace(db: &Database, app_id: &str, action: Action, now: i64) -> Result<Pace, String> {
+pub fn pace(db: &Database, app_id: &str, action: Action, emails: usize, now: i64) -> Result<Pace, String> {
     if action.sends_to().is_none() {
         return Ok(Pace::Usual);
     }
-    let sends: i64 = db.with_conn(|conn| {
+    let sent: i64 = db.with_conn(|conn| {
         conn.query_row(
-            "SELECT COUNT(*) FROM mcp_activity
-             WHERE at > ?1 AND app_id = ?2 AND outcome = 'done' AND action IN ('send_mail', 'schedule_mail')
+            "SELECT COALESCE(SUM(CASE outcome WHEN 'done' THEN MAX(items, 1) ELSE items END), 0) FROM mcp_activity
+             WHERE at > ?1 AND app_id = ?2 AND outcome IN ('done', 'failed') AND action IN ('send_mail', 'schedule_mail')
                AND seq > COALESCE((SELECT MAX(seq) FROM mcp_activity
                                    WHERE app_id = ?2 AND outcome = 'approved'
                                      AND action IN ('send_mail', 'schedule_mail')), 0)",
@@ -198,7 +198,8 @@ pub fn pace(db: &Database, app_id: &str, action: Action, now: i64) -> Result<Pac
             |row| row.get(0),
         )
     })?;
-    Ok(if sends >= BURST_SENDS {
+    let next = i64::try_from(emails.max(1)).unwrap_or(i64::MAX);
+    Ok(if sent.saturating_add(next) > BURST_SENDS {
         Pace::Unusual
     } else {
         Pace::Usual

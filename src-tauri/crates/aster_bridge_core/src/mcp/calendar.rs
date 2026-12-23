@@ -36,6 +36,7 @@ use crate::ics;
 mod dates;
 mod free_time;
 mod invitations;
+mod told;
 
 pub(super) use dates::{revise, RevisedEvent};
 pub(super) use free_time::find_free_time;
@@ -877,14 +878,24 @@ impl Details {
             return not_saved();
         };
         let own_zone = |name: &str| ics::valid_time_zone(field(event, name));
-        let starts_in = self.zone.or(own_zone("start_time_zone")).unwrap_or_else(ics::host_tz);
-        let ends_in = self.zone.or(own_zone("end_time_zone")).unwrap_or(starts_in);
+        let starts_in = own_zone("start_time_zone").unwrap_or_else(ics::host_tz);
+        let old = (starts_in, own_zone("end_time_zone").unwrap_or(starts_in));
+        let new = self.zone.map_or(old, |zone| (zone, zone));
         let after = self.new_when(before)?;
-        if after == before {
+        let is_same_time = after == before;
+        if is_same_time && new == old {
             return Ok(None);
         }
-        set_when(event, after, (starts_in, ends_in), now)?;
-        Ok(Some(moved(before, after)))
+        let mut changed = event.clone();
+        set_when(&mut changed, after, new, now)?;
+        if is_same_time && same_zones(event, &changed) {
+            return Ok(None);
+        }
+        *event = changed;
+        Ok(Some(match is_same_time {
+            true => rezoned(zones_shown(old), new.0),
+            false => moved(before, after),
+        }))
     }
 
     fn set_texts(self, members: &mut [Event], base: usize) -> Vec<Difference> {
@@ -897,6 +908,21 @@ impl Details {
         .flatten()
         .collect()
     }
+}
+
+fn same_zones(one: &Event, other: &Event) -> bool {
+    ["start_time_zone", "end_time_zone"].iter().all(|name| field(one, name) == field(other, name))
+}
+
+fn zones_shown((starts_in, ends_in): (Tz, Tz)) -> String {
+    match starts_in == ends_in {
+        true => starts_in.name().to_string(),
+        false => format!("{} to {}", starts_in.name(), ends_in.name()),
+    }
+}
+
+fn rezoned(old: String, new: Tz) -> Difference {
+    Difference { label: "Time zone", old, new: new.name().to_string(), edit: Edit::Replaces }
 }
 
 fn moved(before: When, after: When) -> Difference {

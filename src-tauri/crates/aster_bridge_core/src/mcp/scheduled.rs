@@ -268,7 +268,7 @@ fn is_hidden(db: &Database, blocks: &BlockSet, entry: &Entry) -> Result<bool, St
     match Mailbox::open(db, blocks).message(answered) {
         Err(Stop::Blocked(_)) => Ok(true),
         Err(Stop::Broken(error)) => Err(error),
-        Ok(_) | Err(Stop::Explain(_)) => Ok(false),
+        Ok(_) | Err(Stop::Explain(_) | Stop::CutShort { .. }) => Ok(false),
     }
 }
 
@@ -679,7 +679,7 @@ fn finish(db: &Database, entry: &Entry, end: End, now: i64) -> Result<(), String
     };
     let outcome = if was_sent { Outcome::Done } else { Outcome::Failed };
     let action = Action::SendMail(Recipients::SomeNew, MailContent::Written);
-    activity::record(db, &app, action, 1, outcome, now)
+    activity::record(db, &app, action, usize::from(was_sent), outcome, now)
 }
 
 async fn send_notices(

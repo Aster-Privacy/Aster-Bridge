@@ -1326,7 +1326,7 @@ async fn a_rejected_send_says_so_and_can_be_tried_again() {
     people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
     office.backend.send_status.store(400, Ordering::SeqCst);
     office.refused("send_mail", hello()).await;
-    assert_eq!(office.outcomes(), [("send_mail".to_string(), 1, Outcome::Failed)]);
+    assert_eq!(office.outcomes(), [("send_mail".to_string(), 0, Outcome::Failed)]);
     assert!(office.db.outbox_list_pending().unwrap().is_empty());
     office.backend.send_status.store(0, Ordering::SeqCst);
     office.ok("send_mail", hello()).await;

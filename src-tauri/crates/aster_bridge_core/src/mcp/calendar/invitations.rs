@@ -27,6 +27,7 @@ use super::super::compose::{self, Attached, Letter};
 use super::super::mail::is_suspicious;
 use super::super::people::addresses_of;
 use super::super::policy::MailContent;
+use super::told::{self, Version};
 use super::*;
 use crate::calendar::cache::derived_name;
 use crate::db::{CachedAttachment, CachedMessage, ATTACHMENTS_FAILED, ATTACHMENTS_PENDING};
@@ -50,11 +51,24 @@ enum After {
     Trash(TrashedEvent),
 }
 
+impl After {
+    fn version(&self) -> Option<Version<'_>> {
+        match self {
+            After::Nothing => None,
+            After::Save(event) => {
+                Some(Version { calendar: event.calendar, name: &event.name, etag: event.etag.as_deref()? })
+            }
+            After::Trash(event) => Some(Version { calendar: event.calendar, name: &event.name, etag: &event.etag }),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::mcp) struct Mailing {
     app_id: String,
     first: Option<SavedEvent>,
     mails: Vec<Mail>,
+    told: Vec<String>,
     method: &'static str,
     after: After,
     note: Report,
@@ -436,6 +450,7 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
             app_id: desk.app_id.to_string(),
             first,
             mails: vec![Mail { letter: reply, file }],
+            told: Vec::new(),
             method: Method::Reply.name(),
             after: After::Nothing,
             note: about(&title, note),
@@ -619,6 +634,7 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
             app_id: desk.app_id.to_string(),
             first: Some(saved_as(host.entry, std::slice::from_ref(&host.event))?),
             mails,
+            told: Vec::new(),
             method: Method::Request.name(),
             after: After::Nothing,
             note: about(&title, "The invitation is for this event."),
@@ -643,6 +659,10 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
     }
     let is_whole = named.is_empty();
     let to = if is_whole { guests } else { named };
+    let resource = &host.entry.resource;
+    let version = Version { calendar: host.entry.calendar, name: &resource.href, etag: &resource.etag };
+    let told = told::people(desk.db, &version)?;
+    let (already, left): (Vec<String>, Vec<String>) = to.iter().cloned().partition(|person| told.contains(person));
     within_guest_limit(&to)?;
     host.set_sequence(sequence_of(&host.event) + 1);
 
@@ -653,9 +673,15 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
         false => format!("{} took you off {title}.", host.me),
     };
     let body = letter_text(opening, &host.event, &host.me, Method::Cancel, zone);
-    let shown = letter(&host.from, to, subject("Canceled", &host.event, zone), body);
+    let shown = letter(&host.from, left, subject("Canceled", &host.event, zone), body);
     let heading = if is_whole { "Cancel an event" } else { "Take people off an event" };
-    let mut preview = letter_preview(desk, heading, &shown, Some(FILE_NAME.to_string()))?;
+    let mut preview = match shown.to.is_empty() {
+        true => Preview { title: heading.to_string(), fields: Vec::new(), body: None, people: Vec::new() },
+        false => letter_preview(desk, heading, &shown, Some(FILE_NAME.to_string()))?,
+    };
+    if !already.is_empty() {
+        preview.fields.push(("Already told".to_string(), already.join(", ")));
+    }
     preview.fields.extend(event_fields(&host.event, zone));
     let change = match is_whole {
         true => "Moves the event to the trash",
@@ -675,10 +701,14 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
         }
         false => {
             host.lead();
-            host.remove(&shown.to);
+            host.remove(&to);
             let saved = saved_as(host.entry, std::slice::from_ref(&host.event))?;
             (After::Save(saved), "They are no longer on the event.")
         }
+    };
+    let note = match already.is_empty() {
+        true => note.to_string(),
+        false => format!("{note} Already told: {}.", already.join(", ")),
     };
     Ok(Plan {
         action: Action::SendMail(standing(desk, &shown.to)?, MailContent::Written),
@@ -688,11 +718,12 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
             app_id: desk.app_id.to_string(),
             first: None,
             mails,
+            told,
             method: Method::Cancel.name(),
             after,
             note: about(&title, note),
-            trouble: "The event is still in the calendar and wasn't changed. To try again, use cancel_invitation the \
-                      same way."
+            trouble: "The event is still in the calendar and wasn't changed. To tell the people who are left and \
+                      finish, use cancel_invitation the same way."
                 .to_string(),
         }),
     })
@@ -700,7 +731,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
 
 fn reason_of(stop: Stop) -> String {
     match stop {
-        Stop::Explain(text) | Stop::Blocked(text) => text,
+        Stop::Explain(text) | Stop::Blocked(text) | Stop::CutShort { text, .. } => text,
         Stop::Broken(error) => {
             tracing::warn!(error, "an invitation for an AI app couldn't be sent");
             "Aster couldn't send the email.".to_string()
@@ -718,6 +749,8 @@ pub(in crate::mcp) async fn deliver(
     if let Some(event) = &mailing.first {
         save(store, event).await?;
     }
+    let version = mailing.after.version();
+    let mut told = mailing.told.clone();
     let (mut lines, mut missed) = (Vec::new(), Vec::new());
     let mut last_reason = String::new();
     for mail in &mailing.mails {
@@ -727,7 +760,13 @@ pub(in crate::mcp) async fn deliver(
             data: stamped(&mail.file, Utc::now().timestamp()).into_bytes(),
         };
         match send_file(ctx, &mailing.app_id, &mail.letter, file, may_go_on).await {
-            Ok(said) => lines.push(said),
+            Ok(said) => {
+                lines.push(said);
+                told.extend(mail.letter.to.iter().cloned());
+                if let Some(version) = &version {
+                    told::keep(&ctx.db, version, &told);
+                }
+            }
             Err(stop) => {
                 missed.extend(mail.letter.to.iter().cloned());
                 last_reason = reason_of(stop);
@@ -739,19 +778,22 @@ pub(in crate::mcp) async fn deliver(
         last_reason = "This app's access ended or changed.".to_string();
     }
     let missed = missed.join(", ");
-    if lines.is_empty() {
+    let items = lines.len();
+    if lines.is_empty() && !missed.is_empty() {
         return explain(format!("{last_reason} This didn't reach {missed}. {}", mailing.trouble));
     }
     if is_cut_short && mailing.after != After::Nothing {
         lines.push(format!("This didn't reach {missed}. {last_reason} {}", mailing.trouble));
-        return explain(lines.join("\n"));
+        return Err(Stop::CutShort { text: lines.join("\n"), sent: items });
     }
-    let items = lines.len();
     let finished = match &mailing.after {
         After::Nothing => Ok(()),
         After::Save(event) => save(store, event).await.map(|_| ()),
         After::Trash(event) => trash(store, event).await.map(|_| ()),
     };
+    if let (Ok(()), Some(version)) = (&finished, &version) {
+        told::forget(&ctx.db, version);
+    }
     lines.push(match finished {
         Ok(()) => mailing.note.shown(),
         Err(stop) => format!("The emails were sent, but the calendar wasn't updated. {}", reason_of(stop)),
