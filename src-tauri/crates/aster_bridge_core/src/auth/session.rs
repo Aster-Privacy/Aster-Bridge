@@ -85,6 +85,13 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn use_only_its_storage_keys(&self) {
+        let data_kek = self.data_kek.as_deref().map(|key| key.as_str());
+        crate::crypto::envelope::forget_storage_envelope_keys();
+        crate::crypto::envelope::remember_storage_envelope_keys(data_kek, &self.ratchet_recovery.storage_keys);
+        crate::crypto::envelope_v2::begin_envelope_v2_unlock(data_kek);
+    }
+
     // Returns the identity whose address matches `address` (case-insensitive),
     // if any. Primary is included.
     pub fn find_send_identity(&self, address: &str) -> Option<&SendIdentity> {

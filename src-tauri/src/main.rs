@@ -113,11 +113,12 @@ impl BridgeState {
 }
 
 impl BridgeState {
-    async fn make_room_for(&mut self, user_id: &str) -> Result<(), String> {
+    async fn make_room_for(&mut self, session: &auth::session::Session) -> Result<(), String> {
         self.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
         self.session = None;
         self.passwords = None;
-        let was_cleared = match data_owner::take_over(&self.db, &self.config.data_dir, user_id, None) {
+        let user_id = session.user_id.to_string();
+        let was_cleared = match data_owner::take_over(&self.db, &self.config.data_dir, &user_id, None) {
             Ok(was_cleared) => was_cleared,
             Err(e) => {
                 tracing::error!("the previous account's data was not cleared: {}", e);
@@ -129,7 +130,15 @@ impl BridgeState {
             tracing::info!("cleared the data of the account that was linked before");
             self.forget_account();
         }
+        session.use_only_its_storage_keys();
         Ok(())
+    }
+
+    async fn forget_discarded_sign_in(&self) {
+        match &self.session {
+            Some(session) => session.read().await.use_only_its_storage_keys(),
+            None => crypto::envelope::forget_storage_envelope_keys(),
+        }
     }
 
     fn forget_account(&mut self) {
@@ -718,21 +727,138 @@ fn state_in(data_dir: &std::path::Path) -> BridgeState {
     }
 }
 
+#[cfg(test)]
+static STORAGE_KEYS_IN_USE: AsyncMutex<()> = AsyncMutex::const_new(());
+
+#[cfg(test)]
+struct Account {
+    user_id: &'static str,
+    key: [u8; 32],
+    encoded_key: &'static str,
+    older_key: [u8; 32],
+}
+
+#[cfg(test)]
+const ONE: Account = Account {
+    user_id: "8d4f2b1e-3c6a-4e5f-9a7b-1c2d3e4f5a6b",
+    key: [1u8; 32],
+    encoded_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    older_key: [3u8; 32],
+};
+
+#[cfg(test)]
+const TWO: Account = Account {
+    user_id: "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+    key: [2u8; 32],
+    encoded_key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    older_key: [4u8; 32],
+};
+
+#[cfg(test)]
+impl Account {
+    fn sign_in(&self) -> auth::session::Session {
+        let mut ratchet_recovery = crypto::ratchet_recovery::RecoveryMaterial::default();
+        ratchet_recovery.storage_keys = vec![zeroize::Zeroizing::new(self.older_key)];
+        crypto::envelope::remember_storage_envelope_keys(Some(self.encoded_key), &ratchet_recovery.storage_keys);
+        crypto::envelope_v2::begin_envelope_v2_unlock(Some(self.encoded_key));
+        auth::session::Session {
+            user_id: self.user_id.parse().unwrap(),
+            username: "maya".to_string(),
+            email: "maya@astermail.org".to_string(),
+            access_token: zeroize::Zeroizing::new("token".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            data_kek: Some(zeroize::Zeroizing::new(self.encoded_key.to_string())),
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery,
+            external_pgp_key: None,
+        }
+    }
+
+    fn can_open_its_mail(&self) -> bool {
+        let opens = |key: &[u8; 32]| {
+            let sealed = crypto::envelope::encrypt_storage_key_envelope("mail", key).unwrap();
+            let nonce = crypto::envelope::storage_key_envelope_nonce_marker();
+            crypto::envelope::decrypt_envelope(&sealed, Some(&nonce), b"", None, &[]).is_ok()
+        };
+        let (current, older) = (opens(&self.key), opens(&self.older_key));
+        assert_eq!(current, older);
+        current
+    }
+}
+
+#[tokio::test]
+async fn another_account_opens_its_own_mail_and_not_the_mail_of_the_one_before() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    crypto::envelope::forget_storage_envelope_keys();
+
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
+    assert!(ONE.can_open_its_mail());
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
+    assert!(!ONE.can_open_its_mail());
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
+}
+
+#[tokio::test]
+async fn keys_of_an_earlier_account_go_even_when_no_data_was_left() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    crypto::envelope::forget_storage_envelope_keys();
+    ONE.sign_in();
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
+    assert!(!ONE.can_open_its_mail());
+}
+
+#[tokio::test]
+async fn a_discarded_sign_in_leaves_only_the_keys_of_the_current_account() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    crypto::envelope::forget_storage_envelope_keys();
+    state.session = Some(Arc::new(RwLock::new(ONE.sign_in())));
+
+    TWO.sign_in();
+    state.forget_discarded_sign_in().await;
+    assert!(ONE.can_open_its_mail());
+    assert!(!TWO.can_open_its_mail());
+
+    state.session = None;
+    state.forget_discarded_sign_in().await;
+    assert!(!ONE.can_open_its_mail());
+}
+
 #[tokio::test]
 async fn another_account_starts_without_the_data_of_the_one_before() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let app = "6f1c2c5e-8f0a-4a55-9a51-0d6d0f5b7a11";
     let mut state = state_in(dir.path());
     state.db.set_sync_state("cursor", "last").unwrap();
     aster_bridge_core::mcp::keys::save(dir.path(), app, "one").unwrap();
 
-    state.make_room_for("one").await.unwrap();
-    state.make_room_for("one").await.unwrap();
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
     assert!(state.db.get_sync_state("cursor").unwrap().is_some());
     assert!(aster_bridge_core::mcp::keys::load(dir.path(), app).unwrap().is_some());
     assert_eq!(state.display_name.as_deref(), Some("Maya"));
 
-    state.make_room_for("two").await.unwrap();
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
     assert!(state.db.get_sync_state("cursor").unwrap().is_none());
     assert!(aster_bridge_core::mcp::keys::load(dir.path(), app).unwrap().is_none());
     assert_eq!(state.display_name, None);
@@ -742,24 +868,28 @@ async fn another_account_starts_without_the_data_of_the_one_before() {
 
 #[tokio::test]
 async fn another_account_does_not_start_when_the_old_data_stays() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
     let dir = tempfile::tempdir().unwrap();
     let mut state = state_in(dir.path());
     state.pending_code = Some("code".to_string());
-    state.make_room_for("one").await.unwrap();
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
     state
         .db
         .with_conn(|conn| conn.execute_batch("ALTER TABLE outbox RENAME TO outbox_aside;"))
         .unwrap();
 
-    assert_eq!(state.make_room_for("two").await, Err(DATA_NOT_CLEARED.to_string()));
+    assert_eq!(state.make_room_for(&TWO.sign_in()).await, Err(DATA_NOT_CLEARED.to_string()));
     assert!(state.session.is_none());
+    assert!(!ONE.can_open_its_mail());
+    assert!(!TWO.can_open_its_mail());
     assert_eq!(state.pending_code, None);
 
     state
         .db
         .with_conn(|conn| conn.execute_batch("ALTER TABLE outbox_aside RENAME TO outbox;"))
         .unwrap();
-    state.make_room_for("two").await.unwrap();
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
 }
 
 #[tauri::command]
@@ -964,7 +1094,7 @@ async fn check_setup_status(
     match poll {
         ops::SignInPoll::Confirmed(session) => {
             aster_bridge_core::account_state::clear_guard_state();
-            if let Err(e) = guard.make_room_for(&session.user_id.to_string()).await {
+            if let Err(e) = guard.make_room_for(&session).await {
                 guard_status::set_restore_state(guard_status::RestoreState::NeedsAttention, false);
                 drop(guard);
                 let _ = app_handle.emit("state_updated", ());
@@ -1072,6 +1202,7 @@ async fn adopt_session(
         guard.session.is_some(),
     ) {
         tracing::info!("a sign-in finished after it was canceled; discarding it");
+        guard.forget_discarded_sign_in().await;
         let data_dir = guard.config.data_dir.clone();
         let signed_out = guard.identity.device_id.is_none();
         drop(guard);
@@ -1081,7 +1212,7 @@ async fn adopt_session(
         return Ok(());
     }
     aster_bridge_core::account_state::clear_guard_state();
-    guard.make_room_for(&session.user_id.to_string()).await?;
+    guard.make_room_for(&session).await?;
     guard.session = Some(Arc::new(RwLock::new(session)));
     if let Some(profile) = profile {
         guard.display_name = profile.display_name;
@@ -1128,6 +1259,7 @@ async fn adopt_restored_session(
 async fn discard_stale_sign_in(app_handle: &tauri::AppHandle) {
     let app_state: State<AppState> = app_handle.state();
     let guard = app_state.0.lock().await;
+    guard.forget_discarded_sign_in().await;
     if guard.identity.device_id.is_none() {
         aster_bridge_core::guard::pending::clear(&guard.config.data_dir);
     }
