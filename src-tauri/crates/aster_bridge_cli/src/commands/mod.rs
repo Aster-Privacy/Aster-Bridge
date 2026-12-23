@@ -87,6 +87,7 @@ pub async fn dispatch(cli: Cli, out: Output) -> CliResult<i32> {
         Command::SecretKey(SecretKeyCommand::Create) => misc::secret_key_create(&ctx.out),
         Command::Config(command) => misc::config(&ctx, command).await,
         Command::RepairCache => misc::repair_cache(&ctx).await,
+        Command::RepairThreads => misc::repair_threads(&ctx).await,
         Command::RecipientKey(command) => recipient_key::run(&ctx, command).await,
         Command::Tags(command) => tags::run(&ctx, command).await,
         Command::Service(command) => service::run(&ctx, command).await,
