@@ -19,7 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashMap, HashSet};
 
-use super::office::{hide_piece, links, text_part, Flow, Output};
+use super::office::{hide_part, hide_piece, links, text_part, Flow, Link, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
 use super::{Family, Problem, Reply};
@@ -58,6 +58,7 @@ struct Story<'x, 'o> {
     styles: &'x Styles,
     paragraphs: Vec<Option<bool>>,
     runs: Vec<Run>,
+    merged_cells: Vec<bool>,
     is_text: bool,
 }
 
@@ -115,7 +116,14 @@ impl Styles {
 }
 
 impl Story<'_, '_> {
+    fn is_under_another_cell(&self) -> bool {
+        self.merged_cells.last().copied().unwrap_or_default()
+    }
+
     fn hides_text(&self) -> bool {
+        if self.is_under_another_cell() {
+            return true;
+        }
         let run = self.runs.last();
         run.and_then(|run| run.is_hidden.or(run.style))
             .or(self.paragraphs.last().copied().flatten())
@@ -169,7 +177,16 @@ impl Story<'_, '_> {
             "hidden" if self.xml.is_in(&["trPr"]) && is_on(tag.value("val")) => self.flow.hide_row(),
             "txbxContent" => self.flow.end_line(),
             "tr" => self.flow.open_row(),
-            "tc" => self.flow.open_cell(),
+            "tc" => {
+                self.merged_cells.push(self.is_under_another_cell());
+                self.flow.open_cell();
+            }
+            "vMerge" | "hMerge" if self.xml.is_in(&["tc", "tcPr"]) && value(tag) != "restart" => {
+                self.flow.output.left_out = true;
+                if let Some(is_merged) = self.merged_cells.last_mut() {
+                    *is_merged = true;
+                }
+            }
             "t" if is_in_run => self.is_text = true,
             "tab" if is_in_run => self.push("\t"),
             "br" | "cr" if is_in_run => self.push("\n"),
@@ -189,7 +206,10 @@ impl Story<'_, '_> {
                 self.runs.pop();
             }
             "t" => self.is_text = false,
-            "tc" => self.flow.close_cell(),
+            "tc" => {
+                self.merged_cells.pop();
+                self.flow.close_cell();
+            }
             "tr" => self.flow.close_row(),
             _ => {}
         }
@@ -217,9 +237,57 @@ fn tell(text: &str, styles: &Styles, output: &mut Output) -> Result<(), Problem>
         styles,
         paragraphs: Vec::new(),
         runs: Vec::new(),
+        merged_cells: Vec::new(),
         is_text: false,
     }
     .tell()
+}
+
+fn has_even_pages(settings: &str) -> Result<bool, Problem> {
+    let mut xml = Xml::new(settings);
+    loop {
+        match xml.next()? {
+            Piece::Open(tag) if tag.name == "evenAndOddHeaders" => {
+                return Ok(is_on(tag.value("val")))
+            }
+            Piece::End => return Ok(false),
+            _ => {}
+        }
+    }
+}
+
+fn margins_in_use(text: &str, has_even_pages: bool) -> Result<Option<HashSet<String>>, Problem> {
+    let mut xml = Xml::new(text);
+    let mut current: HashMap<(String, String), String> = HashMap::new();
+    let mut in_use = None;
+    let mut has_first_page = false;
+    loop {
+        match xml.next()? {
+            Piece::Open(tag) => match tag.name.as_str() {
+                "sectPrChange" => xml.skip(0)?,
+                "sectPr" => has_first_page = false,
+                "titlePg" if xml.is_in(&["sectPr"]) => has_first_page = is_on(tag.value("val")),
+                "headerReference" | "footerReference" if xml.is_in(&["sectPr"]) => {
+                    let page = tag.value("type").unwrap_or("default").to_string();
+                    let id = tag.linked("id").unwrap_or_default().to_string();
+                    current.insert((tag.name.clone(), page), id);
+                }
+                _ => {}
+            },
+            Piece::Close(name) if name == "sectPr" => {
+                let shown = current.iter().filter(|((_, page), _)| match page.as_str() {
+                    "first" => has_first_page,
+                    "even" => has_even_pages,
+                    _ => true,
+                });
+                in_use
+                    .get_or_insert_with(HashSet::new)
+                    .extend(shown.map(|(_, id)| id.clone()));
+            }
+            Piece::End => return Ok(in_use),
+            _ => {}
+        }
+    }
 }
 
 pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
@@ -229,6 +297,18 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
         None => None,
     };
     let styles = styles.map_or_else(|| Ok(Styles::default()), |text| Styles::of(&text))?;
+    let settings = match links.iter().find(|link| link.kind == "settings") {
+        Some(link) => text_part(package, &link.part)?,
+        None => None,
+    };
+    let has_even_pages = settings.map_or(Ok(false), |text| has_even_pages(&text))?;
+    let margins = margins_in_use(text, has_even_pages)?;
+    let is_unused = |link: &Link| {
+        matches!(link.kind.as_str(), "header" | "footer")
+            && margins
+                .as_ref()
+                .is_some_and(|in_use| !in_use.contains(&link.id))
+    };
     let mut output = Output::default();
     tell(text, &styles, &mut output)?;
     let mut told = HashSet::new();
@@ -237,6 +317,10 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             let Some(text) = text_part(package, &link.part)? else {
                 continue;
             };
+            if is_unused(link) {
+                hide_part(package, &link.part, &mut output);
+                continue;
+            }
             if told.insert(text.clone()) {
                 output.head(heading.to_string());
                 tell(&text, &styles, &mut output)?;

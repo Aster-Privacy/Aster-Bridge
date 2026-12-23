@@ -1220,3 +1220,109 @@ async fn a_long_file_is_still_read_while_codes_are_hidden() {
     let shown = carried_out_within(&office, read_first(&office), true, PLENTY).await.unwrap();
     assert!(shown.contains("word word") && shown.contains("Only the first part"));
 }
+
+#[test]
+fn text_under_merged_cells_of_a_sheet_is_left_out() {
+    let book =
+        r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let cell = |place: &str, text: &str| format!("<c r=\"{place}\" t=\"str\"><v>{text}</v></c>");
+    let first = cell("A1", "Seen") + &cell("B1", "secret") + &cell("C1", "beside");
+    let second = cell("A2", "secret") + &cell("B2", "secret") + &cell("C2", "below");
+    let sheet = format!(
+        "<worksheet><sheetData><row r=\"1\">{first}</row><row r=\"2\">{second}</row></sheetData>\
+         <mergeCells count=\"1\"><mergeCell ref=\"A1:B2\"/></mergeCells></worksheet>"
+    );
+    let contents = reply("xlsx", &sheets(book, "<sst/>", "<styleSheet/>", &[&sheet])).unwrap();
+    assert_eq!(
+        contents.text, "Sheet Costs:\nSeen\t\tbeside\n\t\tbelow",
+        "{contents:?}"
+    );
+    assert!(
+        contents.left_out && contents.unseen.contains("secret"),
+        "{contents:?}"
+    );
+}
+
+#[test]
+fn text_under_merged_cells_of_a_slide_is_left_out() {
+    for merged in ["hMerge=\"1\"", "vMerge=\"1\"", "vMerge=\"true\""] {
+        let cell = |more: &str, text: &str| {
+            format!(
+                "<a:tc {more}><a:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></a:txBody></a:tc>"
+            )
+        };
+        let row = cell("gridSpan=\"2\"", "Seen") + &cell(merged, "secret") + &cell("", "beside");
+        let table = format!("<p:graphicFrame><a:graphic><a:tbl><a:tr>{row}</a:tr></a:tbl></a:graphic></p:graphicFrame>");
+        let contents = reply("pptx", &one_slide(&table)).unwrap();
+        assert!(
+            contents.text.contains("Seen") && contents.text.contains("beside"),
+            "{merged}: {contents:?}"
+        );
+        assert!(
+            !contents.text.contains("secret") && contents.unseen.contains("secret"),
+            "{merged}: {contents:?}"
+        );
+        assert!(contents.left_out, "{merged}");
+    }
+}
+
+#[test]
+fn text_under_merged_cells_of_a_word_table_is_left_out() {
+    let cell =
+        |more: &str, text: &str| format!("<w:tc><w:tcPr>{more}</w:tcPr>{}</w:tc>", line(text));
+    let row = |cells: String| format!("<w:tr>{cells}</w:tr>");
+    for merged in ["<w:vMerge/>", "<w:vMerge w:val=\"continue\"/>"] {
+        let first = row(cell("<w:vMerge w:val=\"restart\"/>", "Seen") + &cell("", "beside"));
+        let second = row(cell(merged, "secret") + &cell("", "below"));
+        let body = format!("<w:tbl>{first}{second}</w:tbl>{}", line("After"));
+        let contents = reply("docx", &word(&body)).unwrap();
+        for shown in ["Seen", "beside", "below", "After"] {
+            assert!(contents.text.contains(shown), "{merged}: {contents:?}");
+        }
+        assert!(
+            !contents.text.contains("secret") && contents.unseen.contains("secret"),
+            "{merged}: {contents:?}"
+        );
+        assert!(contents.left_out, "{merged}");
+    }
+}
+
+#[test]
+fn word_headers_that_no_page_shows_are_left_out() {
+    let header = format!("<w:hdr xmlns:w=\"w\">{}</w:hdr>", line("Top"));
+    let used = |kind: &str| format!("<w:headerReference w:type=\"{kind}\" r:id=\"iheader\"/>");
+    let both = "<w:settings xmlns:w=\"w\"><w:evenAndOddHeaders/></w:settings>";
+    let off = "<w:settings xmlns:w=\"w\"><w:evenAndOddHeaders w:val=\"0\"/></w:settings>";
+    let none = "<w:settings xmlns:w=\"w\"/>";
+    for (section, settings, is_shown) in [
+        (used("default"), none, true),
+        (used("first") + "<w:titlePg/>", none, true),
+        (used("even"), both, true),
+        (used("first"), none, false),
+        (used("first") + "<w:titlePg w:val=\"0\"/>", none, false),
+        (used("even"), none, false),
+        (used("even"), off, false),
+        (String::new(), none, false),
+    ] {
+        let body = line("Body") + &format!("<w:sectPr>{section}</w:sectPr>");
+        let extra = [
+            ("header", "header1.xml", header.as_str()),
+            ("settings", "settings.xml", settings),
+        ];
+        let contents = reply("docx", &word_with(&word_xml(&body), &extra)).unwrap();
+        assert_eq!(
+            contents.text.contains("Top"),
+            is_shown,
+            "{section} {settings}: {contents:?}"
+        );
+        assert_eq!(
+            contents.unseen.contains("Top"),
+            !is_shown,
+            "{section} {settings}: {contents:?}"
+        );
+        assert_eq!(
+            contents.left_out, !is_shown,
+            "{section} {settings}: {contents:?}"
+        );
+    }
+}

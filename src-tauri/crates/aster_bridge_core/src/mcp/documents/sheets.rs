@@ -18,6 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::HashMap;
+use std::ops::Range;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
@@ -29,6 +30,7 @@ use super::{Family, Problem, Reply};
 
 const MOST_COLUMNS: usize = 16_384;
 const MOST_COLUMN_RANGES: usize = 16_384;
+const MOST_MERGED_COLUMNS: usize = 1 << 26;
 const MOST_GAP: usize = 16;
 const LONGEST_CELL: usize = 32_767;
 const LAST_DAY: f64 = 2_958_466.0;
@@ -38,6 +40,19 @@ const UNREAD: &[&str] = &["comments", "threadedComment"];
 const UNREAD_IN_DRAWINGS: &[&str] = &["chart", "chartEx", "diagramData"];
 const MARGINS: &[&str] = &["oddHeader", "oddFooter", "evenHeader", "evenFooter", "firstHeader", "firstFooter"];
 const LONGEST_COLOR: usize = 6;
+
+struct Step {
+    row: usize,
+    columns: Range<usize>,
+    change: i32,
+}
+
+struct MergedCells {
+    steps: Vec<Step>,
+    done: usize,
+    row: usize,
+    covering: Vec<i32>,
+}
 
 struct Sheet {
     name: String,
@@ -74,6 +89,7 @@ struct Reading<'b, 'o> {
     book: &'b Book,
     output: &'o mut Output,
     hidden_columns: Vec<bool>,
+    merged: MergedCells,
     are_columns_hidden: bool,
     column_ranges: usize,
     is_sheet_hidden: bool,
@@ -134,6 +150,87 @@ fn column_of(place: &str) -> Option<usize> {
         sum * 26 + usize::from(letter.to_ascii_uppercase() - b'A') + 1
     });
     (1..=MOST_COLUMNS).contains(&column).then(|| column - 1)
+}
+
+fn row_of(place: &str) -> Option<usize> {
+    let row = place.trim_start_matches(|ch: char| ch.is_ascii_alphabetic());
+    row.parse::<u32>().ok().map(|row| row as usize)
+}
+
+impl MergedCells {
+    fn of(text: &str) -> Result<Self, Problem> {
+        let mut merged = Self {
+            steps: Vec::new(),
+            done: 0,
+            row: 0,
+            covering: vec![0; MOST_COLUMNS],
+        };
+        if !text.contains("mergeCell") {
+            return Ok(merged);
+        }
+        let mut columns = 0;
+        let mut xml = Xml::new(text);
+        loop {
+            let tag = match xml.next()? {
+                Piece::Open(tag) if tag.name == "mergeCell" => tag,
+                Piece::End => break,
+                _ => continue,
+            };
+            let area = tag.own("ref").unwrap_or_default().replace('$', "");
+            let Some((from, to)) = area.split_once(':') else {
+                continue;
+            };
+            let (Some(left), Some(right)) = (column_of(from), column_of(to)) else {
+                continue;
+            };
+            let (Some(top), Some(bottom)) = (row_of(from), row_of(to)) else {
+                continue;
+            };
+            let (left, right) = (left.min(right), left.max(right));
+            let (top, bottom) = (top.min(bottom), top.max(bottom));
+            columns += right - left + 1;
+            if columns > MOST_MERGED_COLUMNS {
+                return Err(Problem::TooBig);
+            }
+            merged.steps.push(Step {
+                row: top,
+                columns: left + 1..right + 1,
+                change: 1,
+            });
+            merged.steps.push(Step {
+                row: top + 1,
+                columns: left..left + 1,
+                change: 1,
+            });
+            merged.steps.push(Step {
+                row: bottom + 1,
+                columns: left..right + 1,
+                change: -1,
+            });
+        }
+        merged.steps.sort_by_key(|step| step.row);
+        Ok(merged)
+    }
+
+    fn go_to(&mut self, row: usize) -> Result<(), Problem> {
+        if row < self.row && !self.steps.is_empty() {
+            return Err(Problem::Damaged);
+        }
+        self.row = row;
+        while let Some(step) = self.steps.get(self.done).filter(|step| step.row <= row) {
+            for covering in &mut self.covering[step.columns.clone()] {
+                *covering += step.change;
+            }
+            self.done += 1;
+        }
+        Ok(())
+    }
+
+    fn cover(&self, column: usize) -> bool {
+        self.covering
+            .get(column)
+            .is_some_and(|covering| *covering > 0)
+    }
 }
 
 fn shows_date(code: &str) -> bool {
@@ -341,7 +438,10 @@ impl Reading<'_, '_> {
         Ok(())
     }
 
-    fn open_cell(&mut self, tag: &Tag) {
+    fn open_cell(&mut self, tag: &Tag) -> Result<(), Problem> {
+        if let Some(row) = tag.own("r").and_then(row_of) {
+            self.merged.go_to(row)?;
+        }
         let column = tag.own("r").and_then(column_of).unwrap_or(self.next_column);
         let style = tag.own("s").and_then(|style| style.parse::<usize>().ok()).unwrap_or_default();
         self.next_column = column + 1;
@@ -351,6 +451,7 @@ impl Reading<'_, '_> {
             format: self.book.styles.get(style).copied().unwrap_or_default(),
             value: String::new(),
         };
+        Ok(())
     }
 
     fn shown(&self) -> (String, bool) {
@@ -383,7 +484,10 @@ impl Reading<'_, '_> {
         let column = self.cell.column;
         let is_column_hidden = self.hidden_columns.get(column).copied().unwrap_or_default();
         let is_blank = self.cell.format.hides(&self.cell.kind, &self.cell.value);
-        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden || is_blank {
+        let is_covered = self.merged.cover(column);
+        self.output.left_out |= is_covered;
+        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden || is_covered || is_blank
+        {
             self.output.hide(&shown);
             self.output.hide("\t");
             return;
@@ -404,10 +508,12 @@ impl Reading<'_, '_> {
             "col" => self.set_columns(tag)?,
             "row" => {
                 self.is_row_hidden = is_set(tag, "hidden") || is_zero(tag, "ht");
+                let row = tag.own("r").and_then(row_of).unwrap_or(self.merged.row + 1);
+                self.merged.go_to(row)?;
                 self.next_column = 0;
                 self.last_written = None;
             }
-            "c" => self.open_cell(tag),
+            "c" => self.open_cell(tag)?,
             "rPh" => xml.skip(0)?,
             "headerFooter" => {
                 self.has_even_pages = is_set(tag, "differentOddEven");
@@ -530,6 +636,7 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             book: &book,
             output: &mut output,
             hidden_columns: vec![false; MOST_COLUMNS],
+            merged: MergedCells::of(&text)?,
             are_columns_hidden: false,
             column_ranges: 0,
             is_sheet_hidden: sheet.is_hidden,

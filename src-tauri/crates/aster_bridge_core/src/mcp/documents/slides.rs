@@ -164,6 +164,12 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, places: &mut Places) 
         }
         "ph" if tag.own("type") == Some("sldNum") => xml.skip(3)?,
         "tr" => flow.open_row(),
+        "tc" if is_set(tag, "hMerge") || is_set(tag, "vMerge") => {
+            flow.output.left_out = true;
+            flow.open_cell();
+            xml.pass(0, |piece| hide_piece(piece, flow.output))?;
+            flow.close_cell();
+        }
         "tc" => flow.open_cell(),
         "br" => flow.push("\n"),
         _ => {}
