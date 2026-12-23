@@ -531,7 +531,8 @@ fn change_one(desk: &Desk<'_>, entry: &Entry, dates: &Dates, details: Details) -
         Some(_) => old.clone(),
         None => {
             let master = entry.base();
-            if ics::has_period_dates(master) {
+            let shares_its_uid = entry.resource.uid_override.is_some() && !field(master, "uid").is_empty();
+            if ics::has_period_dates(master) || shares_its_uid {
                 return too_complex();
             }
             let Some(event) = own_date(master, date.original) else {

@@ -1526,3 +1526,38 @@ async fn the_second_of_two_events_with_one_shared_name_can_be_changed() {
         (&json!("Lunch"), &json!("Lunch place"))
     );
 }
+
+#[tokio::test]
+async fn one_date_of_an_event_with_an_empty_shared_name_changes() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    let mut extra = series("Yoga");
+    extra["uid"] = json!("");
+    diary.add("Yoga", "2025-12-22", extra);
+    let id = diary.id_of("Yoga").await;
+    let args = json!({"event_id": id, "applies_to": "one_date", "date": "2025-12-29", "start": "2025-12-29T11:00"});
+    diary.ok("save_event", args).await;
+    assert!(diary.dates("Yoga").await.contains(&"2025-12-29 11:00 to 12:00".to_string()));
+}
+
+#[tokio::test]
+async fn one_date_is_refused_early_when_two_events_share_a_name() {
+    let diary = diary().await;
+    for title in ["Yoga", "Chess"] {
+        let mut extra = series(title);
+        extra["uid"] = json!("same@else.test");
+        diary.add(title, "2025-12-22", extra);
+    }
+    let mut refused = 0;
+    for title in ["Yoga", "Chess"] {
+        let id = diary.id_of(title).await;
+        let args = json!({"event_id": id, "applies_to": "one_date", "date": "2025-12-29", "start": "2025-12-29T11:00"});
+        diary.mode(Mode::Automatic);
+        let reply = diary.call("save_event", args).await;
+        if reply.failed {
+            assert!(reply.text.contains("without affecting others"), "{}", reply.text);
+            refused += 1;
+        }
+    }
+    assert_eq!(refused, 1);
+}

@@ -1199,7 +1199,7 @@ impl CalendarStore {
             stamp_revision(&mut after, now, blob_revision(blob));
             pending.push(Self::update_op(ring, row, &after)?);
             let stamps = RowStamps { created_ms: row.stamps().created_ms, updated_ms: now };
-            match after.get("uid").and_then(Value::as_str) {
+            match after.get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty()) {
                 Some(uid) if after.get("uid") != before.get("uid") => {
                     apart.entry(uid.to_string()).or_default().push((after, stamps));
                 }
@@ -1219,7 +1219,7 @@ impl CalendarStore {
             stamp_revision(&mut after, now, 0);
             pending.push(Self::create_op(ring, calendar_id, &after)?);
             let stamps = RowStamps { created_ms: now, updated_ms: now };
-            match after.get("uid").and_then(Value::as_str) {
+            match after.get("uid").and_then(Value::as_str).filter(|uid| !uid.is_empty()) {
                 None => self
                     .codec
                     .fits(&[&*after], Some(&Uuid::new_v4().to_string()), &[stamps])

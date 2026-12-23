@@ -1940,3 +1940,14 @@ fn a_long_formatted_copy_of_the_description_is_accepted() {
     let merged = reimport(&text);
     assert_eq!(merged[0]["description"], json!("Bring soup"));
 }
+
+#[test]
+fn a_guest_with_a_long_extra_detail_keeps_every_detail() {
+    let long = "a".repeat(10_000);
+    let text = event(&format!("ATTENDEE;CN=Pat;CUTYPE=ROOM;RSVP=TRUE;X-NOTE={long}:mailto:pat@example.com\r\n"));
+    let flat = unfold(&render_one(&reimport(&text)[0]));
+    let guest = flat.lines().find(|line| line.starts_with("ATTENDEE")).expect("guest");
+    for part in ["CUTYPE=ROOM", "RSVP=TRUE", &format!("X-NOTE={long}")] {
+        assert!(guest.contains(part), "{}", &part[..part.len().min(20)]);
+    }
+}
