@@ -958,12 +958,12 @@ async fn fetch_and_decrypt_attachments(
         .list_attachments_for_mail(access_token, mail_id, timeout)
         .await
         .map_err(classify_api_error)?;
-    if resp.attachments.is_empty() {
+    let rows = rows_of_message(resp.attachments, mail_id);
+    if rows.is_empty() {
         return Err(AttachmentFetchError::Permanent(
             "server returned no attachment rows".to_string(),
         ));
     }
-    let rows = resp.attachments;
     let entries: Vec<EnvelopeAttachment> = entries.to_vec();
     let passphrase = Zeroizing::new(passphrase.to_vec());
     let identity_key = identity_key.map(str::to_string);
@@ -984,6 +984,18 @@ async fn fetch_and_decrypt_attachments(
     })
     .await
     .map_err(|e| AttachmentFetchError::Content(format!("attachment decrypt task: {}", e)))?
+}
+
+fn rows_of_message(
+    mut rows: Vec<crate::api_client::AttachmentResponse>,
+    mail_id: &str,
+) -> Vec<crate::api_client::AttachmentResponse> {
+    let listed = rows.len();
+    rows.retain(|row| row.mail_item_id.eq_ignore_ascii_case(mail_id));
+    if rows.len() < listed {
+        tracing::warn!("skipping {} attachment rows of another message", listed - rows.len());
+    }
+    rows
 }
 
 fn decrypt_listed_rows(
@@ -13484,8 +13496,11 @@ mod tests {
             )
             .route(
                 "/mail/v1/attachments/by-mail/:id",
-                get(move || {
-                    let body = att_body.clone();
+                get(move |axum::extract::Path(id): axum::extract::Path<String>| {
+                    let mut body = att_body.clone();
+                    for row in body["attachments"].as_array_mut().into_iter().flatten() {
+                        row["mail_item_id"] = serde_json::json!(id);
+                    }
                     counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     async move { Json(body) }
                 }),
@@ -13551,6 +13566,51 @@ mod tests {
             assert!(rendered.contains("Content-Type: multipart/related"));
             assert!(rendered.contains(&format!("Content-ID: <{}>", cid)));
         }
+    }
+
+    async fn fetch_rows_as(
+        requested: &str,
+        rows: Vec<serde_json::Value>,
+        key: &[u8; 32],
+    ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
+        use axum::{routing::get, Json, Router};
+        let body = serde_json::json!({"attachments": rows, "total": rows.len()});
+        let app = Router::new().route(
+            "/mail/v1/attachments/by-mail/:id",
+            get(move || {
+                let body = body.clone();
+                async move { Json(body) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port));
+        let entries = parse_envelope_attachments(&serde_json::json!({"attachment_keys": [
+            {"seq": 0, "key": STANDARD.encode(key), "filename": "report.pdf", "size": 7}
+        ]}));
+        fetch_and_decrypt_attachments(
+            &client, "tok", requested, &entries, b"pass", None, &[], None, None, None, true,
+        )
+        .await
+    }
+
+    #[tokio::test]
+    async fn a_row_of_another_message_is_left_out() {
+        let key = [42u8; 32];
+        let own = sealed_attachment_row(0, &key, b"payload", "report.pdf", "application/pdf");
+        let mut other = own.clone();
+        other["mail_item_id"] = serde_json::json!("mail-2");
+
+        assert!(fetch_rows_as("mail-1", vec![other.clone()], &key).await.is_err());
+
+        let opened = fetch_rows_as("MAIL-1", vec![other, own], &key)
+            .await
+            .unwrap_or_else(|_| panic!("the message's own row must open"));
+        assert_eq!(opened.len(), 1);
+        assert_eq!(opened[0].data, b"payload");
     }
 
     #[tokio::test]

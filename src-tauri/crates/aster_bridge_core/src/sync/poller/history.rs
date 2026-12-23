@@ -1006,7 +1006,14 @@ mod tests {
                                 return (StatusCode::from_u16(status).unwrap(), "refused").into_response();
                             }
                             let row = backend.attachments.lock().unwrap().get(&id).cloned();
-                            let rows: Vec<serde_json::Value> = row.into_iter().map(|r| (*r).clone()).collect();
+                            let rows: Vec<serde_json::Value> = row
+                                .into_iter()
+                                .map(|r| {
+                                    let mut row = (*r).clone();
+                                    row["mail_item_id"] = serde_json::json!(id);
+                                    row
+                                })
+                                .collect();
                             let total = rows.len();
                             Json(serde_json::json!({"attachments": rows, "total": total})).into_response()
                         }
