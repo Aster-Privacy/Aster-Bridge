@@ -433,10 +433,11 @@ fn set_list(contact: &mut Value, args: &mut Args, reach: &Reach) -> Result<Optio
     let old = values(contact, reach.plain, reach.entries);
     let fewer = new.len() < old.len();
     let keeps_all = old.iter().all(|value| holds(&new, value));
-    if keeps_all && new.len() == old.len() {
+    let is_same_order = new.len() == old.len() && old.iter().zip(&new).all(|(old, new)| is_same(old, new));
+    if is_same_order {
         return Ok(None);
     }
-    if keeps_all {
+    if keeps_all && new.len() > old.len() {
         let added = new.into_iter().filter(|value| !holds(&old, value));
         new = old.iter().cloned().chain(added).collect();
     }

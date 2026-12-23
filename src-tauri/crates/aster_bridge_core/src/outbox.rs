@@ -27,6 +27,7 @@ use crate::auth::session::{session_rejected, Session};
 use crate::db::{Database, OutboxRow};
 use crate::error::BridgeError;
 use crate::mcp::apps;
+use crate::mcp::blocks::BlockSet;
 use crate::mcp::policy::{decide, Action, Decision, MailContent, Pace, Recipients};
 use crate::smtp::server::{build_threaded_send_payload, is_transient_send_error, log_send_failure};
 
@@ -64,6 +65,8 @@ const APP_IS_GONE: &str =
 const APPS_ARE_OFF: &str = "AI apps are turned off, so Aster Bridge stopped trying to send it.";
 const APP_MAY_NOT_SEND: &str =
     "The AI app that wrote this email isn't allowed to send anymore, so Aster Bridge stopped trying to send it.";
+const NAMES_SOMEONE_BLOCKED: &str =
+    "This email is to or from someone you blocked for AI apps, so Aster Bridge stopped trying to send it.";
 const WAITED_TOO_LONG: &str = "This email waited more than 5 days, so Aster Bridge didn't send it.";
 
 enum Attempt {
@@ -85,9 +88,15 @@ fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, S
     if matches!(decide(&app.access, sending, Pace::Usual), Decision::Refuse(_)) {
         return Ok(Some(APP_MAY_NOT_SEND));
     }
-    let is_retried_by_hand = row.status == "failed";
+    if row.status == "failed" {
+        return Ok(None);
+    }
+    let people = format!("{} {}", row.envelope_from, row.envelope_to);
+    if BlockSet::senders_since(db, app_id, row.queued_at)?.names_hidden(&people) {
+        return Ok(Some(NAMES_SOMEONE_BLOCKED));
+    }
     let is_late = now_secs() - row.queued_at >= LONGEST_OUTAGE_SECS;
-    Ok((is_late && !is_retried_by_hand).then_some(WAITED_TOO_LONG))
+    Ok(is_late.then_some(WAITED_TOO_LONG))
 }
 
 fn may_retry(error: &BridgeError) -> bool {
@@ -216,8 +225,8 @@ pub(crate) fn send_notice(
     opening: &str,
     closing: &str,
 ) -> Vec<u8> {
-    use mail_parser::MessageParser;
-    let parsed = MessageParser::default().parse(&row.raw_mime);
+    use crate::parsed_mail::parse_mail;
+    let parsed = parse_mail(&row.raw_mime);
     let subject = parsed
         .as_ref()
         .and_then(|p| p.subject())
@@ -310,8 +319,8 @@ fn people_on(copy: &crate::db::CachedMessage) -> Vec<String> {
 }
 
 pub fn sent_copy_exists(db: &Database, row: &OutboxRow) -> bool {
-    use mail_parser::MessageParser;
-    let Some(parsed) = MessageParser::default().parse(&row.raw_mime) else {
+    use crate::parsed_mail::parse_mail;
+    let Some(parsed) = parse_mail(&row.raw_mime) else {
         return false;
     };
     let envelope_addrs: Vec<String> = row

@@ -140,6 +140,18 @@ fn party(people: &[(&str, &str)]) -> Value {
 }
 
 #[tokio::test]
+async fn an_answer_shows_the_link_that_goes_in_the_calendar() {
+    let diary = diary().await;
+    let link = "CONFERENCE;VALUE=URI:https://meet.friends.test/review";
+    invited(&diary, ROSA, &changed("X-SECRET-TOKEN:abc", link));
+    let call = diary.start("respond_to_invitation", answer("accepted"));
+    let question = diary.reply_to_question(true, false).await.to_string();
+    assert!(question.contains("https://meet.friends.test/review"), "{question}");
+    assert!(!finish(call).await.failed);
+    assert_eq!(diary.named("Review")["conference_url"], "https://meet.friends.test/review");
+}
+
+#[tokio::test]
 async fn an_answer_asks_first_and_shows_what_is_sent() {
     let diary = invited_diary().await;
     let call = diary.start("respond_to_invitation", answer("accepted"));

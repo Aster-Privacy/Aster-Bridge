@@ -232,6 +232,13 @@ fn an_email_with_parts_deep_inside_parts_is_read() {
 }
 
 #[test]
+fn emails_deep_inside_emails_are_put_away_safely() {
+    let mail = format!("{}Subject: Last\r\n\r\nDeep", "Content-Type: message/rfc822\r\n\r\n".repeat(100_000));
+    let _ = readable("a.eml", "message/rfc822", mail.as_bytes());
+    let _ = files::seen("a.eml", "message/rfc822", mail.as_bytes());
+}
+
+#[test]
 fn an_email_that_is_cut_off_or_damaged_shows_what_can_be_read() {
     const UNREAD: &str = "[Part of this email couldn't be read, so it isn't shown.]";
     let first = "--b\r\nContent-Type: text/plain\r\n\r\nFirst\r\n";
@@ -296,6 +303,15 @@ fn a_web_page_is_read_without_its_hidden_text() {
     let page = b"<p>Hello</p><p style=\"display:none\">secret order</p><script>x()</script>";
     assert_eq!(readable("a.html", "text/html", page).as_deref(), Some("Hello"));
     assert_eq!(readable("a.txt", "text/plain", "a\u{200b}b".as_bytes()).as_deref(), Some("ab"));
+}
+
+#[test]
+fn letters_that_draw_nothing_are_left_out() {
+    for blank in ['\u{115F}', '\u{1160}', '\u{3164}', '\u{FFA0}', '\u{17B4}', '\u{17B5}', '\u{2065}'] {
+        let text = format!("a{blank}b");
+        assert_eq!(readable("a.txt", "text/plain", text.as_bytes()).as_deref(), Some("ab"), "{blank:?}");
+    }
+    assert_eq!(readable("a.txt", "text/plain", "\u{D55C}\u{AE00}".as_bytes()).as_deref(), Some("\u{D55C}\u{AE00}"));
 }
 
 #[tokio::test]

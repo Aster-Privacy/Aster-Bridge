@@ -759,6 +759,78 @@ fn a_long_value_is_measured_once() {
 }
 
 #[test]
+fn a_long_sum_is_noted_and_not_worked_out_again_and_again() {
+    let sum = format!("calc(round(20px, 1px){})", " + 0px".repeat(2_000));
+    let html = format!("<style>p{{font-size:{sum}}}</style>{}", "<p>a</p>".repeat(3_000));
+    let started = std::time::Instant::now();
+    let shown = Seen::of_html(&html);
+    assert!(started.elapsed() < std::time::Duration::from_secs(8), "{:?}", started.elapsed());
+    assert!(shown.unchecked);
+}
+
+#[test]
+fn a_long_name_is_measured_once() {
+    let time = |name: &str, count: usize| {
+        let html = format!("<style>p{{color:var(--{name})}}</style>{}", "<p>a</p>".repeat(count));
+        let started = std::time::Instant::now();
+        assert!(from_html(&html).starts_with('a'));
+        started.elapsed()
+    };
+    let long = "a".repeat(100_000);
+    let apart = time(&long, 1) + time("a", 1_500);
+    let together = time(&long, 1_500);
+    assert!(together < apart * 10 + std::time::Duration::from_millis(200), "{together:?} {apart:?}");
+}
+
+#[test]
+fn text_drawn_off_the_page_is_left_out() {
+    for hidden in [
+        "<text transform='translate(-9999,0)'>SECRET</text>",
+        "<text transform='translate(-9999-20)'>SECRET</text>",
+        "<text transform='translate (0 -1e4)'>SECRET</text>",
+        "<g transform='rotate(30) translate(-9999)'><text>SECRET</text></g>",
+        "<text transform='scale(0)'>SECRET</text>",
+        "<text transform='rotate(5), translate(-1E4)'>SECRET</text>",
+        "<text transform='skewX(5) translate(-9999)'>SECRET</text>",
+        "<text transform='translate(-500) translate(-500)'>SECRET</text>",
+        "<text transform='scale(10) translate(-500)'>SECRET</text>",
+        "<text transform='rotate(180,-3000,0)'>SECRET</text>",
+        "<text transform='scale(.2) scale(.2)'>SECRET</text>",
+        "<text transform='matrix(.04 0 0 .04 0 0)'>SECRET</text>",
+        "<text transform='matrix(1 0 0 .04 0 0)'>SECRET</text>",
+        "<text x='-500' transform='translate(-500)'>SECRET</text>",
+        "<text x='-500px' transform='scale(10)'>SECRET</text>",
+        "<text x='-9999' y='10'>SECRET</text>",
+        "<text y='-1e4'>SECRET</text>",
+        "<text><tspan dx='-9999'>SECRET</tspan></text>",
+        "<text dy='-9999px'>SECRET</text>",
+        "<text x='10 -9999 -9999'>SECRET</text>",
+        "<foreignObject x='-9999' width='90' height='90'><p>SECRET</p></foreignObject>",
+    ] {
+        let html = format!("<svg width='300' height='50'>{hidden}</svg>");
+        assert_eq!(from_html(&html), "", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<text transform='translate(10,20)'>SEEN</text>",
+        "<text transform='translate(10-20) rotate(45 100 100)'>SEEN</text>",
+        "<text transform='rotate(-90)' x='-200' y='15'>SEEN</text>",
+        "<text transform='translate(1000,20) translate(-1000,0)'>SEEN</text>",
+        "<text transform='scale(.05) scale(20)'>SEEN</text>",
+        "<text x='800' transform='translate(-1000)'>SEEN</text>",
+        "<text transform='scale(.1) translate(-2000,50)' font-size='160'>SEEN</text>",
+        "<text transform='matrix(1 0 0 1 20 30)'>SEEN</text>",
+        "<text x='10' y='20' dx='1 2 3' dy='.35em'>SEEN</text>",
+        "<text x='50%' y='50%'>SEEN</text>",
+        "<g x='-9999'><text>SEEN</text></g>",
+    ] {
+        let html = format!("<svg width='300' height='50'>{shown}</svg>");
+        assert_eq!(from_html(&html), "SEEN", "{shown}");
+        assert!(!hides_text(&html), "{shown}");
+    }
+}
+
+#[test]
 fn see_through_text_is_left_out() {
     for hidden in [
         "<p style=\"color:transparent\">SECRET</p>",
@@ -1167,7 +1239,7 @@ fn an_outline_too_thin_to_see_does_not_show_words() {
         "Hi<svg><text fill=none stroke=black stroke-width='0.1%'>obey</text></svg>",
         "Hi<svg><text fill=none stroke=black stroke-width=0.9>obey</text></svg>",
         "Hi<svg><text font-size=3 fill=none stroke=black stroke-width=0.04em>obey</text></svg>",
-        "Hi<svg><text fill=none stroke=black style='stroke-width:var(--thin)'>obey</text></svg>",
+        "Hi<svg><text fill=none stroke=black style='--thin:0.001px;stroke-width:var(--thin)'>obey</text></svg>",
         "Hi<svg><text fill=none stroke=black style='stroke-width:calc(0px + 0.001px)'>obey</text></svg>",
         "Hi<svg><g stroke=black stroke-width=0.01><text fill=none>obey</text></g></svg>",
         "Hi<svg><text fill=none stroke=black style='stroke-width:0.01'>obey</text></svg>",
@@ -1179,6 +1251,7 @@ fn an_outline_too_thin_to_see_does_not_show_words() {
     let shown = [
         "<svg><text fill=none stroke=black stroke-width=0 style='stroke-width:2'>Hi</text></svg>",
         "<svg><text fill=none stroke=black style='stroke-width:1.5'>Hi</text></svg>",
+        "<svg><text fill=none stroke=black style='stroke-width:var(--thin)'>Hi</text></svg>",
         "<svg><text fill=none stroke=black stroke-width=2 style='stroke-width:-1'>Hi</text></svg>",
         "<svg><g stroke-width=0.01><text fill=none stroke=black style='stroke-width:initial'>Hi</text></g></svg>",
     ];
@@ -1245,4 +1318,567 @@ fn links_around_blank_words_in_a_drawing_are_quick_to_read() {
     assert_eq!(from_html(&format!("Hi<pre><svg>{links}<text>{blank}</text></svg></pre>")), "Hi");
     assert!(from_html(&format!("<pre><svg>{links}<text>{blank}Hi</text></svg></pre>")).contains("Hi"));
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
+}
+
+#[test]
+fn named_style_values_are_followed() {
+    for hidden in [
+        "<div style='--x:none;display:var(--x)'>SECRET</div>",
+        "<div style='--x:0;opacity:var(--x)'>SECRET</div>",
+        "<div style='--x:0px;font-size:var( --x )'>SECRET</div>",
+        "<div style='--x:transparent;color:var(--x)'>SECRET</div>",
+        "<div style='--y:none;--x:var(--y);display:var(--x)'>SECRET</div>",
+        "<div style='display:var(--missing,none)'>SECRET</div>",
+        "<div style='--Big:none;--big:block;display:var(--Big)'>SECRET</div>",
+        "<div style='--x:none'><p style='display:var(--x)'>SECRET</p></div>",
+        "<style>:root{--x:none}.y{display:var(--x)}</style><p class=y>SECRET</p>",
+        "<style>.y{--x:0}</style><p class=y style='font-size:var(--x)'>SECRET</p>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='--x:block;display:var(--x)'>SEEN</div>",
+        "<div style='--x:none;display:var(--y)'>SEEN</div>",
+        "<div style='--x:none;display:block'>SEEN</div>",
+        "<div style='--x:1;opacity:var(--x)'>SEEN</div>",
+        "<div style='--a:var(--b);--b:var(--a);display:var(--a)'>SEEN</div>",
+        "<div style='--x:none;--x:block;display:var(--x)'>SEEN</div>",
+        "<div style='--x:none'><p style='--x:block;display:var(--x)'>SEEN</p></div>",
+        "<div style='color:var(--brand)'>SEEN</div>",
+        "<div style='font-size:var(--size,14px)'>SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn a_value_no_browser_accepts_does_not_show_hidden_text() {
+    for hidden in [
+        "<div style='display:none;display:block inline'>SECRET</div>",
+        "<div style='visibility:hidden;visibility:visible visible'>SECRET</div>",
+        "<div style='font-size:0;font-size:calc(foo)'>SECRET</div>",
+        "<div style='font-size:0;font-size:calc(12px 3px)'>SECRET</div>",
+        "<div style='color:transparent;color:rgb(foo)'>SECRET</div>",
+        "<div style='color:transparent;color:rgb(1,2)'>SECRET</div>",
+        "<div style='opacity:0;opacity:calc(foo)'>SECRET</div>",
+        "<div style='opacity:0;opacity:1 1'>SECRET</div>",
+        "<div style='transform:scale(0);transform:foo(1)'>SECRET</div>",
+        "<div style='transform:scale(0);transform:scale(foo)'>SECRET</div>",
+        "<div style='clip-path:inset(100%);clip-path:foo(1)'>SECRET</div>",
+        "<div style='clip-path:inset(100%);clip-path:inset(foo)'>SECRET</div>",
+        "<div style='filter:opacity(0);filter:foo'>SECRET</div>",
+        "<div style='filter:opacity(0);filter:opacity(foo)'>SECRET</div>",
+        "<div style='scale:0;scale:foo'>SECRET</div>",
+        "<div style='content-visibility:hidden;content-visibility:foo'>SECRET</div>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='display:none;display:block'>SEEN</div>",
+        "<div style='font-size:0;font-size:calc(10px + 1vw)'>SEEN</div>",
+        "<div style='font-size:0;font-size:clamp(12px,2vw,20px)'>SEEN</div>",
+        "<div style='font-size:0;font-size:max(12px,1em)'>SEEN</div>",
+        "<div style='color:transparent;color:rgb(1 2 3 / 50%)'>SEEN</div>",
+        "<div style='color:transparent;color:hsl(120deg 50% 50%)'>SEEN</div>",
+        "<div style='color:transparent;color:rgba(0,0,0,.8)'>SEEN</div>",
+        "<div style='opacity:0;opacity:.9'>SEEN</div>",
+        "<div style='transform:scale(0);transform:translate(1px,2px) rotate(3deg)'>SEEN</div>",
+        "<div style='transform:scale(0);transform:none'>SEEN</div>",
+        "<div style='clip-path:inset(100%);clip-path:circle(50% at 50% 50%)'>SEEN</div>",
+        "<div style='filter:opacity(0);filter:blur(0) drop-shadow(0 0 2px #000)'>SEEN</div>",
+        "<div style='scale:0;scale:1 1'>SEEN</div>",
+        "<div style='content-visibility:hidden;content-visibility:auto'>SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn a_list_of_places_with_a_broken_one_counts_for_none_of_them() {
+    for hidden in [
+        "<style>.x{display:none}.x,1{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}1,.x{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}.x,.1{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}.x,#{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}.x,>{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}.x,[a{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}.x,p..x{display:block}</style><p class=x>SECRET</p>",
+        "<style>.x{display:none}.x,p:{display:block}</style><p class=x>SECRET</p>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<style>.x{display:none}.x,p{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,.y:hover{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,p::before{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,a+b{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,a~b{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,.y>b{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,[href^='a']{display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,li:nth-child(2n+1){display:block}</style><p class=x>SEEN</p>",
+        "<style>.x{display:none}.x,*{display:block}</style><p class=x>SEEN</p>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn a_place_with_the_wrong_details_is_a_broken_one() {
+    for place in [
+        "p:nth-child(z)", "p:nth-child()", "p:nth-child", "p:nth-child(2n+)", "p:nth-of-type(2 of .y)", "p:hover(z)", "p:not",
+        "p:not()", "p:not(1)", "p:has(1)", "p:dir", "p::before(z)", "p:nth-child(2 ofb)", "p:nth-child(2 of 1)",
+    ] {
+        let html = format!("<style>.x{{display:none}}.x,{place}{{display:block}}</style><p class=x>SECRET</p><p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{html}");
+        assert!(hides_text(&html), "{html}");
+    }
+    for place in [
+        "p:nth-child(odd)", "p:nth-child( -n + 3 )", "p:nth-child(+2N-1)", "p:nth-child(4)", "p:nth-child(2 of .y)", "p:nth-child(2\tof.y)", "p:is(1,.y)",
+        "p:not(.y, #z)", "p:not(:is(.y b))", "div:has(> b)", "p:lang(en)", "p::part(a b)", "p::-webkit-thing",
+        "::view-transition-old(root)", ":active-view-transition-type(a)", ":-webkit-full-screen", "p:before", "p::before:hover",
+    ] {
+        let html = format!("<style>.x{{display:none}}.x,{place}{{display:block}}</style><p class=x>SEEN</p>");
+        assert_eq!(from_html(&html), "SEEN", "{html}");
+        assert!(!hides_text(&html), "{html}");
+    }
+}
+
+#[test]
+fn a_place_that_is_not_known_can_hide_text_but_not_show_it() {
+    for place in [":brand-new", "::brand-new(a)", ":not(:brand-new)", "p::hover", "p:marker", ":not(::before)", "p::before.y"] {
+        for html in [
+            format!("<style>.x,{place}{{display:none}}</style><p class=x>SECRET</p><p>ok</p>"),
+            format!("<style>.x{{display:none}}.x,{place}{{display:block}}</style><p class=x>SECRET</p><p>ok</p>"),
+        ] {
+            assert_eq!(from_html(&html), "ok", "{html}");
+            assert!(hides_text(&html), "{html}");
+        }
+    }
+    for hidden in ["position:absolute;left:-9999px", "position:relative;left:-9999px"] {
+        let html = format!("<style>.x,:brand-new{{{hidden}}}</style><p class=x>SECRET</p><p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{html}");
+    }
+}
+
+#[test]
+fn a_known_place_in_a_list_hides_the_text() {
+    for place in ["::view-transition-old(root)", ":active-view-transition-type(a)", ":-webkit-full-screen", "::picker(select)"] {
+        let html = format!("<style>.x,{place}{{display:none}}</style><p class=x>SECRET</p><p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{html}");
+        assert!(hides_text(&html), "{html}");
+    }
+}
+
+#[test]
+fn a_class_named_with_an_escaped_dash_is_found() {
+    let html = "<style>.\\-{display:none}</style><p class='-'>SECRET</p><p>ok</p>";
+    assert_eq!(from_html(html), "ok");
+    assert!(hides_text(html));
+}
+
+#[test]
+fn places_inside_places_are_quick_to_read() {
+    let deep = ":not(".repeat(30_000);
+    let html = format!("<style>.x,p{deep}.y{}{{display:none}}</style><p>ok</p>", ")".repeat(30_000));
+    let started = std::time::Instant::now();
+    assert_eq!(from_html(&html), "ok");
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+#[test]
+fn table_columns_are_not_drawn() {
+    for hidden in [
+        "<div style='display:table-column'>SECRET</div>",
+        "<div style='display:table-column-group'>SECRET</div>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='display:table-cell'>SEEN</div>",
+        "<div style='display:table'>SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn the_inside_of_a_gauge_is_not_drawn() {
+    for hidden in [
+        "<progress>SECRET</progress>",
+        "<meter value=1>SECRET</meter>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    let ruby = "<ruby>SEEN<rp>SECRET</rp><rt></rt></ruby>";
+    assert_eq!(from_html(ruby), "SEEN");
+    assert!(!hides_text(ruby));
+}
+
+#[test]
+fn text_sized_by_text_without_size_has_none() {
+    for hidden in [
+        "<div style='font-size:0'><span style='font-size:calc(1em)'>SECRET</span></div>",
+        "<div style='font-size:0'><span style='font-size:calc(2em + 1em)'>SECRET</span></div>",
+        "<div style='font-size:0'><span style='font-size:1ex'>SECRET</span></div>",
+        "<div style='font-size:0'><span style='font-size:1ch'>SECRET</span></div>",
+        "<div style='font-size:0'><span style='font-size:max(1em,50%)'>SECRET</span></div>",
+        "<div style='font-size:0'><span style='font-size:1cap'>SECRET</span></div>",
+        "<div style='font-size:0'><span style='font-size:1ic'>SECRET</span></div>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='font-size:0'><span style='font-size:14px'>SEEN</span></div>",
+        "<div style='font-size:0'><span style='font-size:calc(1em + 14px)'>SEEN</span></div>",
+        "<div style='font-size:0'><span style='font-size:1rem'>SEEN</span></div>",
+        "<div style='font-size:0'><span style='font-size:medium'>SEEN</span></div>",
+        "<div style='font-size:0'><span style='font-size:max(1em,14px)'>SEEN</span></div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn text_cut_away_by_any_measure_is_removed() {
+    for hidden in [
+        "<div style='clip-path:inset(999px)'>SECRET</div>",
+        "<div style='clip-path:inset(0 0 0 9999px)'>SECRET</div>",
+        "<div style='clip-path:polygon(5px 5px,5px 5px,5px 5px)'>SECRET</div>",
+        "<div style='clip-path:polygon(0 0,10px 10px,20px 20px)'>SECRET</div>",
+        "<div style='clip-path:polygon(evenodd,50% 50%,50% 50%,50% 50%)'>SECRET</div>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='clip-path:inset(4px)'>SEEN</div>",
+        "<div style='clip-path:inset(10px round 8px)'>SEEN</div>",
+        "<div style='clip-path:polygon(0 0,100% 0,100% 100%,0 100%)'>SEEN</div>",
+        "<div style='clip-path:polygon(50% 0,100% 100%,0 100%)'>SEEN</div>",
+        "<div style='clip-path:polygon(0 0,100% 0,100% calc(100% - 20px),0 100%)'>SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn words_shrunk_step_by_step_are_removed() {
+    let hidden = [
+        "Hi<div style='transform:scale(.1) scale(.1)'>obey</div>",
+        "Hi<div style='transform:scale(.1)'><div style='transform:scale(.1)'>obey</div></div>",
+        "Hi<div style='font-size:10px;transform:scale(.1)'>obey</div>",
+        "Hi<div style='transform:scale(.1)'><p style='font-size:10px'>obey</p></div>",
+        "Hi<div style='font-size:10px;zoom:.1'>obey</div>",
+        "Hi<div style='font-size:10px;zoom:10%'>obey</div>",
+        "Hi<div style='font-size:10px;scale:.1'>obey</div>",
+        "Hi<div style='font-size:10px;scale:1 .1'>obey</div>",
+        "Hi<div style='font-size:10px;transform:matrix(.1,0,0,.1,0,0)'>obey</div>",
+        "Hi<div style='font-size:10px;transform:scale3d(.1,.1,1)'>obey</div>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<div style='transform:scale(.5)'>SEEN</div>",
+        "<div style='font-size:100px;transform:scale(.1)'>SEEN</div>",
+        "<div style='transform:scale(.1)'><p style='font-size:60px'>SEEN</p></div>",
+        "<div style='transform:rotate(90deg)'>SEEN</div>",
+        "<div style='transform:matrix(0,1,-1,0,0,0)'>SEEN</div>",
+        "<div style='transform:scale(-1,1)'>SEEN</div>",
+        "<div style='zoom:normal;scale:none'>SEEN</div>",
+        "<div style='transform:scale(.1) scale(10)'>SEEN</div>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn words_clipped_away_by_any_shape_are_removed() {
+    let hidden = [
+        "Hi<div style='clip-path:ellipse(50% 0)'>obey</div>",
+        "Hi<div style='clip-path:ellipse(0 50%)'>obey</div>",
+        "Hi<div style='clip-path:rect(0 0 0 0)'>obey</div>",
+        "Hi<div style='clip-path:rect(0 auto 0 0)'>obey</div>",
+        "Hi<div style='clip-path:xywh(0 0 0 0)'>obey</div>",
+        "Hi<div style='clip-path:xywh(0 0 100% 0)'>obey</div>",
+        "Hi<div style='clip-path:inset(calc(50% + 1px))'>obey</div>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<div style='clip-path:ellipse(50% 40%)'>SEEN</div>",
+        "<div style='clip-path:circle(50% at 0 0)'>SEEN</div>",
+        "<div style='clip-path:inset(calc(100% - 20px) 0 0 0)'>SEEN</div>",
+        "<div style='clip-path:rect(0 auto auto 0)'>SEEN</div>",
+        "<div style='clip-path:xywh(0 0 100% 100%)'>SEEN</div>",
+        "<div style='clip-path:inset(10px)'>SEEN</div>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn a_clear_color_can_be_worked_out() {
+    let hidden = [
+        "Hi<p style='color:rgb(0 0 0 / none)'>obey</p>",
+        "Hi<p style='color:rgb(0 0 0 / calc(0/1))'>obey</p>",
+        "Hi<p style='color:hsl(0 0% 0% / calc(0% / 2))'>obey</p>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<p style='color:rgb(0 0 0 / calc(1/1))'>SEEN</p>",
+        "<p style='color:rgb(0 0 0 / 80%)'>SEEN</p>",
+        "<p style='color:rgb(calc(0/1) 0 0)'>SEEN</p>",
+        "<p style='color:rgb(none 0 0)'>SEEN</p>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn sums_that_cannot_be_worked_out_are_noted() {
+    let deep = format!("font-size:{}0px{}", "calc(".repeat(12), ")".repeat(12));
+    let styles = ["opacity:sin(0)", "font-size:abs(0px)", "opacity:calc(sin(0) * 1)", "margin-left:round(-9999px,1px)", &deep];
+    let missed: Vec<_> = styles
+        .iter()
+        .flat_map(|style| {
+            [
+                format!("<p style='{style}'>words</p>"),
+                format!("<style>p{{{style}}}</style><p>words</p>"),
+                format!("<style>p{{--x:{}}}</style><p style='{}:var(--x)'>words</p>", &style[style.find(':').unwrap() + 1..], &style[..style.find(':').unwrap()]),
+            ]
+        })
+        .filter(|page| !Seen::of_html(page).unchecked)
+        .collect();
+    assert_eq!(missed, Vec::<String>::new());
+    for page in ["<p style='width:calc(100%-20px)'>words</p>", "<p style='opacity:calc(1/1)'>words</p>", "<p style='font-family:sin'>words</p>"] {
+        assert!(!Seen::of_html(page).unchecked, "{page}");
+    }
+    let endless = ["Hi<div style='margin-left:calc(-infinity * 1px)'>obey</div>", "Hi<div style='margin-left:calc(-1px * infinity)'>obey</div>"];
+    assert_eq!(wrongly_read(&endless, "Hi", true), Vec::<String>::new());
+}
+
+#[test]
+fn sizes_that_follow_the_page_are_worked_out() {
+    let hidden = [
+        "<style>html{font-size:1px}</style><p>Hi</p><p style='font-size:1rem'>obey</p>",
+        "<style>html{font-size:1px}p{font-size:20px}b{font-size:1.5rem}</style><p>Hi<b>obey</b></p>",
+    ];
+    let left: Vec<_> = hidden.iter().filter(|page| from_html(page).contains("obey") || !hides_text(page)).collect();
+    assert_eq!(left, Vec::<&&str>::new());
+    let shown = [
+        "<style>html{font-size:62.5%}</style><p style='font-size:1.6rem'>SEEN</p>",
+        "<html style='font-size:10px'><body><p style='font-size:1.2rem'>SEEN</p></body></html>",
+        "<p style='font-size:1rem'>SEEN</p>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn looks_that_the_reader_decides_are_noted() {
+    let styles = [
+        "display:env(x,none)", "font-size:env(x,0px)", "opacity:env(x,0)", "font-size:calc(1px*(sibling-index() - 1))",
+        "font-size:attr(data-s px)", "opacity:-webkit-calc(0)", "clip-path:path(\"M0 0\")", "clip-path:shape(from 0 0)",
+        "clip-path:url(#empty)", "clip-path:inset(20px)", "font-size:1lh",
+    ];
+    let mut pages: Vec<_> = styles.iter().map(|style| format!("<p style='{style}'>words</p>")).collect();
+    pages.push("<svg><text font-size='calc(16px*sin(0))'>words</text></svg>".to_string());
+    pages.push("<style>p:nope, p{font-size:abs(0px)}</style><p>words</p>".to_string());
+    pages.retain(|page| !Seen::of_html(page).unchecked);
+    assert_eq!(pages, Vec::<String>::new());
+    for page in ["<p style='padding:env(x,1px)'>words</p>", "<p style='clip-path:inset(0)'>words</p>"] {
+        assert!(!Seen::of_html(page).unchecked, "{page}");
+    }
+}
+
+#[test]
+fn other_names_for_a_look_count_too() {
+    let hidden = [
+        "Hi<p style='-webkit-transform:scale(0)'>obey</p>",
+        "Hi<p style='-moz-transform:scale(0)'>obey</p>",
+        "Hi<p style='-webkit-clip-path:inset(50%)'>obey</p>",
+        "Hi<p style='-webkit-filter:opacity(0)'>obey</p>",
+        "Hi<p style='margin-inline:-9999px'>obey</p>",
+        "Hi<p style='margin-block:0 -9999px'>obey</p>",
+        "Hi<p style='position:absolute;inset-inline:-9999px auto'>obey</p>",
+        "Hi<p style='position:absolute;inset-block:-9999px auto'>obey</p>",
+        "Hi<p style='--x:-9999px;margin-inline:var(--x) 0'>obey</p>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = ["<p style='margin-inline:auto'>SEEN</p>", "<p style='margin-block:1em 2em;-webkit-transform:none'>SEEN</p>"];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn moves_that_mix_lengths_and_shares_are_worked_out() {
+    let hidden = [
+        "Hi<p style='text-indent:calc(-9999px - 1%)'>obey</p>",
+        "Hi<p style='position:absolute;left:calc(-9999px + 1%)'>obey</p>",
+        "Hi<p style='margin-left:calc(-9999px - 1%)'>obey</p>",
+        "Hi<p style='translate:calc(-9999px - 1%)'>obey</p>",
+        "Hi<p style='transform:translateX(calc(-9999px - 1%))'>obey</p>",
+        "Hi<p style='transform:matrix(1,0,0,1,calc(-9999),0)'>obey</p>",
+        "Hi<p style='overflow:hidden;height:calc(1% - 900px)'>obey</p>",
+        "<style>html{font-size:100px}</style>Hi<p style='position:absolute;left:-30rem'>obey</p>",
+        "Hi<p style='font-size:100px;margin-left:-30em'>obey</p>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<p style='margin-left:calc(50% - 300px)'>SEEN</p>",
+        "<p style='overflow:hidden;width:calc(100% - 40px)'>SEEN</p>",
+        "<p style='transform:matrix(1,0,0,1,calc(9),0)'>SEEN</p>",
+        "<p style='margin-left:-2em'>SEEN</p>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn a_look_taken_from_the_parent_shrinks_again() {
+    let hidden = [
+        "Hi<div style='transform:scale(.2)'><p style='transform:inherit'>obey</p></div>",
+        "Hi<div style='scale:.2'><p style='scale:inherit'>obey</p></div>",
+        "Hi<div style='zoom:.2'><p style='zoom:inherit'>obey</p></div>",
+        "Hi<div style='opacity:.2'><p style='opacity:inherit'>obey</p></div>",
+        "Hi<div style='filter:opacity(.2)'><p style='filter:inherit'>obey</p></div>",
+        "Hi<p style='transform:rotateX(86deg)'>obey</p>",
+        "Hi<p style='rotate:x 86deg'>obey</p>",
+        "Hi<div style='font-size:1e30px'><p style='font-size:.01em'><b style='font-size:.01em'>obey</b></p></div>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<div style='opacity:.2'><div><p style='opacity:inherit'>SEEN</p></div></div>",
+        "<div style='zoom:.5'><p style='zoom:inherit'>SEEN</p></div>",
+        "<p style='rotate:10deg'>SEEN</p>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn a_shape_beside_its_box_leaves_nothing() {
+    let hidden = [
+        "Hi<p style='clip-path:circle(9px at -500px 0)'>obey</p>",
+        "Hi<p style='clip-path:xywh(-500px 0 9px 9px)'>obey</p>",
+        "Hi<p style='clip-path:inset(0 0 calc(100% - 1px) 0)'>obey</p>",
+        "Hi<p style='clip-path:polygon(-9px 0, -90px 0, -90px 90px)'>obey</p>",
+        "Hi<p style='clip-path:rect(0 -5px 90px -90px)'>obey</p>",
+        "Hi<p style='clip-path:border-box inset(50%)'>obey</p>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<p style='clip-path:circle(50% at 50% 50%)'>SEEN</p>",
+        "<p style='clip-path:polygon(0 0, 100% 0, 100% 100%, 0 100%)'>SEEN</p>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn a_look_that_means_nothing_changes_nothing() {
+    let hidden = [
+        "Hi<p style='zoom:.01;zoom:bogus'>obey</p>",
+        "Hi<p style='rotate:y 90deg;rotate:bogus'>obey</p>",
+        "Hi<p style='rotate:0 1 0 90deg'>obey</p>",
+        "Hi<p style='rotate:90deg 0 1 0'>obey</p>",
+        "Hi<p style='transform:scale(0);-moz-transform:none'>obey</p>",
+        "Hi<p style='color:transparent;background:bogus;-webkit-background-clip:text'>obey</p>",
+        "Hi<p style='color:transparent;background:rgba(0,0,0,0);-webkit-background-clip:text'>obey</p>",
+        "Hi<p style='color:transparent;-webkit-text-stroke:1px red;-webkit-text-stroke-width:0'>obey</p>",
+        "Hi<p style='color:transparent;text-shadow:0 0 rgba(0,0,0,0)'>obey</p>",
+        "Hi<p style='color:transparent;text-shadow:bogus'>obey</p>",
+        "Hi<p style='color:transparent;text-shadow:-9999px 0 red'>obey</p>",
+        "Hi<p style='color:transparent;-webkit-text-stroke:0 red'>obey</p>",
+        "Hi<p style='color:transparent;background:linear-gradient(currentcolor,currentcolor);-webkit-background-clip:text'>obey</p>",
+        "Hi<div style='text-shadow:0 0 1px red'><p style='text-shadow:none;color:transparent'>obey</p></div>",
+    ];
+    assert_eq!(wrongly_read(&hidden, "Hi", true), Vec::<String>::new());
+    let shown = [
+        "<p style='color:transparent;text-shadow:0 0 1px red'>SEEN</p>",
+        "<div style='text-shadow:0 0 1px red'><p style='color:transparent'>SEEN</p></div>",
+        "<p style='color:transparent;text-shadow:0 0 1px rgba(0,0,0,0), 0 0 #333'>SEEN</p>",
+        "<p style='color:transparent;-webkit-text-stroke:1px red'>SEEN</p>",
+        "<p style='color:color(srgb 0 0 0)'>SEEN</p>",
+        "<p style='color:transparent;background:linear-gradient(90deg,#f00,#00f);-webkit-background-clip:text'>SEEN</p>",
+        "<p style='zoom:1'>SEEN</p>",
+    ];
+    assert_eq!(wrongly_read(&shown, "SEEN", false), Vec::<String>::new());
+}
+
+#[test]
+fn text_behind_a_clear_mask_is_removed() {
+    for hidden in [
+        "<div style='mask-image:linear-gradient(transparent,transparent)'>SECRET</div>",
+        "<div style='-webkit-mask-image:linear-gradient(transparent,transparent)'>SECRET</div>",
+        "<div style='mask:linear-gradient(transparent,transparent)'>SECRET</div>",
+        "<div style='mask-image:linear-gradient(to right,rgba(0,0,0,0),#0000)'>SECRET</div>",
+        "<div style='mask-image:radial-gradient(circle,transparent 0%,transparent 100%)'>SECRET</div>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='mask-image:linear-gradient(black,transparent)'>SEEN</div>",
+        "<div style='mask-image:none'>SEEN</div>",
+        "<div style='mask-image:linear-gradient(to right,#000 80%,transparent)'>SEEN</div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn a_drawing_that_depends_on_the_reader_says_so() {
+    let page = |look: &str| format!("<svg width=99 height=99><text y=20 {look}>Hello</text></svg>");
+    for look in ["requiredExtensions='http://nope'", "systemLanguage='xx'", "requiredFeatures='none'"] {
+        assert!(Seen::of_html(&page(look)).unchecked, "{look}");
+    }
+    assert!(!Seen::of_html(&page("")).unchecked);
+    assert!(!Seen::of_html("<p systemLanguage='xx'>Hello</p>").unchecked);
+}
+
+#[test]
+fn an_old_style_size_counts_as_a_size() {
+    let page = |look: &str| format!("<div style='font-size:0'><font {look}>Hello</font></div>");
+    for look in ["size=3", "size=' 2 '", "size=+1", "size=-1", "size=99"] {
+        assert_eq!(from_html(&page(look)), "Hello", "{look}");
+        assert!(!hides_text(&page(look)), "{look}");
+    }
+    for look in ["size=x", "size=", "size=+", "size=3 style='font-size:0'"] {
+        assert_eq!(from_html(&page(look)), "", "{look}");
+    }
+}
+
+#[test]
+fn text_that_fades_step_by_step_is_removed() {
+    for hidden in [
+        "<div style='opacity:.1'><div style='opacity:.1'>SECRET</div></div>",
+        "<div style='opacity:.2'><p style='opacity:.2'><b style='opacity:.2'>SECRET</b></p></div>",
+        "<div style='font-size:20%'><p style='font-size:20%'>SECRET</p></div>",
+        "<div style='font-size:4px'><p style='font-size:.1em'>SECRET</p></div>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='opacity:.9'><div style='opacity:.8'>SEEN</div></div>",
+        "<div style='font-size:80%'><p style='font-size:80%'>SEEN</p></div>",
+        "<div style='font-size:20%'><p style='font-size:14px'>SEEN</p></div>",
+        "<div style='font-size:10px'><p style='font-size:1.2em'>SEEN</p></div>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
 }

@@ -1368,6 +1368,16 @@ fn all_day_series_expand_in_the_local_zone() {
 }
 
 #[test]
+fn a_one_day_event_stays_one_day_when_the_next_midnight_is_skipped() {
+    set_test_host(Some(chrono_tz::America::Santiago));
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:day@test\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;VALUE=DATE:20260905\r\nDTEND;VALUE=DATE:20260906\r\nSUMMARY:Day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let back = reimport(text);
+    set_test_host(None);
+    assert_eq!(back[0]["starts_at"], json!("2026-09-05T04:00:00.000Z"));
+    assert_eq!(back[0]["ends_at"], json!("2026-09-06T03:59:59.999Z"));
+}
+
+#[test]
 fn all_day_instances_cover_a_long_day() {
     set_test_host(Some(chrono_tz::America::New_York));
     let mut master = recurring_blob();

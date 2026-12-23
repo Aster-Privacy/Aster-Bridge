@@ -19,14 +19,14 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
-import { type KeyboardEvent, useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { type KeyboardEvent, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { useTranslation } from "react-i18next";
 import { Button, ModalActions, ModalBody } from "@aster/ui";
 import { AiDialog, SETTLE_MS } from "@/ai_dialog";
 import * as api from "@/api";
 import type { AiRequest } from "@/api";
 import { format_countdown } from "@/guard_pending_panel";
-import { is_problem, next_request, people_label, request_inbox, seconds_left, sentence_part } from "@/lib/ai_apps";
+import { is_problem, next_request, people_label, people_to_name, request_inbox, seconds_left, sentence_part } from "@/lib/ai_apps";
 import { listen_tauri } from "@/lib/tauri_events";
 
 const RECHECK_AFTER_MS = 1000;
@@ -88,6 +88,41 @@ const ignore_held_enter = (event: KeyboardEvent) => {
   if (event.repeat && event.key === "Enter") event.preventDefault();
 };
 
+const END_MARGIN_PX = 2;
+
+function RequestMessage({ body }: { body: string }) {
+  const { t } = useTranslation();
+  const box = useRef<HTMLDivElement>(null);
+  const [is_long, set_is_long] = useState(false);
+  const [has_more, set_has_more] = useState(false);
+
+  const look = useCallback(() => {
+    const element = box.current;
+    if (!element) return;
+    const hidden = element.scrollHeight - element.clientHeight;
+    set_is_long(hidden > END_MARGIN_PX);
+    set_has_more(hidden - element.scrollTop > END_MARGIN_PX);
+  }, []);
+
+  useLayoutEffect(() => {
+    if (box.current) box.current.scrollTop = 0;
+    look();
+    if (!box.current || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(look);
+    observer.observe(box.current);
+    return () => observer.disconnect();
+  }, [body, look]);
+
+  return (
+    <>
+      <div aria-label={t("ai_message")} className="ai_message" data-more={has_more} onScroll={look} ref={box} role="region" tabIndex={0}>
+        {body}
+      </div>
+      {is_long && <p className="ai_message_more" data-more={has_more}>{t("ai_more_below")}</p>}
+    </>
+  );
+}
+
 export function AiRequestDialog({ requests, on_error, on_later }: { requests: AiRequests; on_error: (message: string) => void; on_later: (message: string) => void }) {
   const { t } = useTranslation();
   const { waiting, current, received_at, put_off, drop, refresh } = requests;
@@ -145,6 +180,7 @@ export function AiRequestDialog({ requests, on_error, on_later }: { requests: Ai
   };
 
   const locked = !settled || answering;
+  const names = people_to_name(shown.people, shown.fields);
   return (
     <AiDialog
       app={shown.app}
@@ -163,12 +199,14 @@ export function AiRequestDialog({ requests, on_error, on_later }: { requests: Ai
               <dd>{value}</dd>
             </div>
           ))}
+          {names !== null && (
+            <div>
+              <dt>{t("ai_always_allow_row")}</dt>
+              <dd>{names}</dd>
+            </div>
+          )}
         </dl>
-        {shown.body !== null && (
-          <div aria-label={t("ai_message")} className="ai_message" role="region" tabIndex={0}>
-            {shown.body}
-          </div>
-        )}
+        {shown.body !== null && <RequestMessage body={shown.body} />}
       </ModalBody>
       <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-3">
         <p className="text-[13px] tabular-nums text-txt-muted">

@@ -31,7 +31,7 @@ use super::{
 };
 use crate::calendar::cache::derived_name;
 use crate::calendar::store::Revision;
-use crate::ics::{self, Rule, Zone};
+use crate::ics::{self, Freq, Rule, Zone};
 
 const MOST_REMOVED_DATES: usize = 730;
 const MOST_DATES: usize = 10_000;
@@ -285,11 +285,38 @@ fn keep_times(values: &mut Value, keep: impl Fn(i64) -> bool) {
     }
 }
 
+fn usual_dates_before(master: &Event, rule: Rule, original: i64) -> Option<i64> {
+    let plain = Rule { extra_dates: Vec::new(), ..rule };
+    let series = ics::Series {
+        start_ms: time(master, "starts_at")?,
+        end_ms: time(master, "ends_at").or_else(|| time(master, "starts_at"))?,
+        all_day: is_all_day(master),
+        rule: &plain,
+        exceptions: &[],
+    };
+    let mut budget = ics::Budget::new();
+    let from = series.start_ms - DAY_MS;
+    let past = ics::displayed_starts(&series, &BTreeSet::new(), from, original - 1, &mut budget, MOST_DATES);
+    i64::try_from(past.starts.len()).ok().filter(|_| !past.capped)
+}
+
+fn is_over_before(master: &Event, original: i64) -> Option<bool> {
+    let rule = rule_of(master)?;
+    if let Some(count) = rule.count {
+        return Some(usual_dates_before(master, rule, original)? >= count);
+    }
+    let until = master.get("recurrence")?.get("until").and_then(iso_ms);
+    Some(until.is_some_and(|until| until < original))
+}
+
 fn ended_before(master: &Event, original: i64) -> Option<Event> {
+    let is_over = is_over_before(master, original)?;
     let mut head = master.clone();
     let rule = rule_mut(&mut head)?;
-    rule.insert("count".to_string(), Value::Null);
-    rule.insert("until".to_string(), json!(ics::format_iso(original - 1)));
+    if !is_over {
+        rule.insert("count".to_string(), Value::Null);
+        rule.insert("until".to_string(), json!(ics::format_iso(original - 1)));
+    }
     if let Some(extra) = rule.get_mut("extra_dates") {
         keep_times(extra, |ms| ms < original);
     }
@@ -300,19 +327,7 @@ fn started_at(master: &Event, original: i64) -> Option<Event> {
     let rule = rule_of(master)?;
     let mut tail = placed(master, original)?;
     if let Some(count) = rule.count {
-        let plain = Rule { extra_dates: Vec::new(), ..rule };
-        let series = ics::Series {
-            start_ms: time(master, "starts_at")?,
-            end_ms: time(master, "ends_at")?,
-            all_day: is_all_day(master),
-            rule: &plain,
-            exceptions: &[],
-        };
-        let mut budget = ics::Budget::new();
-        let from = series.start_ms - DAY_MS;
-        let past = ics::displayed_starts(&series, &BTreeSet::new(), from, original, &mut budget, MOST_DATES);
-        let gone = past.starts.iter().filter(|start| **start < original).count();
-        let left = count - i64::try_from(gone).ok()?;
+        let left = count - usual_dates_before(master, rule, original)?;
         rule_mut(&mut tail)?.insert("count".to_string(), json!(left.max(1)));
     }
     if let Some(extra) = rule_mut(&mut tail)?.get_mut("extra_dates") {
@@ -488,8 +503,22 @@ fn master_first(entry: &Entry) -> (Vec<&Event>, bool) {
     (members, has_master)
 }
 
-fn starts_the_event(master: &Event, date: Date) -> bool {
-    time(master, "starts_at").is_some_and(|start| date.original <= start)
+fn starts_the_event(members: &[&Event], date: Date) -> Result<bool, Stop> {
+    let Some(start) = time(members[0], "starts_at") else {
+        return Ok(false);
+    };
+    let extra = rule_of(members[0]).map(|rule| rule.extra_dates).unwrap_or_default();
+    let first = extra.iter().filter_map(|one| ics::iso_to_ms(one)).fold(start, i64::min);
+    let has_earlier = members.iter().filter_map(|member| time(member, "recurrence_id")).any(|one| one < date.original);
+    if date.original <= start {
+        let is_alone = first >= date.original && !has_earlier && !ics::has_period_dates(members[0]);
+        return if is_alone { Ok(true) } else { too_complex() };
+    }
+    if has_earlier {
+        return Ok(false);
+    }
+    let whole: Vec<Event> = members.iter().map(|member| (*member).clone()).collect();
+    Ok(series_starts(&whole, first - DAY_MS, date.original).is_some_and(|earlier| earlier.is_empty()))
 }
 
 pub(super) fn change(desk: &Desk<'_>, entry: &Entry, dates: &Dates, details: Details) -> Result<Plan, Stop> {
@@ -497,7 +526,7 @@ pub(super) fn change(desk: &Desk<'_>, entry: &Entry, dates: &Dates, details: Det
     match dates.span {
         Span::One => change_one(desk, entry, dates, details),
         Span::Following if !has_master => too_complex(),
-        Span::Following if !starts_the_event(members[0], dates.needed()?) => change_following(entry, dates, details),
+        Span::Following if !starts_the_event(&members, dates.needed()?)? => change_following(entry, dates, details),
         _ => change_every(entry, dates, details),
     }
 }
@@ -624,6 +653,9 @@ fn change_following(entry: &Entry, dates: &Dates, details: Details) -> Result<Pl
     let (Some(head), Some(tail)) = (ended_before(master, date.original), started_at(master, date.original)) else {
         return too_complex();
     };
+    if !keeps_its_day(master, date.original).unwrap_or(false) {
+        return too_complex();
+    }
     let later: Vec<&Event> = members[1..]
         .iter()
         .filter(|member| time(member, "recurrence_id").is_some_and(|original| original >= date.original))
@@ -658,16 +690,28 @@ fn change_following(entry: &Entry, dates: &Dates, details: Details) -> Result<Pl
     Ok(change_plan(entry, dates, &changes, (old_title, title), (writes, &note, None)))
 }
 
+fn keeps_its_day(master: &Event, original: i64) -> Option<bool> {
+    let rule = rule_of(master)?;
+    let has_days = !rule.by_month_day.is_empty() || !rule.by_weekday.is_empty();
+    if has_days || matches!(rule.frequency, Freq::Daily | Freq::Weekly) {
+        return Some(true);
+    }
+    let zone = zone_of(master)?;
+    Some(zone.wall_of(time(master, "starts_at")?).day == zone.wall_of(original).day)
+}
+
 fn splits_cleanly(whole: &[Event], head: &Event, tail: &[Event], original: i64) -> bool {
+    let start = time(head, "starts_at");
+    start.is_some_and(|start| ends_cleanly(whole, head, start, original)) && same_dates(whole, tail, original, None)
+}
+
+fn ends_cleanly(whole: &[Event], head: &Event, from: i64, original: i64) -> bool {
     let mut first = whole.to_vec();
     first[0] = head.clone();
     first.retain(|member| time(member, "recurrence_id").is_none_or(|one| one < original));
-    let Some(start) = time(head, "starts_at") else {
-        return false;
-    };
     let end = original + CHECKED_DAYS * DAY_MS;
-    let earlier = series_starts(whole, start, original);
-    earlier.is_some() && earlier == series_starts(&first, start, end) && same_dates(whole, tail, original, None)
+    let earlier = series_starts(whole, from, original);
+    earlier.is_some() && earlier == series_starts(&first, from, end)
 }
 
 pub(super) fn remove(entry: &Entry, dates: &Dates) -> Result<Plan, Stop> {
@@ -679,7 +723,7 @@ pub(super) fn remove(entry: &Entry, dates: &Dates) -> Result<Plan, Stop> {
     if is_following && !has_master {
         return too_complex();
     }
-    if is_following && starts_the_event(members[0], date) {
+    if is_following && starts_the_event(&members, date)? {
         return Ok(trash_whole(entry));
     }
     let mut writes = Vec::new();
@@ -691,10 +735,16 @@ pub(super) fn remove(entry: &Entry, dates: &Dates) -> Result<Plan, Stop> {
             true => ended_before(members[0], date.original),
             false => Some(without_date(members[0].clone(), date.original)?),
         };
-        if after.is_none() {
+        let Some(after) = after else {
             return too_complex();
+        };
+        if is_following {
+            let whole: Vec<Event> = members.iter().map(|member| (*member).clone()).collect();
+            if !ends_cleanly(&whole, &after, date.original - CHECKED_DAYS * DAY_MS, date.original) {
+                return too_complex();
+            }
         }
-        writes.push(write(Some(members[0]), after));
+        writes.push(write(Some(members[0]), Some(after)));
     }
     let goes = |member: &&&Event| {
         let original = time(member, "recurrence_id");

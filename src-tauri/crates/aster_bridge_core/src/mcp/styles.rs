@@ -22,13 +22,14 @@ use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::text::{after_escape, after_quoted, declarations, declare, in_pixels, measure, Declarations};
+use super::text::{after_escape, after_quoted, declarations, declare, in_pixels, measure, Declarations, UNREAD_SUM};
 
 const MOST_WORK: usize = 2_000_000;
 const NARROWEST_SCREEN: f64 = 320.0;
 const LOWEST_SCREEN: f64 = 100.0;
 const LARGEST_SCREEN: f64 = 10_000.0;
 const DEEPEST_CONDITION: usize = 8;
+const DEEPEST_PLACE: usize = 8;
 const OUTSIDE_LAYERS: usize = 0;
 const WIDELY_SUPPORTED_DISPLAYS: &[&str] = &[
     "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "contents",
@@ -42,6 +43,7 @@ struct Selector {
     classes: Vec<String>,
     tag: Option<String>,
     tests: Vec<Test>,
+    is_root: bool,
 }
 
 struct Test {
@@ -75,6 +77,7 @@ pub(super) struct Styles {
     steps: Vec<Step>,
     open: Vec<usize>,
     roots: Vec<Vec<usize>>,
+    on_roots: Vec<Rc<Declarations>>,
     places: HashMap<String, Vec<usize>>,
     work: usize,
 }
@@ -166,16 +169,23 @@ impl Selector {
         let mut rest = text;
         if let Some(after) = rest.strip_prefix('*') {
             rest = after;
-        } else if !rest.starts_with(['.', '#', '[']) {
+        } else if !rest.starts_with(['.', '#', '[', ':']) {
             let (tag, after) = identifier(rest)?;
             found.tag = Some(tag.to_ascii_lowercase());
             rest = after;
         }
-        while let Some(kind @ ('#' | '.' | '[')) = rest.chars().next() {
+        while let Some(kind @ ('#' | '.' | '[' | ':')) = rest.chars().next() {
             rest = &rest[1..];
             if kind == '[' {
                 let (test, after) = Test::parse(rest)?;
                 found.tests.push(test);
+                rest = after;
+            } else if kind == ':' {
+                let (state, after) = identifier(rest)?;
+                if !state.eq_ignore_ascii_case("root") || after.starts_with('(') {
+                    return None;
+                }
+                found.is_root = true;
                 rest = after;
             } else {
                 let (name, after) = identifier(rest)?;
@@ -191,11 +201,12 @@ impl Selector {
         let id = self.ids.first().map(|id| format!("#{id}"));
         id.or_else(|| self.classes.first().map(|class| format!(".{class}")))
             .or_else(|| self.tag.clone())
+            .or_else(|| self.is_root.then(|| "html".to_string()))
             .unwrap_or_else(|| "*".to_string())
     }
 
     fn weight(&self) -> Weight {
-        [self.ids.len(), self.classes.len() + self.tests.len(), usize::from(self.tag.is_some())]
+        [self.ids.len(), self.classes.len() + self.tests.len() + usize::from(self.is_root), usize::from(self.tag.is_some())]
     }
 
     fn work(&self, attributes: &HashMap<String, String>) -> usize {
@@ -205,6 +216,7 @@ impl Selector {
 
     fn matches(&self, name: &str, attributes: &HashMap<String, String>, classes: &HashSet<&str>) -> bool {
         self.tag.as_deref().is_none_or(|tag| tag == name)
+            && (!self.is_root || name == "html")
             && self.ids.iter().all(|wanted| attributes.get("id") == Some(wanted))
             && self.classes.iter().all(|class| classes.contains(class.as_str()))
             && self.tests.iter().all(|test| test.accepts(attributes))
@@ -223,9 +235,10 @@ impl Styles {
         }
         styles.open = vec![0; styles.steps.len()];
         for name in ["html", "body"] {
-            let steps = styles.on(name, &HashMap::new(), None).1;
+            let (declared, steps) = styles.on(name, &HashMap::new(), None);
             styles.enter(&steps);
             styles.roots.push(steps);
+            styles.on_roots.push(Rc::new(declared));
         }
         styles
     }
@@ -236,6 +249,18 @@ impl Styles {
 
     pub(super) fn is_too_complex(&self) -> bool {
         self.work > MOST_WORK
+    }
+
+    pub(super) fn spend(&mut self, work: usize) {
+        self.work += work;
+    }
+
+    pub(super) fn on_roots(&self) -> Vec<Rc<Declarations>> {
+        self.on_roots.clone()
+    }
+
+    pub(super) fn on_body(&self) -> Rc<Declarations> {
+        self.on_roots.last().cloned().unwrap_or_default()
     }
 
     pub(super) fn enter(&mut self, steps: &[usize]) {
@@ -315,11 +340,14 @@ impl Styles {
     }
 
     fn add(&mut self, selectors: &str, body: &str, layer: usize) {
-        let Some(selectors) = listed(selectors) else {
+        let mut check = Check::default();
+        let Some(selectors) = listed(selectors, &mut check) else {
             return;
         };
         let mut declared = declarations(&without_blocks(body));
-        declared.retain(|_, declared| declared.valid);
+        declared.retain(|name, declared| {
+            declared.valid && (!check.is_unsure || declared.can_hide() || name == UNREAD_SUM)
+        });
         if declared.is_empty() {
             return;
         }
@@ -391,13 +419,13 @@ impl Styles {
         matching.sort_unstable_by_key(|(layer, weight, at, _)| (*layer, *weight, *at));
         for (.., declared) in &matching {
             for (name, declared) in declared.iter().filter(|(_, declared)| !declared.is_important()) {
-                declare(&mut found, name, *declared);
+                declare(&mut found, name.clone(), declared.clone());
             }
         }
         matching.sort_unstable_by_key(|(layer, weight, at, _)| (Reverse(*layer), *weight, *at));
         for (.., declared) in &matching {
             for (name, declared) in declared.iter().filter(|(_, declared)| declared.is_important()) {
-                declare(&mut found, name, *declared);
+                declare(&mut found, name.clone(), declared.clone());
             }
         }
         steps.sort_unstable();
@@ -606,17 +634,170 @@ fn identifier(text: &str) -> Option<(String, &str)> {
             _ => break,
         };
     }
-    let starts_well = !text.starts_with(|ch: char| ch.is_ascii_digit());
+    let starts_well = &text[..text.len() - rest.len()] != "-" && !text.strip_prefix('-').unwrap_or(text).starts_with(|ch: char| ch.is_ascii_digit());
     (starts_well && !name.is_empty()).then_some((name, rest))
 }
 
-fn listed(selectors: &str) -> Option<Vec<Vec<(Selector, bool)>>> {
+#[derive(Default)]
+struct Check {
+    depth: usize,
+    is_unsure: bool,
+}
+
+impl Check {
+    fn inside(&mut self, places: &str, accepts: impl Fn(&str, &mut Self) -> bool) -> bool {
+        if self.depth == DEEPEST_PLACE {
+            self.is_unsure = true;
+            return true;
+        }
+        self.depth += 1;
+        let mut rest = places;
+        let is_accepted = loop {
+            let (part, after) = rest.split_at(end_of(rest, &[',']));
+            if !accepts(part.trim(), self) {
+                break false;
+            }
+            match after.strip_prefix(',') {
+                Some(after) => rest = after,
+                None => break true,
+            }
+        };
+        self.depth -= 1;
+        is_accepted
+    }
+}
+
+fn is_selector(text: &str, check: &mut Check) -> bool {
+    let mut rest = text;
+    loop {
+        let Some(after) = after_place(rest, check) else {
+            return false;
+        };
+        rest = after.trim_start();
+        if rest.is_empty() {
+            return true;
+        }
+        rest = match rest.strip_prefix(['>', '+', '~']) {
+            Some(next) => next.trim_start(),
+            None if rest.len() < after.len() => rest,
+            None => return false,
+        };
+    }
+}
+
+fn after_place<'a>(text: &'a str, check: &mut Check) -> Option<&'a str> {
+    let mut rest = text
+        .strip_prefix("*|")
+        .or_else(|| text.strip_prefix('|'))
+        .unwrap_or(text);
+    rest = rest.strip_prefix('*').or_else(|| identifier(rest).map(|(_, after)| after)).unwrap_or(rest);
+    while let Some(kind) = rest.chars().next() {
+        rest = match kind {
+            '#' | '.' => identifier(&rest[1..])?.1,
+            '[' => {
+                let test = rest[1..].trim_start();
+                Test::parse(test.strip_prefix("*|").or_else(|| test.strip_prefix('|')).unwrap_or(test))?.1
+            }
+            ':' => after_state(&rest[1..], check)?,
+            '&' => &rest[1..],
+            _ => break,
+        };
+    }
+    (rest.len() < text.len()).then_some(rest)
+}
+
+fn after_state<'a>(text: &'a str, check: &mut Check) -> Option<&'a str> {
+    let (name, after) = identifier(text.strip_prefix(':').unwrap_or(text))?;
+    let name = name.to_ascii_lowercase();
+    let (details, after) = match after.strip_prefix('(') {
+        Some(inside) => {
+            let end = end_of(inside, &[')']);
+            (Some(inside[..end].trim()), inside.get(end + 1..)?)
+        }
+        None => (None, after),
+    };
+    let is_element = ELEMENTS.contains(&name.as_str());
+    let is_early_element = matches!(name.as_str(), "after" | "before" | "first-letter" | "first-line");
+    let is_double = text.starts_with(':');
+    let is_own_kind = is_double == is_element || is_early_element || name.starts_with("-webkit-");
+    let is_out_of_place = is_element && (check.depth > 0 || !(after.is_empty() || after.starts_with(':')));
+    check.is_unsure |= !is_own_kind || is_out_of_place;
+    let is_known = match (name.as_str(), details) {
+        ("cue" | "host", None) => true,
+        ("nth-child" | "nth-last-child", Some(details)) => match details.to_ascii_lowercase().find("of") {
+            Some(at) => {
+                let (count, places) = (&details[..at], &details[at + 2..]);
+                count.ends_with(|ch: char| ch.is_ascii_whitespace())
+                    && is_count(count)
+                    && !places.starts_with(|ch: char| ch.is_alphanumeric() || matches!(ch, '-' | '_'))
+                    && check.inside(places, is_selector)
+            }
+            None => is_count(details),
+        },
+        ("nth-last-of-type" | "nth-of-type", Some(details)) => is_count(details),
+        ("is" | "where", Some(_)) => true,
+        ("cue" | "host" | "host-context" | "not" | "slotted", Some(details)) => check.inside(details, is_selector),
+        ("has", Some(details)) => check.inside(details, |part, check| {
+            is_selector(part.strip_prefix(['>', '+', '~']).unwrap_or(part).trim_start(), check)
+        }),
+        (name, Some(details)) if DETAILED_STATES.contains(&name) => !details.is_empty(),
+        (name, None) if DETAILED_STATES.contains(&name) => false,
+        (name, details) if STATES.contains(&name) || ELEMENTS.contains(&name) => details.is_none(),
+        (name, _) if is_double && name.starts_with("-webkit-") => true,
+        _ => {
+            check.is_unsure = true;
+            true
+        }
+    };
+    is_known.then_some(after)
+}
+
+fn is_count(text: &str) -> bool {
+    let text = text.trim().to_ascii_lowercase();
+    let is_number = |text: &str| !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit());
+    if matches!(text.as_str(), "even" | "odd") {
+        return true;
+    }
+    let unsigned = text.strip_prefix(['+', '-']).unwrap_or(&text);
+    let Some((every, from)) = unsigned.split_once('n') else {
+        return is_number(unsigned);
+    };
+    let from = from.trim_start();
+    (every.is_empty() || is_number(every))
+        && (from.is_empty() || from.strip_prefix(['+', '-']).is_some_and(|from| is_number(from.trim_start())))
+}
+
+const DETAILED_STATES: &[&str] = &[
+    "active-view-transition-type", "dir", "has", "highlight", "host-context", "is", "lang", "not", "nth-child",
+    "nth-last-child", "nth-last-of-type", "nth-of-type", "part", "picker", "scroll-button", "slotted", "state",
+    "view-transition-group", "view-transition-image-pair", "view-transition-new", "view-transition-old", "where",
+];
+
+const ELEMENTS: &[&str] = &[
+    "after", "backdrop", "before", "checkmark", "column", "cue", "details-content", "file-selector-button",
+    "first-letter", "first-line", "grammar-error", "highlight", "marker", "part", "picker", "picker-icon",
+    "placeholder", "scroll-button", "scroll-marker", "scroll-marker-group", "selection", "slotted", "spelling-error",
+    "target-text", "view-transition", "view-transition-group", "view-transition-image-pair", "view-transition-new",
+    "view-transition-old",
+];
+
+const STATES: &[&str] = &[
+    "active", "active-view-transition", "any-link", "autofill", "buffering", "checked", "default", "defined",
+    "disabled", "empty", "enabled", "first", "first-child", "first-of-type", "focus", "focus-visible", "focus-within",
+    "fullscreen", "future", "has-slotted", "hover", "in-range", "indeterminate", "invalid", "last-child",
+    "last-of-type", "link", "modal", "muted", "only-child", "only-of-type", "open", "optional", "out-of-range",
+    "past", "paused", "picture-in-picture", "placeholder-shown", "playing", "popover-open", "read-only", "read-write",
+    "required", "root", "scope", "seeking", "stalled", "target", "user-invalid", "user-valid", "valid", "visited",
+    "volume-locked", "-webkit-full-screen", "-webkit-any-link", "-webkit-autofill",
+];
+
+fn listed(selectors: &str, check: &mut Check) -> Option<Vec<Vec<(Selector, bool)>>> {
     let mut found = Vec::new();
     let mut rest = selectors;
     loop {
         let (part, after) = rest.split_at(end_of(rest, &[',']));
         let part = without_comments(part);
-        if part.trim().is_empty() {
+        if !is_selector(part.trim(), check) {
             return None;
         }
         found.extend(path_of(part.trim()));
@@ -676,7 +857,7 @@ fn without_blocks(body: &str) -> String {
     out
 }
 
-fn end_of(css: &str, ends: &[char]) -> usize {
+pub(super) fn end_of(css: &str, ends: &[char]) -> usize {
     let mut open: Vec<char> = Vec::new();
     let mut rest = css;
     while let Some(ch) = rest.chars().next() {

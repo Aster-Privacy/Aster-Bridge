@@ -229,7 +229,7 @@ async fn import_one(
         }
         Err(e) => return Err(json!({"type": "serverFail", "description": e})),
     };
-    if mail_parser::MessageParser::default().parse(&data).is_none() {
+    if crate::parsed_mail::parse_mail(&data).is_none() {
         return Err(json!({
             "type": "invalidEmail",
             "description": "the blob is not a valid message",

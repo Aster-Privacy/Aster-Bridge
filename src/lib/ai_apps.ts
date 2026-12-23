@@ -155,6 +155,13 @@ export function people_label(people: string[]): { key: string; params: Record<st
   return { key: "ai_always_allow_many", params: { count: people.length } };
 }
 
+export function people_to_name(people: string[], fields: [string, string][]): string | null {
+  if (people.length < 2) return null;
+  const names = people.join(", ");
+  const everyone = fields.filter(([name]) => ["To", "Cc", "Bcc"].includes(name)).map(([, value]) => value).join(", ");
+  return names === everyone ? null : names;
+}
+
 export function is_problem(answer: unknown): answer is AiProblem {
   return typeof answer === "object" && answer !== null && "problem" in answer;
 }

@@ -25,6 +25,9 @@ use super::zip::Package;
 use super::{Family, Problem, Reply};
 
 const DEEPEST_STYLE: usize = 20;
+const TINY_HALF_POINTS: f64 = 2.0;
+const SYMBOL_FONT_START: u32 = 0xF000;
+const UNREAD: &[&str] = &["chart", "chartEx", "diagramData"];
 const EXTRAS: &[(&str, &str)] = &[
     ("header", "Header:"),
     ("footer", "Footer:"),
@@ -33,37 +36,83 @@ const EXTRAS: &[(&str, &str)] = &[
     ("comments", "Comments:"),
 ];
 
+#[derive(Clone, Copy, Default)]
+struct Look {
+    is_hidden: Option<bool>,
+    is_tiny: Option<bool>,
+}
+
 #[derive(Default)]
 struct Style {
     based_on: Option<String>,
-    is_hidden: Option<bool>,
+    look: Look,
 }
 
 #[derive(Default)]
 struct Styles {
     named: HashMap<String, Style>,
     default_paragraph: Option<String>,
-    is_hidden: bool,
+    look: Look,
 }
 
 #[derive(Default)]
 struct Run {
-    is_hidden: Option<bool>,
-    style: Option<bool>,
+    look: Look,
+    style: Look,
 }
 
 struct Story<'x, 'o> {
     xml: Xml<'x>,
     flow: Flow<'o>,
     styles: &'x Styles,
-    paragraphs: Vec<Option<bool>>,
+    paragraphs: Vec<Look>,
     runs: Vec<Run>,
+    boxes: Vec<bool>,
     merged_cells: Vec<bool>,
     is_text: bool,
 }
 
 fn value(tag: &Tag) -> &str {
     tag.value("val").unwrap_or_default()
+}
+
+fn symbol(tag: &Tag) -> Option<char> {
+    let code = u32::from_str_radix(tag.value("char")?, 16).ok()?;
+    let is_from_symbol_font = (SYMBOL_FONT_START..=SYMBOL_FONT_START + 0xFF).contains(&code);
+    char::from_u32(if is_from_symbol_font { code - SYMBOL_FONT_START } else { code })
+}
+
+fn half_points(size: &str) -> Option<f64> {
+    let size = size.trim();
+    let end = size.find(|ch: char| ch.is_ascii_alphabetic()).unwrap_or(size.len());
+    let scale = match &size[end..] {
+        "" => 1.0,
+        "pt" => 2.0,
+        "pc" | "pi" => 24.0,
+        "in" => 144.0,
+        "cm" => 144.0 / 2.54,
+        "mm" => 14.4 / 2.54,
+        _ => return None,
+    };
+    size[..end].parse::<f64>().ok().map(|number| number * scale)
+}
+
+impl Look {
+    fn or(self, other: Self) -> Self {
+        Self { is_hidden: self.is_hidden.or(other.is_hidden), is_tiny: self.is_tiny.or(other.is_tiny) }
+    }
+
+    fn read(&mut self, tag: &Tag) {
+        match tag.name.as_str() {
+            "vanish" => self.is_hidden = Some(is_on(tag.value("val"))),
+            "sz" => self.is_tiny = half_points(value(tag)).map(|size| size <= TINY_HALF_POINTS),
+            _ => {}
+        }
+    }
+
+    fn hides(self) -> bool {
+        self.is_hidden == Some(true) || self.is_tiny == Some(true)
+    }
 }
 
 impl Styles {
@@ -90,12 +139,10 @@ impl Styles {
                         style.based_on = Some(value(&tag).to_string());
                     }
                 }
-                "vanish" if xml.is_in(&["rPrDefault", "rPr"]) => {
-                    styles.is_hidden = is_on(tag.value("val"));
-                }
-                "vanish" if xml.is_in(&["style", "rPr"]) => {
+                "vanish" | "sz" if xml.is_in(&["rPrDefault", "rPr"]) => styles.look.read(&tag),
+                "vanish" | "sz" if xml.is_in(&["style", "rPr"]) => {
                     if let Some(style) = styles.named.get_mut(&current) {
-                        style.is_hidden = Some(is_on(tag.value("val")));
+                        style.look.read(&tag);
                     }
                 }
                 _ => {}
@@ -103,15 +150,17 @@ impl Styles {
         }
     }
 
-    fn hides(&self, name: &str) -> Option<bool> {
-        let mut style = self.named.get(name)?;
+    fn look_of(&self, name: &str) -> Look {
+        let mut look = Look::default();
+        let mut next = self.named.get(name);
         for _ in 0..DEEPEST_STYLE {
-            if style.is_hidden.is_some() {
-                return style.is_hidden;
-            }
-            style = self.named.get(style.based_on.as_ref()?)?;
+            let Some(style) = next else {
+                break;
+            };
+            look = look.or(style.look);
+            next = style.based_on.as_ref().and_then(|name| self.named.get(name));
         }
-        None
+        look
     }
 }
 
@@ -120,14 +169,20 @@ impl Story<'_, '_> {
         self.merged_cells.last().copied().unwrap_or_default()
     }
 
+    fn is_covered(&self) -> bool {
+        self.is_under_another_cell() || self.boxes.last() == Some(&true)
+    }
+
+    fn look(&self) -> Look {
+        let (own, style) = self.runs.last().map(|run| (run.look, run.style)).unwrap_or_default();
+        let paragraph = self.paragraphs.last().copied().unwrap_or_default();
+        let is_on = |look: Look| look.is_hidden == Some(true);
+        let is_hidden = is_on(self.styles.look) || is_on(paragraph) != is_on(style);
+        Look { is_hidden: own.is_hidden.or(Some(is_hidden)), ..own.or(style).or(paragraph).or(self.styles.look) }
+    }
+
     fn hides_text(&self) -> bool {
-        if self.is_under_another_cell() {
-            return true;
-        }
-        let run = self.runs.last();
-        run.and_then(|run| run.is_hidden.or(run.style))
-            .or(self.paragraphs.last().copied().flatten())
-            .unwrap_or(self.styles.is_hidden)
+        self.is_covered() || self.look().hides()
     }
 
     fn push(&mut self, text: &str) {
@@ -149,33 +204,43 @@ impl Story<'_, '_> {
         match tag.name.as_str() {
             "p" => {
                 let default = self.styles.default_paragraph.as_ref();
-                self.paragraphs.push(default.and_then(|name| self.styles.hides(name)));
+                self.paragraphs.push(default.map(|name| self.styles.look_of(name)).unwrap_or_default());
             }
             "r" => self.runs.push(Run::default()),
             "pStyle" if self.xml.is_in(&["p", "pPr"]) => {
-                if let Some(paragraph) = self.paragraphs.last_mut() {
-                    *paragraph = self.styles.hides(value(tag));
+                let name = value(tag);
+                if let Some(paragraph) = self.paragraphs.last_mut().filter(|_| self.styles.named.contains_key(name)) {
+                    *paragraph = self.styles.look_of(name);
                 }
             }
             "rStyle" if self.xml.is_in(&["r", "rPr"]) => {
                 if let Some(run) = self.runs.last_mut() {
-                    run.style = self.styles.hides(value(tag));
+                    run.style = self.styles.look_of(value(tag));
                 }
             }
-            "vanish" if self.xml.is_in(&["r", "rPr"]) => {
+            "vanish" | "sz" if self.xml.is_in(&["r", "rPr"]) => {
                 if let Some(run) = self.runs.last_mut() {
-                    run.is_hidden = Some(is_on(tag.value("val")));
+                    run.look.read(tag);
                 }
             }
             "del" if self.xml.is_in(&["trPr"]) => self.flow.hide_row(),
             "del" | "moveFrom" if !self.xml.is_in(&["rPr"]) => self.leave_out(0)?,
             "docPr" if tag.own("hidden").is_some_and(|hidden| is_on(Some(hidden))) => self.leave_out(1)?,
-            "altChunk" => {
-                self.flow.output.left_out = true;
-                self.flow.output.is_unchecked = true;
-            }
+            "altChunk" => self.flow.output.miss(),
             "hidden" if self.xml.is_in(&["trPr"]) && is_on(tag.value("val")) => self.flow.hide_row(),
-            "txbxContent" => self.flow.end_line(),
+            "txbxContent" => {
+                self.boxes.push(self.is_covered() || self.look().is_hidden == Some(true));
+                self.flow.end_line();
+            }
+            "textpath" => {
+                self.push(tag.own("string").unwrap_or_default());
+                self.flow.end_line();
+            }
+            "sym" if is_in_run => {
+                if let Some(symbol) = symbol(tag) {
+                    self.flow.output.hide(symbol.encode_utf8(&mut [0; 4]));
+                }
+            }
             "tr" => self.flow.open_row(),
             "tc" => {
                 self.merged_cells.push(self.is_under_another_cell());
@@ -206,6 +271,9 @@ impl Story<'_, '_> {
                 self.runs.pop();
             }
             "t" => self.is_text = false,
+            "txbxContent" => {
+                self.boxes.pop();
+            }
             "tc" => {
                 self.merged_cells.pop();
                 self.flow.close_cell();
@@ -237,6 +305,7 @@ fn tell(text: &str, styles: &Styles, output: &mut Output) -> Result<(), Problem>
         styles,
         paragraphs: Vec::new(),
         runs: Vec::new(),
+        boxes: Vec::new(),
         merged_cells: Vec::new(),
         is_text: false,
     }
@@ -290,14 +359,20 @@ fn margins_in_use(text: &str, has_even_pages: bool) -> Result<Option<HashSet<Str
     }
 }
 
+fn hide_unread(package: &mut Package<'_>, parts: &[Link], output: &mut Output) {
+    for link in parts.iter().filter(|link| UNREAD.contains(&link.kind.as_str())) {
+        hide_part(package, &link.part, output);
+    }
+}
+
 pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
-    let links = links(package, main)?;
-    let styles = match links.iter().find(|link| link.kind == "styles") {
+    let parts = links(package, main)?;
+    let styles = match parts.iter().find(|link| link.kind == "styles") {
         Some(link) => text_part(package, &link.part)?,
         None => None,
     };
     let styles = styles.map_or_else(|| Ok(Styles::default()), |text| Styles::of(&text))?;
-    let settings = match links.iter().find(|link| link.kind == "settings") {
+    let settings = match parts.iter().find(|link| link.kind == "settings") {
         Some(link) => text_part(package, &link.part)?,
         None => None,
     };
@@ -311,12 +386,16 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
     };
     let mut output = Output::default();
     tell(text, &styles, &mut output)?;
+    hide_unread(package, &parts, &mut output);
     let mut told = HashSet::new();
     for (kind, heading) in EXTRAS {
-        for link in links.iter().filter(|link| link.kind == *kind) {
+        for link in parts.iter().filter(|link| link.kind == *kind) {
             let Some(text) = text_part(package, &link.part)? else {
+                output.miss();
                 continue;
             };
+            let inner = links(package, &link.part)?;
+            hide_unread(package, &inner, &mut output);
             if is_unused(link) {
                 hide_part(package, &link.part, &mut output);
                 continue;

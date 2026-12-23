@@ -25,11 +25,14 @@ use tauri::{
     AppHandle, Emitter, Manager, Wry,
 };
 
+use aster_bridge_core::runtime::StopReason;
+
 use crate::{AppState, SharedBridgeState};
 
 pub const HELP_URL: &str = "https://astermail.org/help";
 pub const ISSUE_URL: &str = "https://astermail.org/issue";
 const QUIT_DRAIN_TIMEOUT_SECS: u64 = 8;
+const QUIT_STOP_TIMEOUT_SECS: u64 = 12;
 
 pub struct TrayItems {
     status: MenuItem<Wry>,
@@ -337,6 +340,32 @@ async fn outbox_pending(state: &SharedBridgeState) -> usize {
     db.outbox_pending_count().unwrap_or(0)
 }
 
+pub async fn finish_work(shared: &SharedBridgeState, on_wait: impl Fn()) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(QUIT_DRAIN_TIMEOUT_SECS);
+    let mut waited = false;
+    while outbox_pending(shared).await > 0 && tokio::time::Instant::now() < deadline {
+        if !waited {
+            tracing::info!("quit: waiting for queued messages to send");
+            waited = true;
+            on_wait();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let stop = async {
+        let mut guard = shared.lock().await;
+        let was_running = guard.running();
+        guard.stop_runtime_and_wait(StopReason::UserRequested).await;
+        was_running
+    };
+    match tokio::time::timeout(std::time::Duration::from_secs(QUIT_STOP_TIMEOUT_SECS), stop).await {
+        Ok(was_running) => was_running,
+        Err(_) => {
+            tracing::warn!("quit: some work was still running");
+            true
+        }
+    }
+}
+
 pub fn handle_close_request(app: &AppHandle) {
     use std::sync::atomic::Ordering;
     let keep_running = app.state::<CloseToTrayState>().0.load(Ordering::SeqCst);
@@ -356,17 +385,7 @@ pub fn request_quit(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<AppState> = handle.state();
         let shared = state.0.clone();
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(QUIT_DRAIN_TIMEOUT_SECS);
-        let mut waited = false;
-        while outbox_pending(&shared).await > 0 && tokio::time::Instant::now() < deadline {
-            if !waited {
-                tracing::info!("quit: waiting for queued messages to send");
-                waited = true;
-                refresh_tray(&handle);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
+        finish_work(&shared, || refresh_tray(&handle)).await;
         {
             use tauri_plugin_window_state::{AppHandleExt, StateFlags};
             let _ = handle.save_window_state(StateFlags::all());

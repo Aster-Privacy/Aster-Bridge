@@ -3221,11 +3221,11 @@ fn format_attachment_size(bytes: usize) -> String {
 }
 
 fn draft_content_from_mime(raw_message: &[u8]) -> Option<crate::crypto::draft::DraftContent> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
     use crate::imap::append::header_address_list;
 
-    let parsed = MessageParser::default().parse(raw_message)?;
+    let parsed = parse_mail(raw_message)?;
     let to_recipients = header_address_list(&parsed, mail_parser::HeaderName::To);
     let cc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Cc);
     let bcc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Bcc);
@@ -3366,8 +3366,8 @@ pub(crate) async fn save_new_draft(
 }
 
 fn find_appended_sent_copy(db: &Database, raw_message: &[u8]) -> Option<u32> {
-    use mail_parser::MessageParser;
-    let parsed = MessageParser::default().parse(raw_message)?;
+    use crate::parsed_mail::parse_mail;
+    let parsed = parse_mail(raw_message)?;
     let mid = parsed
         .message_id()
         .map(normalize_message_id)

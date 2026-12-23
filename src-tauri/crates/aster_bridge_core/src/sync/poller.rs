@@ -4456,6 +4456,29 @@ fn server_tags_differ(
     (current != wanted.as_slice()).then_some(wanted)
 }
 
+struct LabelSync<'a> {
+    writes_at_start: u64,
+    known: &'a HashSet<String>,
+    cached: &'a HashMap<String, Vec<String>>,
+}
+
+impl LabelSync<'_> {
+    fn store(&self, db: &Database, item: &MailItem, is_new: bool) -> Result<bool, String> {
+        let is_settled = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst) == self.writes_at_start;
+        if !is_new && !is_settled {
+            return Ok(false);
+        }
+        let Some(wanted) = server_tags_differ(item, self.known, self.cached) else {
+            return Ok(false);
+        };
+        let stored = db.set_message_tags(&item.id, &wanted);
+        if is_new {
+            return stored;
+        }
+        Ok(stored.unwrap_or(false))
+    }
+}
+
 fn custom_folder_of(item: &MailItem, known: &HashSet<String>) -> Option<String> {
     item.labels
         .as_ref()?
@@ -4680,7 +4703,6 @@ async fn run_sync_pass(
     let custom_folders = db.list_custom_folders().unwrap_or_default();
     let known_tokens: HashSet<String> = custom_folders.iter().map(|f| f.label_token.clone()).collect();
 
-    let tag_writes_at_start = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst);
     if !rate_limited {
         match sync_custom_tags(db, client, &access_token, identity_key.as_deref(), &previous_keys).await {
             Ok(affected) => {
@@ -4694,6 +4716,7 @@ async fn run_sync_pass(
             Err(msg) => tracing::warn!("{}", msg),
         }
     }
+    let tag_writes_at_start = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst);
     let known_tags: HashSet<String> = db
         .list_custom_tags()
         .unwrap_or_default()
@@ -4780,22 +4803,29 @@ async fn run_sync_pass(
                     for id in &page_ids {
                         *id_counts.entry(id).or_default() += 1;
                     }
-                    let snapshot = db.cached_sync_states(&page_ids).unwrap_or_default();
+                    let snapshot = db.cached_sync_states(&page_ids);
+                    let knows_cached = snapshot.is_ok();
+                    let snapshot = snapshot.unwrap_or_default();
                     let owned_ids: Vec<String> = page_ids.iter().map(|id| id.to_string()).collect();
                     let tag_snapshot = db.message_tags(&owned_ids).unwrap_or_default();
+                    let labels = LabelSync {
+                        writes_at_start: tag_writes_at_start,
+                        known: &known_tags,
+                        cached: &tag_snapshot,
+                    };
                     let mut flag_updates: Vec<(&MailItem, i64, i64)> = Vec::new();
                     note_system_messages(db, &resp.items);
                     for item in &resp.items {
                         seen_ids.insert(item.id.clone());
                         listed_ids.push(item.id.clone());
-                        if is_valid_item_id(&item.id)
-                            && db.tag_writes.load(std::sync::atomic::Ordering::SeqCst) == tag_writes_at_start
-                        {
-                            if let Some(wanted) = server_tags_differ(item, &known_tags, &tag_snapshot) {
-                                if db.set_message_tags(&item.id, &wanted).unwrap_or(false)
-                                    && snapshot.contains_key(&item.id)
-                                {
-                                    updated_ids.push(item.id.clone());
+                        if is_valid_item_id(&item.id) {
+                            let is_cached = snapshot.contains_key(&item.id);
+                            match labels.store(db, item, knows_cached && !is_cached) {
+                                Ok(changed) if changed && is_cached => updated_ids.push(item.id.clone()),
+                                Ok(_) => {}
+                                Err(error) => {
+                                    tracing::warn!("labels of a new message could not be stored: {error}");
+                                    continue;
                                 }
                             }
                         }
@@ -5504,6 +5534,44 @@ mod tests {
         item.encrypted_envelope = STANDARD.encode(envelope.to_string());
         item.envelope_nonce = String::new();
         item
+    }
+
+    fn labeled_item(id: &str) -> MailItem {
+        let mut item = unencrypted_item(id, &serde_json::json!({"subject": "s"}));
+        item.tag_tokens = Some(vec!["private".to_string()]);
+        item
+    }
+
+    fn labels_after_a_change_elsewhere(db: &Database, is_new: bool) -> Result<bool, String> {
+        let known = HashSet::from(["private".to_string()]);
+        let labels = LabelSync {
+            writes_at_start: db.tag_writes.load(std::sync::atomic::Ordering::SeqCst),
+            known: &known,
+            cached: &HashMap::new(),
+        };
+        db.tag_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        labels.store(db, &labeled_item("m1"), is_new)
+    }
+
+    #[test]
+    fn a_new_message_gets_its_labels_while_other_labels_change() {
+        let (_dir, db) = temp_db();
+        assert_eq!(labels_after_a_change_elsewhere(&db, true), Ok(true));
+        assert_eq!(db.message_tags(&["m1".to_string()]).unwrap()["m1"], ["private"]);
+    }
+
+    #[test]
+    fn a_known_message_keeps_its_labels_while_labels_change() {
+        let (_dir, db) = temp_db();
+        assert_eq!(labels_after_a_change_elsewhere(&db, false), Ok(false));
+        assert!(db.message_tags(&["m1".to_string()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_message_whose_labels_cannot_be_kept_is_reported() {
+        let (_dir, db) = temp_db();
+        db.with_conn(|conn| conn.execute("DROP TABLE message_tag", [])).unwrap();
+        assert!(labels_after_a_change_elsewhere(&db, true).is_err());
     }
 
     #[test]

@@ -234,6 +234,16 @@ async fn adding_a_detail_runs_at_once_and_keeps_everything_else() {
 }
 
 #[tokio::test]
+async fn an_address_can_be_moved_to_the_front() {
+    let office = office_with_rosa().await;
+    for emails in [["rosa@friends.test", "rosa@work.test"], ["rosa@work.test", "rosa@friends.test"]] {
+        office.ok("save_contact", json!({"contact_id": "c1", "emails": emails})).await;
+        assert_eq!(office.contacts()[0]["emails"], json!(emails));
+    }
+    assert_eq!(office.contacts()[0]["email_entries"][1], json!({"value": "rosa@friends.test", "type": "home"}));
+}
+
+#[tokio::test]
 async fn replacing_a_detail_asks_and_shows_what_was_there() {
     let office = office_with_rosa().await;
     let args = json!({"contact_id": "c1", "phones": ["+1 555 0199"], "notes": ""});

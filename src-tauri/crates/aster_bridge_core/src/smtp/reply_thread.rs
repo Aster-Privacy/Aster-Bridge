@@ -46,7 +46,7 @@ pub struct ResolvedReply {
 
 impl ReplyHeaders {
     pub fn from_mime(raw_message: &[u8]) -> Self {
-        let Some(parsed) = mail_parser::MessageParser::default().parse(raw_message) else {
+        let Some(parsed) = crate::parsed_mail::parse_mail(raw_message) else {
             return Self::default();
         };
         Self {

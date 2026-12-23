@@ -18,6 +18,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashSet, VecDeque};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use hayro_interpret::font::{Glyph, GlyphRun, PositionedGlyph};
 use hayro_interpret::hayro_cmap::{BfString, WritingMode};
@@ -31,7 +33,7 @@ use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf};
 use hayro_interpret::kurbo::{Affine, BezPath, Point, Rect, Shape, Vec2};
 use hayro_interpret::{
     interpret_page, BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, InterpreterSettings, Paint, SoftMask, TransformExt,
+    InterpreterCache, InterpreterSettings, InterpreterWarning, Paint, SoftMask, TransformExt,
 };
 
 use super::office::Output;
@@ -372,7 +374,20 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
     let (width, height) = page.render_dimensions();
     let bounds = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
     let start = page.initial_transform(true).to_kurbo();
-    let mut context = Context::new(start, bounds, cache, pdf.xref(), InterpreterSettings::default());
+    let has_unread_part = Arc::new(AtomicBool::new(false));
+    let is_unread = Arc::clone(&has_unread_part);
+    let settings = InterpreterSettings {
+        warning_sink: Arc::new(move |warning| {
+            if matches!(
+                warning,
+                InterpreterWarning::UnsupportedFont | InterpreterWarning::UnresolvedAnnotationAppearance
+            ) {
+                is_unread.store(true, Ordering::Relaxed);
+            }
+        }),
+        ..Default::default()
+    };
+    let mut context = Context::new(start, bounds, cache, pdf.xref(), settings);
     let mut sight = Sight {
         bounds,
         seen: Letters::default(),
@@ -386,6 +401,9 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
         is_unchecked: false,
     };
     interpret_page(page, &mut context, &mut sight);
+    if has_unread_part.load(Ordering::Relaxed) {
+        output.miss();
+    }
     let has_text = |letters: &Letters| letters.all.iter().any(|letter| !letter.text.trim().is_empty());
     let (is_seen, is_unseen) = (has_text(&sight.seen), has_text(&sight.unseen));
     output.left_out |= sight.left_out || is_seen && is_unseen || !is_seen && !is_unseen && sight.has_picture;
@@ -413,8 +431,7 @@ pub(super) fn read(data: Vec<u8>) -> Reply {
     let mut output = Output::default();
     let catalog = pdf.xref().get::<Dict<'_>>(pdf.xref().root_id()).unwrap_or_default();
     if has_layer_off(&catalog) || has_unread_field(&catalog) {
-        output.left_out = true;
-        output.is_unchecked = true;
+        output.miss();
     }
     for (at, page) in pdf.pages().iter().enumerate() {
         if at == MOST_PAGES || output.is_cut {

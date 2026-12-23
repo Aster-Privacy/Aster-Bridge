@@ -48,6 +48,7 @@ pub mod message_render;
 pub mod network;
 pub mod ops;
 pub mod outbox;
+pub mod parsed_mail;
 pub mod pop3;
 pub mod port_picker;
 pub mod protocol_text;

@@ -399,8 +399,7 @@ pub fn app_password_revoke(passwords: &AppPasswords, id: &str) -> CliResult<Valu
 }
 
 fn parse_subject(raw_mime: &[u8]) -> Option<String> {
-    mail_parser::MessageParser::default()
-        .parse(raw_mime)
+    aster_bridge_core::parsed_mail::parse_mail(raw_mime)
         .and_then(|message| message.subject().map(str::to_string))
 }
 

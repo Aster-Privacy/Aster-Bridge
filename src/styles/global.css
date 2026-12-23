@@ -520,6 +520,21 @@ button.press_scale:active,
   overflow-wrap: anywhere;
 }
 
+.ai_message[data-more="true"] {
+  mask-image: linear-gradient(to bottom, black calc(100% - 40px), transparent);
+}
+
+.ai_message_more {
+  margin-top: 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  visibility: hidden;
+}
+
+.ai_message_more[data-more="true"] {
+  visibility: visible;
+}
+
 .ai_message:focus-visible {
   outline: 2px solid var(--accent-color);
   outline-offset: 2px;

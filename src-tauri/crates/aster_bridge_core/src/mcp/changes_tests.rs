@@ -293,6 +293,7 @@ async fn answer(
         return (StatusCode::OK, Json(json!({"stored_count": 0, "duplicate_count": 1, "success": true})));
     }
     if path.ends_with("/mail/v1/tags") {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         return (StatusCode::OK, Json(json!({"id": "srv-tag", "success": true})));
     }
     if let Some((_, status)) = backend.fails_at.lock().unwrap().filter(|(end, _)| path.ends_with(end)) {
@@ -1027,6 +1028,23 @@ async fn organizing_needs_no_prompt() {
     );
 }
 
+#[tokio::test]
+async fn two_requests_at_once_share_a_new_label() {
+    let office = office().await;
+    office.put(LETTER);
+    office.put(Letter { id: "m2", ..LETTER });
+    tokio::join!(
+        office.ok("label_mail", json!({"message_ids": ["m1"], "add": ["Trips"]})),
+        office.ok("label_mail", json!({"message_ids": ["m2"], "add": ["Trips"]})),
+    );
+    let tags = office.db.list_custom_tags().unwrap();
+    assert_eq!(tags.len(), 1);
+    assert_eq!(office.asked_the_server("POST /mail/v1/tags").len(), 1);
+    let mut both = tagged(&office, &tags[0].tag_token);
+    both.sort();
+    assert_eq!(both, ["m1", "m2"]);
+}
+
 fn tagged(office: &Office, token: &str) -> Vec<String> {
     office
         .db
@@ -1648,6 +1666,44 @@ async fn a_draft_with_hidden_text_says_so_before_it_is_sent() {
 }
 
 #[tokio::test]
+async fn a_forward_says_when_hidden_text_is_left_out() {
+    let office = office().await;
+    let complex = super::reading_tests::a_page_too_complex_to_check();
+    for (body, note) in [
+        ("<p>Hi</p>", None),
+        ("<p>Hi</p><p hidden>The codes are 1234</p>", Some("This email has hidden text that won't be forwarded.")),
+        (complex.as_str(), Some("The styles in this email are too complex to check for hidden text.")),
+    ] {
+        office.put_with(Letter { body, ..LETTER }, json!({"is_html": true}));
+        let args = json!({"message_id": "m1", "to": ["rosa@friends.test"]});
+        let call = office.start("forward_message", args);
+        let question = office.reply_to_question(false, false).await;
+        let notes: Vec<&str> = question["fields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|field| field[0] == "Note")
+            .filter_map(|field| field[1].as_str())
+            .collect();
+        assert_eq!(notes, note.into_iter().collect::<Vec<_>>(), "{question}");
+        Office::finish(call).await;
+    }
+}
+
+#[tokio::test]
+async fn a_forward_says_when_a_quote_from_a_blocked_sender_is_left_out() {
+    let office = office().await;
+    office.block_sender("eve@secret.test");
+    office.put(Letter { body: "Hello\n\nOn Friday, Eve <eve@secret.test> wrote:\n> A private note", ..LETTER });
+    let args = json!({"message_id": "m1", "to": ["rosa@friends.test"]});
+    let call = office.start("forward_message", args);
+    let question = office.reply_to_question(false, false).await.to_string();
+    assert!(question.contains("Quoted text that may be from a blocked sender won't be forwarded."), "{question}");
+    assert!(!question.contains("eve@secret.test") && !question.contains("A private note"), "{question}");
+    Office::finish(call).await;
+}
+
+#[tokio::test]
 async fn a_draft_with_an_address_that_cannot_be_shown_is_not_sent() {
     let office = office().await;
     office.ok("save_draft", hello()).await;
@@ -2133,6 +2189,40 @@ async fn mail_an_app_left_waiting_stops_when_the_app_loses_access() {
         assert_eq!(try_queued(&office, own).await.status, "sent");
         assert_eq!(office.sent().len(), before + 1);
     }
+}
+
+async fn left_waiting(office: &Office) -> i64 {
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    office.fail_sends(0);
+    office.db.outbox_list_pending().unwrap()[0].id
+}
+
+fn block_rosa(office: &Office, now: i64) {
+    let rosa = Target::Sender("rosa@friends.test".to_string());
+    blocks::add(&office.db, &rosa, None, now).unwrap();
+}
+
+#[tokio::test]
+async fn mail_an_app_left_waiting_stops_when_you_block_the_person() {
+    let office = office().await;
+    let id = left_waiting(&office).await;
+    let before = office.sent().len();
+    block_rosa(&office, chrono::Utc::now().timestamp() + 1);
+    let row = try_queued(&office, id).await;
+    assert_eq!(office.sent().len(), before);
+    assert_eq!(row.status, "failed");
+    assert!(row.last_error.unwrap().contains("blocked"));
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+}
+
+#[tokio::test]
+async fn mail_you_approved_to_someone_blocked_earlier_still_goes_out() {
+    let office = office().await;
+    let id = left_waiting(&office).await;
+    block_rosa(&office, chrono::Utc::now().timestamp() - 60);
+    assert_eq!(try_queued(&office, id).await.status, "sent");
 }
 
 #[tokio::test]

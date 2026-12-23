@@ -738,6 +738,7 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
         screens::watching(&ctx.out);
     }
     let live = if ctx.out.animates() { &ctx.out } else { &quiet };
+    let stopped = signals::ctrl_c();
     let mut keyboard = if ctx.out.json { None } else { Keyboard::open() };
     let mut seen: HashSet<(String, bool)> = HashSet::new();
     let mut requests: Vec<Value> = Vec::new();
@@ -746,7 +747,6 @@ async fn watch(ctx: &Context) -> CliResult<i32> {
     let mut poll = tokio::time::interval(WATCH_POLL);
     frame.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    let stopped = signals::ctrl_c();
     tokio::pin!(stopped);
     loop {
         if !fresh.is_empty() {

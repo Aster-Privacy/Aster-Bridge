@@ -893,6 +893,7 @@ async fn with_label_tokens(
     ctx: &Arc<JmapContext>,
     rule: &SavedRule,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
+    created: &mut Vec<String>,
 ) -> Result<Value, Stop> {
     let mut change = rule.change.clone();
     let actions = change.get_mut("actions").and_then(Value::as_array_mut);
@@ -905,11 +906,30 @@ async fn with_label_tokens(
         let mut tokens = Vec::new();
         for name in &names {
             still_allowed(may_go_on)?;
-            tokens.push(new_label(ctx, name).await?.tag_token);
+            let known = ctx.db.list_custom_tags()?;
+            let label = new_label(ctx, name).await?;
+            if !known.iter().any(|tag| tag.tag_token == label.tag_token) {
+                created.push(label.name);
+            }
+            tokens.push(label.tag_token);
         }
         *action = json!({"type": "apply_labels", "label_tokens": tokens});
     }
     Ok(Value::Object(change))
+}
+
+fn after_creating(labels: &[String], stop: Stop) -> Stop {
+    if labels.is_empty() {
+        return stop;
+    }
+    let names: Vec<String> = labels.iter().map(|name| format!("\"{}\"", text::line(name, 100))).collect();
+    let word = if names.len() == 1 { "label" } else { "labels" };
+    let explain = |reason: String| format!("{reason}\nBridge had already created the {word} {}.", names.join(", "));
+    match stop {
+        Stop::Explain(reason) => Stop::Explain(explain(reason)),
+        Stop::Blocked(reason) => Stop::Blocked(explain(reason)),
+        stop => stop,
+    }
 }
 
 pub(super) async fn save(
@@ -917,7 +937,18 @@ pub(super) async fn save(
     rule: &SavedRule,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<Answer, Stop> {
-    let change = with_label_tokens(ctx, rule, may_go_on).await?;
+    let mut created = Vec::new();
+    let saved = save_with_labels(ctx, rule, may_go_on, &mut created).await;
+    saved.map_err(|stop| after_creating(&created, stop))
+}
+
+async fn save_with_labels(
+    ctx: &Arc<JmapContext>,
+    rule: &SavedRule,
+    may_go_on: &(dyn Fn() -> bool + Send + Sync),
+    created: &mut Vec<String>,
+) -> Result<Answer, Stop> {
+    let change = with_label_tokens(ctx, rule, may_go_on, created).await?;
     still_allowed(may_go_on)?;
     let access_token = ctx.session.read().await.access_token.clone();
     let name = &rule.name;

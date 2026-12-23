@@ -27,6 +27,7 @@ import {
   request_inbox,
   outcome_key,
   people_label,
+  people_to_name,
   items_label,
   next_misses,
   next_request,
@@ -286,6 +287,15 @@ describe("requests", () => {
     expect(people_label([])).toBeNull();
     expect(people_label(["rosa@aster.test"])).toEqual({ key: "ai_always_allow_one", params: { person: "rosa@aster.test" } });
     expect(people_label(["a@x.test", "b@x.test"])).toEqual({ key: "ai_always_allow_many", params: { count: 2 } });
+  });
+
+  it("names several people only when others get the message too", () => {
+    const people = ["a@x.test", "b@x.test"];
+    expect(people_to_name(people, [["To", "a@x.test, b@x.test"], ["Subject", "Hi"]])).toBeNull();
+    expect(people_to_name(people, [["To", "a@x.test"], ["Cc", "b@x.test"]])).toBeNull();
+    expect(people_to_name(people, [["To", "rosa@x.test, a@x.test"], ["Cc", "b@x.test"]])).toBe("a@x.test, b@x.test");
+    expect(people_to_name(["a@x.test"], [["To", "rosa@x.test, a@x.test"]])).toBeNull();
+    expect(people_to_name([], [["To", "rosa@x.test"]])).toBeNull();
   });
 });
 

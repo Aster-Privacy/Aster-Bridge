@@ -17,14 +17,20 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::collections::{HashMap, HashSet};
+
 use super::office::{hide_part, hide_piece, links, text_part, Flow, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
 use super::{Family, Problem, Reply};
 
 const TURNS_IN_DEGREE: f64 = 60_000.0;
+const TINY_HUNDREDTHS: f64 = 100.0;
+const LEAST_SCALE: f64 = 10.0;
+const LONGEST_NUMBER: usize = 4;
 const NOTES: &str = "notesSlide";
 const UNREAD: &[&str] = &["chart", "chartEx", "diagramData", "comments"];
+const DRAWN: &[&str] = &["chart", "chartEx", "diagramData"];
 
 fn is_set(tag: &Tag, name: &str) -> bool {
     tag.own(name).is_some_and(|value| is_on(Some(value)))
@@ -52,6 +58,51 @@ struct Places {
     size: Option<Pair>,
     groups: Vec<Place>,
     current: Place,
+}
+
+struct Holder {
+    kind: &'static str,
+    at: Option<String>,
+    is_off: Option<bool>,
+}
+
+#[derive(Default)]
+struct Holders {
+    by_place: HashMap<String, (&'static str, Option<bool>)>,
+    by_kind: HashMap<&'static str, Option<bool>>,
+}
+
+struct Background {
+    text: String,
+    holders: Holders,
+    shows_master: bool,
+    master: Option<String>,
+    drawn: Vec<String>,
+}
+
+#[derive(Clone, Copy, Default)]
+struct Behind<'b> {
+    layout: Option<&'b Background>,
+    master: Option<&'b Background>,
+}
+
+struct Shapes<'b> {
+    places: Places,
+    behind: Behind<'b>,
+    is_background: bool,
+    is_off_by_layout: bool,
+    is_number: bool,
+    size: Option<f64>,
+    scale: Option<f64>,
+    held: String,
+}
+
+fn percent(value: &str) -> Option<f64> {
+    let value = value.trim();
+    match value.strip_suffix('%') {
+        Some(number) => number.parse::<f64>().ok(),
+        None => value.parse::<f64>().ok().map(|thousandths| thousandths / 1000.0),
+    }
 }
 
 fn pair(tag: &Tag, first: &str, second: &str) -> Option<Pair> {
@@ -150,11 +201,140 @@ impl Places {
     }
 }
 
-fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, places: &mut Places) -> Result<(), Problem> {
+impl Holder {
+    fn of(tag: &Tag) -> Self {
+        let kind = match tag.own("type") {
+            Some("title" | "ctrTitle") => "title",
+            Some("dt") => "dt",
+            Some("ftr") => "ftr",
+            Some("sldNum") => "sldNum",
+            _ => "body",
+        };
+        Self { kind, at: tag.own("idx").map(str::to_string), is_off: None }
+    }
+}
+
+impl Holders {
+    fn add(&mut self, holder: Holder) {
+        if let Some(at) = holder.at {
+            self.by_place.entry(at).or_insert((holder.kind, holder.is_off));
+        }
+        self.by_kind.entry(holder.kind).or_insert(holder.is_off);
+    }
+
+    fn matching(&self, holder: &Holder) -> Option<(&'static str, Option<bool>)> {
+        let same_place = holder.at.as_ref().and_then(|at| self.by_place.get(at)).copied();
+        same_place.or_else(|| Some((holder.kind, *self.by_kind.get(holder.kind)?)))
+    }
+}
+
+impl Background {
+    fn read(package: &mut Package<'_>, part: &str, size: Option<Pair>) -> Result<Self, Problem> {
+        let text = text_part(package, part)?.ok_or(Problem::Damaged)?;
+        let links = links(package, part)?;
+        let drawn = links.iter().filter(|link| DRAWN.contains(&link.kind.as_str()));
+        Ok(Self {
+            holders: holders(&text, size)?,
+            shows_master: shows_master(&text)?,
+            master: links.iter().find(|link| link.kind == "slideMaster").map(|link| link.part.clone()),
+            drawn: drawn.map(|link| link.part.clone()).collect(),
+            text,
+        })
+    }
+}
+
+impl Behind<'_> {
+    fn puts_off(&self, holder: &Holder) -> bool {
+        let layout = self.layout.and_then(|layout| layout.holders.matching(holder));
+        let (kind, is_off) = layout.unwrap_or((holder.kind, None));
+        let master = self.master.and_then(|master| master.holders.by_kind.get(kind).copied().flatten());
+        is_off.or(master).unwrap_or(false)
+    }
+}
+
+impl Shapes<'_> {
+    fn end(&mut self, flow: &mut Flow<'_>) {
+        let held = std::mem::take(&mut self.held);
+        if is_slide_number(&held) {
+            flow.output.note(&held);
+        } else {
+            flow.push(held.trim_end_matches('\n'));
+        }
+        if !held.is_empty() {
+            flow.end_line();
+        }
+        (self.is_number, self.is_off_by_layout, self.size, self.scale) = (false, false, None, None);
+    }
+}
+
+fn holders(text: &str, size: Option<Pair>) -> Result<Holders, Problem> {
+    let mut xml = Xml::new(text);
+    let mut places = Places { size, groups: Vec::new(), current: Place::default() };
+    let mut found = Holders::default();
+    let mut current: Option<Holder> = None;
+    loop {
+        match xml.next()? {
+            Piece::Open(tag) => match tag.name.as_str() {
+                "sp" => current = None,
+                "ph" => current = Some(Holder::of(&tag)),
+                "xfrm" => places.current = Place::of(&tag),
+                "off" | "ext" if xml.is_in(&["xfrm"]) => places.read(&tag),
+                _ => {}
+            },
+            Piece::Close(name) if name == "xfrm" && places.current.area().is_some() => {
+                if let Some(holder) = &mut current {
+                    holder.is_off = Some(places.is_off());
+                }
+            }
+            Piece::Close(name) if name == "sp" => {
+                if let Some(holder) = current.take() {
+                    found.add(holder);
+                }
+            }
+            Piece::End => return Ok(found),
+            _ => {}
+        }
+    }
+}
+
+impl Shapes<'_> {
+    fn is_too_small(&self) -> bool {
+        let scale = self.scale.unwrap_or(100.0);
+        scale < LEAST_SCALE || self.size.is_some_and(|size| size * scale / 100.0 <= TINY_HUNDREDTHS)
+    }
+}
+
+fn is_slide_number(text: &str) -> bool {
+    let text = text.trim();
+    text == "\u{2039}#\u{203a}" || text.len() <= LONGEST_NUMBER && text.chars().all(|digit| digit.is_ascii_digit())
+}
+
+fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, shapes: &mut Shapes<'_>) -> Result<(), Problem> {
+    if matches!(tag.name.as_str(), "sp" | "graphicFrame" | "pic" | "cxnSp" | "grpSp") {
+        shapes.end(flow);
+    }
+    let places = &mut shapes.places;
     match tag.name.as_str() {
+        "ph" if shapes.is_background => xml.skip(3)?,
+        "ph" => {
+            shapes.is_off_by_layout = shapes.behind.puts_off(&Holder::of(tag));
+            shapes.is_number = tag.own("type") == Some("sldNum") && xml.is_in(&["sp", "nvSpPr", "nvPr"]);
+        }
+        "txBody" if shapes.is_off_by_layout => {
+            xml.pass(0, |piece| hide_piece(piece, flow.output))?;
+            flow.end_line();
+        }
+        "normAutofit" => shapes.scale = tag.own("fontScale").and_then(percent),
+        "r" | "fld" => shapes.size = None,
+        "rPr" if xml.is_in(&["r"]) || xml.is_in(&["fld"]) => {
+            shapes.size = tag.own("sz").and_then(|size| size.trim().parse().ok());
+        }
         "grpSp" => places.groups.push(Place::default()),
         "xfrm" => places.current = Place::of(tag),
-        "off" | "ext" | "chOff" | "chExt" if xml.is_in(&["xfrm"]) => places.read(tag),
+        "off" | "ext" | "chOff" | "chExt" if xml.is_in(&["xfrm"]) => {
+            shapes.is_off_by_layout = false;
+            places.read(tag);
+        }
         "cNvPr" if is_set(tag, "hidden") => {
             flow.output.left_out = true;
             if xml.is_in(&["grpSp", "nvGrpSpPr"]) {
@@ -162,7 +342,6 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, places: &mut Places) 
             }
             xml.pass(2, |piece| hide_piece(piece, flow.output))?;
         }
-        "ph" if tag.own("type") == Some("sldNum") => xml.skip(3)?,
         "tr" => flow.open_row(),
         "tc" if is_set(tag, "hMerge") || is_set(tag, "vMerge") => {
             flow.output.left_out = true;
@@ -171,6 +350,7 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, places: &mut Places) 
             flow.close_cell();
         }
         "tc" => flow.open_cell(),
+        "br" if shapes.is_number => shapes.held.push('\n'),
         "br" => flow.push("\n"),
         _ => {}
     }
@@ -178,31 +358,56 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, places: &mut Places) 
 }
 
 pub(super) fn tell(text: &str, size: Option<Pair>, output: &mut Output) -> Result<(), Problem> {
+    tell_shapes(text, size, Behind::default(), false, output)
+}
+
+fn tell_shapes(
+    text: &str,
+    size: Option<Pair>,
+    behind: Behind<'_>,
+    is_background: bool,
+    output: &mut Output,
+) -> Result<(), Problem> {
     let mut xml = Xml::new(text);
     let mut flow = Flow::new(output);
-    let mut places = Places { size, groups: Vec::new(), current: Place::default() };
+    let mut shapes = Shapes {
+        places: Places { size, groups: Vec::new(), current: Place::default() },
+        behind,
+        is_background,
+        is_off_by_layout: false,
+        is_number: false,
+        size: None,
+        scale: None,
+        held: String::new(),
+    };
     let mut is_text = false;
     while !flow.output.is_cut {
         match xml.next()? {
             Piece::Open(tag) if tag.name == "t" => is_text = true,
-            Piece::Open(tag) => open(&tag, &mut xml, &mut flow, &mut places)?,
+            Piece::Open(tag) => open(&tag, &mut xml, &mut flow, &mut shapes)?,
             Piece::Close(name) => match name.as_str() {
                 "t" => is_text = false,
+                "p" if shapes.is_number => shapes.held.push('\n'),
                 "p" => flow.end_line(),
+                "sp" => shapes.end(&mut flow),
+                "r" | "fld" => shapes.size = None,
                 "tc" => flow.close_cell(),
                 "tr" => flow.close_row(),
-                "xfrm" => places.close(&mut xml, &mut flow)?,
+                "xfrm" => shapes.places.close(&mut xml, &mut flow)?,
                 "grpSp" => {
-                    places.groups.pop();
+                    shapes.places.groups.pop();
                 }
                 _ => {}
             },
+            Piece::Text(text) if is_text && shapes.is_too_small() => flow.output.hide(&text),
+            Piece::Text(text) if is_text && shapes.is_number => shapes.held.push_str(&text),
             Piece::Text(text) if is_text => flow.push(&text),
             Piece::Text(_) => {}
             Piece::Unused(text) => flow.output.hide(&text),
-            Piece::End => return Ok(()),
+            Piece::End => break,
         }
     }
+    shapes.end(&mut flow);
     Ok(())
 }
 
@@ -221,12 +426,33 @@ fn order(text: &str) -> Result<(Vec<String>, Option<Pair>), Problem> {
 }
 
 fn is_shown(text: &str) -> Result<bool, Problem> {
+    is_on_at_top(text, "show")
+}
+
+fn shows_master(text: &str) -> Result<bool, Problem> {
+    is_on_at_top(text, "showMasterSp")
+}
+
+fn is_on_at_top(text: &str, name: &str) -> Result<bool, Problem> {
     let mut xml = Xml::new(text);
     loop {
         match xml.next()? {
-            Piece::Open(tag) => return Ok(is_on(tag.own("show"))),
+            Piece::Open(tag) => return Ok(is_on(tag.own(name))),
             Piece::End => return Err(Problem::Damaged),
             _ => {}
+        }
+    }
+}
+
+fn find<'b>(
+    package: &mut Package<'_>,
+    part: Option<&str>,
+    size: Option<Pair>,
+    known: &mut HashMap<String, Option<Background>>,
+) {
+    if let Some(part) = part {
+        if !known.contains_key(part) {
+            known.insert(part.to_string(), Background::read(package, part, size).ok());
         }
     }
 }
@@ -235,11 +461,14 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
     let slides = links(package, main)?;
     let mut output = Output::default();
     let (order, size) = order(text)?;
+    let mut known = HashMap::new();
+    let mut told = HashSet::new();
     for (at, id) in order.iter().enumerate() {
         if output.is_cut {
             break;
         }
         let Some(slide) = slides.iter().find(|link| link.id == *id) else {
+            output.miss();
             continue;
         };
         let text = text_part(package, &slide.part)?.ok_or(Problem::Damaged)?;
@@ -253,8 +482,42 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             continue;
         }
         output.head(format!("Slide {}:", at + 1));
-        tell(&text, size, &mut output)?;
-        for link in links(package, &slide.part)? {
+        let parts = links(package, &slide.part)?;
+        let layout = parts.iter().find(|link| link.kind == "slideLayout").map(|link| link.part.clone());
+        find(package, layout.as_deref(), size, &mut known);
+        let master = layout.as_ref().and_then(|part| known.get(part)?.as_ref()?.master.clone());
+        find(package, master.as_deref(), size, &mut known);
+        let known_part = |part: &Option<String>| known.get(part.as_ref()?)?.as_ref();
+        let behind = Behind { layout: known_part(&layout), master: known_part(&master) };
+        tell_shapes(&text, size, behind, false, &mut output)?;
+        let shows_layout = shows_master(&text)?;
+        let shows_both = shows_layout && behind.layout.is_none_or(|layout| layout.shows_master);
+        for (part, is_shown) in [(&layout, shows_layout), (&master, shows_both)] {
+            let Some(part) = part else {
+                continue;
+            };
+            if !told.insert((part.clone(), is_shown)) {
+                continue;
+            }
+            let Some(Some(background)) = known.get(part) else {
+                output.miss();
+                continue;
+            };
+            let mut unused = Output::default();
+            let target = if is_shown { &mut output } else { &mut unused };
+            if is_shown {
+                target.head(format!("Background of slide {}:", at + 1));
+            }
+            tell_shapes(&background.text, size, Behind::default(), true, target)?;
+            if is_shown {
+                for part in &background.drawn {
+                    hide_part(package, part, &mut output);
+                }
+            } else {
+                output.note_output(unused);
+            }
+        }
+        for link in parts {
             if link.kind == NOTES {
                 let notes = text_part(package, &link.part)?.ok_or(Problem::Damaged)?;
                 output.head(format!("Notes for slide {}:", at + 1));

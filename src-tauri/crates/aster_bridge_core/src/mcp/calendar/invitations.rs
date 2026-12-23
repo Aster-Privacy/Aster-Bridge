@@ -435,6 +435,10 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
     let reply = letter(&who.from, vec![who.organizer.clone()], subject(who.label, &event, zone, desk.now), body);
     let mut preview = letter_preview(desk, "Answer an invitation", &reply, Some(FILE_NAME.to_string()))?;
     preview.fields.extend(event_fields(&event, zone, desk.now));
+    let link = text::line(field(&event, "conference_url"), TITLE_CHARS);
+    if !link.is_empty() {
+        preview.fields.push(("Link".to_string(), link));
+    }
     preview.fields.push(("Your answer".to_string(), who.label.to_string()));
     preview.fields.push(("Organizer".to_string(), who.organizer.clone()));
     preview.fields.push(("Calendar".to_string(), change.to_string()));

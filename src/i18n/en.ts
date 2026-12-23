@@ -718,6 +718,8 @@ const en = {
   ai_decline: "Decline",
   ai_always_allow_one: "Always allow {{person}}",
   ai_always_allow_many: "Always allow these {{count}} people",
+  ai_always_allow_row: "Always allow",
+  ai_more_below: "Scroll down to read the rest",
   ai_time_left: "Ends in {{time}}",
   ai_more_waiting: "{{total}} more after this",
   ai_message: "Message",

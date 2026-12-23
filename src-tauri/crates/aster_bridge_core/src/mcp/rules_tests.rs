@@ -202,6 +202,21 @@ async fn a_rule_can_use_a_label_that_does_not_exist_yet() {
 }
 
 #[tokio::test]
+async fn a_rule_that_fails_says_which_labels_it_left_behind() {
+    let office = office().await;
+    office.server_refuses(400, json!({"error": "not allowed"}));
+    let rule = json!({
+        "name": "Invoices",
+        "conditions": invoices(),
+        "actions": [{"type": "apply_labels", "labels": ["Bills"]}],
+    });
+    let first = office.refused("save_rule", rule.clone()).await;
+    assert!(first.contains("\"Bills\""), "{first}");
+    let again = office.refused("save_rule", rule).await;
+    assert!(!again.contains("Bills"), "{again}");
+}
+
+#[tokio::test]
 async fn standard_folders_come_with_the_right_advice() {
     let office = office().await;
     for folder in ["Archive", "Trash", "Inbox"] {

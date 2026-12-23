@@ -154,9 +154,12 @@ const CODE_PHRASES: &[&str] = &[
 const LONGEST_DOMAIN: usize = 253;
 const LONGEST_WRITTEN_DOMAIN: usize = 1024;
 
+const LONGEST_LOCAL: usize = 256;
+const MOST_CUTS: usize = 16;
+
 struct Address {
-    local: String,
-    domain: Option<String>,
+    locals: Vec<String>,
+    domains: Vec<Option<String>>,
 }
 
 fn seen_text(text: &str) -> String {
@@ -222,18 +225,65 @@ fn local_before(text: &str) -> String {
     text[start..].to_string()
 }
 
+fn runs_into_address(ch: char) -> bool {
+    ch >= '\u{590}' || matches!(ch, '\u{a1}'..='\u{bf}')
+}
+
+fn shorter_locals(local: &str) -> impl Iterator<Item = &str> {
+    local
+        .char_indices()
+        .rev()
+        .take_while(move |(at, _)| local.len() - at <= LONGEST_LOCAL)
+        .filter(|(_, ch)| runs_into_address(*ch))
+        .map(move |(at, ch)| &local[at + ch.len_utf8()..])
+        .filter(|rest| !rest.is_empty())
+        .take(MOST_CUTS)
+}
+
+fn shorter_domains(domain: &str) -> impl Iterator<Item = &str> {
+    domain
+        .char_indices()
+        .zip(domain.chars().skip(1))
+        .map(|((at, ch), next)| (at + ch.len_utf8(), ch, next))
+        .take_while(|(end, _, _)| *end <= LONGEST_WRITTEN_DOMAIN)
+        .filter(|(_, ch, next)| ch.is_ascii() != next.is_ascii() || !next.is_ascii() && !next.is_alphanumeric())
+        .map(move |(end, _, _)| &domain[..end])
+        .filter(|start| start.contains(['.', '\u{3002}', '\u{ff0e}', '\u{ff61}']))
+        .take(MOST_CUTS + 1)
+}
+
+fn domains_of(written: &str) -> Vec<Option<String>> {
+    let written = written.trim_end_matches(['_', '-']);
+    let cuts: Vec<&str> = shorter_domains(written).collect();
+    let mut domains: Vec<Option<String>> = cuts
+        .iter()
+        .filter_map(|start| ascii_domain(start))
+        .filter(|domain| domain.contains('.'))
+        .map(Some)
+        .collect();
+    let whole = ascii_domain(written);
+    if cuts.len() > MOST_CUTS {
+        domains.push(None);
+    } else if whole.is_some() || domains.is_empty() {
+        domains.push(whole);
+    }
+    domains
+}
+
 fn addresses_in(text: &str) -> Vec<Address> {
     let text = seen_text(text);
     text.match_indices('@')
-        .flat_map(|(at, _)| {
+        .filter_map(|(at, _)| {
             let after = &text[at + 1..];
             let end = after.find(ends_domain).unwrap_or(after.len());
-            let domain = ascii_domain(after[..end].trim_end_matches(['_', '-']));
-            let locals = match domain.as_deref() {
-                Some("") => Vec::new(),
-                _ => readings_of(local_before(&text[..at])),
-            };
-            locals.into_iter().map(move |local| Address { local, domain: domain.clone() })
+            let domains = domains_of(&after[..end]);
+            if domains.iter().flatten().any(String::is_empty) {
+                return None;
+            }
+            let whole = local_before(&text[..at]);
+            let mut locals: Vec<String> = shorter_locals(&whole).flat_map(|local| readings_of(local.to_string())).collect();
+            locals.extend(readings_of(whole));
+            Some(Address { locals, domains })
         })
         .collect()
 }
@@ -625,16 +675,37 @@ impl BlockSet {
                 .query_map([app_id], block_of)?
                 .collect::<rusqlite::Result<_>>()?;
             for block in blocks {
-                match block.target {
-                    Target::Folder(value) => set.folders.insert(value),
-                    Target::Label(value) => set.labels.insert(value),
-                    Target::Sender(value) if value.contains('@') => set.addresses.insert(value),
-                    Target::Sender(value) => set.domains.insert(value),
-                };
+                set.add(block.target);
             }
             set.folders = with_subfolders(conn, std::mem::take(&mut set.folders))?;
             Ok(set)
         })
+    }
+
+    pub(crate) fn senders_since(db: &Database, app_id: &str, since: i64) -> Result<Self, String> {
+        db.with_conn(|conn| {
+            let mut set = Self::default();
+            let blocks: Vec<Block> = conn
+                .prepare(
+                    "SELECT id, kind, value, app_id FROM mcp_block
+                     WHERE kind = 'sender' AND app_id IN ('', ?1) AND created_at >= ?2",
+                )?
+                .query_map(rusqlite::params![app_id, since], block_of)?
+                .collect::<rusqlite::Result<_>>()?;
+            for block in blocks {
+                set.add(block.target);
+            }
+            Ok(set)
+        })
+    }
+
+    fn add(&mut self, target: Target) {
+        match target {
+            Target::Folder(value) => self.folders.insert(value),
+            Target::Label(value) => self.labels.insert(value),
+            Target::Sender(value) if value.contains('@') => self.addresses.insert(value),
+            Target::Sender(value) => self.domains.insert(value),
+        };
     }
 
     pub fn visible(&self, db: &Database, ids: &[String]) -> Result<Vec<String>, String> {
@@ -715,7 +786,7 @@ impl BlockSet {
         format!("{:x}", Sha256::digest(senders.to_string()))
     }
 
-    pub(super) fn names_hidden(&self, text: &str) -> bool {
+    pub(crate) fn names_hidden(&self, text: &str) -> bool {
         text.contains('@')
             && addresses_in(text)
                 .iter()
@@ -731,11 +802,14 @@ impl BlockSet {
     }
 
     fn hides_one(&self, address: &Address) -> bool {
-        let local = &address.local;
-        let Some(domain) = &address.domain else {
-            return self.hides_any_sender();
-        };
-        let suffixes = std::iter::successors(Some(domain.as_str()), |rest| {
+        address.domains.iter().any(|domain| match domain {
+            Some(domain) => self.hides_at(&address.locals, domain),
+            None => self.hides_any_sender(),
+        })
+    }
+
+    fn hides_at(&self, locals: &[String], domain: &str) -> bool {
+        let suffixes = std::iter::successors(Some(domain), |rest| {
             rest.split_once('.').map(|(_, tail)| tail)
         });
         if suffixes
@@ -744,12 +818,12 @@ impl BlockSet {
         {
             return true;
         }
-        if local.is_empty() {
-            return self
-                .addresses
-                .iter()
-                .any(|blocked| blocked.rsplit('@').next() == Some(domain.as_str()));
-        }
-        self.addresses.contains(&format!("{local}@{domain}"))
+        locals.iter().any(|local| {
+            if local.is_empty() {
+                self.addresses.iter().any(|blocked| blocked.rsplit('@').next() == Some(domain))
+            } else {
+                self.addresses.contains(&format!("{local}@{domain}"))
+            }
+        })
     }
 }

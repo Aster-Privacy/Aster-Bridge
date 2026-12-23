@@ -25,10 +25,11 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use mail_parser::decoders::charsets::map::charset_decoder;
-use mail_parser::{Message, MessageParser, MessagePart, MimeHeaders, PartType};
+use mail_parser::{Message, MessagePart, MimeHeaders, PartType};
 
 use super::documents::{self, Budget, Contents, Problem};
 use super::text::{self, Seen};
+use crate::parsed_mail::parse_mail;
 
 const LONGEST_NAME: usize = 100;
 const LONGEST_NAME_BYTES: usize = 180;
@@ -295,7 +296,7 @@ fn together(parts: impl Iterator<Item = Seen>) -> Option<Seen> {
     }
     let is_found = !texts.is_empty();
     texts.retain(|text| !text.is_empty());
-    is_found.then(|| Seen { text: texts.join("\n\n"), hides_text, unchecked })
+    is_found.then(|| Seen { text: texts.join("\n\n"), hides_text, unchecked, omits_quotes: false })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
@@ -351,11 +352,12 @@ fn damaged_body<'m>(mail: &'m Message<'_>, part: &MessagePart<'_>) -> Option<Bod
 
 fn read_alone<'m>(mail: &'m Message<'_>, part: &MessagePart<'_>) -> Option<Body<'m>> {
     let alone = mail.raw_message.get(part.offset_header..part.offset_end)?;
-    let part = MessageParser::default().parse(alone)?.parts.into_iter().next()?;
-    match part.body {
+    let mut mail = parse_mail(alone)?;
+    let part = mail.parts.first_mut()?;
+    match &mut part.body {
         _ if part.is_encoding_problem => None,
-        PartType::Html(page) => Some(Body::Page(page)),
-        PartType::Text(words) => Some(Body::Words(words)),
+        PartType::Html(page) => Some(Body::Page(std::mem::take(page))),
+        PartType::Text(words) => Some(Body::Words(std::mem::take(words))),
         _ => None,
     }
 }
@@ -454,7 +456,10 @@ fn gather_mail(mail: &Message<'_>, depth: usize, found: &mut Found<'_>) -> Resul
 fn gather_file(name: &str, content_type: &str, data: &[u8], found: &mut Found<'_>) -> Result<(), Problem> {
     found.budget.left()?;
     match document(name, content_type, data, found.budget) {
-        Some(Err(problem @ (Problem::OutOfTime | Problem::Failed))) => return Err(problem),
+        Some(Err(Problem::Damaged)) if data.is_empty() => {}
+        Some(Err(problem @ (Problem::OutOfTime | Problem::Failed | Problem::Damaged | Problem::TooBig))) => {
+            return Err(problem);
+        }
         Some(Ok(contents)) if contents.unchecked => return Err(Problem::Failed),
         Some(Ok(contents)) => found.texts.extend([contents.text, contents.unseen]),
         Some(Err(_)) | None => found.texts.extend(readable(name, content_type, data)),
@@ -475,7 +480,7 @@ fn gather(
     found.texts.extend(decoded(content_type, data));
     for email in emails(name, content_type, data) {
         found.budget.left()?;
-        if let Some(mail) = MessageParser::default().parse(email) {
+        if let Some(mail) = parse_mail(email) {
             gather_mail(&mail, depth, found)?;
         }
     }
@@ -521,7 +526,7 @@ pub(super) fn seen(name: &str, content_type: &str, data: &[u8]) -> Option<Seen> 
         Kind::Text => decoded(content_type, data).map(|text| Seen::plain(text::clean(&text))),
         Kind::Page => decoded(content_type, data).map(|page| Seen::of_html(&page)),
         Kind::Mail => {
-            let parsed = emails(name, content_type, data).into_iter().filter_map(|email| MessageParser::default().parse(email));
+            let parsed = emails(name, content_type, data).into_iter().filter_map(parse_mail);
             together(parsed.map(|mail| seen_mail(&mail)))
         }
     }

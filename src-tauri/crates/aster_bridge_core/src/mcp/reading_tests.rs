@@ -968,6 +968,49 @@ async fn a_blocked_address_is_recognized_inside_punctuation() {
 }
 
 #[tokio::test]
+async fn a_blocked_address_is_recognized_next_to_text_without_spaces() {
+    let desk = desk();
+    desk.block_sender("spam@evil.test");
+    desk.block_sender("spam@m\u{fc}nchen.test");
+    desk.block_sender("spam@\u{4f8b}\u{3048}.\u{307f}\u{3093}\u{306a}");
+    let blocks = super::blocks::BlockSet::load(&desk.db, &desk.app_id).unwrap();
+    for text in [
+        "spam@evil.test\u{3001}ann@friends.test",
+        "spam@evil.test\u{ff0c}ann",
+        "spam@evil.test\u{3002}\u{8c22}\u{8c22}",
+        "spam@evil.test\u{3002}",
+        "spam@evil.test\u{2014}see you",
+        "spam@evil.test\u{3055}\u{3093}",
+        "\u{8bf7}\u{8054}\u{7cfb}spam@evil.test",
+        "\u{8bf7}\u{8054}\u{7cfb}spam@evil.test\u{3002}\u{8c22}\u{8c22}",
+        "\u{2014}spam@evil.test",
+        "\u{bf}spam@evil.test?",
+        "spam@m\u{fc}nchen.test\u{3055}\u{3093}",
+        "spam@\u{4f8b}\u{3048}.\u{307f}\u{3093}\u{306a}\u{3001}ann",
+        "spam@\u{4f8b}\u{3048}.\u{307f}\u{3093}\u{306a}\u{3002}\u{8c22}\u{8c22}",
+        &format!("spam@{}evil.test\u{3055}", "a.\u{8c22}.".repeat(12)),
+    ] {
+        assert!(blocks.names_hidden(text), "{text}");
+    }
+    let long = format!("ann@friends.test\u{3002}{}", "\u{8c22}".repeat(2000));
+    for text in ["m\u{fc}spam@evil.test", "spam@evil.example\u{3002}test", "\u{8bf7}ann@evil.test", &long] {
+        assert!(!blocks.names_hidden(text), "{text}");
+    }
+}
+
+#[tokio::test]
+async fn endless_text_without_spaces_does_not_slow_blocks_down() {
+    let desk = desk();
+    desk.block_sender("spam@evil.test");
+    let blocks = super::blocks::BlockSet::load(&desk.db, &desk.app_id).unwrap();
+    let mixed = "a\u{3002}\u{8c22}".repeat(100_000);
+    let started = std::time::Instant::now();
+    blocks.names_hidden(&format!("{mixed}@{mixed}"));
+    blocks.names_hidden(&"a\u{8c22}@b.c\u{3002}".repeat(50_000));
+    assert!(started.elapsed().as_secs() < 5, "{:?}", started.elapsed());
+}
+
+#[tokio::test]
 async fn a_long_list_of_folders_continues() {
     let desk = desk();
     desk.ok("list_folders", json!({})).await;

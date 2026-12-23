@@ -345,6 +345,7 @@ impl Action {
                 | Action::ChangeFolder
                 | Action::DeleteFolder
                 | Action::ChangeLabel
+                | Action::LabelMail
                 | Action::BlockSender(_)
                 | Action::UnblockSender
                 | Action::Unsubscribe

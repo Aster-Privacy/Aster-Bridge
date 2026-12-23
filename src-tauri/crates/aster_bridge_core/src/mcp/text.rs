@@ -17,7 +17,9 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 
 use html5ever::{ns, QualName};
 use mail_parser::decoders::html::add_html_token;
@@ -85,15 +87,29 @@ const SET_BY_ATTRIBUTE: &[&str] = &[
     "transform", "visibility",
 ];
 const SIZED_BY_ATTRIBUTE: &[&str] = &["height", "width"];
+const PLACED_BY_ATTRIBUTE: &[&str] = &["x", "y", "dx", "dy"];
 const THINNEST_OUTLINE: f64 = 1.0;
 const GROWS_WHEN_SCROLLED: &[&str] = &["table", "tbody", "td", "tfoot", "th", "thead", "tr"];
+const NUMBERED_FONT_SIZES: [&str; 7] = ["10px", "13px", "16px", "18px", "24px", "32px", "48px"];
 const DEPENDS_ON_THE_READER: &[&str] = &["requiredextensions", "requiredfeatures", "systemlanguage"];
 const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
 
 pub(crate) fn is_invisible(ch: char) -> bool {
     is_hidden_format_char(ch)
-        || matches!(ch, '\u{034F}' | '\u{180E}' | '\u{FE00}'..='\u{FE0F}' | '\u{E0000}'..='\u{E01EF}')
+        || matches!(
+            ch,
+            '\u{034F}'
+                | '\u{115F}'
+                | '\u{1160}'
+                | '\u{17B4}'
+                | '\u{17B5}'
+                | '\u{180B}'..='\u{180F}'
+                | '\u{3164}'
+                | '\u{FE00}'..='\u{FE0F}'
+                | '\u{FFA0}'
+                | '\u{E0000}'..='\u{E0FFF}'
+        )
 }
 
 fn joins_letters(ch: char) -> bool {
@@ -326,12 +342,27 @@ pub(super) fn after_quoted(mut rest: &str, end: char) -> &str {
     rest
 }
 
+fn is_name_letter(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || !ch.is_ascii() || matches!(ch, '-' | '_')
+}
+
+fn as_name_letter(ch: char) -> char {
+    match is_name_letter(ch) {
+        true => ch,
+        false => char::from_u32(FIRST_PRIVATE_LETTER + u32::from(ch)).unwrap_or('_'),
+    }
+}
+
 fn style_parts(style: &str) -> Vec<String> {
     let mut parts = vec![String::new()];
+    let mut word = None;
     let mut open: Vec<char> = Vec::new();
     let mut rest = style;
     while let Some(ch) = rest.chars().next() {
         rest = &rest[ch.len_utf8()..];
+        if !is_name_letter(ch) && ch != '\\' {
+            word = None;
+        }
         if ch == ';' && open.is_empty() {
             parts.push(String::new());
             continue;
@@ -347,7 +378,11 @@ fn style_parts(style: &str) -> Vec<String> {
                 let (named, after) = after_escape(rest);
                 rest = after;
                 let is_plain = |ch: &char| ch.is_alphanumeric() || *ch == '-';
-                part.push(named.filter(is_plain).unwrap_or('_').to_ascii_lowercase());
+                let is_own = part[*word.get_or_insert(part.len())..].starts_with("--");
+                part.push(match is_own {
+                    true => as_name_letter(named.unwrap_or('_')),
+                    false => named.filter(is_plain).unwrap_or('_').to_ascii_lowercase(),
+                });
             }
             '"' | '\'' => {
                 rest = after_quoted(rest, ch);
@@ -366,6 +401,10 @@ fn style_parts(style: &str) -> Vec<String> {
             '[' | '{' => {
                 part.push(ch);
                 open.push(if ch == '[' { ']' } else { '}' });
+            }
+            _ if is_name_letter(ch) => {
+                let is_own = part[*word.get_or_insert(part.len())..].starts_with("--");
+                part.push(if is_own { ch } else { ch.to_ascii_lowercase() });
             }
             _ => {
                 if open.last() == Some(&ch) {
@@ -394,26 +433,32 @@ enum Meaning {
     KeepsLines,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(super) struct Declared {
+    value: Rc<str>,
     meaning: Meaning,
     important: bool,
     pub(super) valid: bool,
+    source: Option<&'static str>,
 }
 
 impl Declared {
+    pub(super) fn can_hide(&self) -> bool {
+        matches!(self.meaning, Meaning::Hides | Meaning::Placed | Meaning::Shifted | Meaning::TakesTextShape)
+    }
+
     pub(super) fn is_important(&self) -> bool {
         self.important
     }
 }
 
-pub(super) type Declarations = HashMap<&'static str, Declared>;
+pub(super) type Declarations = HashMap<Cow<'static, str>, Declared>;
 
 const TOLD_APART: &[&str] = &[
     "-webkit-background-clip", "-webkit-text-fill-color", "-webkit-text-stroke", "background", "background-clip",
     "background-color", "background-image", "bottom", "clip", "clip-path", "color", "content-visibility", "display",
     "fill", "fill-opacity", "filter", "font-size", "height", "left", "line-height", "margin-bottom", "margin-left", "margin-right",
-    "margin-top", "max-height", "max-width", "opacity", "overflow", "overflow-x", "overflow-y", "position", "right",
+    "margin-top", "mask-image", "max-height", "max-width", "opacity", "overflow", "overflow-x", "overflow-y", "position", "right",
     "rotate", "scale", "stroke", "stroke-opacity", "stroke-width", "text-indent", "text-shadow", "top", "transform", "translate", "visibility", "white-space",
     "width", "zoom",
 ];
@@ -435,12 +480,16 @@ impl Meaning {
                 };
             }
             "height" | "width" if is_worked_out_later(value) => return Self::Resets,
-            "background" | "background-clip" | "-webkit-background-clip" if words(value).contains(&"text") => {
-                return Self::TakesTextShape;
-            }
-            "background" | "background-color" | "background-image" => return Self::shows_if(is_set(value)),
+            "background-clip" | "-webkit-background-clip" if words(value).contains(&"text") => return Self::TakesTextShape,
+            "background" if words(value).contains(&"text") && has_paint(value) => return Self::TakesTextShape,
+            "background" | "background-color" | "background-image" => return Self::shows_if(has_paint(value)),
             "text-shadow" | "-webkit-text-stroke" => {
-                return Self::shows_if(is_set(value) && !value.contains("transparent"));
+                return match value {
+                    _ if !valid => Self::Follows,
+                    "inherit" | "revert" | "revert-layer" | "unset" => Self::Follows,
+                    shadow if name == "text-shadow" => Self::shows_if(layers(shadow).into_iter().any(has_shadow)),
+                    outline => Self::shows_if(has_outline(outline)),
+                };
             }
             "white-space" if matches!(value, "pre" | "pre-wrap" | "break-spaces") => return Self::KeepsLines,
             "position" => {
@@ -471,12 +520,13 @@ impl Meaning {
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => is_far_margin(value),
             "clip" => is_clipped_away(value),
             "clip-path" => is_cut_away(value),
+            "mask-image" => is_behind_clear_mask(value),
             "transform" => is_moved_away(value),
             "translate" => words(value).into_iter().take(2).any(is_far_off),
             "scale" => words(value).into_iter().take(2).any(is_squashed),
             "zoom" => is_squashed(value),
             "rotate" => is_turned_away(value),
-            "display" if value == "none" => true,
+            "display" if matches!(value, "none" | "table-column" | "table-column-group") => true,
             "display" if value.contains("table") => return Self::Tabular,
             "display" if matches!(value, "inline" | "contents") || KEYWORDS.contains(&value) => false,
             "display" => return Self::Boxed,
@@ -527,13 +577,58 @@ fn is_worked_out_later(size: &str) -> bool {
     BOX_SIZES.contains(&size) || matches!(size, "inherit" | "initial" | "unset" | "revert" | "revert-layer")
 }
 
-fn is_set(value: &str) -> bool {
-    !matches!(value, "" | "none" | "transparent" | "initial" | "inherit" | "unset")
+fn is_painted(color: &str) -> bool {
+    color != "currentcolor" && is_color(color) && !is_clear(color)
 }
 
-pub(super) fn declare(found: &mut Declarations, name: &'static str, new: Declared) {
+fn has_paint(background: &str) -> bool {
+    words(background).into_iter().any(|word| match functions(word).first() {
+        Some((name, inside)) if name.ends_with("gradient") => {
+            let mut colors = words(inside).into_iter().filter(|part| is_color(part)).peekable();
+            colors.peek().is_none() || colors.any(is_painted)
+        }
+        Some((name, _)) if matches!(*name, "url" | "image-set" | "-webkit-image-set" | "cross-fade") => true,
+        _ => is_painted(word),
+    })
+}
+
+fn layers(value: &str) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut rest = Some(value);
+    while let Some(value) = rest {
+        let end = styles::end_of(value, &[',']);
+        found.push(value[..end].trim());
+        rest = value.get(end + 1..);
+    }
+    found
+}
+
+fn is_shadow(layer: &str) -> bool {
+    let (colors, places): (Vec<&str>, Vec<&str>) = words(layer).into_iter().partition(|word| is_color(word));
+    colors.len() <= 1 && (2..=3).contains(&places.len()) && places.into_iter().all(is_length)
+}
+
+fn has_shadow(layer: &str) -> bool {
+    let words = words(layer);
+    let is_beside = words.iter().filter(|word| is_length(word)).take(2).any(|place| is_far_off(place));
+    !is_beside && words.into_iter().any(is_painted)
+}
+
+fn is_outline(value: &str) -> bool {
+    let (colors, widths): (Vec<&str>, Vec<&str>) = words(value).into_iter().partition(|word| is_color(word));
+    let is_width = |width: &str| matches!(width, "thin" | "medium" | "thick") || is_length(width) && is_not_negative(width);
+    !value.is_empty() && colors.len() <= 1 && widths.len() <= 1 && widths.into_iter().all(is_width)
+}
+
+fn has_outline(value: &str) -> bool {
+    let words = words(value);
+    let is_wide = |word: &&str| matches!(*word, "thin" | "medium" | "thick") || is_length(word) && !is_zero(word);
+    words.iter().any(is_wide) && words.iter().any(|word| is_painted(word))
+}
+
+pub(super) fn declare(found: &mut Declarations, name: Cow<'static, str>, new: Declared) {
     let replaces = found
-        .get(name)
+        .get(&name)
         .is_none_or(|before| new.valid && (new.important || !before.important || !before.valid));
     if replaces {
         found.insert(name, new);
@@ -542,12 +637,6 @@ pub(super) fn declare(found: &mut Declarations, name: &'static str, new: Declare
 
 pub(super) fn declarations(style: &str) -> Declarations {
     let mut found = Declarations::new();
-    let mut declare = |name: &str, value: &str, important: bool| {
-        if let Some(name) = TOLD_APART.iter().find(|known| **known == name) {
-            let valid = is_valid(name, value);
-            declare(&mut found, name, Declared { meaning: Meaning::of(name, value, valid), important, valid });
-        }
-    };
     for declaration in style_parts(style) {
         let Some((name, value)) = declaration.split_once(':') else {
             continue;
@@ -557,22 +646,246 @@ pub(super) fn declarations(style: &str) -> Declarations {
             Some(_) => continue,
             None => (value.trim(), false),
         };
-        match name.trim() {
-            "font" => declare("font-size", size_in(value), important),
-            "margin" if is_valid("margin", value) => {
-                for (side, value) in MARGINS.iter().zip(on_each_side(&words(value))) {
-                    declare(side, value, important);
-                }
-            }
-            "inset" if is_valid("inset", value) => {
-                for (side, value) in SIDES.iter().zip(on_each_side(&words(value))) {
-                    declare(side, value, important);
-                }
-            }
-            name => declare(usual_name(name), value, important),
-        }
+        declare_all(&mut found, name.trim(), value, important);
     }
     found
+}
+
+fn has_unread_sum(value: &str) -> bool {
+    let is_called = |start: &str| value.match_indices(start).any(|(at, _)| !value[..at].ends_with(is_name_letter));
+    let (mut depth, mut deepest) = (0_usize, 0_usize);
+    for letter in value.chars() {
+        match letter {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ => {}
+        }
+        deepest = deepest.max(depth);
+    }
+    deepest > DEEPEST_SUM || NOT_WORKED_OUT.iter().any(|start| is_called(start))
+}
+
+fn declare_all(found: &mut Declarations, name: &str, value: &str, important: bool) {
+    if name.starts_with("--") {
+        let kept = Declared { value: value.into(), meaning: Meaning::Plain, important, valid: true, source: None };
+        return declare(found, Cow::Owned(name.to_string()), kept);
+    }
+    if name_used_in(value).is_some() {
+        return declare_later(found, name, value, important);
+    }
+    let usual = usual_name(name);
+    let matters = matches!(name, "font" | "margin" | "inset") || both_sides(name).is_some() || TOLD_APART.contains(&usual);
+    if matters && (has_unread_sum(value) || is_unsettled(usual, value)) {
+        note_unread(found);
+    }
+    let mut declare = |name: &str, value: &str| {
+        if let Some(name) = TOLD_APART.iter().copied().find(|known| *known == name) {
+            let valid = is_valid(name, value);
+            let meaning = Meaning::of(name, value, valid);
+            let value = if valid { shortened(name, value) } else { value.into() };
+            declare(found, Cow::Borrowed(name), Declared { value, meaning, important, valid, source: None });
+        }
+    };
+    if let Some((whole, [first, last])) = both_sides(name) {
+        if is_valid(whole, value) {
+            let values = words(value);
+            declare(first, values.first().copied().unwrap_or_default());
+            declare(last, values.last().copied().unwrap_or_default());
+        }
+        return;
+    }
+    match name {
+        name if is_known_by_some(name) => {
+            if matches!(Meaning::of(usual, value, is_valid(usual, value)), Meaning::Hides) {
+                declare(usual, value);
+            }
+        }
+        "-webkit-text-stroke-width" if is_length(value) && is_zero(value) => declare("-webkit-text-stroke", value),
+        "-webkit-text-stroke-color" if is_color(value) && is_clear(value) => declare("-webkit-text-stroke", value),
+        "font" => declare("font-size", size_in(value)),
+        "margin" if is_valid("margin", value) => {
+            for (side, value) in MARGINS.iter().zip(on_each_side(&words(value))) {
+                declare(side, value);
+            }
+        }
+        "inset" if is_valid("inset", value) => {
+            for (side, value) in SIDES.iter().zip(on_each_side(&words(value))) {
+                declare(side, value);
+            }
+        }
+        _ => declare(usual, value),
+    }
+}
+
+fn note_unread(found: &mut Declarations) {
+    let noted = Declared { value: "".into(), meaning: Meaning::Plain, important: false, valid: true, source: None };
+    declare(found, Cow::Borrowed(UNREAD_SUM), noted);
+}
+
+fn is_known_by_some(name: &str) -> bool {
+    matches!(name, "-moz-transform" | "-webkit-clip-path" | "-webkit-opacity")
+}
+
+fn both_sides(name: &str) -> Option<(&'static str, [&'static str; 2])> {
+    Some(match name {
+        "inset-block" => ("inset-block", ["top", "bottom"]),
+        "inset-inline" => ("inset-inline", ["left", "right"]),
+        "margin-block" => ("margin-block", ["margin-top", "margin-bottom"]),
+        "margin-inline" => ("margin-inline", ["margin-left", "margin-right"]),
+        _ => return None,
+    })
+}
+
+fn is_unsettled(name: &str, value: &str) -> bool {
+    match name {
+        "clip-path" => {
+            let is_unread = functions(value).first().is_some_and(|(shape, _)| {
+                matches!(shape.split_whitespace().last(), Some("path" | "shape" | "url"))
+            });
+            is_unread || is_cut_away_at(value, NARROWEST_BOX) != is_cut_away_at(value, WIDEST_PAGE)
+        }
+        "font" | "font-size" => ["lh", "rlh"].iter().any(|unit| {
+            value.match_indices(unit).any(|(at, _)| value[..at].ends_with(|ch: char| ch.is_ascii_digit() || ch == '.'))
+        }),
+        _ => false,
+    }
+}
+
+fn declare_later(found: &mut Declarations, name: &str, value: &str, important: bool) {
+    if is_known_by_some(name) || matches!(name, "-webkit-text-stroke-color" | "-webkit-text-stroke-width") {
+        return note_unread(found);
+    }
+    let usual = TOLD_APART.iter().copied().find(|known| *known == usual_name(name));
+    let sides = both_sides(name);
+    let (source, names): (&'static str, Vec<&'static str>) = match (name, usual) {
+        ("font", _) => ("font", vec!["font-size"]),
+        ("margin", _) => ("margin", MARGINS.to_vec()),
+        ("inset", _) => ("inset", SIDES.to_vec()),
+        (_, Some(usual)) => (usual, vec![usual]),
+        _ => match sides {
+            Some((whole, sides)) => (whole, sides.to_vec()),
+            None => return,
+        },
+    };
+    let value: Rc<str> = value.into();
+    for name in names {
+        let waiting =
+            Declared { value: Rc::clone(&value), meaning: Meaning::Plain, important, valid: true, source: Some(source) };
+        declare(found, Cow::Borrowed(name), waiting);
+    }
+}
+
+fn name_used_in(value: &str) -> Option<usize> {
+    value.match_indices("var(").map(|(at, _)| at).find(|at| !value[..*at].ends_with(is_name_letter))
+}
+
+type Names = Rc<HashMap<Rc<str>, Rc<str>>>;
+
+struct Filling<'a> {
+    around: &'a Names,
+    own: &'a Declarations,
+    known: HashMap<String, Option<Rc<str>>>,
+    open: Vec<String>,
+    looped: HashSet<String>,
+    depth: usize,
+    written: usize,
+    seen: usize,
+    is_cut_short: bool,
+}
+
+impl<'a> Filling<'a> {
+    fn new(around: &'a Names, own: &'a Declarations) -> Self {
+        Self {
+            around,
+            own,
+            known: HashMap::new(),
+            open: Vec::new(),
+            looped: HashSet::new(),
+            depth: 0,
+            written: 0,
+            seen: 0,
+            is_cut_short: false,
+        }
+    }
+
+    fn value_of(&mut self, name: &str) -> Option<Rc<str>> {
+        if let Some(known) = self.known.get(name) {
+            return known.clone();
+        }
+        let own = self.own;
+        let Some(own) = own.get(name) else {
+            return self.around.get(name).cloned();
+        };
+        if let Some(at) = self.open.iter().position(|open| open == name) {
+            self.looped.extend(self.open[at..].iter().cloned());
+            return None;
+        }
+        let found = match &*own.value {
+            "initial" => None,
+            "inherit" | "unset" | "revert" | "revert-layer" => self.around.get(name).cloned(),
+            value => {
+                self.open.push(name.to_string());
+                let filled = self.fill(value);
+                self.open.pop();
+                filled.map(Rc::from)
+            }
+        };
+        let found = found.filter(|_| !self.looped.contains(name));
+        self.known.insert(name.to_string(), found.clone());
+        found
+    }
+
+    fn fill(&mut self, value: &str) -> Option<String> {
+        self.seen += value.len().min(LONGEST_VALUE);
+        if self.depth == DEEPEST_NAME || value.len() > LONGEST_VALUE {
+            self.is_cut_short = true;
+            return None;
+        }
+        self.depth += 1;
+        let filled = self.filled(value);
+        self.depth -= 1;
+        filled
+    }
+
+    fn filled(&mut self, value: &str) -> Option<String> {
+        let mut out = String::new();
+        let mut rest = value;
+        while let Some(at) = name_used_in(rest) {
+            self.write(&mut out, &rest[..at])?;
+            let inside = &rest[at + "var(".len()..];
+            let end = styles::end_of(inside, &[')']);
+            let (name, instead) = match inside[..end].split_once(',') {
+                Some((name, instead)) => (name.trim(), Some(instead)),
+                None => (inside[..end].trim(), None),
+            };
+            if !name.starts_with("--") {
+                return None;
+            }
+            match self.value_of(name) {
+                Some(value) => self.write(&mut out, &value)?,
+                None => {
+                    let instead = self.fill(instead?)?;
+                    self.write(&mut out, &instead)?;
+                }
+            }
+            rest = inside.get(end + 1..).unwrap_or_default();
+        }
+        self.write(&mut out, rest)?;
+        Some(out)
+    }
+
+    fn write(&mut self, out: &mut String, text: &str) -> Option<()> {
+        self.written += text.len();
+        if self.written > LONGEST_VALUE {
+            self.is_cut_short = true;
+            return None;
+        }
+        if out.ends_with(is_name_letter) && text.starts_with(is_name_letter) {
+            out.push(' ');
+        }
+        out.push_str(text);
+        Some(())
+    }
 }
 
 fn usual_name(name: &str) -> &str {
@@ -583,12 +896,19 @@ fn usual_name(name: &str) -> &str {
         "inset-inline-end" => "right",
         "margin-block-start" => "margin-top",
         "margin-block-end" => "margin-bottom",
-        "margin-inline-start" => "margin-left",
-        "margin-inline-end" => "margin-right",
+        "margin-inline-start" | "-webkit-margin-start" => "margin-left",
+        "margin-inline-end" | "-webkit-margin-end" => "margin-right",
+        "overflow-block" => "overflow-y",
+        "overflow-inline" => "overflow-x",
+        "-webkit-transform" | "-moz-transform" => "transform",
+        "-webkit-clip-path" => "clip-path",
+        "-webkit-filter" => "filter",
+        "-webkit-opacity" => "opacity",
         "block-size" => "height",
         "inline-size" => "width",
         "max-block-size" => "max-height",
         "max-inline-size" => "max-width",
+        "mask" | "-webkit-mask" | "-webkit-mask-image" => "mask-image",
         name => name,
     }
 }
@@ -638,18 +958,44 @@ fn functions(value: &str) -> Vec<(&str, &str)> {
 }
 
 const WORKED_OUT: &[&str] = &["calc(", "min(", "max(", "clamp("];
+const NOT_WORKED_OUT: &[&str] = &[
+    "abs(", "acos(", "asin(", "atan(", "atan2(", "cos(", "exp(", "hypot(", "log(", "mod(", "pow(", "rem(", "round(", "sign(",
+    "sin(", "sqrt(", "tan(", "attr(", "sibling-index(", "sibling-count(", "env(", "random(", "random-item(", "if(",
+    "progress(", "calc-size(", "calc-mix(", "anchor(", "anchor-size(", "first-valid(", "toggle(", "inherit(",
+    "-webkit-calc(", "-moz-calc(",
+];
+pub(super) const UNREAD_SUM: &str = "-unread-sum";
 const DEEPEST_SUM: usize = 8;
+const TEXT_SIZE: f64 = 16.0;
+const SMALLEST_TEXT: f64 = 2.0;
+const LARGEST_TEXT: f64 = 10_000.0;
+const FAINTEST: f64 = 0.05;
+const FIRST_PRIVATE_LETTER: u32 = 0xE000;
+const DEEPEST_NAME: usize = 32;
+const LONGEST_VALUE: usize = 20_000;
 
 fn is_worked_out(value: &str) -> bool {
     WORKED_OUT.iter().any(|start| value.starts_with(start))
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Measured {
+    Number,
+    Share,
+    Length,
+    Angle,
+    Mixed,
+}
+
 struct Sum<'a> {
     rest: &'a str,
     depth: usize,
+    text_size: f64,
+    root_size: f64,
+    share: f64,
 }
 
-impl<'a> Sum<'a> {
+impl Sum<'_> {
     fn takes(&mut self, start: &str) -> bool {
         match self.rest.trim_start().strip_prefix(start) {
             Some(rest) => {
@@ -660,31 +1006,36 @@ impl<'a> Sum<'a> {
         }
     }
 
-    fn total(&mut self) -> Option<(f64, &'a str)> {
+    fn total(&mut self) -> Option<(Measured, f64)> {
         let mut total = self.product()?;
         loop {
-            let sign = match () {
-                _ if self.takes("+") => 1.0,
-                _ if self.takes("-") => -1.0,
+            let after = self.rest.trim_start();
+            let sign = match after.chars().next() {
+                Some('+') => 1.0,
+                Some('-') => -1.0,
                 _ => return Some(total),
             };
-            let (number, unit) = self.product()?;
-            total = added(total, (sign * number, unit))?;
+            if after.len() == self.rest.len() || !after[1..].starts_with(char::is_whitespace) {
+                return None;
+            }
+            self.rest = &after[1..];
+            let (kind, amount) = self.product()?;
+            total = added(total, (kind, sign * amount))?;
         }
     }
 
-    fn product(&mut self) -> Option<(f64, &'a str)> {
+    fn product(&mut self) -> Option<(Measured, f64)> {
         let mut total = self.value()?;
         loop {
             if self.takes("*") {
-                let (number, unit) = self.value()?;
-                total = match (total.1, unit) {
-                    (unit, "") | ("", unit) => (total.0 * number, unit),
+                let (kind, amount) = self.value()?;
+                total = match (total.0, kind) {
+                    (kind, Measured::Number) | (Measured::Number, kind) => (kind, total.1 * amount),
                     _ => return None,
                 };
             } else if self.takes("/") {
                 match self.value()? {
-                    (number, "") if number != 0.0 => total.0 /= number,
+                    (Measured::Number, amount) => total.1 /= amount,
                     _ => return None,
                 }
             } else {
@@ -693,13 +1044,34 @@ impl<'a> Sum<'a> {
         }
     }
 
-    fn value(&mut self) -> Option<(f64, &'a str)> {
+    fn constant(&mut self) -> Option<f64> {
+        let start = self.rest.trim_start();
+        let (sign, word) = match start.strip_prefix('-') {
+            Some(word) => (-1.0, word),
+            None => (1.0, start),
+        };
+        let end = word.find(|ch: char| !is_name_letter(ch)).unwrap_or(word.len());
+        let amount = match &word[..end] {
+            "infinity" => f64::INFINITY,
+            "nan" => f64::NAN,
+            "pi" => std::f64::consts::PI,
+            "e" => std::f64::consts::E,
+            _ => return None,
+        };
+        self.rest = &word[end..];
+        Some(sign * amount)
+    }
+
+    fn value(&mut self) -> Option<(Measured, f64)> {
+        if let Some(amount) = (self.depth > 0).then(|| self.constant()).flatten() {
+            return Some((Measured::Number, amount));
+        }
         let opening = WORKED_OUT.iter().chain(&["("]).find(|start| self.takes(start));
         let Some(opening) = opening else {
             let (number, rest) = leading_number(self.rest.trim_start())?;
             let end = rest.find(|ch: char| !(ch.is_ascii_alphabetic() || ch == '%')).unwrap_or(rest.len());
             self.rest = &rest[end..];
-            return Some((number, &rest[..end]));
+            return self.measured(number, &rest[..end]);
         };
         self.depth += 1;
         if self.depth > DEEPEST_SUM {
@@ -713,82 +1085,256 @@ impl<'a> Sum<'a> {
         if !self.takes(")") {
             return None;
         }
+        let smaller = |a: (Measured, f64), b: (Measured, f64)| if b.1 < a.1 || b.1.is_nan() { b } else { a };
+        let larger = |a: (Measured, f64), b: (Measured, f64)| if b.1 > a.1 || b.1.is_nan() { b } else { a };
         match (*opening, &values[..]) {
             ("calc(" | "(", [value]) => Some(*value),
-            ("min(", values) => values.iter().copied().reduce(|a, b| if in_pixels(b) < in_pixels(a) { b } else { a }),
-            ("max(", values) => values.iter().copied().reduce(|a, b| if in_pixels(b) > in_pixels(a) { b } else { a }),
-            ("clamp(", [least, value, most]) => {
-                let capped = if in_pixels(*most) < in_pixels(*value) { most } else { value };
-                Some(if in_pixels(*capped) < in_pixels(*least) { *least } else { *capped })
-            }
+            ("min(", values) => values.iter().copied().reduce(smaller),
+            ("max(", values) => values.iter().copied().reduce(larger),
+            ("clamp(", [least, value, most]) => Some(larger(*least, smaller(*value, *most))),
             _ => None,
         }
     }
+
+    fn measured(&self, number: f64, unit: &str) -> Option<(Measured, f64)> {
+        let around = self.text_size / TEXT_SIZE;
+        Some(match unit {
+            "" => (Measured::Number, number),
+            "%" => (Measured::Share, number * self.share),
+            "em" | "ex" | "ch" | "cap" | "ic" => (Measured::Length, in_pixels((number, unit)) * around),
+            "rem" | "rlh" => (Measured::Length, in_pixels((number, unit)) * self.root_size / TEXT_SIZE),
+            unit if LENGTH_UNITS.contains(&unit) => (Measured::Length, in_pixels((number, unit))),
+            unit => (Measured::Angle, in_degrees(number, unit)?),
+        })
+    }
 }
 
-fn added<'a>(one: (f64, &'a str), other: (f64, &'a str)) -> Option<(f64, &'a str)> {
+fn added(one: (Measured, f64), other: (Measured, f64)) -> Option<(Measured, f64)> {
     match (one, other) {
-        ((a, unit), (b, same)) if unit == same => Some((a + b, unit)),
-        ((0.0, _), other) => Some(other),
-        (one, (0.0, _)) => Some(one),
-        ((_, "%" | ""), _) | (_, (_, "%" | "")) => None,
-        (one, other) => Some((in_pixels(one) + in_pixels(other), "px")),
+        ((kind, a), (same, b)) if kind == same => Some((kind, a + b)),
+        ((Measured::Number | Measured::Angle, _), _) | (_, (Measured::Number | Measured::Angle, _)) => None,
+        ((_, 0.0), other) => Some(other),
+        (one, (_, 0.0)) => Some(one),
+        ((_, a), (_, b)) => Some((Measured::Mixed, a + b)),
     }
+}
+
+fn in_degrees(number: f64, unit: &str) -> Option<f64> {
+    match unit {
+        "deg" => Some(number),
+        "grad" => Some(number * 0.9),
+        "rad" => Some(number.to_degrees()),
+        "turn" => Some(number * 360.0),
+        _ => None,
+    }
+}
+
+fn sized(value: &str, around: f64, root_size: f64) -> Option<f64> {
+    worked_out(Sum { rest: value, depth: 0, text_size: around, root_size, share: around / 100.0 }).map(|(_, size)| size)
+}
+
+fn at_width(value: &str, width: f64) -> Option<f64> {
+    worked_out(Sum { rest: value, depth: 0, text_size: TEXT_SIZE, root_size: TEXT_SIZE, share: width / 100.0 })
+        .filter(|(kind, _)| *kind != Measured::Angle)
+        .map(|(_, size)| size)
+}
+
+fn reckoned(value: &str) -> Option<(Measured, f64)> {
+    worked_out(Sum { rest: value, depth: 0, text_size: TEXT_SIZE, root_size: TEXT_SIZE, share: 1.0 })
+}
+
+fn worked_out(mut sum: Sum) -> Option<(Measured, f64)> {
+    let (kind, amount) = sum.value().filter(|_| sum.rest.trim().is_empty())?;
+    Some((kind, if amount.is_nan() { 0.0 } else { amount }))
 }
 
 fn is_length(value: &str) -> bool {
-    is_worked_out(value)
-        || ["var(", "env("].iter().any(|start| value.starts_with(start))
-        || measure(value).is_some_and(|(number, unit)| match unit {
-            "" => number == 0.0,
-            unit => LENGTH_UNITS.contains(&unit),
-        })
+    match reckoned(value) {
+        Some((Measured::Number, amount)) => amount == 0.0 && !is_worked_out(value),
+        Some((kind, _)) => kind != Measured::Angle,
+        None => false,
+    }
+}
+
+fn is_amount(value: &str) -> bool {
+    matches!(reckoned(value), Some((Measured::Number | Measured::Share, _)))
+}
+
+fn is_angle(value: &str) -> bool {
+    matches!(reckoned(value), Some((Measured::Angle, _)) | Some((Measured::Number, 0.0)))
+}
+
+fn is_not_negative(value: &str) -> bool {
+    is_worked_out(value) || measure(value).is_none_or(|(number, _)| number >= 0.0)
+}
+
+fn is_display(value: &str) -> bool {
+    let is_outside = |word: &str| matches!(word, "block" | "inline" | "run-in");
+    let is_inside = |word: &str| matches!(word, "flow" | "flow-root" | "table" | "flex" | "grid" | "ruby");
+    match value.split_whitespace().collect::<Vec<_>>()[..] {
+        [word] => DISPLAYS.contains(&word),
+        [one, other] if one != "list-item" && other != "list-item" => {
+            is_outside(one) && is_inside(other) || is_inside(one) && is_outside(other)
+        }
+        [_, _] | [_, _, _] => {
+            let is_known = |word: &str| is_outside(word) || matches!(word, "flow" | "flow-root" | "list-item");
+            value.split_whitespace().all(is_known) && value.matches("list-item").count() == 1
+        }
+        _ => false,
+    }
+}
+
+fn are_functions(value: &str, is_known: impl Fn(&str, &str) -> bool) -> bool {
+    !value.is_empty()
+        && words(value).into_iter().all(|word| word.ends_with(')'))
+        && functions(value).into_iter().all(|(name, inside)| is_known(name, inside))
+}
+
+fn is_move(name: &str, inside: &str) -> bool {
+    let values = words(inside);
+    let (counts, is_fitting): (_, fn(&str) -> bool) = match name {
+        "translate" => (1..=2, is_length),
+        "translatex" | "translatey" | "translatez" => (1..=1, is_length),
+        "translate3d" => (3..=3, is_length),
+        "scale" => (1..=2, is_amount),
+        "scalex" | "scaley" | "scalez" => (1..=1, is_amount),
+        "scale3d" => (3..=3, is_amount),
+        "rotate" | "rotatex" | "rotatey" | "rotatez" | "skewx" | "skewy" => (1..=1, is_angle),
+        "skew" => (1..=2, is_angle),
+        "rotate3d" => (4..=4, |value| is_amount(value) || is_angle(value)),
+        "matrix" => (6..=6, is_amount),
+        "matrix3d" => (16..=16, is_amount),
+        "perspective" => (1..=1, |value| value == "none" || is_length(value)),
+        _ => return false,
+    };
+    counts.contains(&values.len()) && values.into_iter().all(is_fitting)
+}
+
+fn is_shape(name: &str, inside: &str) -> bool {
+    let values: Vec<&str> = words(inside).into_iter().take_while(|word| !matches!(*word, "at" | "round")).collect();
+    let is_radius = |value: &&str| {
+        is_length(value) || matches!(*value, "closest-side" | "farthest-side" | "closest-corner" | "farthest-corner")
+    };
+    match name {
+        "inset" => (1..=4).contains(&values.len()) && values.iter().all(|value| is_length(value)),
+        "circle" | "ellipse" => values.len() <= 2 && values.iter().all(is_radius),
+        "polygon" => {
+            let corners = without_fill_rule(&values);
+            !corners.is_empty() && corners.len() % 2 == 0 && corners.iter().all(|value| is_length(value))
+        }
+        "path" | "rect" | "xywh" | "shape" | "url" => true,
+        _ => false,
+    }
+}
+
+fn without_fill_rule<'a, 'b>(values: &'b [&'a str]) -> &'b [&'a str] {
+    match values {
+        ["evenodd" | "nonzero", corners @ ..] => corners,
+        corners => corners,
+    }
+}
+
+fn is_clip_path(value: &str) -> bool {
+    let is_box = |word: &str| {
+        matches!(
+            word,
+            "border-box" | "padding-box" | "content-box" | "margin-box" | "fill-box" | "stroke-box" | "view-box"
+        )
+    };
+    let shapes: Vec<&str> = words(value).into_iter().filter(|word| !is_box(word)).collect();
+    match shapes[..] {
+        [] => !value.is_empty(),
+        [shape] => shape == "none" && value == "none" || are_functions(shape, is_shape),
+        _ => false,
+    }
+}
+
+fn is_effect(name: &str, inside: &str) -> bool {
+    let inside = inside.trim();
+    match name {
+        "blur" => inside.is_empty() || is_length(inside),
+        "brightness" | "contrast" | "grayscale" | "invert" | "opacity" | "saturate" | "sepia" => {
+            inside.is_empty() || is_amount(inside)
+        }
+        "hue-rotate" => inside.is_empty() || is_angle(inside),
+        "drop-shadow" => !inside.is_empty(),
+        name => name == "url",
+    }
+}
+
+fn around_slash(inside: &str) -> (&str, Option<&str>) {
+    let end = styles::end_of(inside, &['/']);
+    (&inside[..end], inside.get(end + 1..))
+}
+
+fn is_color_way(name: &str, inside: &str) -> bool {
+    if !COLOR_WAYS.contains(&name) {
+        return false;
+    }
+    let (color, strength) = around_slash(inside);
+    let parts: Vec<&str> = [color, strength.unwrap_or_default()].into_iter().flat_map(words).collect();
+    let is_part = |part: &&str| *part == "none" || is_amount(part) || is_angle(part);
+    match name {
+        "rgb" | "rgba" | "hsl" | "hsla" if parts.first() != Some(&"from") => {
+            (3..=4).contains(&parts.len()) && parts.iter().all(is_part)
+        }
+        _ => !parts.is_empty(),
+    }
 }
 
 fn is_valid(name: &str, value: &str) -> bool {
-    if KEYWORDS.contains(&value) || value.starts_with("var(") {
+    if KEYWORDS.contains(&value) || value.contains("env(") {
         return true;
     }
-    let all_in = |known: &[&str]| !value.is_empty() && value.split_whitespace().all(|word| known.contains(&word));
+    let count = words(value).len();
+    let is_sized = is_length(value) && is_not_negative(value);
     match name {
-        "display" => all_in(DISPLAYS),
-        "visibility" => all_in(&["visible", "hidden", "collapse"]),
-        "position" => all_in(&["static", "relative", "absolute", "fixed", "sticky", "-webkit-sticky"]),
-        "overflow" | "overflow-x" | "overflow-y" => all_in(&["visible", "hidden", "clip", "scroll", "auto", "overlay"]),
+        "display" => is_display(value),
+        "visibility" => matches!(value, "visible" | "hidden" | "collapse"),
+        "position" => matches!(value, "static" | "relative" | "absolute" | "fixed" | "sticky" | "-webkit-sticky"),
+        "content-visibility" => matches!(value, "visible" | "auto" | "hidden"),
+        "overflow" | "overflow-x" | "overflow-y" => {
+            let is_known = |word| matches!(word, "visible" | "hidden" | "clip" | "scroll" | "auto" | "overlay");
+            count > 0 && count <= if name == "overflow" { 2 } else { 1 } && value.split_whitespace().all(is_known)
+        }
         "fill" | "stroke" => {
             value == "none" || is_color(value) || ["url(", "context-"].iter().any(|start| value.starts_with(start))
         }
-        "stroke-width" => {
-            is_worked_out(value) || measure(value).is_some_and(|(number, unit)| number >= 0.0 && (unit.is_empty() || is_length(value)))
-        }
-        "opacity" | "fill-opacity" | "stroke-opacity" => {
-            is_worked_out(value) || measure(value).is_some_and(|(_, unit)| matches!(unit, "" | "%"))
-        }
-        "font-size" => {
-            FONT_SIZES.contains(&value) || is_length(value) && (is_worked_out(value) || measure(value).is_none_or(|(number, _)| number >= 0.0))
-        }
+        "stroke-width" => (is_length(value) || is_amount(value)) && is_not_negative(value),
+        "opacity" | "fill-opacity" | "stroke-opacity" => is_amount(value),
+        "font-size" => FONT_SIZES.contains(&value) || is_sized,
         "width" | "height" | "max-width" | "max-height" => {
-            BOX_SIZES.contains(&value) || is_length(value) && (is_worked_out(value) || measure(value).is_none_or(|(number, _)| number >= 0.0))
+            BOX_SIZES.contains(&value) || ["fit-content(", "calc-size("].iter().any(|start| value.starts_with(start)) || is_sized
         }
         "left" | "right" | "top" | "bottom" => value == "auto" || is_length(value),
         "text-indent" => is_length(value),
         "margin" | "inset" => {
-            value.contains('(')
-                || (1..=4).contains(&words(value).len())
-                    && words(value).into_iter().all(|side| side == "auto" || is_length(side))
+            (1..=4).contains(&count) && words(value).into_iter().all(|side| side == "auto" || is_length(side))
+        }
+        "margin-block" | "margin-inline" | "inset-block" | "inset-inline" => {
+            (1..=2).contains(&count) && words(value).into_iter().all(|side| side == "auto" || is_length(side))
         }
         "margin-left" | "margin-right" | "margin-top" | "margin-bottom" => value == "auto" || is_length(value),
+        "zoom" => matches!(value, "normal" | "reset" | "document") || is_amount(value) && is_not_negative(value),
+        "rotate" => value == "none" || turn_parts(value).is_some(),
+        "line-height" => value == "normal" || (is_length(value) || is_amount(value)) && is_not_negative(value),
+        "text-shadow" => value == "none" || layers(value).into_iter().all(is_shadow),
+        "-webkit-text-stroke" => is_outline(value),
         "clip" => value == "auto" || value.starts_with("rect("),
-        "clip-path" => value == "none" || value.ends_with("-box") || !functions(value).is_empty(),
-        "transform" => value == "none" || !functions(value).is_empty(),
+        "clip-path" => is_clip_path(value),
+        "filter" => value == "none" || are_functions(value, is_effect),
+        "mask-image" => value == "none" || !functions(value).is_empty(),
+        "scale" => value == "none" || (1..=3).contains(&count) && words(value).into_iter().all(is_amount),
+        "translate" => value == "none" || (1..=3).contains(&count) && words(value).into_iter().all(is_length),
+        "transform" => value == "none" || are_functions(value, is_move),
         "color" | "-webkit-text-fill-color" => is_color(value),
         _ => true,
     }
 }
 
 fn size_in(font: &str) -> &str {
-    let parts: Vec<&str> = font.split_whitespace().collect();
-    let sizes = parts.iter().map(|part| part.split('/').next().unwrap_or_default());
+    let parts = words(font);
+    let sizes = parts.iter().map(|part| &part[..styles::end_of(part, &['/'])]);
     let is_size = |part: &str| FONT_SIZES.contains(&part) || is_length(part);
     match sizes.enumerate().find(|(_, part)| is_size(part)) {
         Some((at, size)) if at + 1 < parts.len() => size,
@@ -799,8 +1345,13 @@ fn size_in(font: &str) -> &str {
 
 pub(super) fn measure(value: &str) -> Option<(f64, &str)> {
     if is_worked_out(value) {
-        let mut sum = Sum { rest: value, depth: 0 };
-        return sum.value().filter(|_| sum.rest.trim().is_empty());
+        return match reckoned(value)? {
+            (Measured::Number, amount) => Some((amount, "")),
+            (Measured::Share, amount) => Some((amount, "%")),
+            (Measured::Length, amount) => Some((amount, "px")),
+            (Measured::Angle, amount) => Some((amount, "deg")),
+            (Measured::Mixed, _) => None,
+        };
     }
     let (number, unit) = leading_number(value)?;
     Some((number, unit.trim()))
@@ -844,6 +1395,37 @@ fn is_unreadable(size: &str) -> bool {
     })
 }
 
+fn text_size(value: &str, around: f64, root_size: f64) -> Option<f64> {
+    let size = match value {
+        "xx-small" => 9.0,
+        "x-small" => 10.0,
+        "small" => 13.0,
+        "medium" | "initial" => TEXT_SIZE,
+        "large" => 18.0,
+        "x-large" => 24.0,
+        "xx-large" => 32.0,
+        "xxx-large" => 48.0,
+        "smaller" => around / 1.2,
+        "larger" => around * 1.2,
+        "inherit" | "unset" | "revert" | "revert-layer" | "math" => around,
+        value => sized(value, around, root_size)?,
+    };
+    Some(size.min(LARGEST_TEXT))
+}
+
+fn strength_of(opacity: &str) -> f64 {
+    let strength = match reckoned(opacity) {
+        Some((Measured::Share, amount)) => amount / 100.0,
+        Some((Measured::Number, amount)) => amount,
+        _ => 1.0,
+    };
+    strength.clamp(0.0, 1.0)
+}
+
+fn strength_after(filter: &str) -> f64 {
+    functions(filter).into_iter().filter(|(name, _)| *name == "opacity").map(|(_, amount)| strength_of(amount.trim())).product()
+}
+
 fn is_see_through(opacity: &str) -> bool {
     measure(opacity).is_some_and(|(number, unit)| number <= if unit == "%" { 5.0 } else { 0.05 })
 }
@@ -851,7 +1433,7 @@ fn is_see_through(opacity: &str) -> bool {
 fn is_color(value: &str) -> bool {
     match value.strip_prefix('#') {
         Some(digits) => matches!(digits.len(), 3 | 4 | 6 | 8) && digits.chars().all(|ch| ch.is_ascii_hexdigit()),
-        None => COLORS.contains(&value) || functions(value).first().is_some_and(|(name, _)| COLOR_WAYS.contains(name)),
+        None => COLORS.contains(&value) || words(value).len() == 1 && are_functions(value, is_color_way),
     }
 }
 
@@ -866,10 +1448,13 @@ fn is_clear(color: &str) -> bool {
     let is_mixed = |name: &str| matches!(name, "color-mix" | "light-dark" | "var");
     color == "transparent"
         || functions(color).first().is_some_and(|(name, inside)| {
-            let parts = words(inside);
-            let last = parts.last().filter(|_| parts.len() == 4 && !inside.contains('/'));
-            let strength = inside.rsplit_once('/').map(|(_, strength)| strength).or(last.copied());
-            !is_mixed(name) && strength.is_some_and(|strength| is_see_through(strength.trim()))
+            let (color, strength) = around_slash(inside);
+            let parts = words(color);
+            let takes_four = matches!(*name, "rgb" | "rgba" | "hsl" | "hsla");
+            let last = parts.last().filter(|_| takes_four && parts.len() == 4);
+            let is_missing = strength.is_some_and(|strength| strength.trim() == "none");
+            let strength = strength.or(last.copied());
+            !is_mixed(name) && (is_missing || strength.is_some_and(|strength| is_see_through(strength.trim())))
         })
 }
 
@@ -892,8 +1477,22 @@ pub(super) fn in_pixels((number, unit): (f64, &str)) -> f64 {
     number * each
 }
 
+fn holds_at_any_width(value: &str, holds: fn(f64) -> bool) -> bool {
+    match pixels(value) {
+        Some(pixels) => holds(pixels),
+        None => {
+            is_worked_out(value)
+                && [NARROWEST_BOX, WIDEST_PAGE].into_iter().all(|width| at_width(value, width).is_some_and(holds))
+        }
+    }
+}
+
+fn is_out_of_sight(place: f64) -> bool {
+    place <= FAR_OFF || place >= FAR_ALONG
+}
+
 fn is_far_off(value: &str) -> bool {
-    pixels(value).is_some_and(|pixels| pixels <= FAR_OFF || pixels >= FAR_ALONG)
+    holds_at_any_width(value, is_out_of_sight)
 }
 
 fn is_far_margin(value: &str) -> bool {
@@ -901,7 +1500,7 @@ fn is_far_margin(value: &str) -> bool {
 }
 
 fn has_no_length(value: &str) -> bool {
-    pixels(value).is_some_and(|pixels| pixels <= 1.0)
+    holds_at_any_width(value, |pixels| pixels <= 1.0)
 }
 
 fn is_thin_outline(width: &str) -> bool {
@@ -927,49 +1526,285 @@ fn is_clipped_away(clip: &str) -> bool {
 }
 
 fn is_cut_away(clip_path: &str) -> bool {
+    [NARROWEST_BOX, WIDEST_PAGE].into_iter().all(|width| is_cut_away_at(clip_path, width))
+}
+
+fn is_cut_away_at(clip_path: &str, width: f64) -> bool {
     functions(clip_path).first().is_some_and(|(name, inside)| {
         let values = words(inside.split(" round ").next().unwrap_or_default());
-        match *name {
-            "inset" => {
-                let share = |value: &str| match measure(value) {
-                    Some((number, "%")) => number,
-                    _ => 0.0,
-                };
-                let [top, right, bottom, left] = on_each_side(&values).map(share);
-                top + bottom >= 100.0 || left + right >= 100.0
-            }
-            "circle" | "ellipse" => values.first().is_some_and(|radius| is_zero(radius)),
-            "polygon" => values.iter().all(|value| is_zero(value)),
-            _ => false,
-        }
+        leaves_nothing(name.split_whitespace().last().unwrap_or_default(), &values, width)
     })
+}
+
+fn leaves_nothing(shape: &str, values: &[&str], width: f64) -> bool {
+    let is_thin = |value: &&str| at_width(value, width).is_some_and(|size| size <= 1.0);
+    let far_side = width - 1.0;
+    let is_beside = |from: f64, to: f64| to <= 1.0 || from >= far_side;
+    match shape {
+        "inset" => {
+            let [top, right, bottom, left] = on_each_side(values).map(|value| at_width(value, width).unwrap_or(0.0));
+            [(top, bottom), (left, right)]
+                .into_iter()
+                .any(|(one, other)| one >= width || other >= width || one + other >= far_side - 0.01)
+        }
+        "circle" | "ellipse" => {
+            let (radii, center) = match values.iter().position(|value| *value == "at") {
+                Some(at) => (&values[..at], &values[at + 1..]),
+                None => (values, &[][..]),
+            };
+            let across = radii.first().map_or(Some(0.0), |radius| at_width(radius, width));
+            let down = radii.last().map_or(Some(0.0), |radius| at_width(radius, width));
+            let reaches = [across, down].into_iter().zip(center).any(|(radius, middle)| {
+                let (Some(radius), Some(middle)) = (radius, at_width(middle, width)) else {
+                    return false;
+                };
+                is_beside(middle - radius, middle + radius)
+            });
+            radii.iter().any(is_thin) || center.len() == 2 && reaches
+        }
+        "rect" => {
+            let place = |at: usize, usual: f64| values.get(at).and_then(|value| at_width(value, width)).unwrap_or(usual);
+            [(place(0, 0.0), place(2, width)), (place(3, 0.0), place(1, width))]
+                .into_iter()
+                .any(|(from, to)| to - from <= 1.0 || is_beside(from, to))
+        }
+        "xywh" => {
+            let sizes: Vec<Option<f64>> = values.iter().take(4).map(|value| at_width(value, width)).collect();
+            match sizes[..] {
+                [left, top, across, down] => [(left, across), (top, down)].into_iter().any(|(from, size)| {
+                    size.is_some_and(|size| size <= 1.0 || from.is_some_and(|from| is_beside(from, from + size)))
+                }),
+                _ => false,
+            }
+        }
+        "polygon" => {
+            let corners = without_fill_rule(values).iter().map(|value| at_width(value, width));
+            corners.collect::<Option<Vec<f64>>>().is_some_and(|places| {
+                let is_past = |side: usize, is_past: fn(f64, f64) -> bool| {
+                    places.len() > 1 && places.iter().skip(side).step_by(2).all(|place| is_past(*place, width))
+                };
+                let is_outside =
+                    |side: usize| is_past(side, |place, _| place <= 0.0) || is_past(side, |place, width| place >= width);
+                is_flat(&places) || is_outside(0) || is_outside(1)
+            })
+        }
+        _ => false,
+    }
+}
+
+fn is_flat(places: &[f64]) -> bool {
+    let corners: Vec<(f64, f64)> = places.chunks_exact(2).map(|place| (place[0], place[1])).collect();
+    let Some(&(x, y)) = corners.first() else {
+        return false;
+    };
+    corners.windows(2).all(|pair| ((pair[0].0 - x) * (pair[1].1 - y) - (pair[1].0 - x) * (pair[0].1 - y)).abs() < 1.0)
+}
+
+fn is_behind_clear_mask(mask: &str) -> bool {
+    let layers = functions(mask);
+    let colors: Vec<&str> =
+        layers.iter().flat_map(|(_, inside)| words(inside)).filter(|word| is_color(word)).collect();
+    !colors.is_empty()
+        && layers.iter().all(|(name, _)| name.ends_with("gradient"))
+        && colors.into_iter().all(is_clear)
 }
 
 fn is_squashed(value: &str) -> bool {
     measure(value).is_some_and(|(number, unit)| number.abs() <= if unit == "%" { 5.0 } else { 0.05 })
 }
 
+fn scale_amount(value: &str) -> f64 {
+    let amount = match reckoned(value) {
+        Some((Measured::Share, amount)) => amount / 100.0,
+        Some((Measured::Number, amount)) => amount,
+        _ => 1.0,
+    };
+    amount.abs()
+}
+
+fn scale_after(transform: &str) -> (f64, f64) {
+    let steps = functions(transform).into_iter().map(|(name, inside)| {
+        let amounts: Vec<f64> = words(inside).into_iter().map(scale_amount).collect();
+        match (name, &amounts[..]) {
+            ("scale", [both]) => (*both, *both),
+            ("scale", [across, down]) | ("scale3d", [across, down, _]) => (*across, *down),
+            ("scalex", [across]) => (*across, 1.0),
+            ("scaley", [down]) => (1.0, *down),
+            ("rotatex", _) => (1.0, lean(inside.trim())),
+            ("rotatey", _) => (lean(inside.trim()), 1.0),
+            ("rotate3d", _) => turned(inside),
+            ("matrix", [a, b, c, d, _, _]) => (a.hypot(*b), c.hypot(*d)),
+            ("matrix3d", [a, b, _, _, c, d, ..]) if amounts.len() == 16 => (a.hypot(*b), c.hypot(*d)),
+            _ => (1.0, 1.0),
+        }
+    });
+    steps.fold((1.0, 1.0), |total, step| (total.0 * step.0, total.1 * step.1))
+}
+
+fn scale_of(scale: &str) -> (f64, f64) {
+    let amounts: Vec<f64> = words(scale).into_iter().map(scale_amount).collect();
+    match amounts[..] {
+        [both] => (both, both),
+        [across, down] | [across, down, _] => (across, down),
+        _ => (1.0, 1.0),
+    }
+}
+
+fn shortened(name: &str, value: &str) -> Rc<str> {
+    if value == "inherit" {
+        return value.into();
+    }
+    let (across, down) = match name {
+        "transform" => scale_after(value),
+        "scale" => scale_of(value),
+        "rotate" => turned(value),
+        "zoom" => (scale_amount(value), scale_amount(value)),
+        "opacity" => (strength_of(value), 1.0),
+        "filter" => (strength_after(value), 1.0),
+        _ => return value.into(),
+    };
+    format!("{} {}", across.min(LARGEST_SCALE), down.min(LARGEST_SCALE)).into()
+}
+
+fn lean(angle: &str) -> f64 {
+    measure(angle)
+        .and_then(|(number, unit)| in_degrees(number, unit))
+        .map_or(1.0, |degrees| degrees.to_radians().cos().abs())
+}
+
 fn is_edge_on(angle: &str) -> bool {
-    measure(angle).is_some_and(|(number, unit)| {
-        let turned = match unit {
-            "deg" => number.to_radians(),
-            "grad" => (number * 0.9).to_radians(),
-            "turn" => (number * 360.0).to_radians(),
-            "rad" => number,
-            _ => 0.0,
-        };
-        turned.cos().abs() < 0.05
-    })
+    lean(angle) < 0.05
+}
+
+fn turn_parts(rotate: &str) -> Option<(Vec<&str>, &str)> {
+    let mut axis = words(rotate);
+    let at = axis.iter().position(|part| matches!(reckoned(part), Some((Measured::Angle, _))))?;
+    if at != 0 && at + 1 != axis.len() {
+        return None;
+    }
+    let angle = axis.remove(at);
+    let is_number = |part: &&str| matches!(reckoned(part), Some((Measured::Number, _)));
+    let is_axis = match axis[..] {
+        [] | ["x" | "y" | "z"] => true,
+        [_, _, _] => axis.iter().all(is_number),
+        _ => false,
+    };
+    is_axis.then_some((axis, angle))
+}
+
+fn turned(rotate: &str) -> (f64, f64) {
+    let Some((axis, angle)) = turn_parts(rotate) else {
+        return (1.0, 1.0);
+    };
+    match axis[..] {
+        ["x"] => (1.0, lean(angle)),
+        ["y"] => (lean(angle), 1.0),
+        [x, y, z] if is_zero(z) && !(is_zero(x) && is_zero(y)) => {
+            if is_zero(x) { (lean(angle), 1.0) } else { (1.0, lean(angle)) }
+        }
+        _ => (1.0, 1.0),
+    }
 }
 
 fn is_turned_away(rotate: &str) -> bool {
-    let values = words(rotate);
-    let leans = match values[..] {
-        ["x" | "y", _] | [_, "x" | "y"] => true,
-        [x, y, z, _] => !(is_zero(x) && is_zero(y)) && is_zero(z),
-        _ => false,
+    let (across, down) = turned(rotate);
+    across.min(down) < 0.05
+}
+
+fn drawn_moves(transform: &str, (left, top): (f64, f64)) -> Option<String> {
+    let transform = transform.to_ascii_lowercase();
+    let mut whole = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
+    let steps = functions(&transform);
+    if steps.is_empty() {
+        return None;
+    }
+    for (name, inside) in steps {
+        let numbers = drawn_numbers(inside)?;
+        let turned = |degrees: f64| {
+            let (sin, cos) = degrees.to_radians().sin_cos();
+            [cos, sin, -sin, cos, 0.0, 0.0]
+        };
+        let next = match (name.trim_start_matches(',').trim_start(), &numbers[..]) {
+            ("matrix", &[a, b, c, d, x, y]) => [a, b, c, d, x, y],
+            ("translate", &[x]) => [1.0, 0.0, 0.0, 1.0, x, 0.0],
+            ("translate", &[x, y]) => [1.0, 0.0, 0.0, 1.0, x, y],
+            ("scale", &[x]) => [x, 0.0, 0.0, x, 0.0, 0.0],
+            ("scale", &[x, y]) => [x, 0.0, 0.0, y, 0.0, 0.0],
+            ("rotate", &[degrees]) => turned(degrees),
+            ("rotate", &[degrees, x, y]) => {
+                let around = after([1.0, 0.0, 0.0, 1.0, x, y], turned(degrees));
+                after(around, [1.0, 0.0, 0.0, 1.0, -x, -y])
+            }
+            ("skewx", &[degrees]) => [1.0, 0.0, degrees.to_radians().tan(), 1.0, 0.0, 0.0],
+            ("skewy", &[degrees]) => [1.0, degrees.to_radians().tan(), 0.0, 1.0, 0.0, 0.0],
+            _ => return None,
+        };
+        whole = after(whole, next);
+    }
+    whole = after(whole, [1.0, 0.0, 0.0, 1.0, left, top]);
+    if !whole.iter().all(|number| number.is_finite()) {
+        return Some("scale(0)".to_string());
+    }
+    let [a, b, c, d, x, y] = whole;
+    Some(format!("matrix({a},{b},{c},{d},{x},{y})"))
+}
+
+fn drawn_at(name: &str, attributes: &HashMap<String, String>) -> (f64, f64) {
+    let place = |side: &str| {
+        let first = attributes.get(side)?.split(|ch: char| ch == ',' || ch.is_whitespace()).find(|part| !part.is_empty())?;
+        first.trim_end_matches("px").parse::<f64>().ok().filter(|place| place.is_finite())
     };
-    leans && values.iter().any(|value| is_edge_on(value))
+    match name {
+        "text" | "foreignobject" | "foreignObject" => (place("x").unwrap_or(0.0), place("y").unwrap_or(0.0)),
+        _ => (0.0, 0.0),
+    }
+}
+
+fn after(first: [f64; 6], next: [f64; 6]) -> [f64; 6] {
+    let ([a, b, c, d, x, y], [e, f, g, h, right, down]) = (first, next);
+    [
+        a * e + c * f,
+        b * e + d * f,
+        a * g + c * h,
+        b * g + d * h,
+        a * right + c * down + x,
+        b * right + d * down + y,
+    ]
+}
+
+fn drawn_numbers(list: &str) -> Option<Vec<f64>> {
+    let mut numbers = Vec::new();
+    let mut rest = list.trim();
+    while !rest.is_empty() {
+        let mut end = 0;
+        let (mut has_point, mut has_power) = (false, false);
+        for (at, ch) in rest.char_indices() {
+            match ch {
+                '+' | '-' if at == 0 || rest[..at].ends_with('e') => {}
+                '.' if !has_point && !has_power => has_point = true,
+                'e' if !has_power => has_power = true,
+                ch if ch.is_ascii_digit() => {}
+                _ => break,
+            }
+            end = at + 1;
+        }
+        numbers.push(rest[..end].parse().ok().filter(|number: &f64| number.is_finite())?);
+        rest = rest[end..].trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest).trim_start();
+    }
+    Some(numbers)
+}
+
+fn is_drawn_far_off(name: &str, attributes: &HashMap<String, String>) -> bool {
+    let is_far = |place: &str| match place.parse::<f64>() {
+        Ok(place) => place <= FAR_OFF || place >= FAR_ALONG,
+        Err(_) => is_far_off(&place.to_ascii_lowercase()),
+    };
+    matches!(name, "foreignObject" | "svg" | "text" | "tspan")
+        && PLACED_BY_ATTRIBUTE
+            .iter()
+            .filter_map(|side| attributes.get(*side))
+            .any(|places| places.split(|ch: char| ch == ',' || ch.is_whitespace()).any(is_far))
 }
 
 fn is_moved_away(transform: &str) -> bool {
@@ -986,20 +1821,33 @@ fn is_moved_away(transform: &str) -> bool {
             "rotatex" | "rotatey" => is_edge_on(inside.trim()),
             "rotate3d" => is_turned_away(inside),
             "matrix" | "matrix3d" => {
-                let mut numbers: Vec<f64> = values.iter().filter_map(|value| value.parse().ok()).collect();
+                let number = |value: &&str| match reckoned(value) {
+                    Some((Measured::Number, number)) => Some(number),
+                    _ => None,
+                };
+                let mut numbers: Vec<f64> = values.iter().filter_map(number).collect();
                 if let [a, b, _, _, c, d, _, _, _, _, _, _, x, y, _, _] = numbers[..] {
                     numbers = vec![a, b, c, d, x, y];
                 }
                 matches!(numbers[..], [a, b, c, d, x, y]
-                    if (a * d - b * c).abs() < 0.001 || x.min(y) <= FAR_OFF || x.max(y) >= FAR_ALONG)
+                    if is_flattened([a, b, c, d]) || x.min(y) <= FAR_OFF || x.max(y) >= FAR_ALONG)
             }
             _ => false,
         }
     })
 }
 
+fn is_flattened([a, b, c, d]: [f64; 4]) -> bool {
+    let (across, down) = (a.hypot(b), c.hypot(d));
+    across.min(down) <= 0.05 || (a * d - b * c).abs() < 0.001 * across * down
+}
+
 const FAR_OFF: f64 = -900.0;
 const FAR_ALONG: f64 = 5000.0;
+const LONGEST_PLACE: usize = 64;
+const LARGEST_SCALE: f64 = 1_000_000.0;
+const NARROWEST_BOX: f64 = 20.0;
+const WIDEST_PAGE: f64 = 1500.0;
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
 const MARGINS: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
 const LENGTH_UNITS: &[&str] = &[
@@ -1113,11 +1961,29 @@ struct Look {
     clear: bool,
     clear_fill: Option<bool>,
     painted: bool,
+    shadowed: bool,
+    outlined: bool,
+    text_size: Option<f64>,
+    root_size: Option<f64>,
+    scale: Option<(f64, f64)>,
+    own_scales: Option<[(f64, f64); 4]>,
+    strength: Option<f64>,
+    own_strengths: Option<[f64; 2]>,
 }
 
 impl Look {
     fn is_hidden(self) -> bool {
-        self.removed || self.invisible || self.tiny || self.is_undrawn() || self.is_see_through()
+        self.removed
+            || self.invisible
+            || self.tiny
+            || self.is_shrunk()
+            || self.is_undrawn()
+            || self.is_see_through()
+    }
+
+    fn is_shrunk(self) -> bool {
+        let least = self.scale.map_or(1.0, |(across, down)| across.min(down));
+        least < 1.0 && self.text_size.unwrap_or(TEXT_SIZE) * least <= SMALLEST_TEXT
     }
 
     fn is_link_hidden(self) -> bool {
@@ -1139,7 +2005,7 @@ impl Look {
                 !self.clear_stroke && !self.thin_stroke && draws(self.stroke.unwrap_or(Paint::Nothing));
             return !is_filled && !is_outlined;
         }
-        !self.painted && self.clear_fill.unwrap_or(self.clear)
+        !(self.painted || self.shadowed || self.outlined) && self.clear_fill.unwrap_or(self.clear)
     }
 
     fn colored(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
@@ -1164,8 +2030,14 @@ impl Look {
             || any(&["background", "background-image", "background-color"], Meaning::Shows);
         let is_clipped_to_text =
             any(&["background-clip", "-webkit-background-clip", "background"], Meaning::TakesTextShape);
-        self.painted |= is_clipped_to_text && has_background
-            || any(&["text-shadow", "-webkit-text-stroke"], Meaning::Shows);
+        self.painted |= is_clipped_to_text && has_background;
+        let shows = |name: &str, before: bool| match meaning(name) {
+            Some(Meaning::Shows) => true,
+            Some(Meaning::Plain) => false,
+            _ => before,
+        };
+        self.shadowed = shows("text-shadow", self.shadowed);
+        self.outlined = shows("-webkit-text-stroke", self.outlined);
         self.fill = Paint::after(self.fill, meaning("fill"));
         self.stroke = Paint::after(self.stroke, meaning("stroke"));
         let hides = |name: &str, before: bool| match meaning(name) {
@@ -1182,7 +2054,7 @@ impl Look {
     fn drawn(mut self, name: &QualName, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
         let local = &*name.local;
         if name.ns == ns!(svg) {
-            self.removed |= NEVER_DRAWN.contains(&local);
+            self.removed |= NEVER_DRAWN.contains(&local) || is_drawn_far_off(local, attributes);
             self.drawing = self.drawing.inside(local, attributes, style);
         } else if name.ns == ns!(mathml) {
             self.removed |= NEVER_DRAWN_IN_MATH.contains(&local);
@@ -1192,10 +2064,12 @@ impl Look {
 
     fn inside(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
         self = self.colored(name, attributes, style);
-        self.removed |= matches!(name, "audio" | "canvas" | "datalist" | "template" | "video")
+        self.removed |= matches!(name, "audio" | "canvas" | "datalist" | "meter" | "progress" | "template" | "video")
             || name == "dialog" && !attributes.contains_key("open")
             || ["hidden", "popover"].iter().any(|name| attributes.contains_key(*name));
         self.preformatted |= name == "pre";
+        let scales_around = self.own_scales.take().unwrap_or([(1.0, 1.0); 4]);
+        let strengths_around = self.own_strengths.take().unwrap_or([1.0; 2]);
         if style.is_empty() {
             return self;
         }
@@ -1217,7 +2091,7 @@ impl Look {
         };
         let is_scrolled_away = scrolls && is_flat && !grows_when_scrolled;
         let is_shifted = is_placed || meaning("position") == Some(Meaning::Shifted);
-        self.removed |= hides(&["display", "content-visibility", "opacity", "filter", "text-indent"])
+        self.removed |= hides(&["display", "content-visibility", "mask-image", "opacity", "filter", "text-indent"])
             || hides(&["clip-path", "transform", "translate", "scale", "zoom", "rotate"])
             || hides(&MARGINS)
             || (is_shifted && hides(&SIDES))
@@ -1229,8 +2103,48 @@ impl Look {
             Some(Meaning::Shows) => false,
             _ => self.invisible,
         };
+        let value = |name: &str| style.get(name).filter(|declared| declared.valid).map(|declared| &*declared.value);
+        let (around, root_size) = (self.text_size.unwrap_or(TEXT_SIZE), self.root_size.unwrap_or(TEXT_SIZE));
+        let text_size = value("font-size").and_then(|size| text_size(size, around, root_size));
+        self.text_size = text_size.or(self.text_size);
+        if name == "html" {
+            self.root_size = self.text_size;
+        }
+        let (own_size, root_size) = (self.text_size.unwrap_or(TEXT_SIZE), self.root_size.unwrap_or(TEXT_SIZE));
+        let is_sent_off = |name: &str| {
+            value(name).filter(|value| value.len() < LONGEST_PLACE && value.contains("em")).is_some_and(|value| {
+                let places = words(value).into_iter().take(2);
+                places.filter_map(|place| sized(place, own_size, root_size)).any(is_out_of_sight)
+            })
+        };
+        self.removed |= ["text-indent", "translate"].iter().chain(&MARGINS).any(|name| is_sent_off(name))
+            || is_shifted && SIDES.iter().any(|name| is_sent_off(name));
+        let mut scales = scales_around;
+        for (name, scale) in ["transform", "scale", "zoom", "rotate"].into_iter().zip(&mut scales) {
+            match value(name) {
+                Some("inherit") => {}
+                own => *scale = own.map_or((1.0, 1.0), scale_of),
+            }
+        }
+        self.own_scales = Some(scales);
+        self.scale = Some(scales.into_iter().fold(self.scale.unwrap_or((1.0, 1.0)), |total, step| {
+            (total.0 * step.0, total.1 * step.1)
+        }));
+        let mut strengths = strengths_around;
+        for (name, strength) in ["opacity", "filter"].into_iter().zip(&mut strengths) {
+            match value(name) {
+                Some("inherit") => {}
+                own => *strength = own.map_or(1.0, |kept| scale_of(kept).0),
+            }
+        }
+        self.own_strengths = Some(strengths);
+        let strength = strengths.iter().product::<f64>() * self.strength.unwrap_or(1.0);
+        self.strength = Some(strength);
+        self.removed |= strength <= FAINTEST;
         self.tiny = match meaning("font-size") {
             Some(Meaning::Hides) => true,
+            _ if text_size.is_some_and(|size| size <= SMALLEST_TEXT) => true,
+            _ if text_size.is_some() => false,
             Some(Meaning::Shows) => false,
             _ => self.tiny,
         };
@@ -1253,6 +2167,7 @@ struct Element {
     look: Look,
     link: Option<Link>,
     steps: Vec<usize>,
+    names: Names,
     shows_one: bool,
     has_shown_one: bool,
 }
@@ -1269,17 +2184,39 @@ struct Reader {
     paragraphs: usize,
     templates: usize,
     is_cut_short: bool,
+    depends_on_the_reader: bool,
     linked: HashSet<usize>,
     unwritten: HashMap<usize, (usize, String)>,
     copies: HashMap<usize, usize>,
     hides_text: bool,
     styles: Styles,
     sheets: Vec<String>,
+    names: Vec<Names>,
 }
 
 enum Step {
     Enter(usize),
     Leave,
+}
+
+fn depends_on_the_reader(attributes: &HashMap<String, String>) -> bool {
+    DEPENDS_ON_THE_READER.iter().any(|name| attributes.contains_key(*name))
+}
+
+fn font_size(size: &str) -> Option<&'static str> {
+    let size = size.trim_start();
+    let digits = size.strip_prefix(['+', '-']).unwrap_or(size);
+    let end = digits.find(|ch: char| !ch.is_ascii_digit()).unwrap_or(digits.len());
+    if end == 0 {
+        return None;
+    }
+    let number = digits[..end].parse::<usize>().unwrap_or(usize::MAX);
+    let step = match size.as_bytes()[0] {
+        b'+' => number.saturating_add(3),
+        b'-' => 3_usize.saturating_sub(number),
+        _ => number,
+    };
+    Some(NUMBERED_FONT_SIZES[step.clamp(1, NUMBERED_FONT_SIZES.len()) - 1])
 }
 
 impl Reader {
@@ -1288,29 +2225,102 @@ impl Reader {
         element: &QualName,
         name: &str,
         attributes: &HashMap<String, String>,
-    ) -> (Declarations, Vec<usize>) {
+    ) -> (Declarations, Vec<usize>, Names) {
         let parent = self.open.last().filter(|parent| parent.name != "html" || name == "body");
         let (mut style, steps) = self.styles.on(name, attributes, parent.map(|parent| parent.steps.as_slice()));
         for (name, declared) in attributes.get("style").map(|own| declarations(own)).unwrap_or_default() {
             declare(&mut style, name, declared);
         }
+        let size = attributes.get("size").filter(|_| element.ns == ns!(html) && name == "font");
+        if let Some(size) = size.and_then(|size| font_size(size)) {
+            if style.get("font-size").is_none_or(|set| !set.valid) {
+                declare_all(&mut style, "font-size", size, false);
+            }
+        }
         if element.ns == ns!(svg) {
             let sizes = if matches!(name, "svg" | "foreignobject") { SIZED_BY_ATTRIBUTE } else { &[] };
-            for name in SET_BY_ATTRIBUTE.iter().chain(sizes) {
-                let Some(value) = attributes.get(*name).filter(|_| style.get(name).is_none_or(|set| !set.valid)) else {
+            let place = drawn_at(name, attributes);
+            for name in SET_BY_ATTRIBUTE.iter().chain(sizes).copied() {
+                let Some(value) = attributes.get(name).filter(|_| style.get(name).is_none_or(|set| !set.valid)) else {
                     continue;
                 };
-                let mut value = value.trim().to_ascii_lowercase();
-                if matches!(*name, "font-size" | "height" | "stroke-width" | "width") && value.parse::<f64>().is_ok() {
+                let mut value = style_parts(value.trim()).join(";");
+                if name == "transform" {
+                    value = drawn_moves(&value, place).unwrap_or(value);
+                }
+                if matches!(name, "font-size" | "height" | "stroke-width" | "width") && value.parse::<f64>().is_ok() {
                     value.push_str("px");
                 }
-                if is_valid(name, &value) {
-                    let meaning = Meaning::of(name, &value, true);
-                    style.insert(name, Declared { meaning, important: false, valid: true });
+                let mut set = Declarations::new();
+                declare_all(&mut set, name, &value, false);
+                if let Some(noted) = set.remove(UNREAD_SUM) {
+                    style.insert(Cow::Borrowed(UNREAD_SUM), noted);
+                }
+                if let Some(set) = set.remove(name).filter(|set| set.valid) {
+                    style.insert(Cow::Borrowed(name), set);
                 }
             }
         }
-        (style, steps)
+        let around = self.names_around(name);
+        let names = self.names_in(&around, &style);
+        self.settle(&mut style, &names);
+        self.depends_on_the_reader |= style.contains_key(UNREAD_SUM);
+        (style, steps, names)
+    }
+
+    fn names_around(&mut self, name: &str) -> Names {
+        let base = match (self.open.last(), name) {
+            (Some(parent), name) if parent.name == "html" && name != "body" => {
+                let names = Rc::clone(&parent.names);
+                let body = self.styles.on_body();
+                return self.names_in(&names, &body);
+            }
+            (Some(parent), _) => Some(&parent.names),
+            (None, "html") => None,
+            (None, "body") => self.names.first(),
+            (None, _) => self.names.last(),
+        };
+        base.cloned().unwrap_or_default()
+    }
+
+    fn names_in(&mut self, around: &Names, style: &Declarations) -> Names {
+        let own: Vec<&str> = style.keys().map(|name| &**name).filter(|name| name.starts_with("--")).collect();
+        if own.is_empty() || self.styles.is_too_complex() {
+            return Rc::clone(around);
+        }
+        let mut filling = Filling::new(around, style);
+        let mut names = HashMap::clone(around);
+        for name in own {
+            match filling.value_of(name) {
+                Some(value) => names.insert(name.into(), value),
+                None => names.remove(name),
+            };
+        }
+        self.is_cut_short |= filling.is_cut_short;
+        self.styles.spend(names.len() * 4 + (filling.written + filling.seen) / 8);
+        Rc::new(names)
+    }
+
+    fn settle(&mut self, style: &mut Declarations, names: &Names) {
+        let waiting: Vec<(Cow<'static, str>, Declared, &'static str)> = style
+            .iter()
+            .filter_map(|(name, declared)| Some((name.clone(), declared.clone(), declared.source?)))
+            .collect();
+        let own = Declarations::new();
+        let mut filling = Filling::new(names, &own);
+        for (name, declared, source) in waiting {
+            style.remove(&name);
+            let mut settled = Declarations::new();
+            if let Some(value) = filling.fill(&declared.value) {
+                declare_all(&mut settled, source, value.trim(), declared.important);
+            }
+            self.depends_on_the_reader |= settled.contains_key(UNREAD_SUM);
+            if let Some(settled) = settled.remove(&name).filter(|settled| settled.valid && settled.source.is_none()) {
+                style.insert(name, settled);
+            }
+        }
+        self.is_cut_short |= filling.is_cut_short;
+        self.styles.spend((filling.written + filling.seen) / 8);
     }
 
     fn is_passed_over(&mut self, attributes: &HashMap<String, String>) -> bool {
@@ -1318,8 +2328,7 @@ impl Reader {
             return false;
         };
         let is_passed_over = parent.has_shown_one;
-        let may_be_skipped = parent.name == "switch"
-            && DEPENDS_ON_THE_READER.iter().any(|name| attributes.contains_key(*name));
+        let may_be_skipped = parent.name == "switch" && depends_on_the_reader(attributes);
         parent.has_shown_one |= !may_be_skipped;
         is_passed_over
     }
@@ -1478,8 +2487,9 @@ impl Reader {
         for tag in tags {
             add_attributes(page.tags[*tag], &mut attributes);
         }
+        self.depends_on_the_reader |= element.ns == ns!(svg) && depends_on_the_reader(&attributes);
         let is_passed_over = self.is_passed_over(&attributes);
-        if is_html && VOID.contains(&name.as_str()) || !is_math && matches!(name.as_str(), "script" | "title") {
+        if is_html && VOID.contains(&name.as_str()) || is_html && name == "rp" || !is_math && matches!(name.as_str(), "script" | "title") {
             return false;
         }
         if matches!(name.as_str(), "iframe" | "noembed" | "noframes") {
@@ -1493,7 +2503,7 @@ impl Reader {
             return false;
         }
         let around = self.look();
-        let (style, steps) = self.style_of(element, &name, &attributes);
+        let (style, steps, names) = self.style_of(element, &name, &attributes);
         let mut look = around.drawn(element, &attributes, &style).inside(&name, &attributes, &style);
         look.removed |= is_passed_over;
         if name == "li" && !look.is_hidden() {
@@ -1519,7 +2529,7 @@ impl Reader {
         self.styles.enter(&steps);
         let shows_one = element.ns == ns!(svg) && name == "switch"
             || is_math && matches!(name.as_str(), "maction" | "semantics");
-        self.open.push(Element { name, look, link, steps, shows_one, has_shown_one: false });
+        self.open.push(Element { name, look, link, steps, names, shows_one, has_shown_one: false });
         true
     }
 
@@ -1585,6 +2595,7 @@ pub(super) struct Seen {
     pub(super) text: String,
     pub(super) hides_text: bool,
     pub(super) unchecked: bool,
+    pub(super) omits_quotes: bool,
 }
 
 impl Seen {
@@ -1597,7 +2608,8 @@ impl Seen {
         Self {
             text: clean(&reader.out),
             hides_text: reader.hides_text,
-            unchecked: reader.is_cut_short || reader.styles.is_too_complex(),
+            unchecked: reader.is_cut_short || reader.depends_on_the_reader || reader.styles.is_too_complex(),
+            omits_quotes: false,
         }
     }
 }
@@ -1628,6 +2640,11 @@ fn read_with(page: &Page, styles: Styles) -> Reader {
         is_cut_short: page.is_cut_short,
         ..Reader::default()
     };
+    for style in reader.styles.on_roots() {
+        let around = reader.names.last().cloned().unwrap_or_default();
+        let names = reader.names_in(&around, &style);
+        reader.names.push(names);
+    }
     reader.walk(page);
     reader
 }

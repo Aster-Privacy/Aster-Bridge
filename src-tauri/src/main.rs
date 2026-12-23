@@ -479,6 +479,13 @@ fn notify_link_removed(app_handle: &tauri::AppHandle) {
 }
 
 #[tauri::command]
+async fn finish_work(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let was_running = shell::finish_work(&state.0, || shell::refresh_tray(&app)).await;
+    shell::refresh_tray(&app);
+    Ok(was_running)
+}
+
+#[tauri::command]
 async fn start_bridge(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<(), String> {
     let result = start_bridge_inner(&state).await;
     shell::refresh_tray(&app);
@@ -2622,9 +2629,7 @@ struct OutboxItem {
 }
 
 fn parse_subject(raw_mime: &[u8]) -> Option<String> {
-    use mail_parser::MessageParser;
-    MessageParser::default()
-        .parse(raw_mime)
+    aster_bridge_core::parsed_mail::parse_mail(raw_mime)
         .and_then(|p| p.subject().map(|s| s.to_string()))
 }
 
@@ -2891,6 +2896,7 @@ fn main() {
         .manage(ServiceLaunch(std::sync::atomic::AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             get_bridge_status,
+            finish_work,
             start_bridge,
             restart_bridge,
             use_alternate_ports,

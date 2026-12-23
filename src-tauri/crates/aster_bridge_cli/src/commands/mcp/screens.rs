@@ -637,15 +637,26 @@ fn opening(out: &Output, request: &Value, width: Option<usize>) -> (Vec<String>,
     }
     let is_long = screen.len() > LONG_MESSAGE;
     screen.push(String::new());
+    let always = names_to_allow(request, &rows);
+    let mut again: Vec<(&str, String)> = Vec::new();
     if is_long {
-        let people: Vec<_> = rows.into_iter().filter(|(label, _)| RECIPIENTS.contains(label)).collect();
-        if !people.is_empty() {
-            screen.extend(field_rows(out, &people, width));
-            screen.push(String::new());
-        }
+        again.extend(rows.into_iter().filter(|(label, _)| RECIPIENTS.contains(label)));
+    }
+    again.extend(always.map(|names| ("Always allow", names)));
+    if !again.is_empty() {
+        screen.extend(field_rows(out, &again, width));
+        screen.push(String::new());
     }
     screen.push(format!("  {}", keys(out, request, !rest.is_empty())));
     (screen, rest)
+}
+
+fn names_to_allow(request: &Value, rows: &[(&str, String)]) -> Option<String> {
+    let people = people_in(request);
+    let names = people.join(", ");
+    let everyone: Vec<&str> =
+        rows.iter().filter(|(label, _)| RECIPIENTS.contains(label)).map(|(_, names)| names.as_str()).collect();
+    (people.len() > 1 && everyone.join(", ") != names).then_some(names)
 }
 
 pub fn rest_of_request(out: &Output, request: &Value, rest: Vec<String>) {
@@ -705,13 +716,13 @@ fn wish(request: &Value) -> String {
     format!("{} wants to {}{}", shown(field(request, "app")), first, letters.as_str())
 }
 
+fn people_in(request: &Value) -> Vec<String> {
+    let people = list(request, "people").iter().filter_map(Value::as_str);
+    people.map(|person| text::line(person, usize::MAX)).collect()
+}
+
 fn people_of(request: &Value) -> String {
-    let people: Vec<String> = list(request, "people")
-        .iter()
-        .filter_map(Value::as_str)
-        .map(|person| text::line(person, usize::MAX))
-        .collect();
-    match people.as_slice() {
+    match people_in(request).as_slice() {
         [person] => person.clone(),
         people => format!("these {} people", people.len()),
     }
@@ -813,6 +824,19 @@ mod tests {
             assert!(visible_len(row) <= 60, "{row}");
         }
         assert!(screen[last..].iter().any(|row| row.contains("eve@new.test, mallory@new.test")), "{screen:#?}");
+    }
+
+    #[test]
+    fn always_allow_names_the_people_when_others_get_the_message_too() {
+        let mut request = letter("Hi");
+        let named = |request: &Value| {
+            let (screen, _) = opening(&plain(), request, Some(100));
+            screen.into_iter().filter(|row| row.contains("eve@new.test, mallory@new.test")).count()
+        };
+        assert_eq!(named(&request), 1);
+        request["fields"][0][1] = json!("rosa@friends.test, eve@new.test");
+        request["fields"].as_array_mut().unwrap().insert(1, json!(["Cc", "mallory@new.test"]));
+        assert_eq!(named(&request), 1);
     }
 
     #[test]

@@ -22,7 +22,7 @@ use std::ops::Range;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
-use super::office::{hide_part, links, text_part, Link, Output};
+use super::office::{hide_part, links, note_piece, text_part, Link, Output};
 use super::slides;
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
@@ -374,14 +374,14 @@ impl Book {
         }
     }
 
-    fn read_strings(&mut self, text: &str) -> Result<(), Problem> {
+    fn read_strings(&mut self, text: &str, output: &mut Output) -> Result<(), Problem> {
         let mut xml = Xml::new(text);
         let mut is_text = false;
         loop {
             match xml.next()? {
                 Piece::Open(tag) => match tag.name.as_str() {
                     "si" => self.strings.push(String::new()),
-                    "rPh" => xml.skip(0)?,
+                    "rPh" => note_hint(&mut xml, output)?,
                     "t" => is_text = true,
                     _ => {}
                 },
@@ -514,7 +514,7 @@ impl Reading<'_, '_> {
                 self.last_written = None;
             }
             "c" => self.open_cell(tag)?,
-            "rPh" => xml.skip(0)?,
+            "rPh" => note_hint(xml, self.output)?,
             "headerFooter" => {
                 self.has_even_pages = is_set(tag, "differentOddEven");
                 self.has_first_page = is_set(tag, "differentFirst");
@@ -571,6 +571,12 @@ impl Reading<'_, '_> {
     }
 }
 
+fn note_hint(xml: &mut Xml<'_>, output: &mut Output) -> Result<(), Problem> {
+    xml.pass(0, |piece| note_piece(piece, output))?;
+    output.note("\t");
+    Ok(())
+}
+
 fn part_of_kind(package: &mut Package<'_>, links: &[Link], kind: &str) -> Result<Option<String>, Problem> {
     match links.iter().find(|link| link.kind == kind) {
         Some(link) => text_part(package, &link.part),
@@ -613,19 +619,22 @@ fn tell_shapes(package: &mut Package<'_>, part: &str, sheet: &Sheet, output: &mu
 pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
     let parts = links(package, main)?;
     let mut book = Book::of(text)?;
+    let mut output = Output::default();
     if let Some(strings) = part_of_kind(package, &parts, "sharedStrings")? {
-        book.read_strings(&strings)?;
+        book.read_strings(&strings, &mut output)?;
+    } else if parts.iter().any(|link| link.kind == "sharedStrings") {
+        output.miss();
     }
     if let Some(styles) = part_of_kind(package, &parts, "styles")? {
         book.read_styles(&styles)?;
     }
-    let mut output = Output::default();
     for sheet in &book.sheets {
         if output.is_cut {
             break;
         }
         output.left_out |= sheet.is_hidden;
         let Some(link) = parts.iter().find(|link| link.id == sheet.id) else {
+            output.miss();
             continue;
         };
         let text = text_part(package, &link.part)?.ok_or(Problem::Damaged)?;
@@ -657,8 +666,7 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
                 hide_part(package, &link.part, &mut output);
             }
             if link.kind == "drawing" && tell_shapes(package, &link.part, sheet, &mut output).is_err() {
-                output.left_out = true;
-                output.is_unchecked = true;
+                output.miss();
             }
         }
     }

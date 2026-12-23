@@ -67,6 +67,11 @@ fn end_line(text: &mut String) {
 }
 
 impl Output {
+    pub(super) fn miss(&mut self) {
+        self.left_out = true;
+        self.is_unchecked = true;
+    }
+
     pub(super) fn push(&mut self, text: &str) {
         if !text.trim().is_empty() {
             self.show_heading();
@@ -78,6 +83,10 @@ impl Output {
 
     pub(super) fn hide(&mut self, text: &str) {
         self.left_out |= !text.trim().is_empty();
+        self.note(text);
+    }
+
+    pub(super) fn note(&mut self, text: &str) {
         self.is_unchecked |= !push_within(&mut self.unseen, text);
     }
 
@@ -86,6 +95,14 @@ impl Output {
         self.is_unchecked |= other.is_unchecked || other.is_cut;
         for text in [other.text, other.unseen] {
             self.hide(&text);
+            self.end_line();
+        }
+    }
+
+    pub(super) fn note_output(&mut self, other: Output) {
+        self.is_unchecked |= other.is_unchecked || other.is_cut;
+        for text in [other.text, other.unseen] {
+            self.note(&text);
             self.end_line();
         }
     }
@@ -257,8 +274,15 @@ fn hide_all(package: &mut Package<'_>, part: &str, output: &mut Output) -> Resul
 }
 
 pub(super) fn hide_piece(piece: &Piece, output: &mut Output) {
+    if let Piece::Text(text) | Piece::Unused(text) = piece {
+        output.left_out |= !text.trim().is_empty();
+    }
+    note_piece(piece, output);
+}
+
+pub(super) fn note_piece(piece: &Piece, output: &mut Output) {
     match piece {
-        Piece::Text(text) | Piece::Unused(text) => output.hide(text),
+        Piece::Text(text) | Piece::Unused(text) => output.note(text),
         Piece::Close(name) if ENDS_LINE.contains(&name.as_str()) => output.end_line(),
         _ => {}
     }

@@ -476,14 +476,10 @@ pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
         body: body.text,
     };
     let mut preview = preview(desk, shown)?;
-    for (applies, note) in [
+    preview.fields.extend(notes_on([
         (body.hides_text, "This draft has hidden text that isn't shown here."),
         (body.unchecked, "The styles in this draft are too complex to check for hidden text."),
-    ] {
-        if applies {
-            preview.fields.push(("Note".to_string(), note.to_string()));
-        }
-    }
+    ]));
     Ok(Plan {
         action: Action::SendMail(standing(desk, &everyone)?, content),
         items: 1,
@@ -573,6 +569,11 @@ fn names_of(files: &[FileRef]) -> Option<String> {
     (!names.is_empty()).then(|| names.join(", "))
 }
 
+fn notes_on<const COUNT: usize>(notes: [(bool, &str); COUNT]) -> impl Iterator<Item = (String, String)> {
+    let applying = notes.map(|(applies, note)| applies.then(|| ("Note".to_string(), note.to_string())));
+    applying.into_iter().flatten()
+}
+
 pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let id = args.required("message_id").map_err(Stop::Explain)?;
     let to = people(&mut args, "to")?;
@@ -585,10 +586,7 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
     if to.is_empty() && cc.is_empty() && bcc.is_empty() {
         return explain("\"to\" is missing.");
     }
-    let quoted = desk
-        .mailbox
-        .body_of(&source, usize::MAX)
-        .or_else(explain)?;
+    let quoted = desk.mailbox.seen(&source, usize::MAX).or_else(explain)?;
     let received = addresses_of(source.recipients.as_deref().unwrap_or_default());
     let mut body = note.map(|note| format!("{note}\n\n")).unwrap_or_default();
     body.push_str("---------- Forwarded message ----------\n");
@@ -606,7 +604,7 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
             body.push_str(&format!("{name}: {shown}\n"));
         }
     }
-    body.push_str(&format!("\n{quoted}"));
+    body.push_str(&format!("\n{}", quoted.text));
     let letter = Letter {
         from: from
             .or_else(|| first_own(desk.own, &received))
@@ -621,10 +619,16 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
     let recipients = letter.recipients();
     within_limit(&recipients)?;
     let files = files_on(desk.db, &id, false)?;
+    let mut preview = letter_preview(desk, "Forward an email", &letter, names_of(&files))?;
+    preview.fields.extend(notes_on([
+        (quoted.hides_text, "This email has hidden text that won't be forwarded."),
+        (quoted.omits_quotes, "Quoted text that may be from a blocked sender won't be forwarded."),
+        (quoted.unchecked, "The styles in this email are too complex to check for hidden text."),
+    ]));
     Ok(Plan {
         action: Action::SendMail(standing(desk, &recipients)?, MailContent::Forwarded),
         items: 1,
-        preview: letter_preview(desk, "Forward an email", &letter, names_of(&files))?,
+        preview,
         job: Job::Forward { app_id: desk.app_id.to_string(), letter, files },
     })
 }

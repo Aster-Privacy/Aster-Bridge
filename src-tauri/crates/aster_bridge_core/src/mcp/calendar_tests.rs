@@ -145,9 +145,11 @@ impl Diary {
     }
 
     pub(super) async fn id_of(&self, title: &str) -> String {
-        let text = self
-            .ok("find_events", json!({"query": title, "from": "2025-06-01", "to": "2026-12-31"}))
-            .await;
+        self.id_between(title, "2025-06-01", "2026-12-31").await
+    }
+
+    async fn id_between(&self, title: &str, from: &str, to: &str) -> String {
+        let text = self.ok("find_events", json!({"query": title, "from": from, "to": to})).await;
         let start = text.find('[').unwrap() + 1;
         let end = start + text[start..].find(']').unwrap();
         text[start..end].to_string()
@@ -652,6 +654,97 @@ async fn removing_the_following_dates_keeps_the_earlier_ones() {
 }
 
 #[tokio::test]
+async fn removing_the_following_dates_never_adds_dates() {
+    let extra = json!(["2026-03-02T09:00:00.000Z", "2026-04-06T09:00:00.000Z"]);
+    let four = ["2025-12-22", "2025-12-29", "2026-01-05", "2026-01-12"];
+    let until = "2026-01-12T09:00:00.000Z";
+    for (rule, usual) in [
+        (json!({"frequency": "weekly", "count": 4, "extra_dates": extra}), &four[..]),
+        (json!({"frequency": "weekly", "until": until, "extra_dates": extra}), &four[..]),
+        (json!({"frequency": "daily", "count": 1, "extra_dates": extra}), &four[..1]),
+    ] {
+        for (day, kept) in [("2026-03-02", &[][..]), ("2026-04-06", &["2026-03-02"][..])] {
+            let diary = diary().await;
+            diary.add("Yoga", "2025-12-22", json!({"recurrence": rule}));
+            let id = diary.id_of("Yoga").await;
+            let args = json!({"event_id": id, "applies_to": "following", "date": day});
+            diary.agreed("trash_event", args).await;
+            assert_eq!(diary.dates("Yoga").await, nine(&[usual, kept].concat()), "{rule} {day}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_extra_date_after_the_last_one_can_become_its_own_event() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    let extra = ["2026-03-02T09:00:00.000Z", "2026-04-06T09:00:00.000Z"];
+    diary.add("Yoga", "2025-12-22", json!({"recurrence": {"frequency": "weekly", "count": 2, "extra_dates": extra}}));
+    let id = diary.id_of("Yoga").await;
+    let args = json!({"event_id": id, "applies_to": "following", "date": "2026-03-02", "title": "Run"});
+    diary.ok("save_event", args).await;
+    assert_eq!(diary.dates("Yoga").await, nine(&["2025-12-22", "2025-12-29"]));
+    assert_eq!(diary.dates("Run").await, nine(&["2026-03-02", "2026-04-06"]));
+}
+
+#[tokio::test]
+async fn a_leap_day_event_is_not_split_on_another_day() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    diary.add("Yoga", "2024-02-29", json!({"recurrence": {"frequency": "yearly", "interval": 3}}));
+    let id = diary.id_between("Yoga", "2027-01-01", "2027-12-31").await;
+    let before = diary.stored();
+    let args = json!({"event_id": id, "applies_to": "following", "date": "2027-02-28", "title": "Run"});
+    let text = diary.refused("save_event", args).await;
+    assert!(text.contains("without affecting others"), "{text}");
+    assert_eq!(diary.stored(), before);
+}
+
+#[tokio::test]
+async fn an_extra_date_before_the_start_is_not_a_following_date() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    let extra = ["2025-12-15T09:00:00.000Z"];
+    diary.add("Yoga", "2025-12-22", json!({"recurrence": {"frequency": "weekly", "count": 2, "extra_dates": extra}}));
+    let id = diary.id_of("Yoga").await;
+    let before = diary.stored();
+    let args = |day: &str| json!({"event_id": id, "applies_to": "following", "date": day});
+    let mut renamed = args("2025-12-22");
+    renamed["title"] = json!("Run");
+    for (tool, args) in [("trash_event", args("2025-12-22")), ("save_event", renamed)] {
+        let reply = diary.refused(tool, args).await;
+        assert!(reply.contains("without affecting others"), "{reply}");
+        assert_eq!(diary.stored(), before);
+    }
+    diary.ok("trash_event", args("2025-12-15")).await;
+    assert!(diary.live().is_empty());
+}
+
+#[tokio::test]
+async fn following_from_the_start_leaves_earlier_dates_alone() {
+    let mut with_period = series("Yoga");
+    with_period["ics_extra"] = json!({"v": 1, "props": ["RDATE;VALUE=PERIOD:20251215T090000Z/PT1H"]});
+    for (extra, changed) in [(series("Yoga"), true), (with_period, false)] {
+        let diary = diary().await;
+        diary.mode(Mode::Automatic);
+        diary.add("Yoga", "2025-12-22", extra);
+        if changed {
+            diary.add("Yoga", "2025-12-15", changed_date("2025-12-15", json!({})));
+        }
+        let id = diary.id_of("Yoga").await;
+        let before = diary.stored();
+        let args = json!({"event_id": id, "applies_to": "following", "date": "2025-12-22"});
+        let mut renamed = args.clone();
+        renamed["title"] = json!("Run");
+        for (tool, args) in [("trash_event", args), ("save_event", renamed)] {
+            let reply = diary.refused(tool, args).await;
+            assert!(reply.contains("without affecting others"), "{tool} {changed}: {reply}");
+            assert_eq!(diary.stored(), before, "{tool} {changed}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn every_date_of_a_repeating_event_goes_to_the_trash() {
     let diary = diary().await;
     diary.add("Yoga", "2025-12-22", series("Yoga"));
@@ -708,6 +801,51 @@ async fn following_from_the_first_date_changes_the_event_in_place() {
     diary.ok("save_event", args).await;
     let rows = diary.live();
     assert_eq!((rows.len(), &rows[0]["title"], &rows[0]["recurrence"]["count"]), (1, &json!("Run"), &json!(6)));
+}
+
+async fn diary_without_its_first_date() -> (Diary, String) {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    let mut extra = series("Yoga");
+    extra["recurrence_exceptions"] = json!(["2025-12-22T09:00:00.000Z"]);
+    diary.add("Yoga", "2025-12-22", extra);
+    let id = diary.id_of("Yoga").await;
+    (diary, id)
+}
+
+#[tokio::test]
+async fn following_from_the_first_date_left_removes_the_event() {
+    let (diary, id) = diary_without_its_first_date().await;
+    let args = json!({"event_id": id, "applies_to": "following", "date": "2025-12-29"});
+    let text = diary.ok("trash_event", args).await;
+    assert!(text.contains("to the trash"), "{text}");
+    assert!(diary.live().is_empty());
+}
+
+#[tokio::test]
+async fn following_from_the_first_date_left_changes_the_event_in_place() {
+    for (start, first, last) in [("2025-12-29T09:00", "2025-12-29 09:00 to 10:00", "2026-01-26 09:00 to 10:00"),
+        ("2025-12-30T11:00", "2025-12-30 11:00 to 12:00", "2026-01-27 11:00 to 12:00")] {
+        let (diary, id) = diary_without_its_first_date().await;
+        let args = json!({"event_id": id, "applies_to": "following", "date": "2025-12-29", "start": start, "title": "Run"});
+        diary.ok("save_event", args).await;
+        assert_eq!(diary.live().len(), 1, "{start}");
+        let dates = diary.dates("Run").await;
+        assert_eq!((dates.len(), dates[0].as_str(), dates[4].as_str()), (5, first, last), "{start}");
+    }
+}
+
+#[tokio::test]
+async fn an_earlier_changed_date_stays_when_the_following_dates_go() {
+    let diary = diary().await;
+    let mut extra = series("Yoga");
+    extra["recurrence_exceptions"] = json!(["2025-12-22T09:00:00.000Z"]);
+    diary.add("Yoga", "2025-12-22", extra);
+    diary.add("Yoga", "2025-12-23", changed_date("2025-12-22", json!({})));
+    let id = diary.id_of("Yoga").await;
+    let args = json!({"event_id": id, "applies_to": "following", "date": "2025-12-29"});
+    diary.agreed("trash_event", args).await;
+    assert_eq!(diary.dates("Yoga").await, nine(&["2025-12-23"]));
 }
 
 #[tokio::test]

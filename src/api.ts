@@ -239,6 +239,10 @@ export async function check_setup_confirmation(): Promise<SetupConfirmation> {
   return setup_confirmation_from(result);
 }
 
+export async function finish_work(): Promise<boolean> {
+  return tauri_invoke("finish_work");
+}
+
 export async function start_bridge(): Promise<void> {
   return tauri_invoke("start_bridge");
 }

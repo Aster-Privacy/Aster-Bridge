@@ -774,12 +774,16 @@ fn deep_nesting_is_refused() {
     let _ = reply("pdf", &pdf(&[&deep]));
 }
 
-#[test]
-fn bombs_and_oversized_files_are_refused() {
+fn word_bomb() -> Vec<u8> {
     let root = links(&[("r1", "officeDocument", "word/document.xml")]);
     let mut bomb = entry("word/document.xml", &vec![b' '; 60 << 20]);
     bomb.size = 10;
-    let data = zip(&[entry("_rels/.rels", root.as_bytes()), bomb]);
+    zip(&[entry("_rels/.rels", root.as_bytes()), bomb])
+}
+
+#[test]
+fn bombs_and_oversized_files_are_refused() {
+    let data = word_bomb();
     assert!(data.len() < 1 << 20);
     assert_eq!(problem("docx", &data), Problem::TooBig);
     let mut big = b"%PDF-".to_vec();
@@ -1214,6 +1218,116 @@ async fn a_hidden_part_that_cannot_be_read_does_not_leave() {
 }
 
 #[tokio::test]
+async fn a_document_that_cannot_be_read_does_not_leave() {
+    let broken_slide = one_slide(&(text_box("", CODE) + "</wrong>"));
+    assert!(matches!(problem("pptx", &broken_slide), Problem::Damaged));
+    assert_stays_when_not_checked("broken.pptx", &broken_slide).await;
+}
+
+#[tokio::test]
+async fn a_document_too_big_to_read_does_not_leave() {
+    let bomb = word_bomb();
+    assert_eq!(problem("docx", &bomb), Problem::TooBig);
+    assert_stays_when_not_checked("big.docx", &bomb).await;
+}
+
+#[tokio::test]
+async fn an_empty_file_still_leaves_while_codes_are_hidden() {
+    let office = office_with(file("empty.docx", WORD_TYPE, b"")).await;
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
+    assert_eq!(office.sent().len(), 1);
+}
+
+fn slide_number(text: &str) -> String {
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"3\"/><p:nvPr><p:ph type=\"sldNum\"/></p:nvPr></p:nvSpPr><p:spPr/>\
+         <p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+}
+
+#[test]
+fn text_in_place_of_a_slide_number_is_read() {
+    for (text, is_shown) in [(CODE, true), ("482913", true), ("12", false), ("\u{2039}#\u{203a}", false)] {
+        let shapes = text_box("", "Seen") + &slide_number(text) + &text_box("", "7");
+        let contents = reply("pptx", &one_slide(&shapes)).unwrap();
+        assert_eq!(contents.text.contains(text), is_shown, "{contents:?}");
+        assert_eq!(contents.unseen.contains(text), !is_shown, "{contents:?}");
+        assert!(contents.text.contains('7') && !contents.left_out && !contents.unchecked, "{contents:?}");
+    }
+}
+
+fn table(cells: &[&str]) -> String {
+    let cells: String = cells
+        .iter()
+        .map(|cell| format!("<a:tc><a:txBody><a:p><a:r><a:t>{cell}</a:t></a:r></a:p></a:txBody></a:tc>"))
+        .collect();
+    format!("<p:graphicFrame><a:graphic><a:graphicData><a:tbl><a:tr>{cells}</a:tr></a:tbl></a:graphicData></a:graphic></p:graphicFrame>")
+}
+
+#[test]
+fn numbers_in_a_table_after_a_slide_number_are_read() {
+    let away = holder("type=\"sldNum\"", &spot("", 5_000, 10), "12");
+    for before in [slide_number("12"), away] {
+        let shapes = before + &table(&["2024", "15", "500"]);
+        let contents = reply("pptx", &one_slide(&shapes)).unwrap();
+        for number in ["2024", "15", "500"] {
+            assert!(contents.text.contains(number), "{number}: {contents:?}");
+        }
+        assert!(!contents.text.contains("12"), "{contents:?}");
+    }
+}
+
+#[test]
+fn a_table_after_a_box_placed_off_the_slide_by_its_layout_is_read() {
+    let body = "type=\"body\" idx=\"1\"";
+    let shapes = holder(body, "", "secret") + &table(&["Seen"]);
+    let contents = reply("pptx", &deck(("", &shapes), ("", &holder(body, &spot("", 5_000, 10), "")), "")).unwrap();
+    assert!(contents.text.contains("Seen") && !contents.text.contains("secret"), "{contents:?}");
+}
+
+#[test]
+fn a_sentence_in_place_of_a_slide_number_keeps_its_numbers() {
+    let runs = "Pay </a:t></a:r><a:r><a:t>500</a:t></a:r><a:r><a:t> today";
+    let contents = reply("pptx", &one_slide(&slide_number(runs))).unwrap();
+    assert!(contents.text.contains("Pay 500 today") && !contents.left_out, "{contents:?}");
+}
+
+#[test]
+fn hidden_text_of_an_unused_background_is_checked() {
+    let layout = text_box(&spot("", 5_000, 10), CODE);
+    let slide = ("showMasterSp=\"0\"", text_box("", "Seen"));
+    let contents = reply("pptx", &deck((slide.0, &slide.1), ("", &layout), "")).unwrap();
+    assert!(!contents.text.contains(CODE) && contents.unseen.contains(CODE), "{contents:?}");
+}
+
+#[test]
+fn slides_with_very_many_boxes_are_quick_to_read() {
+    let many = |from: usize| -> String {
+        (from..from + 80_000).map(|at| format!("<p:sp><p:nvPr><p:ph type=\"dt\" idx=\"{at}\"/></p:nvPr></p:sp>")).collect()
+    };
+    let data = deck(("", &(many(0) + &text_box("", "Seen"))), ("", &many(100_000)), &many(200_000));
+    let start = std::time::Instant::now();
+    assert!(reply("pptx", &data).unwrap().text.contains("Seen"));
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+}
+
+#[test]
+fn reading_hints_in_a_sheet_are_checked() {
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let hint = format!("<t>Seen</t><rPh sb=\"0\" eb=\"1\"><t>{CODE}</t></rPh>");
+    let shared = format!("<sst><si>{hint}</si></sst>");
+    let sheet = |cell: &str| format!("<worksheet><sheetData><row r=\"1\">{cell}</row></sheetData></worksheet>");
+    let in_cell = sheet(&format!("<c r=\"A1\" t=\"inlineStr\"><is>{hint}</is></c>"));
+    let in_list = sheet("<c r=\"A1\" t=\"s\"><v>0</v></c>");
+    for (case, strings, sheet) in [("cell", "<sst/>", &in_cell), ("list", shared.as_str(), &in_list)] {
+        let contents = reply("xlsx", &sheets(book, strings, "<styleSheet/>", &[sheet])).unwrap();
+        assert!(contents.text.contains("Seen") && !contents.text.contains("482913"), "{case}: {contents:?}");
+        assert!(contents.unseen.contains(CODE) && !contents.left_out, "{case}: {contents:?}");
+    }
+}
+
+#[tokio::test]
 async fn a_long_file_is_still_read_while_codes_are_hidden() {
     let office = office_with(file("long.docx", WORD_TYPE, &long_word_file())).await;
     blocks::set_hides_codes(&office.db, true).unwrap();
@@ -1324,5 +1438,300 @@ fn word_headers_that_no_page_shows_are_left_out() {
             contents.left_out, !is_shown,
             "{section} {settings}: {contents:?}"
         );
+    }
+}
+
+#[test]
+fn a_text_box_in_hidden_text_is_left_out() {
+    let boxed = |look: &str| {
+        let inner = format!("<w:drawing><w:txbxContent>{}</w:txbxContent></w:drawing>", line(CODE));
+        format!("<w:p><w:r><w:rPr>{look}</w:rPr>{inner}</w:r></w:p>") + &line("After")
+    };
+    let contents = reply("docx", &word(&boxed("<w:vanish/>"))).unwrap();
+    assert!(contents.text.contains("After") && !contents.text.contains("482913"), "{contents:?}");
+    assert!(contents.unseen.contains(CODE) && contents.left_out, "{contents:?}");
+    for look in ["", "<w:sz w:val=\"2\"/>"] {
+        let contents = reply("docx", &word(&boxed(look))).unwrap();
+        assert!(contents.text.contains(CODE) && !contents.left_out, "{look}: {contents:?}");
+    }
+}
+
+#[test]
+fn text_too_small_to_read_is_left_out_of_word_files() {
+    let run = |look: &str| format!("<w:p><w:r><w:rPr>{look}</w:rPr><w:t>{CODE}</w:t></w:r></w:p>");
+    let paragraph = format!("<w:p><w:pPr><w:pStyle w:val=\"Small\"/></w:pPr><w:r><w:t>{CODE}</w:t></w:r></w:p>");
+    let styles = "<w:styles xmlns:w=\"w\"><w:style w:type=\"paragraph\" w:styleId=\"Small\"><w:rPr><w:sz w:val=\"2\"/></w:rPr></w:style>\
+                  <w:style w:type=\"character\" w:styleId=\"Tiny\"><w:rPr><w:sz w:val=\"1\"/></w:rPr></w:style></w:styles>";
+    for (body, is_shown) in [
+        (run("<w:sz w:val=\"2\"/>"), false),
+        (run("<w:sz w:val=\"12\"/>"), true),
+        (run("<w:rStyle w:val=\"Tiny\"/>"), false),
+        (run("<w:rStyle w:val=\"Tiny\"/><w:sz w:val=\"22\"/>"), true),
+        (run("<w:vanish w:val=\"0\"/><w:sz w:val=\"2\"/>"), false),
+        (run("<w:vanish/><w:sz w:val=\"22\"/>"), false),
+        (run("<w:sz w:val=\"0.5pt\"/>"), false),
+        (run("<w:sz w:val=\"0.1mm\"/>"), false),
+        (run("<w:sz w:val=\"11pt\"/>"), true),
+        (run("<w:sz w:val=\"4mm\"/>"), true),
+        (paragraph, false),
+    ] {
+        let extra = [("styles", "styles.xml", styles)];
+        let contents = reply("docx", &word_with(&word_xml(&(line("Seen") + &body)), &extra)).unwrap();
+        assert_eq!(contents.text.contains(CODE), is_shown, "{body}: {contents:?}");
+        assert_eq!(contents.unseen.contains(CODE), !is_shown, "{body}: {contents:?}");
+        assert_eq!(contents.left_out, !is_shown, "{body}: {contents:?}");
+    }
+}
+
+#[test]
+fn hidden_text_in_word_styles_is_combined_the_way_word_does() {
+    let style = |kind: &str, look: &str| format!("<w:style w:type=\"{kind}\" w:styleId=\"{kind}\"><w:rPr>{look}</w:rPr></w:style>");
+    let (on, off) = ("<w:vanish/>", "<w:vanish w:val=\"0\"/>");
+    for (default, paragraph, character, own, is_shown) in [
+        ("", on, "", "", false),
+        ("", "", on, "", false),
+        ("", on, off, "", false),
+        ("", on, on, "", true),
+        ("", off, off, "", true),
+        (on, off, "", "", false),
+        (on, off, off, "", false),
+        ("", on, off, off, true),
+        (on, "", "", off, true),
+        ("", on, on, on, false),
+    ] {
+        let styles = format!(
+            "<w:styles xmlns:w=\"w\"><w:docDefaults><w:rPrDefault><w:rPr>{default}</w:rPr></w:rPrDefault></w:docDefaults>{}{}</w:styles>",
+            style("paragraph", paragraph), style("character", character)
+        );
+        let body = format!(
+            "<w:p><w:pPr><w:pStyle w:val=\"paragraph\"/></w:pPr><w:r><w:rPr><w:rStyle w:val=\"character\"/>{own}</w:rPr><w:t>{CODE}</w:t></w:r></w:p>"
+        );
+        let file = word_with(&word_xml(&(line("Seen") + &body)), &[("styles", "styles.xml", &styles)]);
+        let contents = reply("docx", &file).unwrap();
+        let case = [default, paragraph, character, own];
+        assert_eq!(contents.text.contains(CODE), is_shown, "{case:?}: {contents:?}");
+        assert_eq!(contents.unseen.contains(CODE), !is_shown, "{case:?}: {contents:?}");
+    }
+}
+
+#[test]
+fn text_shrunk_to_nothing_is_left_out_of_slides() {
+    for (scale, is_shown) in [("1000", false), ("1%", false), ("25000", true), ("62.5%", true)] {
+        let shrunk = format!("<a:bodyPr><a:normAutofit fontScale=\"{scale}\"/></a:bodyPr>");
+        let small = text_box("", CODE).replacen("<a:p>", &format!("{shrunk}<a:p>"), 1);
+        assert!(small.contains(&shrunk), "{small}");
+        let contents = reply("pptx", &one_slide(&(small + &text_box("", "After")))).unwrap();
+        assert!(contents.text.contains("After"), "{scale}: {contents:?}");
+        assert_eq!(contents.text.contains(CODE), is_shown, "{scale}: {contents:?}");
+        assert_eq!(contents.left_out, !is_shown, "{scale}: {contents:?}");
+    }
+}
+
+#[test]
+fn small_text_in_place_of_a_slide_number_is_left_out() {
+    let number = holder("type=\"sldNum\"", "", CODE).replacen("<a:r>", "<a:r><a:rPr sz=\"100\"/>", 1);
+    let contents = reply("pptx", &one_slide(&(number + &text_box("", "After")))).unwrap();
+    assert!(contents.text.contains("After") && !contents.text.contains(CODE), "{contents:?}");
+    assert!(contents.unseen.contains(CODE) && contents.left_out, "{contents:?}");
+}
+
+#[test]
+fn slide_text_shrunk_to_almost_nothing_is_left_out() {
+    for (size, scale, is_shown) in [("900", "10000", false), ("200", "12000", false), ("1800", "25000", true)] {
+        let shrunk = format!("<a:bodyPr><a:normAutofit fontScale=\"{scale}\"/></a:bodyPr><a:p>");
+        let shape = text_box("", CODE)
+            .replacen("<a:p>", &shrunk, 1)
+            .replacen("<a:r>", &format!("<a:r><a:rPr sz=\"{size}\"/>"), 1);
+        assert!(shape.contains("fontScale") && shape.contains("sz="), "{shape}");
+        let contents = reply("pptx", &one_slide(&(text_box("", "Seen") + &shape))).unwrap();
+        assert!(contents.text.contains("Seen"), "{contents:?}");
+        assert_eq!(contents.text.contains(CODE), is_shown, "{size} at {scale}: {contents:?}");
+        assert_eq!(contents.left_out, !is_shown, "{size} at {scale}: {contents:?}");
+    }
+}
+
+#[test]
+fn a_style_that_does_not_exist_keeps_the_usual_look() {
+    let styles = "<w:styles xmlns:w=\"w\"><w:style w:type=\"paragraph\" w:default=\"1\" w:styleId=\"Normal\">\
+                  <w:rPr><w:vanish/></w:rPr></w:style></w:styles>";
+    let body = format!(
+        "<w:p><w:r><w:rPr><w:vanish w:val=\"0\"/></w:rPr><w:t>Seen</w:t></w:r></w:p>\
+         <w:p><w:pPr><w:pStyle w:val=\"Nope\"/></w:pPr><w:r><w:t>{CODE}</w:t></w:r></w:p>"
+    );
+    let contents = reply("docx", &word_with(&word_xml(&body), &[("styles", "styles.xml", styles)])).unwrap();
+    assert!(contents.text.contains("Seen") && !contents.text.contains(CODE), "{contents:?}");
+    assert!(contents.left_out, "{contents:?}");
+}
+
+#[test]
+fn text_too_small_to_read_is_left_out_of_slides() {
+    for (size, is_shown) in [("100", false), ("800", true)] {
+        let run = format!("</a:t></a:r><a:r><a:rPr sz=\"{size}\"/><a:t>{CODE}</a:t></a:r><a:r><a:t>After");
+        let contents = reply("pptx", &one_slide(&text_box("", &format!("Seen{run}")))).unwrap();
+        assert!(contents.text.contains("Seen") && contents.text.contains("After"), "{contents:?}");
+        assert_eq!(contents.text.contains(CODE), is_shown, "{contents:?}");
+        assert_eq!(contents.left_out, !is_shown, "{contents:?}");
+    }
+}
+
+#[test]
+fn charts_in_word_files_are_checked() {
+    let chart = format!("<c:chart xmlns:c=\"c\" xmlns:a=\"a\"><a:p><a:r><a:t>{CODE}</a:t></a:r></a:p></c:chart>");
+    for kind in ["chart", "chartEx", "diagramData"] {
+        let name = format!("{kind}1.xml");
+        let direct = [(kind, name.as_str(), chart.as_str())];
+        let from_header = links(&[("c", kind, &name)]);
+        let header = format!("<w:hdr xmlns:w=\"w\">{}</w:hdr>", line("Top"));
+        let in_header = [
+            ("header", "header1.xml", header.as_str()),
+            ("other", "_rels/header1.xml.rels", from_header.as_str()),
+            ("another", name.as_str(), chart.as_str()),
+        ];
+        for extra in [&direct[..], &in_header[..]] {
+            let contents = reply("docx", &word_with(&word_xml(&line("Seen")), extra)).unwrap();
+            assert!(contents.text.contains("Seen") && !contents.text.contains("482913"), "{contents:?}");
+            assert!(contents.unseen.contains(CODE) && contents.left_out, "{kind}: {contents:?}");
+        }
+    }
+}
+
+#[test]
+fn symbols_and_word_art_in_word_files_are_checked() {
+    let symbols: String = "482913".chars().map(|digit| format!("<w:sym w:font=\"Arial\" w:char=\"F0{:02X}\"/>", digit as u32)).collect();
+    let contents = reply("docx", &word(&(line("Seen") + &format!("<w:p><w:r>{symbols}</w:r></w:p>")))).unwrap();
+    assert!(contents.text.contains("Seen") && contents.unseen.contains("482913"), "{contents:?}");
+    assert!(contents.left_out, "{contents:?}");
+    let art = |look: &str| format!("<w:p><w:r><w:rPr>{look}</w:rPr><w:pict><v:shape xmlns:v=\"v\"><v:textpath string=\"DRAFT\"/></v:shape></w:pict></w:r></w:p>");
+    let contents = reply("docx", &word(&(line("Seen") + &art("")))).unwrap();
+    assert!(contents.text.contains("DRAFT") && !contents.left_out, "{contents:?}");
+    let contents = reply("docx", &word(&(line("Seen") + &art("<w:vanish/>")))).unwrap();
+    assert!(!contents.text.contains("DRAFT") && contents.unseen.contains("DRAFT"), "{contents:?}");
+}
+
+fn holder(look: &str, place: &str, text: &str) -> String {
+    format!(
+        "<p:sp><p:nvSpPr><p:cNvPr id=\"4\"/><p:nvPr><p:ph {look}/></p:nvPr></p:nvSpPr><p:spPr>{place}</p:spPr>\
+         <p:txBody><a:p><a:r><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>"
+    )
+}
+
+fn deck(slide: (&str, &str), layout: (&str, &str), master: &str) -> Vec<u8> {
+    let part = |name: &str, (look, shapes): (&str, &str)| {
+        format!("<p:{name} xmlns:p=\"p\" xmlns:a=\"a\" {look}><p:cSld><p:spTree>{shapes}</p:spTree></p:cSld></p:{name}>")
+    };
+    package(&[
+        ("_rels/.rels", &links(&[("r1", "officeDocument", "ppt/presentation.xml")])),
+        (
+            "ppt/presentation.xml",
+            "<p:presentation xmlns:p=\"p\" xmlns:r=\"r\"><p:sldIdLst><p:sldId r:id=\"s1\"/><p:sldId r:id=\"s2\"/></p:sldIdLst>\
+             <p:sldSz cx=\"1000\" cy=\"500\"/></p:presentation>",
+        ),
+        (
+            "ppt/_rels/presentation.xml.rels",
+            &links(&[("s1", "slide", "slides/slide1.xml"), ("s2", "slide", "slides/slide2.xml")]),
+        ),
+        ("ppt/slides/slide1.xml", &part("sld", slide)),
+        ("ppt/slides/slide2.xml", &part("sld", ("", &text_box("", "Second")))),
+        ("ppt/slides/_rels/slide1.xml.rels", &links(&[("l", "slideLayout", "../slideLayouts/slideLayout1.xml")])),
+        ("ppt/slideLayouts/slideLayout1.xml", &part("sldLayout", layout)),
+        (
+            "ppt/slideLayouts/_rels/slideLayout1.xml.rels",
+            &links(&[("m", "slideMaster", "../slideMasters/slideMaster1.xml")]),
+        ),
+        ("ppt/slideMasters/slideMaster1.xml", &part("sldMaster", ("", master))),
+    ])
+}
+
+#[test]
+fn a_box_placed_off_the_slide_by_its_layout_is_left_out() {
+    let off = spot("", 5_000, 10);
+    let on = spot("", 10, 10);
+    let body = "type=\"body\" idx=\"1\"";
+    let prompt = |place: &str| holder(body, place, "Add text");
+    let master = |place: &str| holder("type=\"body\"", place, "Edit text");
+    for (case, slide_place, layout, master, is_shown) in [
+        ("layout", "", prompt(&off), master(&on), false),
+        ("master", "", prompt(""), master(&off), false),
+        ("layout wins", "", prompt(&on), master(&off), true),
+        ("slide wins", on.as_str(), prompt(&off), master(&off), true),
+        ("ordinary", "", prompt(&on), master(&on), true),
+    ] {
+        let shapes = holder(body, slide_place, CODE) + &text_box("", "After");
+        let contents = reply("pptx", &deck(("", &shapes), ("", &layout), &master)).unwrap();
+        assert!(contents.text.contains("After") && contents.text.contains("Second"), "{case}: {contents:?}");
+        assert_eq!(contents.text.contains(CODE), is_shown, "{case}: {contents:?}");
+        assert_eq!(contents.unseen.contains(CODE), !is_shown, "{case}: {contents:?}");
+        assert_eq!(contents.left_out, !is_shown, "{case}: {contents:?}");
+        assert!(!contents.text.contains("Add text") && !contents.text.contains("Edit text"), "{case}: {contents:?}");
+    }
+}
+
+#[test]
+fn text_on_the_slide_background_is_read() {
+    let layout = text_box("", "From the layout") + &holder("type=\"title\"", "", "Add a title");
+    let master = text_box("", "From the master");
+    let hides = "showMasterSp=\"0\"";
+    for (slide_look, layout_look, shows_layout, shows_master) in
+        [("", "", true, true), ("", hides, true, false), (hides, "", false, false)]
+    {
+        let slide = text_box("", "Seen");
+        let contents = reply("pptx", &deck((slide_look, &slide), (layout_look, &layout), &master)).unwrap();
+        for (text, is_shown) in [("From the layout", shows_layout), ("From the master", shows_master)] {
+            assert_eq!(contents.text.contains(text), is_shown, "{contents:?}");
+            assert_eq!(contents.unseen.contains(text), !is_shown, "{contents:?}");
+        }
+        assert!(contents.text.contains("Seen") && !contents.text.contains("Add a title"), "{contents:?}");
+        assert!(!contents.left_out && !contents.unchecked, "{contents:?}");
+    }
+}
+
+#[test]
+fn a_font_that_cannot_be_read_is_reported() {
+    let form = "<< /Type /XObject /Subtype /Form /BBox [0 0 600 800] /Resources << /Font << /F2 7 0 R >> >> /Length 43 >>\n\
+                stream\nBT /F2 12 Tf 50 600 Td (Odd letters) Tj ET  \nendstream";
+    for (font, is_read) in [
+        ("<< /Type /Font /Subtype /Type0 /BaseFont /Odd /Encoding /Identity-H >>", false),
+        ("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>", true),
+    ] {
+        let contents = reply(
+            "pdf",
+            &pdf_page(Page {
+                content: &format!("{} /X1 Do", at(50, 700, "Seen")),
+                resources: "/XObject << /X1 6 0 R >>",
+                extra: &[form, font],
+                ..Default::default()
+            }),
+        )
+        .unwrap();
+        assert!(contents.text.contains("Seen"), "{contents:?}");
+        assert_eq!(contents.left_out, !is_read, "{font}: {contents:?}");
+        assert_eq!(contents.unchecked, !is_read, "{font}: {contents:?}");
+    }
+}
+
+#[test]
+fn a_part_that_is_missing_is_reported() {
+    let header = links(&[("h", "header", "header1.xml")]);
+    let document = word_xml(&line("Seen"));
+    let root = links(&[("r1", "officeDocument", "word/document.xml")]);
+    let word = package(&[("_rels/.rels", &root), ("word/document.xml", &document), ("word/_rels/document.xml.rels", &header)]);
+    let slide = format!("<p:sld xmlns:p=\"p\" xmlns:a=\"a\">{}</p:sld>", text_box("", "Seen"));
+    let order = r#"<p:sldId r:id="s1"/><p:sldId r:id="s9"/>"#;
+    let slides = slides(order, &[&slide], "<p:notes xmlns:p=\"p\"/>");
+    let sheet = "<worksheet><sheetData><row r=\"1\"><c r=\"A1\" t=\"inlineStr\"><is><t>Seen</t></is></c></row></sheetData></worksheet>";
+    let book = |more: &str| format!("<workbook xmlns:r=\"r\"><sheets><sheet name=\"A\" r:id=\"s1\"/>{more}</sheets></workbook>");
+    let sheets = sheets(&book("<sheet name=\"B\" r:id=\"s9\"/>"), "<sst/>", "<styleSheet/>", &[sheet]);
+    let without_strings = package(&[
+        ("_rels/.rels", &links(&[("r1", "officeDocument", "xl/workbook.xml")])),
+        ("xl/workbook.xml", &book("")),
+        ("xl/_rels/workbook.xml.rels", &links(&[("s1", "worksheet", "sheet1.xml"), ("t", "sharedStrings", "strings.xml")])),
+        ("xl/sheet1.xml", sheet),
+    ]);
+    for (case, ending, data) in
+        [("header", "docx", word), ("slide", "pptx", slides), ("sheet", "xlsx", sheets), ("strings", "xlsx", without_strings)]
+    {
+        let contents = reply(ending, &data).unwrap();
+        assert!(contents.text.contains("Seen"), "{case}: {contents:?}");
+        assert!(contents.left_out && contents.unchecked, "{case}: {contents:?}");
     }
 }

@@ -772,9 +772,16 @@ impl Window {
     }
 
     fn run_in(&self, env: &Env, args: &[&str], terminal: &str) -> Child {
+        use std::os::unix::process::CommandExt;
         let side = || Stdio::from(self.keys.try_clone().unwrap());
-        let child = env
-            .command(args)
+        let mut command = env.command(args);
+        unsafe {
+            command.pre_exec(|| {
+                libc::signal(libc::SIGHUP, libc::SIG_DFL);
+                Ok(())
+            });
+        }
+        let child = command
             .env_remove("NO_COLOR")
             .env_remove("CI")
             .env("TERM", terminal)

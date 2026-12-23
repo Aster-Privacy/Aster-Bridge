@@ -168,7 +168,7 @@ impl<'a> Mailbox<'a> {
             .collect())
     }
 
-    pub(super) fn body_of(
+    fn body_of(
         &self,
         message: &CachedMessage,
         max_bytes: usize,
@@ -176,10 +176,12 @@ impl<'a> Mailbox<'a> {
         self.seen(message, max_bytes).map(|body| body.text)
     }
 
-    fn seen(&self, message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
+    pub(super) fn seen(&self, message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
         let mut body = seen(message, max_bytes)?;
         if self.blocks.hides_any_sender() {
-            body.text = quotes::without(&body.text, |line| self.blocks.names_hidden(line));
+            let shown = quotes::without(&body.text, |line| self.blocks.names_hidden(line));
+            body.omits_quotes = shown != body.text;
+            body.text = shown;
         }
         Ok(body)
     }

@@ -988,7 +988,8 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
         let ew = host.wall_of(end_exclusive);
         let start_day = day_number(sw.year, sw.month, sw.day);
         let mut end_day = day_number(ew.year, ew.month, ew.day);
-        if ew.hour > 0 || ew.minute > 0 || ew.second > 0 || ew.millisecond > 0 {
+        let day_start = host.instant_of(&Wall { hour: 0, minute: 0, second: 0, millisecond: 0, ..ew });
+        if end_exclusive != day_start && (ew.hour > 0 || ew.minute > 0 || ew.second > 0 || ew.millisecond > 0) {
             end_day += 1;
         }
         if end_day <= start_day {

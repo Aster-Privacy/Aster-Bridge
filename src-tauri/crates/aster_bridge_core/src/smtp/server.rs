@@ -937,10 +937,9 @@ pub fn build_send_payload_with_own_key(
     passphrase: &[u8],
     own_key: Option<&str>,
 ) -> std::result::Result<serde_json::Value, crate::error::BridgeError> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
-    let parsed = MessageParser::default()
-        .parse(raw_message)
+    let parsed = parse_mail(raw_message)
         .ok_or_else(|| crate::error::BridgeError::Smtp("failed to parse outbound message".to_string()))?;
 
     let envelope_from = from.unwrap_or(session_email);
@@ -1134,7 +1133,7 @@ pub async fn build_send_payload_blocking(
             &passphrase,
             own_key,
         )?;
-        let parsed = mail_parser::MessageParser::default().parse(&raw_message);
+        let parsed = crate::parsed_mail::parse_mail(&raw_message);
         let plain_text = parsed
             .as_ref()
             .and_then(|m| pgp_mime_armor(m).or_else(|| m.body_text(0).map(|s| s.to_string())));

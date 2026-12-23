@@ -17,6 +17,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 
+import { finish_work, start_bridge } from "@/api";
+
 export interface UpdateInfo {
   version: string;
   current_version: string;
@@ -63,13 +65,14 @@ interface TauriUpdate {
   currentVersion: string;
   body?: string;
   date?: string;
-  downloadAndInstall: (
+  download: (
     on_event?: (event: {
       event: "Started" | "Progress" | "Finished";
       data?: { contentLength?: number; chunkLength?: number };
     }) => void,
     options?: { timeout?: number },
   ) => Promise<void>;
+  install: () => Promise<void>;
   close?: () => Promise<void>;
 }
 
@@ -134,8 +137,9 @@ export async function download_and_install(
   if (!update) throw new Error("update_no_longer_available");
   let downloaded = 0;
   let total: number | null = null;
+  let was_running = false;
   try {
-    await update.downloadAndInstall(
+    await update.download(
       (event) => {
         if (event.event === "Started") {
           total = event.data?.contentLength ?? null;
@@ -150,10 +154,13 @@ export async function download_and_install(
       },
       { timeout: DOWNLOAD_TIMEOUT_MS },
     );
+    was_running = await finish_work();
+    await update.install();
+    const { relaunch } = await load_process();
+    await relaunch();
   } catch (caught) {
     remember_update(null);
+    if (was_running) await start_bridge().catch(() => undefined);
     throw caught;
   }
-  const { relaunch } = await load_process();
-  await relaunch();
 }
