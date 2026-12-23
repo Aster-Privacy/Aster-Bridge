@@ -19,6 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashMap, HashSet};
 
+use html5ever::{ns, QualName};
 use mail_parser::decoders::html::add_html_token;
 
 use super::markup::{scan_attributes, Kind, Node, Page};
@@ -75,6 +76,11 @@ const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
+const NEVER_DRAWN: &[&str] = &[
+    "clipPath", "defs", "desc", "filter", "linearGradient", "marker", "mask", "metadata", "pattern", "radialGradient",
+    "symbol",
+];
+const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
 
 pub(crate) fn is_invisible(ch: char) -> bool {
@@ -994,6 +1000,7 @@ const DEEPEST_QUOTE: usize = 4;
 #[derive(Clone, Copy, Default)]
 struct Look {
     removed: bool,
+    undrawn: bool,
     invisible: bool,
     tiny: bool,
     preformatted: bool,
@@ -1004,7 +1011,7 @@ struct Look {
 
 impl Look {
     fn is_hidden(self) -> bool {
-        self.removed || self.invisible || self.tiny || self.is_see_through()
+        self.removed || self.undrawn || self.invisible || self.tiny || self.is_see_through()
     }
 
     fn is_see_through(self) -> bool {
@@ -1035,6 +1042,21 @@ impl Look {
             any(&["background-clip", "-webkit-background-clip", "background"], Meaning::TakesTextShape);
         self.painted |= is_clipped_to_text && has_background
             || any(&["text-shadow", "-webkit-text-stroke"], Meaning::Shows);
+        self
+    }
+
+    fn drawn(mut self, name: &QualName) -> Self {
+        let local = &*name.local;
+        if name.ns == ns!(svg) {
+            self.removed |= NEVER_DRAWN.contains(&local);
+            self.undrawn = match local {
+                "svg" => true,
+                "text" | "foreignObject" => false,
+                _ => self.undrawn,
+            };
+        } else if name.ns == ns!(mathml) {
+            self.removed |= NEVER_DRAWN_IN_MATH.contains(&local);
+        }
         self
     }
 
@@ -1080,10 +1102,16 @@ fn is_em(size: &str) -> bool {
     size.ends_with("em") && !size.ends_with("rem")
 }
 
+struct Link {
+    start: usize,
+    url: String,
+    tag: usize,
+}
+
 struct Element {
     name: String,
     look: Look,
-    link: Option<(usize, String)>,
+    link: Option<Link>,
     steps: Vec<usize>,
 }
 
@@ -1099,6 +1127,7 @@ struct Reader {
     templates: usize,
     is_cut_short: bool,
     linked: HashSet<usize>,
+    copies: HashMap<usize, usize>,
     hides_text: bool,
     styles: Styles,
     sheets: Vec<String>,
@@ -1190,8 +1219,8 @@ impl Reader {
         if let Some(count) = self.count(&element.name) {
             *count -= 1;
         }
-        if let Some((start, url)) = &element.link {
-            self.finish_link(*start, url);
+        if let Some(link) = &element.link {
+            self.finish_link(link);
         }
         self.gap(breaks_around(&element.name));
         if CELLS.contains(&element.name.as_str()) {
@@ -1199,8 +1228,9 @@ impl Reader {
         }
     }
 
-    fn finish_link(&mut self, start: usize, url: &str) {
-        let written = &self.out[start..];
+    fn finish_link(&mut self, link: &Link) {
+        let url = link.url.as_str();
+        let written = &self.out[link.start..];
         let is_longer = written.len() > url.len() + LABEL_ROOM;
         let label = match is_longer {
             true => "",
@@ -1213,6 +1243,11 @@ impl Reader {
         if label == url || label == bare {
             return;
         }
+        let has_more = self.copies.get(&link.tag).is_some_and(|left| *left > 0);
+        if !is_longer && label.is_empty() && has_more {
+            self.linked.remove(&link.tag);
+            return;
+        }
         if is_longer || !label.is_empty() {
             self.breaks = 0;
             self.space = true;
@@ -1223,14 +1258,16 @@ impl Reader {
         self.out.push(')');
     }
 
-    fn enter(&mut self, page: &Page, node: &Node, name: &str, tags: &[usize]) -> bool {
-        let name = name.to_ascii_lowercase();
+    fn enter(&mut self, page: &Page, node: &Node, element: &QualName, tags: &[usize]) -> bool {
+        let name = str::to_ascii_lowercase(&element.local);
+        let is_html = element.ns == ns!(html);
+        let is_math = element.ns == ns!(mathml);
         let is_table_in_paragraph = name == "table" && self.paragraphs > 0;
         self.gap(if is_table_in_paragraph { 2 } else { breaks_around(&name) });
         if name == "br" && !self.look().is_hidden() {
             self.breaks += 1;
         }
-        if VOID.contains(&name.as_str()) || matches!(name.as_str(), "script" | "title") {
+        if is_html && VOID.contains(&name.as_str()) || !is_math && matches!(name.as_str(), "script" | "title") {
             return false;
         }
         if matches!(name.as_str(), "iframe" | "noembed" | "noframes") {
@@ -1241,7 +1278,7 @@ impl Reader {
         for tag in tags {
             add_attributes(page.tags[*tag], &mut attributes);
         }
-        if name == "style" {
+        if name == "style" && !is_math {
             if self.templates == 0 && is_read(&attributes) {
                 self.sheets.push(page.text_of(node));
             }
@@ -1249,16 +1286,20 @@ impl Reader {
         }
         let around = self.look();
         let (style, steps) = self.style_of(&name, &attributes);
-        let look = around.inside(&name, &attributes, &style);
+        let look = around.drawn(element).inside(&name, &attributes, &style);
         if name == "li" && !look.is_hidden() {
             self.bullet = true;
+        }
+        let tag = tags.first().copied().filter(|_| name == "a");
+        if let Some(left) = tag.and_then(|tag| self.copies.get_mut(&tag)) {
+            *left -= 1;
         }
         let link = attributes
             .get("href")
             .filter(|_| name == "a" && !look.is_hidden())
             .and_then(|href| safe_link(href))
-            .filter(|_| tags.first().is_some_and(|tag| self.linked.insert(*tag)))
-            .map(|url| (self.out.len(), url));
+            .zip(tag.filter(|tag| self.linked.insert(*tag)))
+            .map(|(url, tag)| Link { start: self.out.len(), url, tag });
         if let Some(count) = self.count(&name) {
             *count += 1;
         }
@@ -1268,6 +1309,13 @@ impl Reader {
     }
 
     fn walk(&mut self, page: &Page) {
+        for node in &page.nodes {
+            if let Kind::Element { name, tags } = &node.kind {
+                if let Some(tag) = tags.first().filter(|_| &*name.local == "a") {
+                    *self.copies.entry(*tag).or_default() += 1;
+                }
+            }
+        }
         let mut steps: Vec<Step> = page.top().iter().rev().map(|at| Step::Enter(*at)).collect();
         while let Some(step) = steps.pop() {
             let node = match step {
@@ -1280,7 +1328,7 @@ impl Reader {
             match &node.kind {
                 Kind::Text(text) => self.text(text),
                 Kind::Element { name, tags } => {
-                    if self.enter(page, node, &name.local, tags) {
+                    if self.enter(page, node, name, tags) {
                         steps.push(Step::Leave);
                         steps.extend(node.children.iter().rev().map(|at| Step::Enter(*at)));
                     }

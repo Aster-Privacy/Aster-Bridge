@@ -943,3 +943,83 @@ fn a_link_reopened_by_a_browser_is_listed_once() {
     let text = from_html(html);
     assert_eq!(text.matches("https://a.test/x").count(), 1, "{text}");
 }
+
+#[test]
+fn text_beside_a_deep_drawing_is_quick_to_read() {
+    for junk in ["x<!>", "x<!--a-->", "x</>", "x<?a>", "x</q>", "x\0<!>"] {
+        let html = format!(
+            "<b><svg>{}<foreignObject><table>{}<p>",
+            "<g>".repeat(30_000),
+            junk.repeat(60_000)
+        );
+        let started = std::time::Instant::now();
+        from_html(&html);
+        assert!(started.elapsed().as_secs() < 6, "{junk}: {:?}", started.elapsed());
+    }
+}
+
+#[test]
+fn each_link_keeps_its_own_address() {
+    let html = "<a href=https://a.test><div>One</a></div><a href=https://b.test><div>Two</a></div>";
+    let text = from_html(html);
+    let place = |wanted: &str| text.find(wanted).unwrap_or_else(|| panic!("{wanted}: {text}"));
+    let places = ["One", "https://a.test", "Two", "https://b.test"].map(place);
+    assert!(places.is_sorted(), "{text}");
+    for address in ["https://a.test", "https://b.test"] {
+        assert_eq!(text.matches(address).count(), 1, "{text}");
+    }
+}
+
+#[test]
+fn a_link_without_words_still_shows_its_address() {
+    for html in [
+        "<a href=https://a.test><img src=x></a>",
+        "<a href=https://a.test><div><img src=x></a></div>",
+        "<a href=https://a.test>",
+    ] {
+        assert_eq!(from_html(html).matches("https://a.test").count(), 1, "{html}");
+    }
+}
+
+#[test]
+fn words_a_drawing_never_shows_are_left_out() {
+    for hidden in [
+        "<svg>obey<text>Hi</text></svg>",
+        "<svg><g>obey</g><text>Hi</text></svg>",
+        "<svg><desc>obey</desc><text>Hi</text></svg>",
+        "<svg><desc><p>obey</p></desc><text>Hi</text></svg>",
+        "<svg><metadata>obey</metadata><text>Hi</text></svg>",
+        "<svg><defs><text>obey</text></defs><text>Hi</text></svg>",
+        "<svg><symbol><text>obey</text></symbol><text>Hi</text></svg>",
+        "<svg><clipPath><text>obey</text></clipPath><text>Hi</text></svg>",
+        "<svg><mask><text>obey</text></mask><text>Hi</text></svg>",
+        "<svg><pattern><text>obey</text></pattern><text>Hi</text></svg>",
+        "<svg><marker><text>obey</text></marker><text>Hi</text></svg>",
+        "<math><semantics><mi>Hi</mi><annotation>obey</annotation></semantics></math>",
+        "<math><semantics><mi>Hi</mi><annotation-xml encoding=text/html><p>obey</p></annotation-xml></semantics></math>",
+        "<math><mphantom><mi>obey</mi></mphantom><mi>Hi</mi></math>",
+    ] {
+        assert_eq!(from_html(hidden), "Hi", "{hidden}");
+        assert!(hides_text(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn words_a_drawing_shows_are_read() {
+    for shown in [
+        "<svg><text>Hi</text></svg>",
+        "<svg><text><tspan>Hi</tspan></text></svg>",
+        "<svg><a href=x><text>Hi</text></a></svg>",
+        "<svg><foreignObject><p>Hi</p></foreignObject></svg>",
+        "<svg><foreignObject>Hi</foreignObject></svg>",
+        "<math><mtext>Hi</mtext></math>",
+        "<math><title>Hi</title></math>",
+        "<math><script>Hi</script></math>",
+        "<math><style>Hi</style></math>",
+        "<math><link>Hi</link></math>",
+    ] {
+        assert_eq!(from_html(shown), "Hi", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+    assert_eq!(from_html("<svg><title>Logo</title><text>Hi</text></svg>"), "Hi");
+}

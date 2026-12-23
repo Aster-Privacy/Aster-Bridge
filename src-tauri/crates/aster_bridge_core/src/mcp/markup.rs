@@ -360,6 +360,7 @@ struct Builder<'a> {
     most_work: usize,
     measured: usize,
     opened: usize,
+    unsent: String,
 }
 
 impl<'a> Builder<'a> {
@@ -376,6 +377,7 @@ impl<'a> Builder<'a> {
             most_work: MOST_WORK.saturating_add(html.len().saturating_mul(WORK_PER_BYTE)),
             measured: 0,
             opened: 0,
+            unsent: String::new(),
         }
     }
 
@@ -391,15 +393,19 @@ impl<'a> Builder<'a> {
         self.builder.process_token(token, 1)
     }
 
-    fn text(&self, text: &str, is_encoded: bool) {
+    fn send_text(&mut self) {
+        if !self.unsent.is_empty() {
+            let text = StrTendril::from(std::mem::take(&mut self.unsent));
+            let _ = self.send(Token::CharacterTokens(text));
+        }
+    }
+
+    fn text(&mut self, text: &str, is_encoded: bool) {
         let mut text = text.replace("\r\n", "\n").replace('\r', "\n");
         if is_encoded {
             text = decode(&text);
         }
-        text.retain(|ch| ch != '\0');
-        if !text.is_empty() {
-            let _ = self.send(Token::CharacterTokens(StrTendril::from(text)));
-        }
+        self.unsent.extend(text.chars().filter(|ch| *ch != '\0'));
     }
 
     fn count_formatting(&mut self, kind: TagKind) {
@@ -452,6 +458,7 @@ impl<'a> Builder<'a> {
     }
 
     fn tag(&mut self, kind: TagKind, name: &str, inside: &'a str, closes_itself: bool) -> TokenSinkResult<Handle> {
+        self.send_text();
         if FORMATTING.contains(&name) {
             self.count_formatting(kind);
         }
@@ -524,6 +531,7 @@ impl<'a> Builder<'a> {
             }
         }
         self.text(rest, true);
+        self.send_text();
         if !self.is_cut_short() {
             let _ = self.send(Token::EOFToken);
         }
