@@ -2407,3 +2407,50 @@ async fn a_picture_the_text_shows_is_not_an_attachment() {
     let found = office.ok("search_mail", json!({"has_attachment": true})).await;
     assert!(!found.contains("[m1]"), "{found}");
 }
+
+fn picture(seq: i64, name: &str, content_id: &str) -> CachedAttachment {
+    CachedAttachment {
+        seq,
+        name: name.to_string(),
+        content_type: "image/png".to_string(),
+        content_id: Some(content_id.to_string()),
+        is_inline: true,
+        size: 4,
+        data: b"Soup".to_vec(),
+    }
+}
+
+#[tokio::test]
+async fn a_signature_picture_does_not_make_a_message_count_as_having_files() {
+    let office = office().await;
+    let body = "<p>Soup <img src=\"cid:logo@friends.test\"></p>";
+    office.put_with(Letter { body, ..LETTER }, json!({"is_html": true, "attachment_count": 1}));
+    office.db.replace_message_attachments("m1", &[picture(0, "logo.png", "<logo@friends.test>")]).unwrap();
+    let with = office.ok("search_mail", json!({"has_attachment": true})).await;
+    assert!(!with.contains("[m1]"), "{with}");
+    let without = office.ok("search_mail", json!({"has_attachment": false})).await;
+    assert!(without.contains("[m1]"), "{without}");
+}
+
+#[tokio::test]
+async fn a_picture_whose_id_starts_another_one_is_still_listed() {
+    let office = office().await;
+    let body = "<p>Soup <img src=\"cid:pic10\"></p>";
+    office.put_with(Letter { body, ..LETTER }, json!({"is_html": true, "attachment_count": 2}));
+    let pictures = [picture(0, "first.png", "<pic1>"), picture(1, "tenth.png", "<pic10>")];
+    office.db.replace_message_attachments("m1", &pictures).unwrap();
+    let shown = office.ok("read_message", json!({"message_id": "m1"})).await;
+    assert!(shown.contains("first.png") && !shown.contains("tenth.png"), "{shown}");
+    let with = office.ok("search_mail", json!({"has_attachment": true})).await;
+    assert!(with.contains("[m1]"), "{with}");
+}
+
+#[tokio::test]
+async fn files_that_are_not_downloaded_yet_still_count() {
+    let office = office().await;
+    let body = "<p>Soup <img src=\"cid:logo@friends.test\"></p>";
+    office.put_with(Letter { body, ..LETTER }, json!({"is_html": true, "attachment_count": 2}));
+    office.db.replace_message_attachments("m1", &[picture(0, "logo.png", "<logo@friends.test>")]).unwrap();
+    let with = office.ok("search_mail", json!({"has_attachment": true})).await;
+    assert!(with.contains("[m1]"), "{with}");
+}

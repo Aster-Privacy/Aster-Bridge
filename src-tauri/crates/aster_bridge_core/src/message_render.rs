@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -232,6 +232,9 @@ fn header_name_params(name: &str) -> (String, String) {
     }
 }
 
+const MAX_CONTENT_ID_BYTES: usize = 1_000;
+const CONTENT_SOURCES: &[&str] = &["src", "srcset", "href", "xlink:href", "background", "poster", "data"];
+
 pub(crate) fn clean_content_id(cid: &str) -> String {
     sanitize_header(cid)
         .trim()
@@ -253,7 +256,7 @@ pub(crate) fn inline_parts(
     if !is_html || !has_inline_candidate(attachments) {
         return inline;
     }
-    let mut candidates = std::collections::HashMap::new();
+    let mut candidates = HashMap::new();
     for part in attachments.iter().filter(|a| a.is_inline) {
         let Some(id) = part.content_id.as_deref().map(clean_content_id).filter(|s| !s.is_empty()) else {
             continue;
@@ -267,23 +270,64 @@ pub(crate) fn inline_parts(
     if candidates.is_empty() {
         return inline;
     }
-    let html = body.unwrap_or_default().to_ascii_lowercase();
+    inline.extend(shown_in(body.unwrap_or_default(), candidates));
+    inline
+}
+
+pub(crate) fn shown_pictures(files: &[CachedAttachment], body: &str) -> HashSet<i64> {
+    let mut pictures = HashMap::new();
+    for file in files.iter().filter(|file| file.is_inline && is_picture(&file.content_type)) {
+        let id = clean_content_id(file.content_id.as_deref().unwrap_or_default());
+        pictures.entry(id.to_ascii_lowercase()).or_insert(file.seq);
+    }
+    shown_in(body, pictures)
+}
+
+pub(crate) fn shows_every_picture(body: &str, content_ids: &[String]) -> bool {
+    let mut pictures = HashMap::new();
+    for (seq, id) in (0..).zip(content_ids) {
+        pictures.entry(clean_content_id(id).to_ascii_lowercase()).or_insert(seq);
+    }
+    shown_in(body, pictures).len() == content_ids.len()
+}
+
+fn is_picture(content_type: &str) -> bool {
+    content_type.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("image/"))
+}
+
+fn shown_in(html: &str, mut candidates: HashMap<String, i64>) -> HashSet<i64> {
+    let mut inline = HashSet::new();
+    candidates.retain(|id, _| (1..=MAX_CONTENT_ID_BYTES).contains(&id.len()));
+    let Some(longest) = candidates.keys().map(String::len).max() else {
+        return inline;
+    };
+    let html = html.to_ascii_lowercase();
     let mut rest = html.as_str();
     while !rest.is_empty() {
         let (visible, tail) = rest.split_once("<!--").unwrap_or((rest, ""));
+        let mut end = 0;
         for (at, _) in visible.match_indices("cid:") {
             let before = visible[..at].trim_end().trim_end_matches(['\'', '"']).trim_end();
             if !before.ends_with("url(") {
                 let Some(attr) = before.strip_suffix('=') else { continue };
-                let name = attr.split_ascii_whitespace().next_back().unwrap_or("");
-                if !matches!(name, "src" | "srcset" | "href" | "xlink:href" | "background" | "poster" | "data") {
+                let attr = attr.trim_ascii_end();
+                let is_source = CONTENT_SOURCES.iter().filter_map(|name| attr.strip_suffix(name)).any(|before| {
+                    before.is_empty() || before.ends_with(|c: char| c.is_ascii_whitespace())
+                });
+                if !is_source {
                     continue;
                 }
             }
-            let value = &visible[at + 4..];
-            let end = value.find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ')' | '<' | '>'))
-                .unwrap_or(value.len());
-            let Ok(id) = percent_encoding::percent_decode_str(&value[..end]).decode_utf8() else {
+            let start = at + 4;
+            if end < start {
+                end = visible[start..]
+                    .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ')' | '<' | '>'))
+                    .map_or(visible.len(), |length| start + length);
+            }
+            if end - start > longest * 3 {
+                continue;
+            }
+            let Ok(id) = percent_encoding::percent_decode_str(&visible[start..end]).decode_utf8() else {
                 continue;
             };
             if let Some(seq) = candidates.remove(&id.to_ascii_lowercase()) {
@@ -1529,5 +1573,15 @@ X-Evil"
         let parts = [photo(0, "p.jpeg", "<pic@x>")];
         assert!(render(&absent, &parts, true).text.contains("Content-Disposition: inline"));
         assert!(render(&html_msg(""), &parts, true).text.contains("Content-Disposition: attachment"));
+    }
+
+    #[test]
+    fn a_body_full_of_broken_references_is_quick_to_read() {
+        for piece in ["=cid:", "url(cid:", "<img src=cid:", " src=\"cid:", "<!--"] {
+            let body = html_msg(&piece.repeat(1_000_000 / piece.len()));
+            let started = std::time::Instant::now();
+            render(&body, &[photo(0, "p.jpeg", "<pic@x>")], true);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{piece}");
+        }
     }
 }

@@ -35,7 +35,7 @@ use crate::db::{CachedAttachment, CachedMessage, Database, JmapMailboxRow};
 use crate::folders::is_custom_label;
 use crate::ics;
 use crate::list_unsubscribe::UnsubscribeHeaders;
-use crate::message_render::{detect_html, sender_unverified};
+use crate::message_render::{detect_html, sender_unverified, shown_pictures};
 use crate::sync::poller::RATCHET_PLACEHOLDER;
 
 pub(super) const DEFAULT_HITS: usize = 20;
@@ -53,14 +53,15 @@ const NOT_SYNCED: &str =
     "The text of this message isn't on this computer yet. Try again in a few minutes.";
 const NOT_OPENED: &str =
     "Aster Bridge couldn't open this message. You can read it in the Aster Mail app.";
-const HAS_ATTACHMENT: &str = "(COALESCE(CASE WHEN json_valid(m.raw_headers)
-        THEN json_extract(m.raw_headers, '$.attachment_count') END, 0) > 0
-    OR EXISTS (SELECT 1 FROM message_attachment a WHERE a.aster_id = m.aster_id
-        AND (a.is_inline = 0 OR a.content_type NOT LIKE 'image/%'
-            OR COALESCE(TRIM(a.content_id, ' <>'), '') = ''
-            OR (INSTR(LOWER(COALESCE(m.body_text, '')), 'cid:' || LOWER(TRIM(a.content_id, ' <>'))) = 0
-                AND INSTR(LOWER(COALESCE(m.body_text, '')),
-                    'cid:' || REPLACE(LOWER(TRIM(a.content_id, ' <>')), '@', '%40')) = 0))))";
+const HAS_ATTACHMENT: &str = "(CASE
+    WHEN COALESCE(CASE WHEN json_valid(m.raw_headers)
+        THEN json_extract(m.raw_headers, '$.attachment_count') END, 0)
+        > (SELECT COUNT(*) FROM message_attachment a WHERE a.aster_id = m.aster_id) THEN 1
+    WHEN NOT EXISTS (SELECT 1 FROM message_attachment a WHERE a.aster_id = m.aster_id) THEN 0
+    WHEN EXISTS (SELECT 1 FROM message_attachment a WHERE a.aster_id = m.aster_id
+        AND (a.is_inline = 0 OR a.content_type NOT LIKE 'image/%' OR COALESCE(a.content_id, '') = '')) THEN 1
+    ELSE (SELECT NOT shows_every_picture(COALESCE(m.body_text, ''), json_group_array(a.content_id))
+        FROM message_attachment a WHERE a.aster_id = m.aster_id) END)";
 const SENT_AT: &str = "COALESCE(julianday(m.date), 0.0)";
 
 pub(super) struct Answer {
@@ -630,17 +631,10 @@ fn kilobytes(size: i64) -> String {
     }
 }
 
-pub(super) fn is_part_of_the_text(file: &CachedAttachment, body: &str) -> bool {
-    let is_picture = file.is_inline && file.content_type.to_ascii_lowercase().starts_with("image/");
-    let id = file.content_id.as_deref().unwrap_or_default();
-    let id = id.trim_matches([' ', '<', '>']).to_ascii_lowercase();
-    if !is_picture || id.is_empty() {
-        return false;
-    }
-    let body = body.to_ascii_lowercase();
-    [format!("cid:{id}"), format!("cid:{}", id.replace('@', "%40"))]
-        .iter()
-        .any(|shown| body.contains(shown.as_str()))
+pub(super) fn without_shown_pictures(mut files: Vec<CachedAttachment>, body: &str) -> Vec<CachedAttachment> {
+    let shown = shown_pictures(&files, body);
+    files.retain(|file| !shown.contains(&file.seq));
+    files
 }
 
 pub(super) fn attachment_line(db: &Database, id: &str, body: &str) -> Result<Option<String>, String> {
@@ -648,9 +642,8 @@ pub(super) fn attachment_line(db: &Database, id: &str, body: &str) -> Result<Opt
         .get_attachment_meta_for_messages(&[id.to_string()])?
         .remove(id)
         .unwrap_or_default();
-    let names: Vec<String> = attachments
+    let names: Vec<String> = without_shown_pictures(attachments, body)
         .iter()
-        .filter(|attachment| !is_part_of_the_text(attachment, body))
         .map(|attachment| {
             format!(
                 "{} ({})",

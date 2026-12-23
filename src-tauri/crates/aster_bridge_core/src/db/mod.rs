@@ -19,11 +19,14 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 use rand_core::{OsRng, RngCore};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zeroize::Zeroize;
+
+use crate::message_render::shows_every_picture;
 
 mod history;
 #[cfg(test)]
@@ -812,7 +815,17 @@ fn open_keyed(db_path: &Path, key: &[u8; 32]) -> Result<Connection, String> {
         return Err("failed to open encrypted database".to_string());
     }
     discard_copied_plaintext_backup(&conn, db_path);
+    add_functions(&conn).map_err(|e| e.to_string())?;
     Ok(conn)
+}
+
+fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("shows_every_picture", 2, flags, |call| {
+        let body = String::from_utf8_lossy(call.get_raw(0).as_bytes().unwrap_or_default());
+        let ids = call.get_raw(1).as_str().ok().and_then(|ids| serde_json::from_str::<Vec<String>>(ids).ok());
+        Ok(ids.is_some_and(|ids| shows_every_picture(&body, &ids)))
+    })
 }
 
 fn strip_c0_controls(s: &str) -> String {
