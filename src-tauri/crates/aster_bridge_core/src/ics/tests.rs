@@ -1932,3 +1932,11 @@ fn an_all_day_series_keeps_its_last_day_when_it_ends_at_midnight_utc() {
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
 }
+
+#[test]
+fn a_long_formatted_copy_of_the_description_is_accepted() {
+    let copy = "%3Cp%3EBring soup%3C/p%3E".repeat(400);
+    let text = event(&format!("DESCRIPTION;ALTREP=\"data:text/html,{copy}\":Bring soup\r\n"));
+    let merged = reimport(&text);
+    assert_eq!(merged[0]["description"], json!("Bring soup"));
+}
