@@ -759,6 +759,22 @@ fn a_long_value_is_measured_once() {
 }
 
 #[test]
+fn a_long_named_value_is_noted_and_not_read_again_and_again() {
+    let value = format!("{}0 0", "0 0,".repeat(4_900));
+    let read = |html: String| {
+        let started = std::time::Instant::now();
+        let shown = Seen::of_html(&html);
+        (shown, started.elapsed())
+    };
+    let (_, once) = read(format!("<p style='text-shadow:{value}'>a</p>"));
+    let boxes = "<p style='text-shadow:var(--a)'>a</p>".repeat(1_000);
+    let (shown, all) = read(format!("<div style='--a:{value}'>{boxes}</div>"));
+    assert!(all < once * 250, "{all:?} {once:?}");
+    assert!(shown.unchecked);
+    assert_eq!(shown.text.matches('a').count(), 1_000);
+}
+
+#[test]
 fn a_long_sum_is_noted_and_not_worked_out_again_and_again() {
     let sum = format!("calc(round(20px, 1px){})", " + 0px".repeat(2_000));
     let html = format!("<style>p{{font-size:{sum}}}</style>{}", "<p>a</p>".repeat(3_000));

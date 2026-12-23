@@ -2310,6 +2310,10 @@ impl Reader {
         let mut filling = Filling::new(names, &own);
         for (name, declared, source) in waiting {
             style.remove(&name);
+            if self.styles.is_too_complex() {
+                continue;
+            }
+            let done = filling.written + filling.seen;
             let mut settled = Declarations::new();
             if let Some(value) = filling.fill(&declared.value) {
                 declare_all(&mut settled, source, value.trim(), declared.important);
@@ -2318,9 +2322,9 @@ impl Reader {
             if let Some(settled) = settled.remove(&name).filter(|settled| settled.valid && settled.source.is_none()) {
                 style.insert(name, settled);
             }
+            self.styles.spend(filling.written + filling.seen - done);
         }
         self.is_cut_short |= filling.is_cut_short;
-        self.styles.spend((filling.written + filling.seen) / 8);
     }
 
     fn is_passed_over(&mut self, attributes: &HashMap<String, String>) -> bool {

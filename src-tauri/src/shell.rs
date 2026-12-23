@@ -351,19 +351,17 @@ pub async fn finish_work(shared: &SharedBridgeState, on_wait: impl Fn()) -> bool
         }
         tokio::time::sleep(std::time::Duration::from_millis(250)).await;
     }
+    let mut was_running = false;
     let stop = async {
         let mut guard = shared.lock().await;
-        let was_running = guard.running();
+        was_running = guard.running();
         guard.stop_runtime_and_wait(StopReason::UserRequested).await;
-        was_running
     };
-    match tokio::time::timeout(std::time::Duration::from_secs(QUIT_STOP_TIMEOUT_SECS), stop).await {
-        Ok(was_running) => was_running,
-        Err(_) => {
-            tracing::warn!("quit: some work was still running");
-            true
-        }
+    let limit = std::time::Duration::from_secs(QUIT_STOP_TIMEOUT_SECS);
+    if tokio::time::timeout(limit, stop).await.is_err() {
+        tracing::warn!("quit: some work was still running");
     }
+    was_running
 }
 
 pub fn handle_close_request(app: &AppHandle) {
