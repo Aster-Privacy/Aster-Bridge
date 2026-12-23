@@ -1436,10 +1436,11 @@ async fn send(
     let from = Some(letter.from.clone());
     let recipients = letter.recipients();
     let sent =
-        smtp::deliver(&ctx.session, &ctx.client, &ctx.db, &from, &recipients, &raw).await;
+        smtp::deliver(&ctx.session, &ctx.client, &ctx.db, &from, &recipients, &raw, may_go_on).await;
     let names = recipients.join(", ");
     match sent {
-        Ok(delivery) => {
+        Ok(None) => explain(ACCESS_ENDED),
+        Ok(Some(delivery)) => {
             if delivery.stores_copy {
                 crate::imap::append::note_outgoing_message(&raw);
             }

@@ -1300,8 +1300,8 @@ pub(crate) async fn send_via_api(
     recipients: &[String],
     raw_message: &[u8],
 ) -> std::result::Result<bool, crate::error::BridgeError> {
-    let delivery = deliver(session, client, db, from, recipients, raw_message).await?;
-    Ok(delivery.stores_copy)
+    let delivery = deliver(session, client, db, from, recipients, raw_message, &|| true).await?;
+    Ok(delivery.is_some_and(|delivery| delivery.stores_copy))
 }
 
 pub(crate) async fn deliver(
@@ -1311,7 +1311,8 @@ pub(crate) async fn deliver(
     from: &Option<String>,
     recipients: &[String],
     raw_message: &[u8],
-) -> std::result::Result<Delivery, crate::error::BridgeError> {
+    may_send: &(dyn Fn() -> bool + Send + Sync),
+) -> std::result::Result<Option<Delivery>, crate::error::BridgeError> {
     let mut retried = false;
     loop {
         let (payload, access_token) = build_threaded_send_payload(
@@ -1327,8 +1328,11 @@ pub(crate) async fn deliver(
             stores_copy: crate::smtp::reply_thread::stores_sent_copy(&payload),
             is_sealed: is_sealed(&payload),
         };
+        if !may_send() {
+            return Ok(None);
+        }
         match client.send_mail(&access_token, &payload).await {
-            Ok(()) => return Ok(delivery),
+            Ok(()) => return Ok(Some(delivery)),
             Err(error)
                 if !retried && crate::crypto::internal_send::learn_self_copy_required(session, &error).await =>
             {

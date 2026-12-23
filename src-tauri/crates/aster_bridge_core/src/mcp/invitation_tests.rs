@@ -1015,3 +1015,22 @@ async fn blocks_cover_names_that_are_folded_inside_a_letter() {
         assert!(diary.sent().is_empty() && diary.stored().is_empty(), "{at}");
     }
 }
+
+#[tokio::test]
+async fn a_guest_invited_again_by_name_gets_a_newer_version_after_a_change() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", json!({}));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA]);
+    let guest = json!({"event_id": id, "people": [ROSA]});
+    diary.ok("send_invitation", guest.clone()).await;
+    diary.ok("save_event", json!({"event_id": id, "place": "Garden"})).await;
+    diary.ok("send_invitation", guest).await;
+    let files = files_in(&diary);
+    assert_eq!(files.len(), 2);
+    let versions: Vec<i64> = files
+        .iter()
+        .map(|(.., file)| if file.contains("\r\nSEQUENCE:") { sequence_in(file) } else { 0 })
+        .collect();
+    assert!(versions[1] > versions[0], "{versions:?}");
+}

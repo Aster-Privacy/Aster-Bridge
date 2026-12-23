@@ -27,6 +27,8 @@ use super::text::{after_escape, after_quoted, declarations, declare, in_pixels, 
 const MOST_WORK: usize = 2_000_000;
 const NARROWEST_SCREEN: f64 = 320.0;
 const LOWEST_SCREEN: f64 = 100.0;
+const LARGEST_SCREEN: f64 = 10_000.0;
+const DEEPEST_CONDITION: usize = 8;
 const OUTSIDE_LAYERS: usize = 0;
 const WIDELY_SUPPORTED_DISPLAYS: &[&str] = &[
     "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "contents",
@@ -404,37 +406,115 @@ impl Styles {
 }
 
 pub(super) fn is_for_screens(media: &str) -> bool {
-    let is_shown = |query: &str| {
-        let words: Vec<&str> = query.split_whitespace().collect();
-        words.join(" ").to_ascii_lowercase().split(" and ").enumerate().all(|(at, part)| {
-            at == 0 && matches!(part, "all" | "screen" | "only all" | "only screen") || is_true_on_any_screen(part)
-        })
+    media.trim().is_empty() || media.split(',').any(|query| on_every_screen(query) == Some(true))
+}
+
+fn on_every_screen(query: &str) -> Option<bool> {
+    let spaced = query.replace(')', ") ").to_ascii_lowercase();
+    let words: Vec<&str> = spaced.split_whitespace().collect();
+    let query = words.join(" ");
+    let (is_flipped, rest) = match query.strip_prefix("not ") {
+        Some(rest) => (true, rest),
+        None => (false, query.strip_prefix("only ").unwrap_or(&query)),
     };
-    media.trim().is_empty() || media.split(',').any(is_shown)
+    let parts = split_outside_brackets(rest, " and ");
+    let is_a_type = |text: &str| {
+        text.starts_with(|ch: char| ch.is_ascii_alphabetic())
+            && text.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-')
+            && !matches!(text, "not" | "only" | "and" | "or" | "layer")
+    };
+    if !is_a_type(parts[0]) {
+        return condition_on_every_screen(&query, 0);
+    }
+    let is_screen = Some(matches!(parts[0], "all" | "screen"));
+    let rest = parts[1..].iter().map(|part| group_on_every_screen(part, 0));
+    all_hold(std::iter::once(is_screen).chain(rest)).map(|holds| holds != is_flipped)
+}
+
+fn all_hold(parts: impl Iterator<Item = Option<bool>>) -> Option<bool> {
+    parts.fold(Some(true), |all, part| match (all, part) {
+        (Some(false), _) | (_, Some(false)) => Some(false),
+        (Some(true), Some(true)) => Some(true),
+        _ => None,
+    })
+}
+
+fn condition_on_every_screen(text: &str, depth: usize) -> Option<bool> {
+    if let Some(rest) = text.strip_prefix("not ") {
+        return group_on_every_screen(rest, depth).map(|holds| !holds);
+    }
+    let either = split_outside_brackets(text, " or ");
+    if either.len() > 1 {
+        let fails = either.iter().map(|part| group_on_every_screen(part, depth).map(|holds| !holds));
+        return all_hold(fails).map(|fails| !fails);
+    }
+    let parts = split_outside_brackets(text, " and ");
+    all_hold(parts.iter().map(|part| group_on_every_screen(part, depth)))
+}
+
+fn group_on_every_screen(text: &str, depth: usize) -> Option<bool> {
+    let inner = in_brackets(text)?.trim();
+    match inner.starts_with('(') || inner.starts_with("not ") {
+        true if depth < DEEPEST_CONDITION => condition_on_every_screen(inner, depth + 1),
+        true => None,
+        false => size_on_every_screen(inner),
+    }
+}
+
+fn split_outside_brackets<'a>(text: &'a str, separator: &str) -> Vec<&'a str> {
+    let mut parts = Vec::new();
+    let (mut from, mut depth) = (0, 0usize);
+    for (at, ch) in text.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth == 0 && at >= from && text[at..].starts_with(separator) => {
+                parts.push(&text[from..at]);
+                from = at + separator.len();
+            }
+            _ => {}
+        }
+    }
+    parts.push(&text[from..]);
+    parts
 }
 
 fn in_brackets(text: &str) -> Option<&str> {
     text.trim().strip_prefix('(')?.strip_suffix(')')
 }
 
-fn is_true_on_any_screen(condition: &str) -> bool {
-    let Some(condition) = in_brackets(condition) else {
-        return false;
+fn size_on_every_screen(condition: &str) -> Option<bool> {
+    let (name, value, is_least) = match condition.split_once(':') {
+        Some((name, value)) => match name.trim().split_once('-')? {
+            ("min", name) => (name, value, true),
+            ("max", name) => (name, value, false),
+            _ => return None,
+        },
+        None => {
+            let at = condition.find(['<', '>'])?;
+            let (left, right) = (condition[..at].trim(), condition[at + 1..].trim_start_matches('=').trim());
+            let is_more = condition[at..].starts_with('>');
+            match left.starts_with(|ch: char| ch.is_ascii_alphabetic()) {
+                true => (left, right, is_more),
+                false => (right, left, !is_more),
+            }
+        }
     };
-    let Some((name, value)) = condition.split_once(':').or_else(|| condition.split_once(">=")) else {
-        return false;
+    let smallest = match name.trim() {
+        "width" | "device-width" => NARROWEST_SCREEN,
+        "height" | "device-height" => LOWEST_SCREEN,
+        _ => return None,
     };
-    let is_range = !condition.contains(':');
-    let most = match (name.trim(), is_range) {
-        ("min-width" | "min-device-width", false) | ("width" | "device-width", true) => NARROWEST_SCREEN,
-        ("min-height" | "min-device-height", false) | ("height" | "device-height", true) => LOWEST_SCREEN,
-        _ => return false,
+    let size = match measure(value.trim())? {
+        (number, "") if number == 0.0 => 0.0,
+        (number, unit @ ("px" | "em" | "rem" | "pt" | "pc" | "in" | "cm" | "mm")) => in_pixels((number, unit)),
+        _ => return None,
     };
-    measure(value.trim()).is_some_and(|(number, unit)| match unit {
-        "" => number == 0.0,
-        "px" | "em" | "rem" | "pt" | "pc" | "in" | "cm" | "mm" => in_pixels((number, unit)) <= most,
-        _ => false,
-    })
+    match size {
+        size if size <= smallest => Some(is_least),
+        size if size > LARGEST_SCREEN => Some(!is_least),
+        _ => None,
+    }
 }
 
 fn is_supported(condition: &str) -> bool {

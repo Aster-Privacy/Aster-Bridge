@@ -25,7 +25,7 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{
-    event_id, explain, field, instant, local, moment, moved, not_saved, nothing_new, problem, quiet, rezoned,
+    event_id, explain, field, instant, local, moment, moved, not_in_the_second_pass, not_saved, nothing_new, problem, quiet, rezoned,
     title_of, trash_whole, untold, updated, Action, Answer, Args, CalendarStore, Desk, Details, Difference, Edit,
     Entry, Event, Job, Moment, Plan, Preconditions, Preview, Report, Stop, When, DAY_MS,
 };
@@ -364,6 +364,7 @@ fn move_series(members: &mut [Event], details: &Details, date: Date) -> Result<O
         (Some(zone), When::Times { .. }) => Zone::Named(zone),
         _ => from.clone(),
     };
+    not_in_the_second_pass(after, &to)?;
     let (by, longer) = match (date.when, after) {
         (When::Times { start: old, end: old_end }, When::Times { start: new, end: new_end }) => {
             (wall_ms(&to, new) - wall_ms(&from, old), (new_end - new) - (old_end - old))

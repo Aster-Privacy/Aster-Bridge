@@ -63,6 +63,7 @@ pub(super) struct Backend {
     refusal: Mutex<Option<(u16, Value)>>,
     fails_at: Mutex<Option<(&'static str, u16)>>,
     replies_lost: AtomicBool,
+    wants_copy_for: Mutex<Option<&'static str>>,
     slow: AtomicBool,
     unreachable: Mutex<String>,
     vacation: Mutex<Value>,
@@ -240,6 +241,13 @@ async fn answer(
         if status != 0 {
             let status = StatusCode::from_u16(status).unwrap();
             return (status, Json(json!({"error": "no"})));
+        }
+        if let Some(address) = backend.wants_copy_for.lock().unwrap().take() {
+            if let Some(then) = backend.after_change.lock().unwrap().take() {
+                then();
+            }
+            let error = json!({"code": "SELF_COPY_REQUIRED", "self_addresses": [address]});
+            return (StatusCode::BAD_REQUEST, Json(error));
         }
         if body["to"][0].as_str() == Some(backend.unreachable.lock().unwrap().as_str()) {
             return (StatusCode::BAD_REQUEST, Json(json!({"error": "no"})));
@@ -567,6 +575,10 @@ impl Office {
         let db = self.db.clone();
         let turn_off = move || apps::set_turned_on(&db, false).unwrap();
         *self.backend.after_change.lock().unwrap() = Some(Box::new(turn_off));
+    }
+
+    pub(super) fn server_wants_a_copy_for(&self, address: &'static str) {
+        *self.backend.wants_copy_for.lock().unwrap() = Some(address);
     }
 
     pub(super) fn after_one_change(&self, then: impl FnOnce() + Send + 'static) {
@@ -2278,4 +2290,27 @@ async fn a_change_under_way_ends_when_the_sign_in_does() {
     assert_eq!(office.contacts().len(), 2, "{}", reply.text);
     assert!(reply.text.contains("Deleted 1 of 3"), "{}", reply.text);
     assert!(reply.text.contains(SIGN_IN_AGAIN), "{}", reply.text);
+}
+
+#[tokio::test]
+async fn an_email_the_server_wants_again_goes_out_a_second_time() {
+    let office = office().await;
+    office.server_wants_a_copy_for("copy-one@aster.test");
+    let call = office.start("send_mail", hello());
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert!(reply.text.contains("Sent to"), "{}", reply.text);
+    assert_eq!(office.backend.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn an_email_the_server_wants_again_stays_unsent_once_access_ends() {
+    let office = office().await;
+    office.server_wants_a_copy_for("copy-two@aster.test");
+    office.access_ends_after_one_change();
+    let call = office.start("send_mail", hello());
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert_eq!(office.backend.sent().len(), 1, "{}", reply.text);
+    assert!(reply.text.contains("access ended"), "{}", reply.text);
 }

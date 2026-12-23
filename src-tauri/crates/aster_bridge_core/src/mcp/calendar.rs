@@ -284,6 +284,16 @@ fn local(ms: i64, zone: Tz) -> NaiveDateTime {
         .naive_local()
 }
 
+fn not_in_the_second_pass(when: When, zone: &ics::Zone) -> Result<(), Stop> {
+    match when {
+        When::Times { start, .. } if zone.instant_of(&zone.wall_of(start)) != start => explain(
+            "\"start\" happens twice that night, because the clocks go back, and this is the second time. A repeating \
+             event can't start then. Choose another start.",
+        ),
+        _ => Ok(()),
+    }
+}
+
 fn instant(time: NaiveDateTime, zone: Tz) -> i64 {
     zone.from_local_datetime(&time)
         .earliest()
@@ -722,11 +732,8 @@ fn add_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let place = written(&mut args, "place", TITLE_CHARS)?.unwrap_or_default();
     let notes = written(&mut args, "notes", NOTES_CHARS)?.unwrap_or_default();
     let rule = repeat_rule(&mut args, when, zone)?;
-    if rule.is_some() && matches!(when, When::Times { start, .. } if instant(local(start, zone), zone) != start) {
-        return explain(
-            "\"start\" happens twice that night, because the clocks go back, and this is the second time. A repeating \
-             event can't start then. Choose another start.",
-        );
+    if rule.is_some() {
+        not_in_the_second_pass(when, &ics::Zone::Named(zone))?;
     }
     let calendar = match args.text("calendar").map_err(Stop::Explain)? {
         Some(name) => chosen_calendar(desk, &name)?,

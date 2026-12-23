@@ -617,6 +617,8 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
         return explain("Nobody is on this event yet. To invite someone, give their address in \"people\".");
     }
     host.lead();
+    let before = attendees(&host.event);
+    let was_on_it = to.iter().any(|person| before.iter().any(|one| email_of(one) == *person));
     for person in &to {
         if !attendees(&host.event).into_iter().any(|one| email_of(one) == *person) {
             set_response(&mut host.event, person, "needs_action");
@@ -626,7 +628,7 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
     within_guest_limit(&guests)?;
     let told = told::people(desk.db, &host.version())?;
     let was_told = to.iter().any(|person| told.contains(person));
-    match (was_told, is_update) {
+    match (was_told || (was_on_it && !is_update), is_update) {
         (true, _) => host.set_sequence(sequence_of(&host.event) + 2),
         (false, true) => host.set_sequence(sequence_of(&host.event) + 1),
         (false, false) => {}

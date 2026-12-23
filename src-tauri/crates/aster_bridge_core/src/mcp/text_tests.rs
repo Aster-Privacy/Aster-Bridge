@@ -640,6 +640,18 @@ fn text_a_layered_or_always_true_rule_hides_is_left_out() {
         "<style>@supports (display:grid){.x{display:none}}</style><p class=\"x\">SECRET</p>",
         "<style>@supports (display: flex) and (position:absolute){.x{display:none}}</style><p class=\"x\">SECRET</p>",
         "<style media=\"screen and (min-width:1px)\">.x{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>@media not print{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media not all and (max-width:1px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (max-width:99999px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media screen and (max-width:99999px) and (min-width:1px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (width <= 99999px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (max-height:99999px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media not all and (min-width:99999px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media not speech, print{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style media=\"not print\">.x{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (min-width:1px) or (max-width:1px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (not (max-width:1px)){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (1px <= width){.x{display:none}}</style><p class=\"x\">SECRET</p>",
     ] {
         assert_eq!(from_html(hidden), "", "{hidden}");
         assert!(hides_text(hidden), "{hidden}");

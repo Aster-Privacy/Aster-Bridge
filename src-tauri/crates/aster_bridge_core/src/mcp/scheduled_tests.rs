@@ -523,3 +523,17 @@ async fn a_scheduled_email_that_was_not_sent_is_logged_as_no_emails() {
     assert!(office.sent().is_empty());
     assert_eq!(office.outcomes().last().unwrap(), &("send_mail".to_string(), 0, Outcome::Failed));
 }
+
+#[tokio::test]
+async fn a_scheduled_email_the_server_wants_again_stays_unsent_once_access_ends() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.server_wants_a_copy_for("copy-three@aster.test");
+    office.access_ends_after_one_change();
+    tick(&office, DUE).await;
+    assert_eq!(office.sent().len(), 1);
+    assert_eq!(notices(&office), 1);
+    office.access_returns();
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && text.contains("turned off"), "{text}");
+}

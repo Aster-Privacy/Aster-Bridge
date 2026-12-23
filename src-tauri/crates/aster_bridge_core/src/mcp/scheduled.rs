@@ -596,10 +596,16 @@ async fn settle(
     }
     let recipients = entry.letter.recipients();
     let sender = Some(from.clone());
-    let sent = smtp::send_via_api(&ctx.session, &ctx.client, &ctx.db, &sender, &recipients, &entry.raw).await;
+    let may_send = || is_running() && matches!(why_not(&ctx.db, entry, &own), Ok(None));
+    let sent =
+        smtp::deliver(&ctx.session, &ctx.client, &ctx.db, &sender, &recipients, &entry.raw, &may_send).await;
     Ok(match sent {
-        Ok(stores_copy) => {
-            if stores_copy {
+        Ok(None) => match why_not(&ctx.db, entry, &own)? {
+            Some(reason) => return stopped(&reason),
+            None => None,
+        },
+        Ok(Some(delivery)) => {
+            if delivery.stores_copy {
                 crate::imap::append::note_outgoing_message(&entry.raw);
             }
             Some(End::Sent)

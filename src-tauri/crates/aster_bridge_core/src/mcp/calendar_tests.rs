@@ -1451,3 +1451,25 @@ async fn many_slow_series_share_one_time_limit() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[tokio::test]
+async fn a_series_is_not_moved_into_the_second_pass_of_the_repeated_hour() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    let first = json!({"title": "Backup", "start": "2026-10-18T10:00:00+02:00", "end": "2026-10-18T10:30:00+02:00",
+                       "time_zone": "Europe/Berlin", "repeat": "weekly"});
+    diary.ok("save_event", first).await;
+    let id = diary.id_of("Backup").await;
+    let before = diary.stored();
+    let moved = |start: &str, end: &str, applies_to: &str| {
+        json!({"event_id": id, "applies_to": applies_to, "date": "2026-10-25", "start": start, "end": end,
+               "time_zone": "Europe/Berlin"})
+    };
+    for applies_to in ["every_date", "following"] {
+        let args = moved("2026-10-25T02:30:00+01:00", "2026-10-25T03:00:00+01:00", applies_to);
+        let reply = diary.refused("save_event", args).await;
+        assert!(reply.contains("happens twice"), "{reply}");
+        assert_eq!(diary.stored(), before);
+    }
+    diary.ok("save_event", moved("2026-10-25T02:30:00+02:00", "2026-10-25T03:00:00+01:00", "every_date")).await;
+}
