@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 use super::limits::{MAX_BLOB_EXDATES, MAX_WINDOW_RESULTS};
 use super::rrule::{
-    exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts, series_zone, Budget, Series,
+    displayed_starts, exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts,
+    series_zone, Budget, Series,
 };
 use super::write::{blob_rule, extra_object, max_ms, min_ms, normalize_identifier};
 
@@ -179,7 +180,7 @@ pub(crate) fn occurrences(members: &[&Map<String, Value>], range_start: i64, ran
             rule: &rule,
             exceptions: &exceptions,
         };
-        let expansion = occurrence_starts(
+        let expansion = displayed_starts(
             &series,
             &extra_keys,
             range_start,

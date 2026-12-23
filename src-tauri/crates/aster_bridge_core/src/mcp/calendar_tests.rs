@@ -529,6 +529,15 @@ async fn a_repeating_event_changes_only_when_the_dates_are_named() {
 }
 
 #[tokio::test]
+async fn a_monthly_event_from_the_31st_shows_the_dates_the_calendar_shows() {
+    let diary = diary().await;
+    let mut rent = series("Rent");
+    rent["recurrence"] = json!({"frequency": "monthly", "interval": 1, "count": 4, "until": null, "time_zone": "UTC"});
+    diary.add("Rent", "2025-12-31", rent);
+    assert_eq!(diary.dates("Rent").await, nine(&["2025-12-31", "2026-01-31", "2026-02-28", "2026-03-31"]));
+}
+
+#[tokio::test]
 async fn one_date_changes_and_keeps_every_other_detail() {
     let diary = diary().await;
     diary.mode(Mode::Automatic);
@@ -1214,4 +1223,82 @@ async fn details_of_changed_dates_are_marked_as_information() {
         assert!(said.starts_with(start) && !said.contains(PLANTED), "{text}");
         assert!(text.contains(PLANTED), "{text}");
     }
+}
+
+fn in_berlin() -> Value {
+    let mut yoga = series("Yoga");
+    yoga["recurrence"]["time_zone"] = json!("Europe/Berlin");
+    yoga["start_time_zone"] = json!("Europe/Berlin");
+    yoga["end_time_zone"] = json!("Europe/Berlin");
+    yoga["starts_at"] = json!("2026-03-02T14:00:00.000Z");
+    yoga["ends_at"] = json!("2026-03-02T15:00:00.000Z");
+    yoga
+}
+
+#[tokio::test]
+async fn a_new_time_zone_moves_the_later_dates_even_at_the_same_moment() {
+    for span in ["every_date", "following"] {
+        let diary = diary().await;
+        diary.mode(Mode::Automatic);
+        diary.add("Yoga", "2026-03-02", in_berlin());
+        let id = diary.id_of("Yoga").await;
+        let args = json!({"event_id": id, "applies_to": span, "date": "2026-03-09",
+                          "start": "2026-03-09T10:00", "end": "2026-03-09T11:00", "time_zone": "America/New_York"});
+        let text = diary.ok("save_event", args).await;
+        assert!(text.contains("Time zone") && text.contains("America/New_York"), "{text}");
+        let dates = diary.dates("Yoga").await;
+        assert_eq!(dates[1..], [
+            "2026-03-09 14:00 to 15:00",
+            "2026-03-16 14:00 to 15:00",
+            "2026-03-23 14:00 to 15:00",
+            "2026-03-30 14:00 to 15:00",
+            "2026-04-06 14:00 to 15:00",
+        ], "{span}");
+    }
+}
+
+#[tokio::test]
+async fn the_same_times_in_the_same_time_zone_change_nothing() {
+    let diary = diary().await;
+    diary.add("Yoga", "2026-03-02", in_berlin());
+    diary.add("Dentist", "2025-12-22", json!({}));
+    let id = diary.id_of("Yoga").await;
+    let before = diary.stored();
+    let args = json!({"event_id": id, "applies_to": "every_date", "date": "2026-03-30",
+                      "start": "2026-03-30T15:00", "end": "2026-03-30T16:00", "time_zone": "Europe/Berlin"});
+    let text = diary.ok("save_event", args).await;
+    assert!(text.contains("nothing changed"), "{text}");
+    let id = diary.id_of("Dentist").await;
+    let args = json!({"event_id": id, "start": "2025-12-22T09:00", "end": "2025-12-22T10:00", "time_zone": "UTC"});
+    let text = diary.ok("save_event", args).await;
+    assert!(text.contains("nothing changed"), "{text}");
+    assert_eq!(diary.stored(), before);
+}
+
+#[tokio::test]
+async fn one_event_or_one_date_takes_a_new_time_zone_at_the_same_moment() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    diary.add("Dentist", "2025-12-22", json!({"start_time_zone": "Europe/Berlin", "end_time_zone": "Europe/Berlin"}));
+    diary.add("Yoga", "2026-03-02", in_berlin());
+    let id = diary.id_of("Dentist").await;
+    let args = json!({"event_id": id, "start": "2025-12-22T04:00", "end": "2025-12-22T05:00", "time_zone": "America/New_York"});
+    let text = diary.ok("save_event", args.clone()).await;
+    assert!(text.contains("Time zone") && text.contains("Europe/Berlin"), "{text}");
+    let saved = diary.live().remove(0);
+    assert_eq!(saved["start_time_zone"], "America/New_York");
+    assert_eq!(saved["end_time_zone"], "America/New_York");
+    assert_eq!(saved["starts_at"], "2025-12-22T09:00:00.000Z");
+    let mut again = args;
+    again["title"] = json!("Dentist");
+    let text = diary.ok("save_event", again).await;
+    assert!(text.contains("nothing changed"), "{text}");
+
+    let id = diary.id_of("Yoga").await;
+    let args = json!({"event_id": id, "applies_to": "one_date", "date": "2026-03-16",
+                      "start": "2026-03-16T10:00", "end": "2026-03-16T11:00", "time_zone": "America/New_York"});
+    diary.ok("save_event", args).await;
+    let rows = diary.live();
+    let one = rows.iter().find(|row| row["starts_at"] == "2026-03-16T14:00:00.000Z").unwrap();
+    assert_eq!(one["start_time_zone"], "America/New_York");
 }

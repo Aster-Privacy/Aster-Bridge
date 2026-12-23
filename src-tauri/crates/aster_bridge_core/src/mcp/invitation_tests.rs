@@ -22,12 +22,13 @@ use std::time::Duration;
 
 use serde_json::{json, Value};
 
-use super::activity::Outcome;
+use super::activity::{self, Outcome};
+use super::apps;
 use super::blocks::{self, Target};
 use super::calendar_tests::{diary, Diary};
 use super::gateway::Reply;
 use super::people;
-use super::policy::Mode;
+use super::policy::{Action, MailContent, Mode, Recipients};
 use super::reading_tests::{outside_frames, Letter, LETTER, NOW};
 use crate::db::{CachedAttachment, ATTACHMENTS_FAILED};
 
@@ -817,4 +818,114 @@ async fn a_cancellation_that_reached_everyone_is_finished_after_access_ends() {
     diary.access_returns();
     let left = diary.ok("find_events", json!({"query": "party"})).await;
     assert!(left.contains("No events"), "{left}");
+}
+
+fn told(diary: &Diary) -> Vec<String> {
+    diary.sent().iter().map(|one| one["to"][0].as_str().unwrap().to_string()).collect()
+}
+
+async fn cut_short_party(people: Value) -> (Diary, Value) {
+    let diary = diary().await;
+    let guests = [(ROSA, "accepted"), ("lee@else.test", "accepted"), ("kim@else.test", "accepted")];
+    diary.add("Party", "2025-12-22", party(&guests));
+    let args = json!({"event_id": diary.id_of("Party").await, "people": people});
+    trust(&diary, &[ROSA, "lee@else.test", "kim@else.test"]);
+    diary.access_ends_after_one_change();
+    assert!(finish(diary.start("cancel_invitation", args.clone())).await.failed);
+    diary.access_returns();
+    assert_eq!(told(&diary), [ROSA]);
+    (diary, args)
+}
+
+#[tokio::test]
+async fn repeating_a_cancellation_that_was_cut_short_emails_only_the_rest() {
+    let (diary, args) = cut_short_party(json!([])).await;
+    let text = diary.ok("cancel_invitation", args).await;
+    assert_eq!(told(&diary), [ROSA, "lee@else.test", "kim@else.test"]);
+    assert!(text.contains("Already told: rosa@friends.test.") && text.contains("in the trash"), "{text}");
+    let left = diary.ok("find_events", json!({"query": "party"})).await;
+    assert!(left.contains("No events"), "{left}");
+
+    let (diary, args) = cut_short_party(json!([ROSA, "lee@else.test"])).await;
+    diary.ok("cancel_invitation", args).await;
+    assert_eq!(told(&diary), [ROSA, "lee@else.test"]);
+    let party = diary.named("Party")["attendees"].to_string();
+    assert!(party.contains("kim@else.test") && !party.contains(ROSA) && !party.contains("lee@else.test"), "{party}");
+}
+
+#[tokio::test]
+async fn a_cancellation_with_nobody_left_to_tell_is_finished_without_an_email() {
+    let (diary, mut args) = cut_short_party(json!([])).await;
+    args["people"] = json!([ROSA]);
+    let text = diary.ok("cancel_invitation", args).await;
+    assert_eq!(told(&diary), [ROSA]);
+    assert!(text.contains("no longer on the event"), "{text}");
+    let party = diary.named("Party")["attendees"].to_string();
+    assert!(party.contains("lee@else.test") && !party.contains(ROSA), "{party}");
+}
+
+#[tokio::test]
+async fn people_are_told_again_when_the_event_changed_in_between() {
+    let (diary, args) = cut_short_party(json!([])).await;
+    let change = json!({"event_id": args["event_id"], "place": "Harbor Hall"});
+    diary.ok("save_event", change).await;
+    diary.ok("cancel_invitation", args).await;
+    assert_eq!(told(&diary), [ROSA, ROSA, "lee@else.test", "kim@else.test"]);
+}
+
+#[tokio::test]
+async fn the_question_about_a_repeated_cancellation_names_who_was_already_told() {
+    let (diary, args) = cut_short_party(json!([])).await;
+    diary.mode(Mode::AskFirst);
+    people::forget(&diary.db, &diary.app_id, "lee@else.test").unwrap();
+    let call = diary.start("cancel_invitation", args);
+    let question = diary.reply_to_question(true, false).await.to_string();
+    assert!(question.contains("Already told"), "{question}");
+    assert!(!finish(call).await.failed);
+    assert_eq!(told(&diary), [ROSA, "lee@else.test", "kim@else.test"]);
+}
+
+#[tokio::test]
+async fn the_log_counts_the_emails_that_went_out() {
+    let (diary, _) = cut_short_party(json!([])).await;
+    assert_eq!(diary.outcomes().last().unwrap(), &("send_mail".to_string(), 1, Outcome::Failed));
+
+    let diary = self::diary().await;
+    diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), ("lee@else.test", "accepted")]));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA, "lee@else.test"]);
+    diary.fail_sends(400);
+    diary.refused("cancel_invitation", json!({"event_id": id})).await;
+    assert_eq!(diary.outcomes().last().unwrap(), &("send_mail".to_string(), 0, Outcome::Failed));
+}
+
+#[tokio::test]
+async fn one_call_with_more_emails_than_usual_asks_once_before_it_sends() {
+    let diary = diary().await;
+    let guests: Vec<String> = (0..26).map(|at| format!("guest{at}@else.test")).collect();
+    let listed: Vec<(&str, &str)> = guests.iter().map(|guest| (guest.as_str(), "accepted")).collect();
+    diary.add("Party", "2025-12-22", party(&listed));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &guests.iter().map(String::as_str).collect::<Vec<_>>());
+    let call = diary.start("cancel_invitation", json!({"event_id": id}));
+    diary.reply_to_question(false, false).await;
+    assert!(finish(call).await.failed);
+    assert!(diary.sent().is_empty());
+}
+
+#[tokio::test]
+async fn a_yes_to_the_call_that_goes_over_starts_the_count_again() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), ("lee@else.test", "accepted")]));
+    diary.add("Dinner", "2025-12-23", party(&[(ROSA, "accepted")]));
+    let (party, dinner) = (diary.id_of("Party").await, diary.id_of("Dinner").await);
+    trust(&diary, &[ROSA, "lee@else.test"]);
+    let app = apps::list(&diary.db).unwrap().remove(0);
+    let send = Action::SendMail(Recipients::AllKnown, MailContent::Written);
+    activity::record(&diary.db, &app, send, 24, Outcome::Done, NOW).unwrap();
+    let call = diary.start("cancel_invitation", json!({"event_id": party}));
+    diary.reply_to_question(true, false).await;
+    assert!(!finish(call).await.failed);
+    assert_eq!(diary.sent().len(), 2);
+    diary.ok("cancel_invitation", json!({"event_id": dinner})).await;
 }

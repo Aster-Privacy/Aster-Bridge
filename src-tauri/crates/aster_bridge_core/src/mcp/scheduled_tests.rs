@@ -513,3 +513,13 @@ async fn a_scheduled_email_is_kept_when_the_sign_in_ends_during_the_check() {
     assert_eq!(state, "waiting");
     assert!(office.sent().is_empty());
 }
+
+#[tokio::test]
+async fn a_scheduled_email_that_was_not_sent_is_logged_as_no_emails() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.mode(Mode::ReadOnly);
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+    assert_eq!(office.outcomes().last().unwrap(), &("send_mail".to_string(), 0, Outcome::Failed));
+}

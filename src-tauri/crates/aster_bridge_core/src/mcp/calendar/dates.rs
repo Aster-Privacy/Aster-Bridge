@@ -20,13 +20,14 @@
 use std::collections::BTreeSet;
 
 use chrono::{NaiveDate, NaiveTime};
+use chrono_tz::Tz;
 use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 use super::{
-    event_id, explain, field, instant, local, moment, moved, not_saved, nothing_new, problem, quiet, title_of,
-    trash_whole, untold, updated, Action, Answer, Args, CalendarStore, Desk, Details, Difference, Edit, Entry, Event,
-    Job, Moment, Plan, Preconditions, Preview, Report, Stop, When, DAY_MS,
+    event_id, explain, field, instant, local, moment, moved, not_saved, nothing_new, problem, quiet, rezoned,
+    title_of, trash_whole, untold, updated, Action, Answer, Args, CalendarStore, Desk, Details, Difference, Edit,
+    Entry, Event, Job, Moment, Plan, Preconditions, Preview, Report, Stop, When, DAY_MS,
 };
 use crate::calendar::cache::derived_name;
 use crate::calendar::store::Revision;
@@ -309,7 +310,7 @@ fn started_at(master: &Event, original: i64) -> Option<Event> {
         };
         let mut budget = ics::Budget::new();
         let from = series.start_ms - DAY_MS;
-        let past = ics::occurrence_starts(&series, &BTreeSet::new(), from, original, &mut budget, MOST_DATES);
+        let past = ics::displayed_starts(&series, &BTreeSet::new(), from, original, &mut budget, MOST_DATES);
         let gone = past.starts.iter().filter(|start| **start < original).count();
         let left = count - i64::try_from(gone).ok()?;
         rule_mut(&mut tail)?.insert("count".to_string(), json!(left.max(1)));
@@ -335,9 +336,23 @@ fn shift_times(values: &mut Value, shift: &Shift) {
     }
 }
 
+fn new_zone_of(master: &Event, details: &Details, when: When) -> Option<Tz> {
+    let zone = details.zone.filter(|_| matches!(when, When::Times { .. }))?;
+    let is_same = matches!(zone_of(master), Some(Zone::Named(old)) if old == zone);
+    (!is_same).then_some(zone)
+}
+
+fn zone_name(zone: &Zone) -> String {
+    match zone {
+        Zone::Named(zone) => zone.name().to_string(),
+        Zone::Custom(_) => "Custom".to_string(),
+    }
+}
+
 fn move_series(members: &mut [Event], details: &Details, date: Date) -> Result<Option<(Shift, Difference)>, Stop> {
     let after = details.new_when(date.when)?;
-    if after == date.when {
+    let new_zone = new_zone_of(&members[0], details, after);
+    if after == date.when && new_zone.is_none() {
         return Ok(None);
     }
     let (Some(from), Some(start), Some(end)) =
@@ -406,7 +421,11 @@ fn move_series(members: &mut [Event], details: &Details, date: Date) -> Result<O
             member.insert("recurrence_id".to_string(), json!(ics::format_iso(shift.to(original))));
         }
     }
-    Ok(Some((shift, moved(date.when, after))))
+    let change = match new_zone {
+        Some(zone) if after == date.when => rezoned(zone_name(&shift.from), zone),
+        _ => moved(date.when, after),
+    };
+    Ok(Some((shift, change)))
 }
 
 fn series_starts(members: &[Event], from: i64, to: i64) -> Option<Vec<i64>> {

@@ -801,18 +801,18 @@ fn only_a_burst_of_sends_is_unusual() {
     let send = Action::SendMail(Recipients::AllKnown, MailContent::Written);
     for i in 0..25 {
         assert_eq!(
-            activity::pace(&db, &a.id, send, 1000 + i).unwrap(),
+            activity::pace(&db, &a.id, send, 1, 1000 + i).unwrap(),
             Pace::Usual,
             "{i}"
         );
         activity::record(&db, &a, send, 1, Outcome::Done, 1000 + i).unwrap();
     }
     assert_eq!(
-        activity::pace(&db, &a.id, send, 1030).unwrap(),
+        activity::pace(&db, &a.id, send, 1, 1030).unwrap(),
         Pace::Unusual
     );
-    assert_eq!(activity::pace(&db, &b.id, send, 1030).unwrap(), Pace::Usual);
-    assert_eq!(activity::pace(&db, &a.id, send, 1700).unwrap(), Pace::Usual);
+    assert_eq!(activity::pace(&db, &b.id, send, 1, 1030).unwrap(), Pace::Usual);
+    assert_eq!(activity::pace(&db, &a.id, send, 1, 1700).unwrap(), Pace::Usual);
 }
 
 #[test]
@@ -823,7 +823,7 @@ fn tidying_thousands_of_messages_is_never_unusual() {
         activity::record(&db, &a, Action::TrashMail, 500, Outcome::Done, 1000 + i).unwrap();
     }
     assert_eq!(
-        activity::pace(&db, &a.id, Action::TrashMail, 1060).unwrap(),
+        activity::pace(&db, &a.id, Action::TrashMail, 1, 1060).unwrap(),
         Pace::Usual
     );
     assert_eq!(
@@ -831,6 +831,7 @@ fn tidying_thousands_of_messages_is_never_unusual() {
             &db,
             &a.id,
             Action::SendMail(Recipients::AllKnown, MailContent::Written),
+            1,
             1060
         )
         .unwrap(),
@@ -847,16 +848,16 @@ fn approving_a_burst_once_lets_the_work_continue() {
         activity::record(&db, &a, send, 1, Outcome::Done, 1000).unwrap();
     }
     assert_eq!(
-        activity::pace(&db, &a.id, send, 1001).unwrap(),
+        activity::pace(&db, &a.id, send, 1, 1001).unwrap(),
         Pace::Unusual
     );
     activity::record(&db, &a, Action::DeleteForever, 1, Outcome::Approved, 1002).unwrap();
     assert_eq!(
-        activity::pace(&db, &a.id, send, 1003).unwrap(),
+        activity::pace(&db, &a.id, send, 1, 1003).unwrap(),
         Pace::Unusual
     );
     activity::record(&db, &a, send, 1, Outcome::Approved, 1004).unwrap();
-    assert_eq!(activity::pace(&db, &a.id, send, 1005).unwrap(), Pace::Usual);
+    assert_eq!(activity::pace(&db, &a.id, send, 1, 1005).unwrap(), Pace::Usual);
 }
 
 #[test]
@@ -872,7 +873,7 @@ fn refused_sends_do_not_count_toward_a_burst() {
         };
         activity::record(&db, &a, send, 1, outcome, 1000).unwrap();
     }
-    assert_eq!(activity::pace(&db, &a.id, send, 1001).unwrap(), Pace::Usual);
+    assert_eq!(activity::pace(&db, &a.id, send, 1, 1001).unwrap(), Pace::Usual);
 }
 
 #[test]
@@ -1026,5 +1027,25 @@ fn ordinary_numbers_are_not_codes_in_any_language() {
         "Twój kod daje rabat, zapłacisz 1299 zł",
     ] {
         assert!(!blocks::looks_like_code("Hello", text), "{text}");
+    }
+}
+
+#[test]
+fn a_burst_counts_emails_and_not_calls() {
+    let send = Action::SendMail(Recipients::AllKnown, MailContent::Written);
+    for (rows, expected) in [
+        (vec![(20, Outcome::Done), (4, Outcome::Failed)], Pace::Usual),
+        (vec![(20, Outcome::Done), (5, Outcome::Failed)], Pace::Unusual),
+        (vec![(0, Outcome::Done); 25], Pace::Unusual),
+        (vec![(0, Outcome::Failed); 40], Pace::Usual),
+        (vec![(40, Outcome::Declined), (40, Outcome::Expired), (40, Outcome::Blocked)], Pace::Usual),
+        (vec![(40, Outcome::Done), (40, Outcome::Approved), (24, Outcome::Done)], Pace::Usual),
+    ] {
+        let (_dir, db) = open_db();
+        let a = app(&db, "Claude");
+        for (items, outcome) in &rows {
+            activity::record(&db, &a, send, *items, *outcome, 1000).unwrap();
+        }
+        assert_eq!(activity::pace(&db, &a.id, send, 1, 1001).unwrap(), expected, "{rows:?}");
     }
 }
