@@ -575,10 +575,10 @@ fn holds_code(text: &str) -> bool {
 pub fn looks_like_code(subject: &str, body: &str) -> bool {
     let raw = format!("{subject}\n{body}");
     let text = seen_text(&raw);
+    let in_words = |text: &str| ["", " "].iter().any(|gap| holds_code(&without_tags(text, gap)));
     holds_code(&text)
-        || (raw.contains('&') && holds_code(&without_tags(&seen_text(&super::text::decode(&raw)), "")))
-        || (text.contains('<')
-            && (holds_code(&without_tags(&text, "")) || holds_code(&without_tags(&text, " "))))
+        || (text.contains('<') && in_words(&text))
+        || (raw.contains('&') && in_words(&seen_text(&super::text::decode(&raw))))
 }
 
 fn with_subfolders(

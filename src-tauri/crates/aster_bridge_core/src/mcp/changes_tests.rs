@@ -1593,8 +1593,11 @@ async fn a_file_swapped_under_the_same_name_is_not_sent() {
 #[tokio::test]
 async fn a_draft_with_hidden_text_says_so_before_it_is_sent() {
     let office = office().await;
+    let complex = super::reading_tests::a_page_too_complex_to_check();
     for (body, is_noted) in [
+        (complex.as_str(), true),
         ("<p>Hi</p><div style=\"display:none\">The codes are 1234</div>", true),
+        ("<style>.w p{display:none}</style><p>Hi</p><div class=\"w\"><p>The codes are 1234</p></div>", true),
         ("<style>p{color:red}</style><p>Hi</p><div style=\"display:none\"> &nbsp;&#8203; </div>", false),
     ] {
         office.put_with(Letter { id: "d1", folder: "drafts", body, ..LETTER }, json!({"is_html": true}));

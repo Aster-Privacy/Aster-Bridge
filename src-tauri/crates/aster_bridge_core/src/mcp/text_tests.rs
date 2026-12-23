@@ -536,7 +536,7 @@ fn text_a_style_rule_leaves_in_view_is_kept() {
         "<style>@media (max-width:600px){.x{display:none}.y{color:red}}</style><div class=\"x\">SEEN</div>",
         "<style media=\"print\">.x{display:none}</style><div class=\"x\">SEEN</div>",
         "<style type=\"text/plain\">.x{display:none}</style><div class=\"x\">SEEN</div>",
-        "<style>.y .x,.y>.x,.x:hover,.x::before,[class=x]{display:none}</style><div class=\"x\">SEEN</div>",
+        "<style>.y .x,.y>.x,.x:hover,.x::before,.y+.x,.y~.x{display:none}</style><div class=\"x\">SEEN</div>",
         "<style>:not(.y,.x,.z){display:none}</style><div class=\"x\">SEEN</div>",
         "<style>.x,{display:none}</style><div class=\"x\">SEEN</div>",
         "<style>.x.y{display:none}</style><div class=\"x\">SEEN</div>",
@@ -557,6 +557,133 @@ fn text_a_style_rule_leaves_in_view_is_kept() {
         assert_eq!(from_html(shown), "SEEN", "{shown}");
         assert!(!hides_text(shown), "{shown}");
     }
+}
+
+#[test]
+fn text_hidden_by_where_it_sits_is_left_out() {
+    for hidden in [
+        "<style>.w p{display:none}</style><div class=\"w\"><p>SECRET</p></div>",
+        "<style>.w p{display:none}</style><div class=\"w\"><div><b><p>SECRET</p></b></div></div>",
+        "<style>.w>p{display:none}</style><div class=\"w\"><p>SECRET</p></div>",
+        "<style>.a  >  .b .c{display:none}</style><i class=\"a\"><b class=\"b\"><u><s class=\"c\">SECRET</s></u></b></i>",
+        "<style>.a>.b .c{display:none}</style><div class=\"a\"><div class=\"b\"><div class=\"b\"><p class=\"c\">SECRET</p></div></div></div>",
+        "<style>body p{display:none}</style><p>SECRET</p>",
+        "<style>html>body>p{display:none}</style><body><p>SECRET</p></body>",
+        "<style>html>body>p{display:none}</style><html><body><p>SECRET</p></body></html>",
+        "<style>table>tbody>tr>td{display:none}</style><table><tr><td>SECRET</td></tr></table>",
+        "<style>div *{display:none}</style><div><p>SECRET</p></div>",
+        "<style>.w p{display:none}p{display:block}</style><div class=\"w\"><p>SECRET</p></div>",
+        "<style>[class=x]{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>p[data-a]{display:none}</style><p data-a>SECRET</p>",
+        "<style>p[title=\"a, b > c\"]{display:none}</style><p title=\"a, b > c\">SECRET</p>",
+        "<style>[class~='x'],[id^=never]{display:none}</style><p class=\"y x\">SECRET</p>",
+        "<style>[id^=ab][id$=ef][id*=cd]{display:none}</style><p id=\"abcdef\">SECRET</p>",
+        "<style>[lang|=en]{display:none}</style><p lang=\"en-US\">SECRET</p>",
+        "<style>@media screen{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media all{.y{color:red}.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@MEDIA Only  Screen {.w p{display:none}}</style><div class=\"w\"><p>SECRET</p></div>",
+        "<style>@media print, screen{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media{@media screen{.x{display:none}}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media screen{.y{color:red} junk}.x{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>@media screen{@media print{.x{display:block}}}.x{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style media=\"print, screen\">.x{display:none}</style><p class=\"x\">SECRET</p>",
+    ] {
+        assert_eq!(from_html(hidden), "", "{hidden}");
+        assert!(hides_text(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn text_a_rule_for_another_place_would_hide_is_kept() {
+    for shown in [
+        "<style>.w p{display:none}</style><div class=\"w\"></div><p>SEEN</p>",
+        "<style>.w p{display:none}</style><p class=\"w\">SEEN</p>",
+        "<style>.w>p{display:none}</style><div class=\"w\"><div><p>SEEN</p></div></div>",
+        "<style>.a>.b .c{display:none}</style><div class=\"a\"><div><div class=\"b\"><p class=\"c\">SEEN</p></div></div></div>",
+        "<style>table>tr{display:none}</style><table><tr><td>SEEN</td></tr></table>",
+        "<style>p{display:none}.w p{display:block}</style><div class=\"w\"><p>SEEN</p></div>",
+        "<style>.w p{display:none}.w .x{display:block}</style><div class=\"w\"><p class=\"x\">SEEN</p></div>",
+        "<style>.x{display:none}@media screen{.x{display:block}}</style><p class=\"x\">SEEN</p>",
+        "<style>[class=x]{display:none}</style><p class=\"x y\">SEEN</p>",
+        "<style>[id^=\"\"],[id*=\"\"],[id$=\"\"]{display:none}</style><p id=\"a\">SEEN</p>",
+        "<style>[id=a{display:none}</style><p id=\"a\">SEEN</p>",
+        "<style>@media only screen and (max-width:600px){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media screen and (prefers-color-scheme:dark){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media not all{.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media screen{@media print{.x{display:none}}}</style><p class=\"x\">SEEN</p>",
+        "<style>}.x{display:none}</style><p class=\"x\">SEEN</p>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn harmless_rules_do_not_wear_out_the_check() {
+    for rule in [".x{font-family:serif}", ".x{padding:0;border:0}", ".y .x{display:none}", ".z{display:none}"] {
+        let html = format!(
+            "<style>{}.h{{display:none}}</style>{}<p class=\"h\">SECRET</p>",
+            rule.repeat(if rule.starts_with(".y") { 100 } else { 5_000 }),
+            "<p class=\"x\">a</p>".repeat(1_000)
+        );
+        let shown = from_html(&html);
+        assert!(shown.starts_with("a\n\na") && !shown.contains("SECRET"), "{rule}");
+        assert!(hides_text(&html), "{rule}");
+    }
+}
+
+#[test]
+fn a_newsletter_keeps_everything_its_reader_sees() {
+    let html = "<!DOCTYPE html><html><head><title>News</title><style type=\"text/css\">\
+        body,table,td,a{-webkit-text-size-adjust:100%}table{border-collapse:collapse!important}\
+        body{margin:0;padding:0;width:100%!important}*{box-sizing:border-box}\
+        .preheader{display:none!important;visibility:hidden;opacity:0;height:0;width:0;max-height:0;overflow:hidden}\
+        .mobile-only{display:none;max-height:0;overflow:hidden}#outlook a{padding:0}\
+        a[x-apple-data-detectors]{color:inherit!important;font-size:inherit!important}\
+        div[style*=\"margin: 16px 0;\"]{margin:0!important}u + #body a{color:inherit}\
+        .content td{font-size:0;padding:10px}.content td p{font-size:16px;line-height:24px;color:#333}\
+        .button a{color:#ffffff;display:inline-block}\
+        @media only screen and (max-width:600px){.desktop-only{display:none!important}\
+        .mobile-only{display:block!important;max-height:none!important}.content p{font-size:0}}\
+        @media screen{@font-face{font-family:'Lato';src:url(https://x.test/a.woff)}}\
+        @media (prefers-color-scheme:dark){.light{display:none}}</style>\
+        <!--[if mso]><style>.content p{display:none}</style><![endif]--></head>\
+        <body id=\"body\"><div class=\"preheader\">Peek inside</div>\
+        <!--[if mso]><table><tr><td>Outlook copy</td></tr></table><![endif]-->\
+        <![if !mso]><table class=\"content\"><tr><td><p class=\"desktop-only\">Spring sale</p>\
+        <p class=\"mobile-only\">Spring sale, small</p><p class=\"light\">Shoes from 20 EUR</p>\
+        </td></tr></table><![endif]><div class=\"button\"><a href=\"https://x.test\">Shop now</a></div></body></html>";
+    assert_eq!(from_html(html), "Spring sale\n\nShoes from 20 EUR\n\nShop now (https://x.test)");
+    assert!(hides_text(html));
+}
+
+#[test]
+fn a_receipt_built_from_columns_keeps_its_text() {
+    let html = "<html><head><style>#outlook a{padding:0}.ExternalClass,.ExternalClass p{line-height:100%}\
+        p{display:block;margin:13px 0}</style><style type=\"text/css\">\
+        @media only screen and (min-width:480px){.column{width:50%!important;max-width:50%}}</style>\
+        <style media=\"screen and (min-width:480px)\">.moz-text-html .column{width:50%!important}</style>\
+        <style>@media only screen and (max-width:479px){table.full,td.full{width:100%!important}.hide{display:none}}\
+        .footer table td{color:#999999}.footer .spacer{font-size:0;line-height:0}</style></head>\
+        <body style=\"word-spacing:normal\"><div style=\"display:none;font-size:1px;max-height:0\">Your receipt&#847;&zwnj;&nbsp;</div>\
+        <div style=\"font-size:0;text-align:left\" class=\"column\"><table><tbody><tr><td>\
+        <div class=\"hide\" style=\"font-size:13px\">Order 10021</div></td></tr></tbody></table></div>\
+        <div class=\"footer\"><table><tr><td class=\"spacer\">&nbsp;</td></tr><tr><td>Thank you</td></tr></table></div></body></html>";
+    assert_eq!(from_html(html), "Order 10021\nThank you");
+}
+
+#[test]
+fn a_long_value_is_measured_once() {
+    let time = |value: &str, count: usize| {
+        let html = format!("<style>p{{transform:{value}}}</style>{}", "<p>a</p>".repeat(count));
+        let started = std::time::Instant::now();
+        assert!(from_html(&html).starts_with('a'));
+        started.elapsed()
+    };
+    let long = "rotate(1deg) ".repeat(8_000);
+    let apart = time(&long, 1) + time("rotate(1deg)", 1_500);
+    let together = time(&long, 1_500);
+    assert!(together < apart * 10 + std::time::Duration::from_millis(200), "{together:?} {apart:?}");
 }
 
 #[test]
@@ -608,7 +735,7 @@ fn hostile_styles_are_quick_to_read() {
         (rules(&|at| format!(".x{at}{{color:red}}")), format!("<p class=\"{names}\">a</p>").repeat(20)),
         (format!(".x{{{}}}", rules(&|at| format!("--a{at}:b;"))), many.clone()),
         (format!("{}{{color:red}}", ".x".repeat(20_000)), many.clone()),
-        (format!("{}{{color:red}}", ".x,".repeat(20_000)), many),
+        (format!("{}{{color:red}}", ".x,".repeat(20_000)), many.clone()),
         ("/*".repeat(20_000), String::new()),
         ("{".repeat(40_000), String::new()),
         ("a{b{".repeat(20_000), String::new()),
@@ -617,6 +744,17 @@ fn hostile_styles_are_quick_to_read() {
         ("\\".repeat(40_000), String::new()),
         ("<!--".repeat(20_000), String::new()),
         ("@media{".repeat(20_000), String::new()),
+        ("@media screen{".repeat(20_000), String::new()),
+        ("@media screen{a}".repeat(20_000), String::new()),
+        (format!("{}{{color:red}}", ".x ".repeat(20_000)), many.clone()),
+        (format!("{}{{color:red}}", "p>".repeat(20_000) + "p"), "<p><b>".repeat(5_000)),
+        (rules(&|at| format!("[class*=x{at}]{{color:red}}")), format!("<p class=\"{names}\">a</p>").repeat(20)),
+        (format!("p{{transform:{}}}", "rotate(1deg) ".repeat(8_000)), "<p>a</p>".repeat(1_500)),
+        (String::new(), format!("<p style=\"transform:{}\">a</p>", "rotate(1deg) ".repeat(40_000))),
+        (
+            rules(&|_| ".x{color:red}".to_string()),
+            format!("{}{}", "<b class=\"x\" hidden>".repeat(8), "<i><u></i>".repeat(5_000)),
+        ),
     ] {
         from_html(&format!("<style>{style}</style>{body}"));
     }

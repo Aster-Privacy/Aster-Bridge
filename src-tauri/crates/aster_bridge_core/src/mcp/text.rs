@@ -21,7 +21,7 @@ use std::collections::HashMap;
 
 use mail_parser::decoders::html::add_html_token;
 
-use super::styles::Styles;
+use super::styles::{self, Styles};
 use crate::address::split_address_list;
 use crate::auth::app_passwords::is_hidden_format_char;
 use crate::jmap::preview::{entity_len, find_closing_tag, tag_end, tag_name};
@@ -397,29 +397,133 @@ fn style_parts(style: &str) -> Vec<String> {
     parts
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, PartialEq)]
+enum Meaning {
+    Plain,
+    Hides,
+    Shows,
+    Follows,
+    Resets,
+    Placed,
+    Shifted,
+    TakesTextShape,
+    KeepsLines,
+}
+
+#[derive(Clone, Copy)]
 pub(super) struct Declared {
-    value: String,
+    meaning: Meaning,
     important: bool,
     pub(super) valid: bool,
 }
 
-pub(super) type Declarations = HashMap<String, Declared>;
+pub(super) type Declarations = HashMap<&'static str, Declared>;
 
-pub(super) fn declare(found: &mut Declarations, name: &str, new: &Declared) {
+const TOLD_APART: &[&str] = &[
+    "-webkit-background-clip", "-webkit-text-fill-color", "-webkit-text-stroke", "background", "background-clip",
+    "background-color", "background-image", "bottom", "clip", "clip-path", "color", "content-visibility", "display",
+    "filter", "font-size", "height", "left", "line-height", "margin-bottom", "margin-left", "margin-right",
+    "margin-top", "max-height", "max-width", "opacity", "overflow", "overflow-x", "overflow-y", "position", "right",
+    "rotate", "scale", "text-indent", "text-shadow", "top", "transform", "translate", "visibility", "white-space",
+    "width", "zoom",
+];
+
+impl Meaning {
+    fn of(name: &str, value: &str, valid: bool) -> Self {
+        let hides = match name {
+            "color" => return if valid { Self::of_color(value) } else { Self::Resets },
+            "-webkit-text-fill-color" => return if valid { Self::of_fill(value) } else { Self::Follows },
+            "background" | "background-clip" | "-webkit-background-clip" if words(value).contains(&"text") => {
+                return Self::TakesTextShape;
+            }
+            "background" | "background-color" | "background-image" => return Self::shows_if(is_set(value)),
+            "text-shadow" | "-webkit-text-stroke" => {
+                return Self::shows_if(is_set(value) && !value.contains("transparent"));
+            }
+            "white-space" if matches!(value, "pre" | "pre-wrap" | "break-spaces") => return Self::KeepsLines,
+            "position" => {
+                return match value {
+                    "absolute" | "fixed" => Self::Placed,
+                    "relative" => Self::Shifted,
+                    _ => Self::Plain,
+                };
+            }
+            "visibility" if value == "visible" => return Self::Shows,
+            "visibility" => matches!(value, "hidden" | "collapse"),
+            "font-size" if !is_unreadable(value) => {
+                let follows_parent = !valid
+                    || matches!(value, "inherit" | "unset" | "smaller" | "larger")
+                    || value.ends_with('%')
+                    || is_em(value);
+                return if follows_parent { Self::Follows } else { Self::Shows };
+            }
+            "font-size" => true,
+            "height" | "max-height" | "width" | "max-width" => has_no_length(value),
+            "line-height" => has_no_line(value),
+            "overflow" | "overflow-x" | "overflow-y" => value.contains("hidden") || value.contains("clip"),
+            "text-indent" | "top" | "right" | "bottom" | "left" => is_far_off(value),
+            "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => is_far_margin(value),
+            "clip" => is_clipped_away(value),
+            "clip-path" => is_cut_away(value),
+            "transform" => is_moved_away(value),
+            "translate" => words(value).into_iter().take(2).any(is_far_off),
+            "scale" => words(value).into_iter().take(2).any(is_squashed),
+            "zoom" => is_squashed(value),
+            "rotate" => is_turned_away(value),
+            "display" => value == "none",
+            "content-visibility" => value == "hidden",
+            "opacity" => is_see_through(value),
+            "filter" => functions(value)
+                .into_iter()
+                .any(|(name, amount)| name == "opacity" && is_see_through(amount.trim())),
+            _ => false,
+        };
+        if hides { Self::Hides } else { Self::Plain }
+    }
+
+    fn of_color(value: &str) -> Self {
+        match value {
+            "inherit" | "unset" | "currentcolor" => Self::Follows,
+            "" | "revert" | "revert-layer" => Self::Resets,
+            color if is_clear(color) => Self::Hides,
+            _ => Self::Shows,
+        }
+    }
+
+    fn of_fill(value: &str) -> Self {
+        match value {
+            "" | "inherit" | "unset" | "revert" | "revert-layer" => Self::Follows,
+            "initial" | "currentcolor" => Self::Resets,
+            color if is_clear(color) => Self::Hides,
+            _ => Self::Shows,
+        }
+    }
+
+    fn shows_if(shows: bool) -> Self {
+        if shows { Self::Shows } else { Self::Plain }
+    }
+}
+
+fn is_set(value: &str) -> bool {
+    !matches!(value, "" | "none" | "transparent" | "initial" | "inherit" | "unset")
+}
+
+pub(super) fn declare(found: &mut Declarations, name: &'static str, new: Declared) {
     let replaces = found
         .get(name)
         .is_none_or(|before| new.valid && (new.important || !before.important || !before.valid));
     if replaces {
-        found.insert(name.to_string(), new.clone());
+        found.insert(name, new);
     }
 }
 
 pub(super) fn declarations(style: &str) -> Declarations {
     let mut found = Declarations::new();
     let mut declare = |name: &str, value: &str, important: bool| {
-        let new = Declared { value: value.to_string(), important, valid: is_valid(name, value) };
-        declare(&mut found, name, &new);
+        if let Some(name) = TOLD_APART.iter().find(|known| **known == name) {
+            let valid = is_valid(name, value);
+            declare(&mut found, name, Declared { meaning: Meaning::of(name, value, valid), important, valid });
+        }
     };
     for declaration in style_parts(style) {
         let Some((name, value)) = declaration.split_once(':') else {
@@ -433,8 +537,8 @@ pub(super) fn declarations(style: &str) -> Declarations {
         match name.trim() {
             "font" => declare("font-size", size_in(value), important),
             "margin" if is_valid("margin", value) => {
-                for (side, value) in SIDES.iter().zip(on_each_side(&words(value))) {
-                    declare(&format!("margin-{side}"), value, important);
+                for (side, value) in MARGINS.iter().zip(on_each_side(&words(value))) {
+                    declare(side, value, important);
                 }
             }
             "inset" if is_valid("inset", value) => {
@@ -864,6 +968,7 @@ fn is_moved_away(transform: &str) -> bool {
 const FAR_OFF: f64 = -900.0;
 const FAR_ALONG: f64 = 5000.0;
 const SIDES: [&str; 4] = ["top", "right", "bottom", "left"];
+const MARGINS: [&str; 4] = ["margin-top", "margin-right", "margin-bottom", "margin-left"];
 const LENGTH_UNITS: &[&str] = &[
     "%", "cap", "ch", "cm", "dvh", "dvw", "em", "ex", "ic", "in", "lh", "lvh", "lvw", "mm", "pc", "pt", "px", "q",
     "rem", "rlh", "svh", "svw", "vb", "vh", "vi", "vmax", "vmin", "vw",
@@ -934,28 +1039,29 @@ impl Look {
     }
 
     fn colored(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
-        let valid = |name: &str| style.get(name).filter(|declared| declared.valid);
-        let value = |name: &str| valid(name).map(|declared| declared.value.as_str()).unwrap_or_default();
+        let meaning = |name: &str| style.get(name).map(|declared| declared.meaning);
         let has_own_color = matches!(name, "button" | "mark" | "select" | "textarea")
             || name == "a" && attributes.contains_key("href")
             || name == "font" && attributes.contains_key("color");
-        self.clear = match value("color") {
-            "inherit" | "unset" | "currentcolor" => self.clear,
-            "" | "revert" | "revert-layer" => self.clear && !has_own_color,
-            color => is_clear(color),
+        self.clear = match meaning("color") {
+            Some(Meaning::Hides) => true,
+            Some(Meaning::Shows) => false,
+            Some(Meaning::Follows) => self.clear,
+            _ => self.clear && !has_own_color,
         };
-        self.clear_fill = match value("-webkit-text-fill-color") {
-            "" | "inherit" | "unset" | "revert" | "revert-layer" => self.clear_fill,
-            "initial" | "currentcolor" => None,
-            color => Some(is_clear(color)),
+        self.clear_fill = match meaning("-webkit-text-fill-color") {
+            Some(Meaning::Hides) => Some(true),
+            Some(Meaning::Shows) => Some(false),
+            Some(Meaning::Resets) => None,
+            _ => self.clear_fill,
         };
-        let is_set = |name: &str| !matches!(value(name), "" | "none" | "transparent" | "initial" | "inherit" | "unset");
-        let is_clipped_to_text = ["background-clip", "-webkit-background-clip", "background"]
-            .iter()
-            .any(|name| words(value(name)).contains(&"text"));
-        let has_background = ["background", "background-image", "background-color"].iter().any(|name| is_set(name));
+        let any = |names: &[&str], wanted: Meaning| names.iter().any(|name| meaning(name) == Some(wanted));
+        let has_background = any(&["background"], Meaning::TakesTextShape)
+            || any(&["background", "background-image", "background-color"], Meaning::Shows);
+        let is_clipped_to_text =
+            any(&["background-clip", "-webkit-background-clip", "background"], Meaning::TakesTextShape);
         self.painted |= is_clipped_to_text && has_background
-            || ["text-shadow", "-webkit-text-stroke"].iter().any(|name| is_set(name) && !value(name).contains("transparent"));
+            || any(&["text-shadow", "-webkit-text-stroke"], Meaning::Shows);
         self
     }
 
@@ -968,47 +1074,31 @@ impl Look {
         if style.is_empty() {
             return self;
         }
-        let value = |name: &str| style.get(name).map(|declared| declared.value.as_str()).unwrap_or_default();
-        self.preformatted |= matches!(value("white-space"), "pre" | "pre-wrap" | "break-spaces");
+        let meaning = |name: &str| style.get(name).map(|declared| declared.meaning);
+        let hides = |names: &[&str]| names.iter().any(|name| meaning(name) == Some(Meaning::Hides));
+        self.preformatted |= meaning("white-space") == Some(Meaning::KeepsLines);
         let grows_with_text = matches!(name, "table" | "td" | "th");
-        let has_no_room = ["height", "max-height"].iter().any(|name| has_no_length(value(name)))
-            || has_no_line(value("line-height"))
-            || !grows_with_text && ["width", "max-width"].iter().any(|name| has_no_length(value(name)));
-        let is_cut_off = ["overflow", "overflow-x", "overflow-y"]
-            .iter()
-            .any(|name| ["hidden", "clip"].iter().any(|way| value(name).contains(way)));
-        let is_placed = matches!(value("position"), "absolute" | "fixed");
-        let is_shifted = is_placed || value("position") == "relative";
-        let is_off_screen = is_far_off(value("text-indent"))
-            || (is_shifted && SIDES.iter().any(|side| is_far_off(value(side))))
-            || SIDES.iter().any(|side| is_far_margin(value(&format!("margin-{side}"))))
-            || (is_placed && is_clipped_away(value("clip")))
-            || is_cut_away(value("clip-path"))
-            || is_moved_away(value("transform"))
-            || words(value("translate")).into_iter().take(2).any(is_far_off)
-            || words(value("scale")).into_iter().take(2).any(is_squashed)
-            || is_squashed(value("zoom"))
-            || is_turned_away(value("rotate"));
-        let is_filtered_out = functions(value("filter"))
-            .into_iter()
-            .any(|(name, amount)| name == "opacity" && is_see_through(amount.trim()));
-        self.removed |= value("display") == "none"
-            || value("content-visibility") == "hidden"
-            || is_see_through(value("opacity"))
-            || is_filtered_out
-            || (has_no_room && is_cut_off)
-            || is_off_screen;
-        self.invisible = match value("visibility") {
-            "hidden" | "collapse" => true,
-            "visible" => false,
+        let has_no_room = hides(&["height", "max-height", "line-height"])
+            || !grows_with_text && hides(&["width", "max-width"]);
+        let is_cut_off = hides(&["overflow", "overflow-x", "overflow-y"]);
+        let is_placed = meaning("position") == Some(Meaning::Placed);
+        let is_shifted = is_placed || meaning("position") == Some(Meaning::Shifted);
+        self.removed |= hides(&["display", "content-visibility", "opacity", "filter", "text-indent"])
+            || hides(&["clip-path", "transform", "translate", "scale", "zoom", "rotate"])
+            || hides(&MARGINS)
+            || (is_shifted && hides(&SIDES))
+            || (is_placed && hides(&["clip"]))
+            || (has_no_room && is_cut_off);
+        self.invisible = match meaning("visibility") {
+            Some(Meaning::Hides) => true,
+            Some(Meaning::Shows) => false,
             _ => self.invisible,
         };
-        let size = value("font-size");
-        let follows_parent = !is_valid("font-size", size)
-            || matches!(size, "inherit" | "unset" | "smaller" | "larger")
-            || size.ends_with('%')
-            || is_em(size);
-        self.tiny = is_unreadable(size) || (self.tiny && follows_parent);
+        self.tiny = match meaning("font-size") {
+            Some(Meaning::Hides) => true,
+            Some(Meaning::Shows) => false,
+            _ => self.tiny,
+        };
         self
     }
 }
@@ -1021,6 +1111,7 @@ struct Element {
     name: String,
     look: Look,
     link: Option<(usize, String)>,
+    steps: Vec<usize>,
 }
 
 #[derive(Default)]
@@ -1037,12 +1128,17 @@ struct Reader {
 }
 
 impl Reader {
-    fn style_of(&mut self, name: &str, attributes: &HashMap<String, String>) -> Declarations {
-        let mut style = self.styles.on(name, attributes);
+    fn style_of(&mut self, name: &str, attributes: &HashMap<String, String>) -> (Declarations, Vec<usize>) {
+        let parent = match name {
+            "html" => None,
+            "body" => self.place("html").map(|at| &self.open[at]),
+            _ => self.open.last().filter(|parent| parent.name != "html"),
+        };
+        let (mut style, steps) = self.styles.on(name, attributes, parent.map(|parent| parent.steps.as_slice()));
         for (name, declared) in attributes.get("style").map(|own| declarations(own)).unwrap_or_default() {
-            declare(&mut style, &name, &declared);
+            declare(&mut style, name, declared);
         }
-        style
+        (style, steps)
     }
 
     fn look(&self) -> Look {
@@ -1053,7 +1149,7 @@ impl Reader {
     }
 
     fn gap(&mut self, breaks: usize) {
-        if !self.look().is_hidden() {
+        if !self.look().removed {
             self.breaks = self.breaks.max(breaks);
         }
     }
@@ -1111,7 +1207,7 @@ impl Reader {
                 self.text(&shown);
                 self.close(&name, WALLS);
             }
-            "style" if self.place("template").is_none() && is_for_screens(tag) => self.sheets.push(inside.to_string()),
+            "style" if self.place("template").is_none() && is_read(tag) => self.sheets.push(inside.to_string()),
             "iframe" | "noembed" | "noframes" => self.hides_text |= !inside.trim().is_empty(),
             _ => {}
         }
@@ -1132,6 +1228,7 @@ impl Reader {
 
     fn pop(&mut self) -> Option<Element> {
         let element = self.open.pop()?;
+        self.styles.leave(&element.steps);
         if let Some(places) = self.places.get_mut(&element.name) {
             places.pop();
         }
@@ -1196,6 +1293,7 @@ impl Reader {
     }
 
     fn push(&mut self, element: Element) {
+        self.styles.enter(&element.steps);
         self.places
             .entry(element.name.clone())
             .or_default()
@@ -1210,7 +1308,12 @@ impl Reader {
                 self.close("td", &["table"]);
                 self.close("th", &["table"]);
             }
-            "tr" => self.close("tr", &["table"]),
+            "tr" => {
+                self.close("tr", &["table"]);
+                if self.open.last().is_some_and(|around| around.name == "table") {
+                    self.start("tbody".to_string(), "");
+                }
+            }
             "li" => self.close("li", &["ol", "ul", "table", "td", "th"]),
             "a" => self.close("a", WALLS),
             _ => {}
@@ -1231,7 +1334,7 @@ impl Reader {
             Some(paragraph) => paragraph,
             None => self.look(),
         };
-        let style = self.style_of(&name, &attributes);
+        let (style, steps) = self.style_of(&name, &attributes);
         let look = around.inside(&name, &attributes, &style);
         if name == "li" && !look.is_hidden() {
             self.bullet = true;
@@ -1241,16 +1344,15 @@ impl Reader {
             .filter(|_| name == "a" && !look.is_hidden())
             .and_then(|href| safe_link(href))
             .map(|url| (self.out.len(), url));
-        self.push(Element { name, look, link });
+        self.push(Element { name, look, link, steps });
     }
 }
 
-fn is_for_screens(tag: &str) -> bool {
-    let attributes = attributes(tag);
-    let is_one_of = |name: &str, known: &[&str]| {
-        attributes.get(name).is_none_or(|value| known.contains(&value.trim().to_ascii_lowercase().as_str()))
-    };
-    is_one_of("type", &["", "text/css"]) && is_one_of("media", &["", "all", "screen", "only screen"])
+fn is_read(sheet: &str) -> bool {
+    let attributes = attributes(sheet);
+    let kind = attributes.get("type").map(|kind| kind.trim().to_ascii_lowercase()).unwrap_or_default();
+    matches!(kind.as_str(), "" | "text/css")
+        && attributes.get("media").is_none_or(|media| styles::is_for_screens(media))
 }
 
 fn breaks_around(name: &str) -> usize {
@@ -1288,10 +1390,33 @@ fn after_comment(rest: &str) -> &str {
     ""
 }
 
+#[derive(Default)]
+pub(super) struct Seen {
+    pub(super) text: String,
+    pub(super) hides_text: bool,
+    pub(super) unchecked: bool,
+}
+
+impl Seen {
+    pub(super) fn plain(text: String) -> Self {
+        Self { text, ..Self::default() }
+    }
+
+    pub(super) fn of_html(html: &str) -> Self {
+        let reader = read(html);
+        Self {
+            text: clean(&reader.out),
+            hides_text: reader.hides_text,
+            unchecked: reader.styles.is_too_complex(),
+        }
+    }
+}
+
 pub fn from_html(html: &str) -> String {
     clean(&read(html).out)
 }
 
+#[cfg(test)]
 pub fn hides_text(html: &str) -> bool {
     read(html).hides_text
 }
