@@ -842,6 +842,28 @@ pub(crate) fn occurrence_starts(
     budget: &mut Budget,
     limit: usize,
 ) -> Expansion {
+    expand_series(series, extra_keys, (range_start_ms, range_end_ms), budget, limit, &[false, true])
+}
+
+pub(crate) fn displayed_starts(
+    series: &Series,
+    extra_keys: &BTreeSet<String>,
+    range_start_ms: i64,
+    range_end_ms: i64,
+    budget: &mut Budget,
+    limit: usize,
+) -> Expansion {
+    expand_series(series, extra_keys, (range_start_ms, range_end_ms), budget, limit, &[true])
+}
+
+fn expand_series(
+    series: &Series,
+    extra_keys: &BTreeSet<String>,
+    (range_start_ms, range_end_ms): (i64, i64),
+    budget: &mut Budget,
+    limit: usize,
+    short_month_readings: &[bool],
+) -> Expansion {
     let rule = series.rule;
     let zone = series_zone(rule, series.start_ms, series.all_day);
     let limit = limit.min(MAX_WINDOW_RESULTS);
@@ -868,7 +890,7 @@ pub(crate) fn occurrence_starts(
         emitted.insert(instant_ms);
     };
     let mut capped = false;
-    let passes: &[bool] = if clamp_can_differ(rule, &start) { &[false, true] } else { &[false] };
+    let passes: &[bool] = if clamp_can_differ(rule, &start) { short_month_readings } else { &[false] };
     for &clamp in passes {
         let mut index = if rule.count.is_none() {
             period_index_at(earliest_visible_ms, rule, &start, week_start, &zone)

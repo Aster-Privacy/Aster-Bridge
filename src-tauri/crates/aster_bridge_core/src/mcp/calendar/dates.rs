@@ -310,7 +310,7 @@ fn started_at(master: &Event, original: i64) -> Option<Event> {
         };
         let mut budget = ics::Budget::new();
         let from = series.start_ms - DAY_MS;
-        let past = ics::occurrence_starts(&series, &BTreeSet::new(), from, original, &mut budget, MOST_DATES);
+        let past = ics::displayed_starts(&series, &BTreeSet::new(), from, original, &mut budget, MOST_DATES);
         let gone = past.starts.iter().filter(|start| **start < original).count();
         let left = count - i64::try_from(gone).ok()?;
         rule_mut(&mut tail)?.insert("count".to_string(), json!(left.max(1)));

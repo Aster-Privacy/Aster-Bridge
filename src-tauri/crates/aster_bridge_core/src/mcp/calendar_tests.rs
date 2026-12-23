@@ -529,6 +529,15 @@ async fn a_repeating_event_changes_only_when_the_dates_are_named() {
 }
 
 #[tokio::test]
+async fn a_monthly_event_from_the_31st_shows_the_dates_the_calendar_shows() {
+    let diary = diary().await;
+    let mut rent = series("Rent");
+    rent["recurrence"] = json!({"frequency": "monthly", "interval": 1, "count": 4, "until": null, "time_zone": "UTC"});
+    diary.add("Rent", "2025-12-31", rent);
+    assert_eq!(diary.dates("Rent").await, nine(&["2025-12-31", "2026-01-31", "2026-02-28", "2026-03-31"]));
+}
+
+#[tokio::test]
 async fn one_date_changes_and_keeps_every_other_detail() {
     let diary = diary().await;
     diary.mode(Mode::Automatic);
