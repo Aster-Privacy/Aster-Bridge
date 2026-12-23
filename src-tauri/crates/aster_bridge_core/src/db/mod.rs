@@ -5254,21 +5254,24 @@ impl Database {
         data_dir.join(PENDING_CLEAR_MARKER).exists()
     }
 
+    pub fn end_pending_clear(data_dir: &Path) -> Result<(), String> {
+        match std::fs::remove_file(data_dir.join(PENDING_CLEAR_MARKER)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn clear_user_data_or_defer(&self, data_dir: &Path) -> Result<(), String> {
-        let marker = data_dir.join(PENDING_CLEAR_MARKER);
-        let marked = std::fs::write(&marker, b"").is_ok();
+        if let Err(e) = std::fs::write(data_dir.join(PENDING_CLEAR_MARKER), b"") {
+            tracing::warn!("the note about clearing user data was not saved: {}", e);
+        }
         let mut last_error = String::new();
         for attempt in 0..CLEAR_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(CLEAR_RETRY_DELAY).await;
             }
             match self.clear_all_user_data() {
-                Ok(()) => {
-                    if marked {
-                        std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
-                    }
-                    return Ok(());
-                }
+                Ok(()) => return Self::end_pending_clear(data_dir),
                 Err(e) => last_error = e,
             }
         }
@@ -5276,12 +5279,11 @@ impl Database {
     }
 
     pub fn finish_pending_clear(&self, data_dir: &Path) -> Result<bool, String> {
-        let marker = data_dir.join(PENDING_CLEAR_MARKER);
-        if !marker.exists() {
+        if !Self::clear_pending(data_dir) {
             return Ok(false);
         }
         self.clear_all_user_data()?;
-        std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
+        Self::end_pending_clear(data_dir)?;
         Ok(true)
     }
 

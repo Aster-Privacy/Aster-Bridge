@@ -48,14 +48,15 @@ pub fn take_over(
     let recorded = db.get_sync_state(OWNER_KEY)?;
     let is_other = |owners: &str| !owners.split(',').any(|owner| owner == user_id);
     let has_changed = [recorded.as_deref(), last_known].into_iter().flatten().any(is_other);
-    if has_changed {
+    let needs_clear = has_changed || Database::clear_pending(data_dir);
+    if needs_clear {
         if let Err(error) = clear(db, data_dir) {
             keep_owner(db, recorded.as_deref().or(last_known));
             return Err(error);
         }
     }
     record(db, user_id)?;
-    Ok(has_changed)
+    Ok(needs_clear)
 }
 
 pub fn record(db: &Database, user_id: &str) -> Result<(), String> {
@@ -73,7 +74,7 @@ fn clear(db: &Database, data_dir: &Path) -> Result<(), String> {
     if let Err(error) = keys::remove_all(data_dir) {
         tracing::warn!("the keys of the previous account's AI apps weren't deleted: {}", error);
     }
-    Ok(())
+    Database::end_pending_clear(data_dir)
 }
 
 #[cfg(test)]
@@ -114,6 +115,16 @@ mod tests {
             let folder = self.dir.path().join("vault_floor");
             std::fs::create_dir_all(&folder).unwrap();
             std::fs::write(folder.join(format!("{}.json", user_id.replace('-', ""))), b"{}").unwrap();
+        }
+
+        fn rename(&self, from: &str, to: &str) {
+            let change = format!("ALTER TABLE {from} RENAME TO {to};");
+            self.db.with_conn(|conn| conn.execute_batch(&change)).unwrap();
+        }
+
+        async fn fail_to_sign_out(&self) {
+            self.rename("outbox", "outbox_aside");
+            assert!(self.db.clear_user_data_or_defer(self.dir.path()).await.is_err());
         }
 
         fn has_its_data(&self) -> bool {
@@ -200,16 +211,60 @@ mod tests {
     fn a_failed_clear_leaves_the_old_owner_in_place() {
         let place = Place::used();
         place.take_over(ONE).unwrap();
-        let rename = |from: &str, to: &str| {
-            let change = format!("ALTER TABLE {from} RENAME TO {to};");
-            place.db.with_conn(|conn| conn.execute_batch(&change)).unwrap();
-        };
-        rename("outbox", "outbox_aside");
+        place.rename("outbox", "outbox_aside");
         assert!(place.take_over(TWO).is_err());
         assert!(place.has_its_data());
-        rename("outbox_aside", "outbox");
+        place.rename("outbox_aside", "outbox");
         assert_eq!(place.take_over(TWO), Ok(true));
         assert!(!place.has_its_data());
+    }
+
+    #[tokio::test]
+    async fn signing_in_finishes_the_clearing_that_a_sign_out_could_not() {
+        for user_id in [ONE, TWO] {
+            let place = Place::used();
+            place.take_over(ONE).unwrap();
+            place.fail_to_sign_out().await;
+            place.rename("outbox_aside", "outbox");
+
+            assert_eq!(place.take_over(user_id), Ok(true));
+            assert!(!place.has_its_data());
+            assert!(!Database::clear_pending(place.dir.path()));
+
+            place.db.set_sync_state("cursor", "new").unwrap();
+            assert_eq!(place.db.finish_pending_clear(place.dir.path()), Ok(false));
+            assert_eq!(place.take_over(user_id), Ok(false));
+            assert_eq!(place.db.get_sync_state("cursor").unwrap().as_deref(), Some("new"));
+        }
+    }
+
+    #[tokio::test]
+    async fn nobody_signs_in_while_an_unfinished_clearing_still_fails() {
+        let place = Place::used();
+        place.take_over(ONE).unwrap();
+        place.fail_to_sign_out().await;
+
+        assert!(place.take_over(ONE).is_err());
+        assert!(place.has_its_data());
+        assert!(Database::clear_pending(place.dir.path()));
+
+        place.rename("outbox_aside", "outbox");
+        assert_eq!(place.take_over(ONE), Ok(true));
+        assert!(!place.has_its_data());
+    }
+
+    #[tokio::test]
+    async fn nobody_signs_in_while_the_note_about_clearing_stays() {
+        let place = Place::used();
+        place.take_over(ONE).unwrap();
+        let note = place.dir.path().join("user_data_clear_pending");
+        std::fs::create_dir_all(note.join("inside")).unwrap();
+
+        assert!(place.take_over(ONE).is_err());
+        assert!(place.db.clear_user_data_or_defer(place.dir.path()).await.is_err());
+
+        std::fs::remove_dir_all(&note).unwrap();
+        assert_eq!(place.take_over(ONE), Ok(false));
     }
 
     #[test]

@@ -843,6 +843,13 @@ fn saved_keys(env: &Env) -> usize {
     std::fs::read_dir(env.data.join("ai_apps")).map_or(0, |files| files.count())
 }
 
+fn say_the_cache_is_from_another_account(env: &Env) {
+    let path = env.data.join("state.json");
+    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+    state["cache_user_id"] = json!("8d4f2b1e-3c6a-4e5f-9a7b-1c2d3e4f5a6b");
+    std::fs::write(&path, state.to_string()).unwrap();
+}
+
 #[test]
 fn signing_out_deletes_the_keys_of_ai_apps_with_the_mail_cache() {
     let env = Env::new();
@@ -862,11 +869,20 @@ fn signing_in_to_another_account_deletes_the_keys_of_ai_apps() {
     env.login();
     connect(&env, &["claude"]);
     env.json(&["logout", "--keep-cache"]).expect(0);
-    let path = env.data.join("state.json");
-    let mut state: Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
-    state["cache_user_id"] = json!("8d4f2b1e-3c6a-4e5f-9a7b-1c2d3e4f5a6b");
-    std::fs::write(&path, state.to_string()).unwrap();
+    say_the_cache_is_from_another_account(&env);
     env.login();
+    assert_eq!(overview(&env)["apps"], json!([]));
+    assert_eq!(saved_keys(&env), 0);
+}
+
+#[test]
+fn a_bridge_does_not_start_with_the_data_of_another_account() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    say_the_cache_is_from_another_account(&env);
+    let mut bridge = env.serve(&[]);
+    bridge.wait_event("ready", READY_TIMEOUT);
     assert_eq!(overview(&env)["apps"], json!([]));
     assert_eq!(saved_keys(&env), 0);
 }
