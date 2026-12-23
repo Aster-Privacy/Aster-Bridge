@@ -58,6 +58,7 @@ use crate::dav::store::{ContactEntry, ContactsStore};
 use crate::db::Database;
 use crate::jmap::state::JmapContext;
 use crate::runtime::StopReason;
+use crate::shutdown::ConnectionShutdown;
 use crate::sync::poller::on_demand;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -138,6 +139,7 @@ pub struct Gateway {
     calendar: CalendarStore,
     stopped: watch::Receiver<Option<StopReason>>,
     is_signed_in: SignedIn,
+    shutdown: ConnectionShutdown,
     requests: Requests,
     turns: Mutex<()>,
     waits: Semaphore,
@@ -220,6 +222,7 @@ impl Gateway {
         ctx: Arc<JmapContext>,
         stopped: watch::Receiver<Option<StopReason>>,
         is_signed_in: SignedIn,
+        shutdown: ConnectionShutdown,
     ) -> Self {
         Gateway {
             contacts: ContactsStore::new(ctx.client.clone(), ctx.session.clone()),
@@ -227,6 +230,7 @@ impl Gateway {
             ctx,
             stopped,
             is_signed_in,
+            shutdown,
             requests: Requests::default(),
             turns: Mutex::new(()),
             waits: Semaphore::new(WAITS_AT_ONCE),
@@ -472,6 +476,9 @@ impl Gateway {
     }
 
     async fn start(self: &Arc<Self>, change: Change, in_app: bool) -> Said {
+        let Some(held) = self.shutdown.hold() else {
+            return Said::Done(Reply::not_running());
+        };
         let app_id = change.app.id.clone();
         let id = match self.requests.open(&app_id, &change.app.name, change.key) {
             Opened::TooMany => {
@@ -486,6 +493,7 @@ impl Gateway {
                 }
                 let (gateway, request) = (self.clone(), id.clone());
                 tokio::spawn(async move {
+                    let _held = held;
                     let work = tokio::spawn(gateway.clone().work(request.clone(), change));
                     let reply = work
                         .await
@@ -915,10 +923,14 @@ impl Gateway {
         work: impl FnOnce(&Database) -> Result<T, Reply> + Send + 'static,
     ) -> Result<T, Reply> {
         self.ensure_running()?;
+        let held = self.shutdown.hold().ok_or_else(Reply::not_running)?;
         let db = self.ctx.db.clone();
-        let result = tokio::task::spawn_blocking(move || work(&db))
-            .await
-            .unwrap_or_else(|_| Err(Reply::trouble("the call stopped early")));
+        let result = tokio::task::spawn_blocking(move || {
+            let _held = held;
+            work(&db)
+        })
+        .await
+        .unwrap_or_else(|_| Err(Reply::trouble("the call stopped early")));
         self.ensure_running()?;
         result
     }

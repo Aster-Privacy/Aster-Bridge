@@ -39,7 +39,13 @@ pub(super) fn repeat_line(event: &Event, members: &[&Event], zone: Tz, now: i64)
     let own = ics::series_zone(&rule, start, all_day);
     let is_plain = rule.extra_dates.is_empty() && !has_more_dates;
     let shift = if all_day { Some(0) } else { day_shift(start.max(now * 1000), start, &own, zone) };
-    let end = if all_day { ending(&rule, &own) } else { ending(&rule, &Zone::Named(zone)) };
+    let last_day = rule.until_ms().map(|until| {
+        let time = ics::wall_to_ms(&own.wall_of(start)).rem_euclid(DAY_MS);
+        let day = (ics::wall_to_ms(&own.wall_of(until)) - time).div_euclid(DAY_MS);
+        let last = own.instant_of(&ics::wall_from_ms(day * DAY_MS + time)).max(start);
+        if all_day { own.wall_of(last) } else { Zone::Named(zone).wall_of(last) }
+    });
+    let end = ending(&rule, last_day);
     let words = pattern(&rule, own.wall_of(start).month, shift).filter(|_| is_plain);
     Some(match words {
         Some(words) => format!("{words}{end}"),
@@ -153,14 +159,13 @@ fn year_days(rule: &Rule) -> Option<String> {
     }
 }
 
-fn ending(rule: &Rule, zone: &Zone) -> String {
+fn ending(rule: &Rule, last_day: Option<ics::Wall>) -> String {
     let mut end = match rule.count {
         Some(1) => ", 1 time".to_string(),
         Some(count) => format!(", {count} times"),
         None => String::new(),
     };
-    if let Some(until) = rule.until_ms() {
-        let day = zone.wall_of(until);
+    if let Some(day) = last_day {
         end.push_str(&format!(", until {:04}-{:02}-{:02}", day.year, day.month, day.day));
     }
     end

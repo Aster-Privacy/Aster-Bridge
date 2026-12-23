@@ -389,6 +389,7 @@ struct Inner {
     stop_tx: watch::Sender<Option<StopReason>>,
     sync_trigger: SyncTriggerTx,
     connections: crate::shutdown::ShutdownTrigger,
+    ai_work: crate::shutdown::ShutdownTrigger,
 }
 
 impl Inner {
@@ -404,6 +405,7 @@ impl Inner {
             }
         });
         self.connections.close_connections();
+        self.ai_work.close_connections();
         let handles = match self.handles.lock() {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(poisoned) => std::mem::take(&mut *poisoned.into_inner()),
@@ -431,7 +433,10 @@ pub struct RunningBridge {
     outbox_trigger: mpsc::Sender<i64>,
     stop_rx: watch::Receiver<Option<StopReason>>,
     broadcaster: tokio::sync::broadcast::Sender<crate::jmap::state::StateChange>,
+    ai_shutdown: crate::shutdown::ConnectionShutdown,
 }
+
+const AI_WORK_GRACE: Duration = Duration::from_secs(10);
 
 impl RunningBridge {
     pub fn bound_ports(&self) -> BoundPorts {
@@ -450,8 +455,14 @@ impl RunningBridge {
             ctx.clone(),
             self.stop_rx.clone(),
             is_signed_in.clone(),
+            self.ai_shutdown.clone(),
         ));
-        Arc::new(crate::mcp::gateway::Gateway::new(ctx, self.stop_rx.clone(), is_signed_in))
+        Arc::new(crate::mcp::gateway::Gateway::new(
+            ctx,
+            self.stop_rx.clone(),
+            is_signed_in,
+            self.ai_shutdown.clone(),
+        ))
     }
 
     pub fn is_running(&self) -> bool {
@@ -486,7 +497,7 @@ impl RunningBridge {
             Ok(guard) => guard.iter().all(|h| h.is_finished()),
             Err(_) => false,
         };
-        stopping_done && self.inner.connections.is_idle()
+        stopping_done && self.inner.connections.is_idle() && self.inner.ai_work.is_idle()
     }
 
     pub async fn stop_and_wait(&self, reason: StopReason) {
@@ -499,6 +510,9 @@ impl RunningBridge {
             let _ = handle.await;
         }
         self.inner.connections.close_and_wait().await;
+        if tokio::time::timeout(AI_WORK_GRACE, self.inner.ai_work.close_and_wait()).await.is_err() {
+            tracing::warn!("an AI app's change was still running when Aster Bridge stopped waiting for it");
+        }
     }
 
     pub async fn wait(&self) -> StopReason {
@@ -1029,12 +1043,14 @@ impl BridgeRuntime {
         drop(stop_signal_tx);
 
         let (stop_tx, stop_rx) = watch::channel(None);
+        let (ai_work, ai_shutdown) = crate::shutdown::channel();
         let inner = Arc::new(Inner {
             handles: StdMutex::new(handles),
             stopping: StdMutex::new(Vec::new()),
             stop_tx,
             sync_trigger: sync_tx,
             connections,
+            ai_work,
         });
 
         let weak: Weak<Inner> = Arc::downgrade(&inner);
@@ -1064,6 +1080,7 @@ impl BridgeRuntime {
             outbox_trigger: outbox_tx,
             stop_rx,
             broadcaster,
+            ai_shutdown,
         })
     }
 }
@@ -1221,8 +1238,12 @@ mod restore_failure_tests {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+
+    pub(crate) fn idle_bridge() -> RunningBridge {
+        bridge_with(|_| Vec::new()).0
+    }
 
     fn utc(raw: &str) -> chrono::DateTime<chrono::Utc> {
         chrono::DateTime::parse_from_rfc3339(raw)
@@ -1347,12 +1368,14 @@ mod tests {
         let (stop_tx, stop_rx) = watch::channel(None);
         let (sync_tx, _sync_rx) = poller::sync_trigger_channel();
         let (outbox_tx, _outbox_rx) = crate::outbox::outbox_trigger_channel();
+        let (ai_work, ai_shutdown) = crate::shutdown::channel();
         let inner = Arc::new(Inner {
             handles: StdMutex::new(handles),
             stopping: StdMutex::new(Vec::new()),
             stop_tx,
             sync_trigger: sync_tx,
             connections,
+            ai_work,
         });
         (
             RunningBridge {
@@ -1361,6 +1384,7 @@ mod tests {
                 outbox_trigger: outbox_tx,
                 stop_rx,
                 broadcaster: crate::jmap::state::broadcaster(),
+                ai_shutdown,
             },
             conn_shutdown,
         )

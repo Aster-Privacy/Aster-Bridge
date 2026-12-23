@@ -630,3 +630,30 @@ async fn a_rule_with_an_action_bridge_does_not_know_always_asks() {
     assert!(office.asked_the_server("PATCH /mail/v1/mail-rules/r1").is_empty());
     office.ok("save_rule", json!({"rule_id": "r1", "name": "Renamed"})).await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_bridge_waits_for_a_change_that_has_started() {
+    let _rejection = crate::auth::session::rejection_lock();
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.rule("r1", "Sort", invoices(), marks_read());
+    office.changes_take_a_while();
+    let bridge = crate::runtime::tests::idle_bridge();
+    let gateway = bridge.ai_apps(office.ctx.session.clone(), office.db.clone(), office.ctx.client.clone());
+    let (app_id, token) = (office.app_id.clone(), office.token.clone());
+    let args = json!({"rule_id": "r1", "name": "Sort bills"});
+    let call = tokio::spawn(async move { gateway.call(&app_id, &token, "save_rule", args, NOW).await });
+    while office.asked_the_server("PATCH /mail/v1/mail-rules/r1").is_empty() {
+        assert!(!call.is_finished(), "{}", call.await.unwrap().text);
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let noted = || super::activity::since(&office.db, 0, 0, 50).unwrap().len();
+    let before = noted();
+    bridge.stop(crate::runtime::StopReason::UserRequested);
+    assert!(!bridge.is_drained());
+    bridge.stop_and_wait(crate::runtime::StopReason::UserRequested).await;
+    let after = noted();
+    assert!(after > before);
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert_eq!(noted(), after);
+}

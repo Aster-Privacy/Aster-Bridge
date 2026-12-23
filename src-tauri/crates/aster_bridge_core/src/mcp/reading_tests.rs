@@ -98,7 +98,7 @@ pub(super) fn desk_with(client: crate::api_client::ApiClient, session: Session) 
     Desk {
         ctx: ctx.clone(),
         gateway: Arc::new(
-            Gateway::new(ctx, stopped, signed_in_now(&signed_in))
+            Gateway::new(ctx, stopped, signed_in_now(&signed_in), crate::shutdown::ConnectionShutdown::never())
                 .saving_in(dir.path().join("Downloads"))
                 .with_calendar(calendar),
         ),

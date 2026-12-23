@@ -44,6 +44,7 @@ use crate::error::BridgeError;
 use crate::jmap::state::JmapContext;
 use crate::outbox;
 use crate::runtime::StopReason;
+use crate::shutdown::ConnectionShutdown;
 use crate::smtp::server::{self as smtp, is_transient_send_error};
 
 const DAY: i64 = 24 * 60 * 60;
@@ -481,6 +482,7 @@ pub(crate) async fn keep_sending(
     ctx: Arc<JmapContext>,
     mut stopped: watch::Receiver<Option<StopReason>>,
     is_signed_in: SignedIn,
+    shutdown: ConnectionShutdown,
 ) {
     let state = stopped.clone();
     let is_running = move || state.borrow().is_none() && is_signed_in();
@@ -494,7 +496,8 @@ pub(crate) async fn keep_sending(
         if is_over {
             return;
         }
-        if is_running() {
+        let held = shutdown.hold();
+        if held.is_some() && is_running() {
             send_due(&ctx, &|| Utc::now().timestamp(), &is_running).await;
         }
     }
@@ -505,6 +508,7 @@ pub(crate) async fn send_due(
     clock: &(dyn Fn() -> i64 + Send + Sync),
     is_running: &(dyn Fn() -> bool + Send + Sync),
 ) {
+    let _turn = ctx.db.sending_lock.lock().await;
     if let Err(error) = send_each(ctx, clock, is_running).await {
         tracing::warn!(error, "scheduled emails could not be checked");
     }
@@ -605,6 +609,9 @@ async fn settle(
     };
     let sent =
         smtp::deliver(&ctx.session, &ctx.client, &ctx.db, &sender, &recipients, &entry.raw, &may_send).await;
+    if !may_have_left.load(Ordering::SeqCst) {
+        release(&ctx.db, entry)?;
+    }
     let end = match sent {
         Ok(None) => match why_not(&ctx.db, entry, &own)? {
             Some(reason) => return stopped(&reason),
@@ -620,9 +627,6 @@ async fn settle(
         Err(_) if was_tried => Some(End::Unsure),
         Err(error) => Some(End::NotSent(changes::send_problem(&error))),
     };
-    if end.is_none() && !may_have_left.load(Ordering::SeqCst) {
-        release(&ctx.db, entry)?;
-    }
     Ok(end)
 }
 

@@ -66,7 +66,8 @@ async fn tick(office: &Office, now: i64) {
 
 fn keep_sending(office: &Office) -> tokio::task::JoinHandle<()> {
     let is_signed_in = signed_in_now(&office.signed_in);
-    tokio::spawn(scheduled::keep_sending(office.ctx.clone(), office.stop.subscribe(), is_signed_in))
+    let shutdown = crate::shutdown::ConnectionShutdown::never();
+    tokio::spawn(scheduled::keep_sending(office.ctx.clone(), office.stop.subscribe(), is_signed_in, shutdown))
 }
 
 async fn list(office: &Office) -> String {
@@ -556,4 +557,91 @@ async fn an_email_that_never_left_before_bridge_closed_is_not_called_unsure() {
     assert!(office.sent().is_empty());
     let text = list(&office).await;
     assert!(text.contains("Not sent") && !text.contains("Unsure"), "{text}");
+}
+
+fn is_sending(db: &crate::db::Database) -> bool {
+    db.with_conn(|conn| {
+        conn.query_row("SELECT COUNT(*) FROM mcp_scheduled WHERE state = 'sending'", [], |row| row.get::<_, i64>(0))
+    })
+    .unwrap()
+        > 0
+}
+
+#[tokio::test]
+async fn an_email_held_back_by_a_setting_as_bridge_closed_is_not_called_unsure() {
+    let office = office().await;
+    approved(&office, later()).await;
+    let db = office.db.clone();
+    let is_open = move || {
+        if !is_sending(&db) {
+            return true;
+        }
+        apps::set_turned_on(&db, false).unwrap();
+        false
+    };
+    scheduled::send_due(&office.ctx, &|| DUE, &is_open).await;
+    assert!(office.sent().is_empty());
+    tick(&office, DUE + 3600).await;
+    apps::set_turned_on(&office.db, true).unwrap();
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && !text.contains("Unsure"), "{text}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn two_passes_at_once_send_an_email_once() {
+    let office = office().await;
+    approved(&office, later()).await;
+    let runtime = tokio::runtime::Handle::current();
+    let second = std::sync::Mutex::new(None);
+    let checks = || office.asked_the_server("GET /core/v1/billing/plan").len();
+    let is_open = || {
+        if !is_sending(&office.db) {
+            return true;
+        }
+        let mut second = second.lock().unwrap();
+        if second.is_none() {
+            let (ctx, before) = (office.ctx.clone(), checks());
+            *second = Some(runtime.spawn(async move { scheduled::send_due(&ctx, &|| DUE, &|| true).await }));
+            for _ in 0..100 {
+                if checks() > before {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        false
+    };
+    scheduled::send_due(&office.ctx, &|| DUE, &is_open).await;
+    let second = second.lock().unwrap().take().expect("the first pass never got to sending");
+    second.await.unwrap();
+    tick(&office, DUE + 1).await;
+    assert_eq!(office.sent().len(), 1);
+    assert!(list(&office).await.contains("Sent"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn closing_bridge_waits_for_an_email_that_is_going_out() {
+    let _rejection = crate::auth::session::rejection_lock();
+    let office = office().await;
+    approved(&office, later()).await;
+    let now = chrono::Utc::now().timestamp();
+    office.db.with_conn(|conn| conn.execute("UPDATE mcp_scheduled SET due_at = ?1", [now])).unwrap();
+    let (started, has_started) = tokio::sync::oneshot::channel();
+    let (go_on, may_go_on) = std::sync::mpsc::channel::<()>();
+    office.after_one_change(move || {
+        let _ = started.send(());
+        tokio::task::block_in_place(|| {
+            let _ = may_go_on.recv_timeout(Duration::from_secs(20));
+        });
+    });
+    let bridge = crate::runtime::tests::idle_bridge();
+    let _gateway = bridge.ai_apps(office.ctx.session.clone(), office.db.clone(), office.ctx.client.clone());
+    tokio::time::timeout(Duration::from_secs(20), has_started).await.unwrap().unwrap();
+    bridge.stop(crate::runtime::StopReason::UserRequested);
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert!(!bridge.is_drained());
+    go_on.send(()).unwrap();
+    bridge.stop_and_wait(crate::runtime::StopReason::UserRequested).await;
+    assert!(!is_sending(&office.db));
+    assert!(bridge.is_drained());
 }

@@ -1394,6 +1394,15 @@ async fn weekdays_of_a_repeat_match_the_dates_that_are_shown() {
 }
 
 #[tokio::test]
+async fn the_end_of_a_repeat_is_the_last_date_it_can_fall_on() {
+    let cut = json!({"frequency": "daily", "time_zone": "UTC", "until": "2026-03-10T14:59:59.999Z"});
+    assert_eq!(repeats_of(cut, "2026-03-01T15:00:00.000Z", json!({})).await, "daily, until 2026-03-09");
+    let new_york = json!({"frequency": "daily", "time_zone": "America/New_York", "until": "2026-02-11T04:59:59.999Z"});
+    let shown = repeats_of(new_york, "2026-02-01T14:00:00.000Z", json!({"start_time_zone": "America/New_York"})).await;
+    assert_eq!(shown, "daily, until 2026-02-10");
+}
+
+#[tokio::test]
 async fn a_weekday_that_moves_with_the_clocks_is_called_custom() {
     let rule = json!({"frequency": "weekly", "by_weekday": [1], "time_zone": "Europe/Berlin"});
     let shown = repeats_of(rule.clone(), "2026-03-23T00:30:00.000Z", json!({"start_time_zone": "Europe/Berlin"})).await;
