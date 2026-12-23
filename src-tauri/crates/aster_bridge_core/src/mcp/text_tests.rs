@@ -785,6 +785,35 @@ fn a_long_sum_is_noted_and_not_worked_out_again_and_again() {
 }
 
 #[test]
+fn a_long_text_size_is_noted_and_measured_once() {
+    let read = |style: &str, count: usize| {
+        let html = format!("<style>p{{{style}}}</style>{}", "<p>a</p>".repeat(count));
+        let started = std::time::Instant::now();
+        let shown = Seen::of_html(&html);
+        assert_eq!(shown.text.matches('a').count(), count);
+        (started.elapsed(), shown.unchecked)
+    };
+    let sum = format!("calc(16px{})", " + 0px".repeat(20_000));
+    for (long, short) in [
+        (format!("font-size:{sum}"), "font-size:16px"),
+        (format!("font:{sum} Arial"), "font:16px Arial"),
+    ] {
+        let (once, noted) = read(&long, 1);
+        let (usual, unneeded) = read(short, 1_500);
+        let (together, _) = read(&long, 1_500);
+        assert!(together < (once + usual) * 10 + std::time::Duration::from_millis(200), "{together:?} {once:?} {usual:?}");
+        assert!(noted && !unneeded);
+    }
+}
+
+#[test]
+fn a_long_list_of_fonts_is_not_noted() {
+    let fonts = "'Some Font', ".repeat(200);
+    let shown = Seen::of_html(&format!("<p style=\"font:16px {fonts}serif\">a</p>"));
+    assert!(shown.text.contains('a') && !shown.unchecked);
+}
+
+#[test]
 fn a_long_name_is_measured_once() {
     let time = |name: &str, count: usize| {
         let html = format!("<style>p{{color:var(--{name})}}</style>{}", "<p>a</p>".repeat(count));

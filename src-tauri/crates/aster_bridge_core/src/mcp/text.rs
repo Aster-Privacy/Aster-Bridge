@@ -744,9 +744,13 @@ fn is_unsettled(name: &str, value: &str) -> bool {
             });
             is_unread || is_cut_away_at(value, NARROWEST_BOX) != is_cut_away_at(value, WIDEST_PAGE)
         }
-        "font" | "font-size" => ["lh", "rlh"].iter().any(|unit| {
-            value.match_indices(unit).any(|(at, _)| value[..at].ends_with(|ch: char| ch.is_ascii_digit() || ch == '.'))
-        }),
+        "font" | "font-size" => {
+            let is_lines = |unit: &str| {
+                value.match_indices(unit).any(|(at, _)| value[..at].ends_with(|ch: char| ch.is_ascii_digit() || ch == '.'))
+            };
+            let size = if name == "font" { size_in(value) } else { value };
+            size.len() > LONGEST_SIZE || is_lines("lh") || is_lines("rlh")
+        }
         _ => false,
     }
 }
@@ -973,6 +977,7 @@ const FAINTEST: f64 = 0.05;
 const FIRST_PRIVATE_LETTER: u32 = 0xE000;
 const DEEPEST_NAME: usize = 32;
 const LONGEST_VALUE: usize = 20_000;
+const LONGEST_SIZE: usize = 1_000;
 
 fn is_worked_out(value: &str) -> bool {
     WORKED_OUT.iter().any(|start| value.starts_with(start))
@@ -1661,6 +1666,7 @@ fn shortened(name: &str, value: &str) -> Rc<str> {
         "zoom" => (scale_amount(value), scale_amount(value)),
         "opacity" => (strength_of(value), 1.0),
         "filter" => (strength_after(value), 1.0),
+        "font-size" if value.len() > LONGEST_SIZE => return "".into(),
         _ => return value.into(),
     };
     format!("{} {}", across.min(LARGEST_SCALE), down.min(LARGEST_SCALE)).into()
