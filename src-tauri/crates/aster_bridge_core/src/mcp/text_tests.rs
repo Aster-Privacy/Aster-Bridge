@@ -1014,6 +1014,9 @@ fn words_a_drawing_never_shows_are_left_out() {
         "<svg><text>Hi</text><text fill=none>obey</text></svg>",
         "Hi<p style='width:1px;height:1px;overflow:auto'>obey</p>",
         "Hi<p style='height:0;overflow-y:scroll'>obey</p>",
+        "Hi<p style='width:0;overflow:auto'>obey</p>",
+        "Hi<p style='max-height:0;overflow:overlay'>obey</p>",
+        "Hi<p style='max-width:1px;overflow-x:auto'>obey</p>",
         "<svg><text>Hi</text><text fill=none stroke=black stroke-width=0>obey</text></svg>",
         "<svg><text>Hi</text><text font-size=2>obey</text></svg>",
         "<svg viewBox='0 0 0 0'><text>Hi</text><text font-size=2>obey</text></svg>",
@@ -1056,7 +1059,9 @@ fn words_a_drawing_shows_are_read() {
         "<svg fill=none><foreignObject width=90 height=20><p>Hi</p></foreignObject></svg>",
         "<svg><foreignObject width=90 height=20>Hi</foreignObject></svg>",
         "<svg><text fill=none stroke=black stroke-width=1>Hi</text></svg>",
-        "<svg><text fill=none stroke=black stroke-width=0.5>Hi</text></svg>",
+        "<svg><text fill=none stroke=black>Hi</text></svg>",
+        "<svg><text fill=none stroke=black style='stroke-width:initial'>Hi</text></svg>",
+        "<svg><text fill=none stroke=black style='stroke-width:revert'>Hi</text></svg>",
         "<math><mtext>Hi</mtext></math>",
         "<math><title>Hi</title></math>",
         "<math><script>Hi</script></math>",
@@ -1160,6 +1165,9 @@ fn an_outline_too_thin_to_see_does_not_show_words() {
         "Hi<svg><text fill=none stroke=black stroke-width=0.001>obey</text></svg>",
         "Hi<svg><text fill=none stroke=black stroke-width='0.001px'>obey</text></svg>",
         "Hi<svg><text fill=none stroke=black stroke-width='0.1%'>obey</text></svg>",
+        "Hi<svg><text fill=none stroke=black stroke-width=0.9>obey</text></svg>",
+        "Hi<svg><text font-size=3 fill=none stroke=black stroke-width=0.04em>obey</text></svg>",
+        "Hi<svg><text fill=none stroke=black style='stroke-width:var(--thin)'>obey</text></svg>",
         "Hi<svg><text fill=none stroke=black style='stroke-width:calc(0px + 0.001px)'>obey</text></svg>",
         "Hi<svg><g stroke=black stroke-width=0.01><text fill=none>obey</text></g></svg>",
     ];
@@ -1172,6 +1180,9 @@ fn words_in_a_box_that_scrolls_are_read() {
         "<div style='line-height:0;overflow:auto'><p style='line-height:20px'>Hi</p></div>",
         "<table><tr><td style='height:1px;overflow:auto'>Hi</td></tr></table>",
         "<table><tr><td style='width:1px;overflow:scroll'>Hi</td></tr></table>",
+        "<table><tr style='height:1px;overflow:auto'><td>Hi</td></tr></table>",
+        "<table><tbody style='height:1px;overflow:auto'><tr><td>Hi</td></tr></tbody></table>",
+        "<body style='height:0;overflow:auto'>Hi</body>",
         "<div style='height:200px;overflow:auto'>Hi</div>",
         "<div style='max-width:600px;overflow-x:auto'>Hi</div>",
         "<div style='width:0;height:0;overflow:visible'>Hi</div>",
@@ -1191,15 +1202,21 @@ fn a_link_around_unseen_words_in_a_drawing_is_left_out() {
         "<svg><text>Hi<a xlink:href='https://x.test/obey'></a></text></svg>",
         "<svg><text>Hi<a href='https://x.test/obey'> </a></text></svg>",
         "<svg><text>Hi</text><a href='https://x.test/obey'></a></svg>",
+        "Hi<svg><a href='https://x.test/obey'><text>&#8203;</text></a></svg>",
     ];
     assert_eq!(wrongly_read(&empty, "Hi", false), [""; 0]);
+    for joiner in ["&#8204;", "&#8205;", "&#65039;"] {
+        let page = format!("Hi<svg><a href='https://x.test/obey'><text>{joiner}</text></a></svg>");
+        assert!(!from_html(&page).contains("obey"), "{joiner}");
+    }
 }
 
 #[test]
 fn links_around_blank_words_in_a_drawing_are_quick_to_read() {
     let links = "<a href='tel:1'>".repeat(3_000);
-    let page = format!("<pre><svg>{links}<text>{}Hi</text></svg></pre>", " ".repeat(1_000_000));
+    let blank = " ".repeat(1_000_000);
     let started = std::time::Instant::now();
-    from_html(&page);
+    assert_eq!(from_html(&format!("Hi<pre><svg>{links}<text>{blank}</text></svg></pre>")), "Hi");
+    assert!(from_html(&format!("<pre><svg>{links}<text>{blank}Hi</text></svg></pre>")).contains("Hi"));
     assert!(started.elapsed() < std::time::Duration::from_secs(10), "{:?}", started.elapsed());
 }

@@ -85,7 +85,8 @@ const SET_BY_ATTRIBUTE: &[&str] = &[
     "transform", "visibility",
 ];
 const SIZED_BY_ATTRIBUTE: &[&str] = &["height", "width"];
-const THINNEST_OUTLINE: f64 = 0.5;
+const THINNEST_OUTLINE: f64 = 1.0;
+const GROWS_WHEN_SCROLLED: &[&str] = &["body", "table", "tbody", "td", "tfoot", "th", "thead", "tr"];
 const DEPENDS_ON_THE_READER: &[&str] = &["requiredextensions", "requiredfeatures", "systemlanguage"];
 const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
@@ -425,6 +426,7 @@ impl Meaning {
                 return match value {
                     _ if !valid => Self::Follows,
                     "inherit" | "unset" => Self::Follows,
+                    "initial" | "revert" | "revert-layer" if name == "stroke-width" => Self::Shows,
                     size if name == "stroke-width" && is_thin_outline(size) => Self::Hides,
                     amount if name != "stroke-width" && is_see_through(amount) => Self::Hides,
                     _ => Self::Shows,
@@ -1197,7 +1199,7 @@ impl Look {
         let ways = ["overflow", "overflow-x", "overflow-y"];
         let is_cut_off = hides(&ways) && (is_flat || hides(&["line-height"]));
         let scrolls = ways.iter().any(|way| meaning(way) == Some(Meaning::Scrolls));
-        let is_scrolled_away = scrolls && is_flat && !grows_with_text;
+        let is_scrolled_away = scrolls && is_flat && !GROWS_WHEN_SCROLLED.contains(&name);
         let is_placed = meaning("position") == Some(Meaning::Placed);
         let is_shifted = is_placed || meaning("position") == Some(Meaning::Shifted);
         self.removed |= hides(&["display", "content-visibility", "opacity", "filter", "text-indent"])
@@ -1380,7 +1382,7 @@ impl Reader {
             } else if !is_invisible(ch) || matches!(ch, '\u{200C}' | '\u{200D}' | '\u{FE0F}') {
                 self.flush();
                 self.out.push(ch);
-                if !ch.is_whitespace() {
+                if !ch.is_whitespace() && !is_invisible(ch) {
                     self.seen = self.out.len();
                 }
             }
