@@ -549,7 +549,7 @@ pub(super) fn files_on(db: &Database, id: &str, with_inline: bool) -> Result<Vec
     Ok(db
         .get_message_attachment_meta(id)?
         .into_iter()
-        .filter(|file| with_inline || !file.is_inline)
+        .filter(|file| with_inline || !mail::is_part_of_the_text(file))
         .map(|file| FileRef {
             message: id.to_string(),
             seq: file.seq,
@@ -878,7 +878,7 @@ fn chosen_files(desk: &Desk<'_>, args: &mut Args) -> Result<Vec<FileRef>, Stop> 
         .db
         .get_message_attachment_meta(&id)?
         .into_iter()
-        .filter(|file| !file.is_inline)
+        .filter(|file| !mail::is_part_of_the_text(file))
         .map(|file| FileRef { message: id.clone(), seq: file.seq, name: file.name, is_empty: false })
         .collect();
     if files.is_empty() {

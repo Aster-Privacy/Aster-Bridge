@@ -31,7 +31,7 @@ use super::args::Args;
 use super::blocks::BlockSet;
 use super::text::Seen;
 use super::{quotes, text};
-use crate::db::{CachedMessage, Database, JmapMailboxRow};
+use crate::db::{CachedAttachment, CachedMessage, Database, JmapMailboxRow};
 use crate::folders::is_custom_label;
 use crate::ics;
 use crate::list_unsubscribe::UnsubscribeHeaders;
@@ -55,7 +55,8 @@ const NOT_OPENED: &str =
     "Aster Bridge couldn't open this message. You can read it in the Aster Mail app.";
 const HAS_ATTACHMENT: &str = "(COALESCE(CASE WHEN json_valid(m.raw_headers)
         THEN json_extract(m.raw_headers, '$.attachment_count') END, 0) > 0
-    OR EXISTS (SELECT 1 FROM message_attachment a WHERE a.aster_id = m.aster_id AND a.is_inline = 0))";
+    OR EXISTS (SELECT 1 FROM message_attachment a WHERE a.aster_id = m.aster_id
+        AND (a.is_inline = 0 OR a.content_type NOT LIKE 'image/%')))";
 const SENT_AT: &str = "COALESCE(julianday(m.date), 0.0)";
 
 pub(super) struct Answer {
@@ -625,6 +626,10 @@ fn kilobytes(size: i64) -> String {
     }
 }
 
+pub(super) fn is_part_of_the_text(file: &CachedAttachment) -> bool {
+    file.is_inline && file.content_type.to_ascii_lowercase().starts_with("image/")
+}
+
 pub(super) fn attachment_line(db: &Database, id: &str) -> Result<Option<String>, String> {
     let attachments = db
         .get_attachment_meta_for_messages(&[id.to_string()])?
@@ -632,7 +637,7 @@ pub(super) fn attachment_line(db: &Database, id: &str) -> Result<Option<String>,
         .unwrap_or_default();
     let names: Vec<String> = attachments
         .iter()
-        .filter(|attachment| !attachment.is_inline)
+        .filter(|attachment| !is_part_of_the_text(attachment))
         .map(|attachment| {
             format!(
                 "{} ({})",

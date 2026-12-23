@@ -2314,3 +2314,43 @@ async fn an_email_the_server_wants_again_stays_unsent_once_access_ends() {
     assert_eq!(office.backend.sent().len(), 1, "{}", reply.text);
     assert!(reply.text.contains("access ended"), "{}", reply.text);
 }
+
+#[tokio::test]
+async fn a_document_stored_as_part_of_the_text_is_still_forwarded() {
+    let office = office().await;
+    office.put(LETTER);
+    let file = |seq, name: &str, content_type: &str| CachedAttachment {
+        seq,
+        name: name.to_string(),
+        content_type: content_type.to_string(),
+        content_id: Some(format!("{name}@friends.test")),
+        is_inline: true,
+        size: 4,
+        data: b"Soup".to_vec(),
+    };
+    let files = [
+        file(0, "report.pdf", "application/pdf"),
+        file(1, "logo.png", "image/png"),
+    ];
+    office.db.replace_message_attachments("m1", &files).unwrap();
+    let call = office.start(
+        "forward_message",
+        json!({"message_id": "m1", "to": ["rosa@friends.test"]}),
+    );
+    let question = office.reply_to_question(true, false).await.to_string();
+    assert!(
+        question.contains("report.pdf") && !question.contains("logo.png"),
+        "{question}"
+    );
+    let reply = Office::finish(call).await;
+    assert!(!reply.failed, "{}", reply.text);
+    let sent = office.sent();
+    let names: Vec<_> = sent[0]["attachments"].as_array().unwrap().iter().collect();
+    assert_eq!(names.len(), 1, "{names:?}");
+    let shown = office.ok("read_message", json!({"message_id": "m1"})).await;
+    assert!(shown.contains("report.pdf"), "{shown}");
+    let found = office
+        .ok("search_mail", json!({"has_attachment": true}))
+        .await;
+    assert!(found.contains("[m1]"), "{found}");
+}
