@@ -199,7 +199,7 @@ checksum = "47a64a0fd06e123e9e3cf3ad01432af17dcab8185e8023edcf184fe696f9675d"
 
 [[package]]
 name = "aster-bridge-cli"
-version = "1.0.22"
+version = "1.0.23"
 dependencies = [
  "aster-bridge-core",
  "axum",
@@ -224,7 +224,7 @@ dependencies = [
 
 [[package]]
 name = "aster-bridge-core"
-version = "1.0.22"
+version = "1.0.23"
 dependencies = [
  "aes-gcm",
  "anyhow",
@@ -296,7 +296,7 @@ dependencies = [
 
 [[package]]
 name = "aster-bridge-desktop"
-version = "1.0.22"
+version = "1.0.23"
 dependencies = [
  "aster-bridge-core",
  "auto-launch",
