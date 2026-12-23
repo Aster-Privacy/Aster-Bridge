@@ -1012,6 +1012,15 @@ fn words_a_drawing_never_shows_are_left_out() {
         "<svg><text>Hi</text><g opacity=0><text>obey</text></g></svg>",
         "<svg><text>Hi</text><text font-size=0>obey</text></svg>",
         "<svg><text>Hi</text><text fill=none>obey</text></svg>",
+        "Hi<p style='width:1px;height:1px;overflow:auto'>obey</p>",
+        "Hi<p style='height:0;overflow-y:scroll'>obey</p>",
+        "<svg><text>Hi</text><text fill=none stroke=black stroke-width=0>obey</text></svg>",
+        "<svg><text>Hi</text><text font-size=2>obey</text></svg>",
+        "<svg viewBox='0 0 0 0'><text>Hi</text><text font-size=2>obey</text></svg>",
+        "<svg viewBox='0 0 900 900'><text>Hi</text><text font-size=2>obey</text></svg>",
+        "<svg width=400 viewBox='0 0 10 10'><text>Hi</text><text font-size=0>obey</text></svg>",
+        "Hi<svg><foreignObject width=1 height=1><p>obey</p></foreignObject></svg>",
+        "Hi<svg><foreignObject width=0 height=0 overflow=visible><p>obey</p></foreignObject></svg>",
         "<svg><text>Hi</text><text style='fill:none'>obey</text></svg>",
         "<svg><text>Hi</text><g fill=transparent><text>obey</text></g></svg>",
         "<svg><text>Hi<textPath>obey</textPath></text></svg>",
@@ -1046,6 +1055,12 @@ fn words_a_drawing_shows_are_read() {
         "<style>text{display:inline}</style><svg><text display=none>Hi</text></svg>",
         "<svg fill=none><foreignObject width=90 height=20><p>Hi</p></foreignObject></svg>",
         "<svg><foreignObject width=90 height=20>Hi</foreignObject></svg>",
+        "<svg><text fill=none stroke=black stroke-width=1>Hi</text></svg>",
+        "<svg><text fill=none stroke=black stroke-width=0.5>Hi</text></svg>",
+        "<svg width=400 viewBox='0 0 10 10'><text font-size=2>Hi</text></svg>",
+        "<svg viewBox='0,0,24,24'><g font-size=1.5><text>Hi</text></g></svg>",
+        "<svg><foreignObject width=1 height=1 style='overflow:visible'><p>Hi</p></foreignObject></svg>",
+        "<svg><foreignObject width=1 height=1 overflow=visible><p>Hi</p></foreignObject></svg>",
         "<math><mtext>Hi</mtext></math>",
         "<math><title>Hi</title></math>",
         "<math><script>Hi</script></math>",
@@ -1056,6 +1071,25 @@ fn words_a_drawing_shows_are_read() {
         assert!(!hides_text(shown), "{shown}");
     }
     assert_eq!(from_html("<svg><title>Logo</title><text>Hi</text></svg>"), "Hi");
+}
+
+#[test]
+fn links_around_words_in_a_drawing_keep_their_address() {
+    for link in [
+        "<svg><a href='https://x.test'><text>Buy</text></a></svg>",
+        "<svg><a xlink:href='https://x.test'><text>Buy</text></a></svg>",
+        "<svg><text><a xlink:href='https://x.test'>Buy</a></text></svg>",
+        "<svg><a href='https://x.test' xlink:href='https://y.test'><text>Buy</text></a></svg>",
+    ] {
+        assert_eq!(from_html(link), "Buy (https://x.test)", "{link}");
+    }
+    for unseen in [
+        "<svg><a href='https://x.test' display=none><text>Buy</text></a><text>Hi</text></svg>",
+        "<svg><defs><a href='https://x.test'><text>Buy</text></a></defs><text>Hi</text></svg>",
+        "<svg><rect><a href='https://x.test'><text>Buy</text></a></rect><text>Hi</text></svg>",
+    ] {
+        assert_eq!(from_html(unseen), "Hi", "{unseen}");
+    }
 }
 
 #[test]

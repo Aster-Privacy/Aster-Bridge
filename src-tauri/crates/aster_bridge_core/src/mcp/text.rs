@@ -85,6 +85,8 @@ const SET_BY_ATTRIBUTE: &[&str] = &[
     "transform", "visibility",
 ];
 const SIZED_BY_ATTRIBUTE: &[&str] = &["height", "width"];
+const BOXED_BY_ATTRIBUTE: &[&str] = &["height", "overflow", "width"];
+const USUAL_DRAWING_WIDTH: f64 = 300.0;
 const DEPENDS_ON_THE_READER: &[&str] = &["requiredextensions", "requiredfeatures", "systemlanguage"];
 const NEVER_DRAWN_IN_MATH: &[&str] = &["annotation", "annotation-xml", "mphantom"];
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
@@ -423,7 +425,7 @@ impl Meaning {
                 return match value {
                     _ if !valid => Self::Follows,
                     "inherit" | "unset" => Self::Follows,
-                    size if name == "stroke-width" && has_no_length(size) => Self::Hides,
+                    size if name == "stroke-width" && pixels(size).is_some_and(|width| width <= 0.0) => Self::Hides,
                     amount if name != "stroke-width" && is_see_through(amount) => Self::Hides,
                     _ => Self::Shows,
                 };
@@ -456,7 +458,9 @@ impl Meaning {
             "font-size" => true,
             "height" | "max-height" | "width" | "max-width" => has_no_length(value),
             "line-height" => has_no_line(value),
-            "overflow" | "overflow-x" | "overflow-y" => value.contains("hidden") || value.contains("clip"),
+            "overflow" | "overflow-x" | "overflow-y" => {
+                ["auto", "clip", "hidden", "overlay", "scroll"].iter().any(|cut| value.contains(cut))
+            }
             "text-indent" | "top" | "right" | "bottom" | "left" => is_far_off(value),
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => is_far_margin(value),
             "clip" => is_clipped_away(value),
@@ -1046,17 +1050,38 @@ impl Drawing {
         let size = |side: &str| style.get(side).filter(|size| size.valid).map(|size| size.meaning);
         let has_size = SIZED_BY_ATTRIBUTE.iter().all(|side| size(side) == Some(Meaning::Plain));
         let is_flat = SIZED_BY_ATTRIBUTE.iter().any(|side| size(side) == Some(Meaning::Hides));
+        let is_over_its_edges = style.get("overflow").is_some_and(|set| set.valid && set.meaning != Meaning::Hides)
+            && SIZED_BY_ATTRIBUTE.iter().all(|side| number_in(attributes, side).is_some_and(|size| size > 0.0));
         let has_path = ["href", "xlink:href"].iter().any(|name| attributes.contains_key(*name));
         match (self, name) {
             (Self::Page | Self::Shapes, "svg") if !is_flat => Self::Shapes,
             (Self::Shapes, "a" | "g" | "switch") => Self::Shapes,
             (Self::Shapes, "text") => Self::Words,
-            (Self::Shapes, "foreignObject") if has_size => Self::Page,
+            (Self::Shapes, "foreignObject") if has_size || is_over_its_edges => Self::Page,
             (Self::Words, "a" | "tspan") => Self::Words,
             (Self::Words, "textPath") if has_path => Self::Words,
             _ => Self::Nothing,
         }
     }
+}
+
+fn number_in(attributes: &HashMap<String, String>, name: &str) -> Option<f64> {
+    attributes.get(name).and_then(|value| pixels(value.trim())).filter(|number| number.is_finite())
+}
+
+fn enlarged_by(attributes: &HashMap<String, String>) -> Option<f64> {
+    let view: Vec<f64> = attributes
+        .get("viewbox")?
+        .split(|ch: char| ch == ',' || ch.is_ascii_whitespace())
+        .filter_map(|number| number.parse().ok())
+        .collect();
+    let &[_, _, width, height] = view.as_slice() else {
+        return None;
+    };
+    let across = number_in(attributes, "width").unwrap_or(USUAL_DRAWING_WIDTH) / width;
+    let down = number_in(attributes, "height").map_or(across, |tall| tall / height);
+    let scale = across.min(down);
+    (width > 0.0 && height > 0.0 && scale > 1.0).then_some(scale)
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -1082,6 +1107,7 @@ impl Paint {
 struct Look {
     removed: bool,
     drawing: Drawing,
+    enlarged: Option<f64>,
     fill: Option<Paint>,
     stroke: Option<Paint>,
     clear_shape: bool,
@@ -1098,6 +1124,13 @@ struct Look {
 impl Look {
     fn is_hidden(self) -> bool {
         self.removed || self.invisible || self.tiny || self.is_undrawn() || self.is_see_through()
+    }
+
+    fn is_link_hidden(self) -> bool {
+        match self.drawing {
+            Drawing::Shapes => self.removed || self.invisible,
+            _ => self.is_hidden(),
+        }
     }
 
     fn is_undrawn(self) -> bool {
@@ -1157,6 +1190,9 @@ impl Look {
         if name.ns == ns!(svg) {
             self.removed |= NEVER_DRAWN.contains(&local);
             self.drawing = self.drawing.inside(local, attributes, style);
+            if local == "svg" {
+                self.enlarged = enlarged_by(attributes);
+            }
         } else if name.ns == ns!(mathml) {
             self.removed |= NEVER_DRAWN_IN_MATH.contains(&local);
         }
@@ -1257,14 +1293,18 @@ impl Reader {
             declare(&mut style, name, declared);
         }
         if element.ns == ns!(svg) {
-            let sizes = if matches!(name, "svg" | "foreignobject") { SIZED_BY_ATTRIBUTE } else { &[] };
+            let sizes = if matches!(name, "svg" | "foreignobject") { BOXED_BY_ATTRIBUTE } else { &[] };
+            let enlarged = self.look().enlarged.unwrap_or(1.0);
             for name in SET_BY_ATTRIBUTE.iter().chain(sizes) {
                 let Some(value) = attributes.get(*name).filter(|_| style.get(name).is_none_or(|set| !set.valid)) else {
                     continue;
                 };
                 let mut value = value.trim().to_ascii_lowercase();
-                if matches!(*name, "font-size" | "height" | "stroke-width" | "width") && value.parse::<f64>().is_ok() {
-                    value.push_str("px");
+                if matches!(*name, "font-size" | "height" | "stroke-width" | "width") {
+                    if let Ok(number) = value.parse::<f64>() {
+                        let scale = if *name == "font-size" { enlarged } else { 1.0 };
+                        value = format!("{}px", number * scale);
+                    }
                 }
                 if is_valid(name, &value) {
                     let meaning = Meaning::of(name, &value, true);
@@ -1460,7 +1500,8 @@ impl Reader {
         }
         let link = attributes
             .get("href")
-            .filter(|_| name == "a" && !look.is_hidden())
+            .or_else(|| attributes.get("xlink:href").filter(|_| element.ns == ns!(svg)))
+            .filter(|_| name == "a" && !look.is_link_hidden())
             .and_then(|href| safe_link(href))
             .zip(tag.filter(|tag| self.linked.insert(*tag)))
             .map(|(url, tag)| Link { start: self.out.len(), url, tag });
