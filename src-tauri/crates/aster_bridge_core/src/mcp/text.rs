@@ -17,14 +17,15 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use mail_parser::decoders::html::add_html_token;
 
+use super::markup::{scan_attributes, Kind, Node, Page};
 use super::styles::{self, Styles};
 use crate::address::split_address_list;
 use crate::auth::app_passwords::is_hidden_format_char;
-use crate::jmap::preview::{entity_len, find_closing_tag, tag_end, tag_name};
+use crate::jmap::preview::entity_len;
 
 const PARAGRAPHS: &[&str] = &[
     "blockquote",
@@ -74,17 +75,6 @@ const VOID: &[&str] = &[
     "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source",
     "track", "wbr",
 ];
-const RAW: &[&str] = &[
-    "iframe", "noembed", "noframes", "script", "style", "textarea", "title", "xmp",
-];
-const TABLE_PARTS: &[&str] = &[
-    "caption", "table", "tbody", "td", "tfoot", "th", "thead", "tr",
-];
-const WALLS: &[&str] = &["caption", "table", "td", "th"];
-const FORMATTING: &[&str] = &[
-    "a", "b", "big", "code", "em", "font", "i", "nobr", "s", "small", "strike", "strong", "tt", "u",
-];
-const MAX_REOPENED: usize = 8;
 const LINK_SCHEMES: &[&str] = &["http://", "https://", "mailto:", "tel:"];
 
 pub(crate) fn is_invisible(ch: char) -> bool {
@@ -292,33 +282,10 @@ pub(super) fn decode(text: &str) -> String {
     out
 }
 
-fn attributes(tag: &str) -> HashMap<String, String> {
-    let mut found = HashMap::new();
-    let mut rest = tag;
-    loop {
-        rest = rest.trim_start_matches(|c: char| c.is_ascii_whitespace() || c == '/');
-        if rest.is_empty() {
-            return found;
-        }
-        let name_len = rest
-            .char_indices()
-            .find(|&(at, c)| at > 0 && (c == '=' || c == '/' || c.is_ascii_whitespace()))
-            .map_or(rest.len(), |(at, _)| at);
-        let name = rest[..name_len].to_ascii_lowercase();
-        rest = rest[name_len..].trim_start();
-        let mut value = "";
-        if let Some(after) = rest.strip_prefix('=') {
-            let after = after.trim_start();
-            let quote = after.chars().next().filter(|c| matches!(c, '"' | '\''));
-            let (inner, end) = match quote {
-                Some(quote) => (&after[1..], after[1..].find(quote)),
-                None => (after, after.find(|c: char| c.is_ascii_whitespace())),
-            };
-            value = &inner[..end.unwrap_or(inner.len())];
-            rest = &inner[end.map_or(inner.len(), |end| end + usize::from(quote.is_some()))..];
-        }
-        found.entry(name).or_insert_with(|| decode(value));
-    }
+fn add_attributes(tag: &str, known: &mut HashMap<String, String>) {
+    scan_attributes(tag, |name, value| {
+        known.entry(name.to_ascii_lowercase()).or_insert_with(|| decode(value));
+    });
 }
 
 pub(super) fn after_escape(rest: &str) -> (Option<char>, &str) {
@@ -1127,19 +1094,24 @@ struct Reader {
     space: bool,
     bullet: bool,
     open: Vec<Element>,
-    places: HashMap<String, Vec<usize>>,
+    quotes: usize,
+    paragraphs: usize,
+    templates: usize,
+    is_cut_short: bool,
+    linked: HashSet<usize>,
     hides_text: bool,
     styles: Styles,
     sheets: Vec<String>,
 }
 
+enum Step {
+    Enter(usize),
+    Leave,
+}
+
 impl Reader {
     fn style_of(&mut self, name: &str, attributes: &HashMap<String, String>) -> (Declarations, Vec<usize>) {
-        let parent = match name {
-            "html" => None,
-            "body" => self.place("html").map(|at| &self.open[at]),
-            _ => self.open.last().filter(|parent| parent.name != "html"),
-        };
+        let parent = self.open.last().filter(|parent| parent.name != "html" || name == "body");
         let (mut style, steps) = self.styles.on(name, attributes, parent.map(|parent| parent.steps.as_slice()));
         for (name, declared) in attributes.get("style").map(|own| declarations(own)).unwrap_or_default() {
             declare(&mut style, name, declared);
@@ -1161,8 +1133,7 @@ impl Reader {
     }
 
     fn quote(&mut self) {
-        let depth = self.places.get("blockquote").map_or(0, Vec::len);
-        self.out.extend(std::iter::repeat_n("> ", depth.min(DEEPEST_QUOTE)));
+        self.out.extend(std::iter::repeat_n("> ", self.quotes.min(DEEPEST_QUOTE)));
     }
 
     fn flush(&mut self) {
@@ -1183,14 +1154,14 @@ impl Reader {
         }
     }
 
-    fn text(&mut self, raw: &str) {
+    fn text(&mut self, text: &str) {
         let look = self.look();
         if look.is_hidden() {
             self.hides_text = self.hides_text
-                || decode(raw).chars().any(|ch| !ch.is_whitespace() && !is_invisible(ch));
+                || text.chars().any(|ch| !ch.is_whitespace() && !is_invisible(ch));
             return;
         }
-        for ch in decode(raw).chars() {
+        for ch in text.chars() {
             if look.preformatted && ch == '\n' {
                 self.breaks += 1;
             } else if ch.is_whitespace() && !look.preformatted {
@@ -1202,41 +1173,22 @@ impl Reader {
         }
     }
 
-    fn raw(&mut self, name: String, tag: &str, inside: &str) {
-        match name.as_str() {
-            "textarea" | "xmp" => {
-                let shown = match name.as_str() {
-                    "xmp" => inside.replace('&', "&amp;"),
-                    _ => inside.to_string(),
-                };
-                self.start(name.clone(), tag);
-                self.text(&shown);
-                self.close(&name, WALLS);
-            }
-            "style" if self.place("template").is_none() && is_read(tag) => self.sheets.push(inside.to_string()),
-            "iframe" | "noembed" | "noframes" => self.hides_text |= !inside.trim().is_empty(),
-            _ => {}
+    fn count(&mut self, name: &str) -> Option<&mut usize> {
+        match name {
+            "blockquote" => Some(&mut self.quotes),
+            "p" => Some(&mut self.paragraphs),
+            "template" => Some(&mut self.templates),
+            _ => None,
         }
     }
 
-    fn place(&self, name: &str) -> Option<usize> {
-        self.places
-            .get(name)
-            .and_then(|places| places.last())
-            .copied()
-    }
-
-    fn place_within(&self, name: &str, walls: &[&str]) -> Option<usize> {
-        let at = self.place(name)?;
-        let wall = walls.iter().filter_map(|wall| self.place(wall)).max();
-        wall.is_none_or(|wall| at >= wall).then_some(at)
-    }
-
-    fn pop(&mut self) -> Option<Element> {
-        let element = self.open.pop()?;
+    fn leave(&mut self) {
+        let Some(element) = self.open.pop() else {
+            return;
+        };
         self.styles.leave(&element.steps);
-        if let Some(places) = self.places.get_mut(&element.name) {
-            places.pop();
+        if let Some(count) = self.count(&element.name) {
+            *count -= 1;
         }
         if let Some((start, url)) = &element.link {
             self.finish_link(*start, url);
@@ -1245,7 +1197,6 @@ impl Reader {
         if CELLS.contains(&element.name.as_str()) {
             self.space = true;
         }
-        Some(element)
     }
 
     fn finish_link(&mut self, start: usize, url: &str) {
@@ -1272,74 +1223,31 @@ impl Reader {
         self.out.push(')');
     }
 
-    fn close(&mut self, name: &str, walls: &[&str]) {
-        let Some(at) = self.place_within(name, walls) else {
-            return;
-        };
-        let mut still_open = Vec::new();
-        while self.open.len() > at {
-            let is_target = self.open.len() == at + 1;
-            let Some(element) = self.pop() else { return };
-            let reopens = !is_target
-                && element.look.is_hidden()
-                && FORMATTING.contains(&element.name.as_str())
-                && still_open.len() < MAX_REOPENED
-                && !TABLE_PARTS.contains(&name);
-            if reopens {
-                still_open.push(element);
-            }
-        }
-        for element in still_open.into_iter().rev() {
-            let look = Look {
-                preformatted: self.look().preformatted,
-                ..element.look
-            };
-            self.push(Element { look, ..element });
-        }
-    }
-
-    fn push(&mut self, element: Element) {
-        self.styles.enter(&element.steps);
-        self.places
-            .entry(element.name.clone())
-            .or_default()
-            .push(self.open.len());
-        self.open.push(element);
-    }
-
-    fn start(&mut self, name: String, tag: &str) {
-        let around = breaks_around(&name);
-        match name.as_str() {
-            "td" | "th" => {
-                self.close("td", &["table"]);
-                self.close("th", &["table"]);
-            }
-            "tr" => {
-                self.close("tr", &["table"]);
-                if self.open.last().is_some_and(|around| around.name == "table") {
-                    self.start("tbody".to_string(), "");
-                }
-            }
-            "li" => self.close("li", &["ol", "ul", "table", "td", "th"]),
-            "a" => self.close("a", WALLS),
-            _ => {}
-        }
-        let paragraph = self.place_within("p", WALLS).map(|at| self.open[at].look);
-        if around > 0 && !TABLE_PARTS.contains(&name.as_str()) || name == "table" {
-            self.close("p", WALLS);
-        }
-        self.gap(around);
+    fn enter(&mut self, page: &Page, node: &Node, name: &str, tags: &[usize]) -> bool {
+        let name = name.to_ascii_lowercase();
+        let is_table_in_paragraph = name == "table" && self.paragraphs > 0;
+        self.gap(if is_table_in_paragraph { 2 } else { breaks_around(&name) });
         if name == "br" && !self.look().is_hidden() {
             self.breaks += 1;
         }
-        if VOID.contains(&name.as_str()) {
-            return;
+        if VOID.contains(&name.as_str()) || matches!(name.as_str(), "script" | "title") {
+            return false;
         }
-        let attributes = attributes(tag);
-        let around = match paragraph.filter(|look| name == "table" && look.is_hidden()) {
-            Some(paragraph) => paragraph,
-            None => self.look(),
-        };
+        if matches!(name.as_str(), "iframe" | "noembed" | "noframes") {
+            self.hides_text |= !page.text_of(node).trim().is_empty();
+            return false;
+        }
+        let mut attributes = HashMap::new();
+        for tag in tags {
+            add_attributes(page.tags[*tag], &mut attributes);
+        }
+        if name == "style" {
+            if self.templates == 0 && is_read(&attributes) {
+                self.sheets.push(page.text_of(node));
+            }
+            return false;
+        }
+        let around = self.look();
         let (style, steps) = self.style_of(&name, &attributes);
         let look = around.inside(&name, &attributes, &style);
         if name == "li" && !look.is_hidden() {
@@ -1349,13 +1257,40 @@ impl Reader {
             .get("href")
             .filter(|_| name == "a" && !look.is_hidden())
             .and_then(|href| safe_link(href))
+            .filter(|_| tags.first().is_some_and(|tag| self.linked.insert(*tag)))
             .map(|url| (self.out.len(), url));
-        self.push(Element { name, look, link, steps });
+        if let Some(count) = self.count(&name) {
+            *count += 1;
+        }
+        self.styles.enter(&steps);
+        self.open.push(Element { name, look, link, steps });
+        true
+    }
+
+    fn walk(&mut self, page: &Page) {
+        let mut steps: Vec<Step> = page.top().iter().rev().map(|at| Step::Enter(*at)).collect();
+        while let Some(step) = steps.pop() {
+            let node = match step {
+                Step::Enter(at) => &page.nodes[at],
+                Step::Leave => {
+                    self.leave();
+                    continue;
+                }
+            };
+            match &node.kind {
+                Kind::Text(text) => self.text(text),
+                Kind::Element { name, tags } => {
+                    if self.enter(page, node, &name.local, tags) {
+                        steps.push(Step::Leave);
+                        steps.extend(node.children.iter().rev().map(|at| Step::Enter(*at)));
+                    }
+                }
+            }
+        }
     }
 }
 
-fn is_read(sheet: &str) -> bool {
-    let attributes = attributes(sheet);
+fn is_read(attributes: &HashMap<String, String>) -> bool {
     let kind = attributes.get("type").map(|kind| kind.trim().to_ascii_lowercase()).unwrap_or_default();
     matches!(kind.as_str(), "" | "text/css")
         && attributes.get("media").is_none_or(|media| styles::is_for_screens(media))
@@ -1381,21 +1316,6 @@ fn safe_link(href: &str) -> Option<String> {
         .then_some(url)
 }
 
-fn after_comment(rest: &str) -> &str {
-    let mut body = &rest[4..];
-    if let Some(after) = body.strip_prefix('>').or_else(|| body.strip_prefix("->")) {
-        return after;
-    }
-    while let Some(at) = body.find("--") {
-        let after = &body[at + 2..];
-        if let Some(after) = after.strip_prefix('>').or_else(|| after.strip_prefix("!>")) {
-            return after;
-        }
-        body = &body[at + 1..];
-    }
-    ""
-}
-
 #[derive(Default)]
 pub(super) struct Seen {
     pub(super) text: String,
@@ -1413,7 +1333,7 @@ impl Seen {
         Self {
             text: clean(&reader.out),
             hides_text: reader.hides_text,
-            unchecked: reader.styles.is_too_complex(),
+            unchecked: reader.is_cut_short || reader.styles.is_too_complex(),
         }
     }
 }
@@ -1428,56 +1348,22 @@ pub fn hides_text(html: &str) -> bool {
 }
 
 fn read(html: &str) -> Reader {
-    let reader = read_with(html, Styles::default());
+    let page = Page::of(html);
+    let reader = read_with(&page, Styles::default());
     let styles = Styles::of(&reader.sheets);
     if styles.is_empty() {
         return reader;
     }
-    read_with(html, styles)
+    read_with(&page, styles)
 }
 
-fn read_with(html: &str, styles: Styles) -> Reader {
-    let mut reader = Reader { styles, ..Reader::default() };
-    let mut rest = html;
-    while let Some(at) = rest.find('<') {
-        reader.text(&rest[..at]);
-        rest = &rest[at..];
-        if rest.starts_with("<!--") {
-            rest = after_comment(rest);
-            continue;
-        }
-        let closing = rest[1..].starts_with('/');
-        let body = &rest[1 + usize::from(closing)..];
-        if body.starts_with(|c: char| c.is_ascii_alphabetic()) {
-            let Some(end) = tag_end(body) else {
-                rest = "";
-                break;
-            };
-            let name = tag_name(body).to_ascii_lowercase();
-            let tag = &body[name.len()..end];
-            rest = &body[end + 1..];
-            if closing {
-                let walls: &[&str] = if TABLE_PARTS.contains(&name.as_str()) {
-                    &["table"]
-                } else {
-                    WALLS
-                };
-                reader.close(&name, walls);
-            } else if RAW.contains(&name.as_str()) {
-                let (inside, after) = rest.split_at(find_closing_tag(rest, &name).unwrap_or(rest.len()));
-                rest = after.split_once('>').map_or("", |(_, after)| after);
-                reader.raw(name, tag, inside.strip_suffix("</").unwrap_or(inside));
-            } else {
-                reader.start(name, tag);
-            }
-        } else if closing || body.starts_with(['!', '?']) {
-            rest = body.split_once('>').map_or("", |(_, after)| after);
-        } else {
-            reader.text("<");
-            rest = body;
-        }
-    }
-    reader.text(rest);
-    while reader.pop().is_some() {}
+fn read_with(page: &Page, styles: Styles) -> Reader {
+    let mut reader = Reader {
+        styles,
+        hides_text: page.is_cut_short,
+        is_cut_short: page.is_cut_short,
+        ..Reader::default()
+    };
+    reader.walk(page);
     reader
 }

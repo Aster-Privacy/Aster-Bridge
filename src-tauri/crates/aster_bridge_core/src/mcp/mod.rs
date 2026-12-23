@@ -37,6 +37,7 @@ pub mod keys;
 mod mail;
 mod news;
 pub mod manage;
+mod markup;
 pub mod people;
 pub mod policy;
 mod places;

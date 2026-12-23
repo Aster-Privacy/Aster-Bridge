@@ -17,7 +17,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
-use super::text::{clean, fitting, from_html, hides_text, line, page, MOST_LISTED};
+use super::text::{clean, fitting, from_html, hides_text, line, page, Seen, MOST_LISTED};
 
 #[test]
 fn html_keeps_its_paragraphs() {
@@ -839,4 +839,107 @@ fn hostile_styles_are_quick_to_read() {
     }
     from_html(&"<style>.x{display:none}</style>".repeat(5_000));
     assert!(started.elapsed().as_secs() < 30, "{:?}", started.elapsed());
+}
+
+#[test]
+fn a_stray_closing_tag_does_not_open_a_hidden_block() {
+    for html in [
+        "<span><div style=\"display:none\"></span>SECRET</div>",
+        "<label><div hidden></label>SECRET</div>",
+        "<made-up><div hidden></made-up>SECRET</div>",
+        "<b><div hidden></b>SECRET</div>",
+        "<b><i><div hidden></b></i>SECRET</div>",
+        "<a href=\"https://a.test\"><div hidden></a>SECRET</div>",
+        "<a href=\"https://a.test\"><div hidden><a href=\"https://b.test\">SECRET</a></div>",
+        "<ul><li><section hidden><li>SECRET",
+        "<ul><li><ul hidden></li>SECRET",
+        "<div hidden></body>SECRET",
+        "<div hidden></html>SECRET",
+        "<form><div hidden></form>SECRET",
+        "<div><template></div>SECRET",
+        "<noscript><div hidden></noscript>SECRET",
+        "<table><b hidden></table>SECRET",
+        "<div><object hidden></div>SECRET",
+        "<p><button hidden></p>SECRET",
+    ] {
+        let text = from_html(&format!("SEEN {html}"));
+        assert!(
+            !text.contains("SECRET") && text.contains("SEEN"),
+            "{html}: {text}"
+        );
+    }
+}
+
+#[test]
+fn a_stray_closing_tag_does_not_hide_the_rest() {
+    for html in [
+        "<span><div hidden></span>x</div>SHOWN",
+        "<b><div hidden></b>x</div>SHOWN",
+        "<b hidden><i>x</b>SHOWN",
+        "<div hidden><b>x</div>SHOWN",
+        "<b><div>x</b>SHOWN</div>",
+        "<font style=\"display:none\"><p>x</font>SHOWN",
+        "<ul><li hidden>x<li>SHOWN</ul>",
+        "<ul><li><div hidden>x<li>SHOWN</ul>",
+        "<div><section hidden></div>SHOWN",
+        "<table><b hidden><tr><td>SHOWN</td></tr></table>",
+        "<table><tr><td hidden>x</td><td>SHOWN</td></tr></table>",
+        "<form><div>x</form>SHOWN</div>",
+        "<body><p hidden>x</p></body>SHOWN",
+    ] {
+        let text = from_html(html);
+        assert!(text.contains("SHOWN"), "{html}: {text}");
+    }
+}
+
+#[test]
+fn odd_tags_are_read_the_way_a_browser_reads_them() {
+    for html in [
+        "<p =\"><div hidden>\">SECRET</div>",
+        "<p hidden>x</p:x>SECRET",
+        "<p hidden>x</p\u{a0}>SECRET",
+        "<iframe></iframe-x>SECRET</iframe>",
+        "<title></title-x>SECRET</title>",
+        "<script></script-x>SECRET</script>",
+        "<script><!--<script></script>SECRET</script>--></script>",
+        "<body><body hidden>SECRET",
+        "<div title=a/ hidden>SECRET</div>",
+        "<div a=\"b\"hidden>SECRET</div>",
+    ] {
+        let text = from_html(&format!("{html}</p></div></body>"));
+        assert!(!text.contains("SECRET"), "{html}: {text}");
+    }
+    for (html, shown) in [
+        (
+            "<svg><text><![CDATA[a > <b>b</b>]]></text></svg>",
+            "a > <b>b</b>",
+        ),
+        (
+            "<div><plaintext><i hidden>&amp;</div>",
+            "<i hidden>&amp;</div>",
+        ),
+        ("<frameset><frame></frameset><p>shown</p>", "shown"),
+        ("<div title=hidden/>shown</div>", "shown"),
+        ("<script><!-- </script>shown", "shown"),
+        ("<script><!--></script>--></script>shown", "-->shown"),
+        ("a\0b", "ab"),
+    ] {
+        assert_eq!(from_html(html), shown, "{html}");
+    }
+}
+
+#[test]
+fn a_page_built_to_take_forever_is_cut_short_and_says_so() {
+    let start = std::time::Instant::now();
+    let hostile: String = (0..60_000).map(|at| format!("<font size={at}>x")).collect();
+    assert!(Seen::of_html(&hostile).unchecked);
+    assert!(start.elapsed().as_secs() < 20, "{:?}", start.elapsed());
+    assert!(!Seen::of_html("<p><b>Hello</b></p>").unchecked);
+}
+
+#[test]
+fn a_link_reopened_by_a_browser_is_listed_once() {
+    let html = "<p><a href=\"https://a.test/x\">one</p><p>two</p><p>three</a></p>";
+    let text = from_html(html);
+    assert_eq!(text.matches("https://a.test/x").count(), 1, "{text}");
 }
