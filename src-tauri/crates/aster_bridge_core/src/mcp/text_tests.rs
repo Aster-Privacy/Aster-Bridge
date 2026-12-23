@@ -619,6 +619,66 @@ fn text_a_rule_for_another_place_would_hide_is_kept() {
 }
 
 #[test]
+fn text_a_layered_or_always_true_rule_hides_is_left_out() {
+    for hidden in [
+        "<style>@layer a{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@LAYER{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@layer a.b, c;@layer a.b{.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@layer a{@media screen{@layer b{.x{display:none}}}}</style><p class=\"x\">SECRET</p>",
+        "<style>@layer b,a;@layer a{.x{display:none}}@layer b{.x{display:block}}</style><p class=\"x\">SECRET</p>",
+        "<style>@layer a{.x{display:none!important}}.x{display:block!important}</style><p class=\"x\">SECRET</p>",
+        "<style>@layer a{.y{color:red}}.x{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>[class=X i]{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>[class=\"X\"i]{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>[class^=X I]{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>[class=x s]{display:none}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (min-width:1px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media(min-width:0){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media only screen and (min-width: 20em) and (min-height:1px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media print, (min-device-width:320px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@media (width >= 1px){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@supports (display:grid){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style>@supports (display: flex) and (position:absolute){.x{display:none}}</style><p class=\"x\">SECRET</p>",
+        "<style media=\"screen and (min-width:1px)\">.x{display:none}</style><p class=\"x\">SECRET</p>",
+    ] {
+        assert_eq!(from_html(hidden), "", "{hidden}");
+        assert!(hides_text(hidden), "{hidden}");
+    }
+}
+
+#[test]
+fn text_a_weaker_or_unsettled_rule_would_hide_is_kept() {
+    for shown in [
+        "<style>.x{display:block}@layer a{.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer a{p.x{display:none}}.x{display:block}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer b,a;@layer b{.x{display:none}}@layer a{.x{display:block}}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer a{.x{display:block}@layer b{.x{display:none}}}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer a{.x{display:none}}@layer b{.x{display:block}}@layer a{.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer 1a{.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer a,b{.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@layer a{.x{display:block!important}}.x{display:none!important}</style><p class=\"x\">SEEN</p>",
+        "<style>[class=X]{display:none}</style><p class=\"x\">SEEN</p>",
+        "<style>[class=X s]{display:none}</style><p class=\"x\">SEEN</p>",
+        "<style>[class=x q]{display:none}</style><p class=\"x\">SEEN</p>",
+        "<style>[class=x i i]{display:none}</style><p class=\"x\">SEEN</p>",
+        "<style>@media (min-width:600px){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media (min-width:1){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media (min-width:1%){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media (min-width:1px) and (max-width:600px){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media not screen and (min-width:1px){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media not (min-width:1px){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@media print and (min-width:1px){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@supports not (display:grid){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@supports (display:nope){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@supports (made-up:1){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+        "<style>@supports selector(a){.x{display:none}}</style><p class=\"x\">SEEN</p>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
 fn harmless_rules_do_not_wear_out_the_check() {
     for rule in [".x{font-family:serif}", ".x{padding:0;border:0}", ".y .x{display:none}", ".z{display:none}"] {
         let html = format!(
@@ -746,6 +806,13 @@ fn hostile_styles_are_quick_to_read() {
         ("@media{".repeat(20_000), String::new()),
         ("@media screen{".repeat(20_000), String::new()),
         ("@media screen{a}".repeat(20_000), String::new()),
+        ("@layer x{".repeat(20_000), String::new()),
+        ("@layer{.x{color:red}".repeat(5_000), many.clone()),
+        (format!("@layer {}x{{.x{{color:red}}}}", "x.".repeat(20_000)), many.clone()),
+        (rules(&|at| format!("@layer y{at},x;@layer x{{.x{{color:red}}}}")), many.clone()),
+        ("@supports (display:grid){".repeat(20_000), String::new()),
+        (format!("@media {}(min-width:1px){{a{{}}}}", "(min-width:1px) and ".repeat(20_000)), String::new()),
+        (rules(&|at| format!("[class*=X{at} i]{{color:red}}")), format!("<p class=\"{names}\">a</p>").repeat(20)),
         (format!("{}{{color:red}}", ".x ".repeat(20_000)), many.clone()),
         (format!("{}{{color:red}}", "p>".repeat(20_000) + "p"), "<p><b>".repeat(5_000)),
         (rules(&|at| format!("[class*=x{at}]{{color:red}}")), format!("<p class=\"{names}\">a</p>").repeat(20)),

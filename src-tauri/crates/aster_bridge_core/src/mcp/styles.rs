@@ -17,12 +17,20 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::borrow::Cow;
+use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
-use super::text::{after_escape, after_quoted, declarations, declare, Declarations};
+use super::text::{after_escape, after_quoted, declarations, declare, in_pixels, measure, Declarations};
 
 const MOST_WORK: usize = 2_000_000;
+const NARROWEST_SCREEN: f64 = 320.0;
+const LOWEST_SCREEN: f64 = 100.0;
+const OUTSIDE_LAYERS: usize = 0;
+const WIDELY_SUPPORTED_DISPLAYS: &[&str] = &[
+    "none", "block", "inline", "inline-block", "flex", "inline-flex", "grid", "inline-grid", "table", "contents",
+];
 
 type Weight = [usize; 3];
 
@@ -38,9 +46,11 @@ struct Test {
     name: String,
     way: Option<char>,
     value: String,
+    ignores_case: bool,
 }
 
 struct Rule {
+    layer: usize,
     weight: Weight,
     declared: Rc<Declarations>,
 }
@@ -52,12 +62,53 @@ struct Step {
 }
 
 #[derive(Default)]
+struct Layers {
+    around: Vec<usize>,
+    named: HashMap<(usize, String), usize>,
+}
+
+#[derive(Default)]
 pub(super) struct Styles {
+    layers: Layers,
     steps: Vec<Step>,
     open: Vec<usize>,
     roots: Vec<Vec<usize>>,
     places: HashMap<String, Vec<usize>>,
     work: usize,
+}
+
+impl Layers {
+    fn add(&mut self, around: usize) -> usize {
+        self.around.push(around);
+        self.around.len()
+    }
+
+    fn named(&mut self, around: usize, path: Vec<String>) -> usize {
+        path.into_iter().fold(around, |around, name| match self.named.get(&(around, name.clone())) {
+            Some(layer) => *layer,
+            None => {
+                let layer = self.add(around);
+                self.named.insert((around, name), layer);
+                layer
+            }
+        })
+    }
+
+    fn ranks(&self) -> Vec<usize> {
+        let mut inside = vec![Vec::new(); self.around.len() + 1];
+        for (at, around) in self.around.iter().enumerate() {
+            inside[*around].push(at + 1);
+        }
+        let mut ranks = vec![0; inside.len()];
+        let mut next = inside.len();
+        let mut left = vec![OUTSIDE_LAYERS];
+        while let Some(layer) = left.pop() {
+            next -= 1;
+            ranks[layer] = next;
+            left.append(&mut inside[layer]);
+        }
+        ranks
+    }
 }
 
 impl Test {
@@ -66,25 +117,35 @@ impl Test {
         let name = name.to_ascii_lowercase();
         let after = after.trim_start();
         if let Some(after) = after.strip_prefix(']') {
-            return Some((Self { name, way: None, value: String::new() }, after));
+            return Some((Self { name, way: None, value: String::new(), ignores_case: false }, after));
         }
         let way = after.chars().next()?;
         let after = after.strip_prefix(['~', '|', '^', '$', '*']).unwrap_or(after).strip_prefix('=')?.trim_start();
-        let (value, after) = match after.chars().next()? {
+        let (mut value, after) = match after.chars().next()? {
             quote @ ('"' | '\'') => quoted(&after[1..], quote)?,
             _ => identifier(after)?,
         };
-        Some((Self { name, way: Some(way), value }, after.trim_start().strip_prefix(']')?))
+        let after = after.trim_start();
+        let ignores_case = after.starts_with(['i', 'I']);
+        let after = after.strip_prefix(['i', 'I', 's', 'S']).unwrap_or(after);
+        if ignores_case {
+            value.make_ascii_lowercase();
+        }
+        Some((Self { name, way: Some(way), value, ignores_case }, after.trim_start().strip_prefix(']')?))
     }
 
     fn accepts(&self, attributes: &HashMap<String, String>) -> bool {
         let Some(value) = attributes.get(&self.name) else {
             return false;
         };
+        let value = match self.ignores_case {
+            true => Cow::Owned(value.to_ascii_lowercase()),
+            false => Cow::Borrowed(value.as_str()),
+        };
         let wanted = self.value.as_str();
         match self.way {
             None => true,
-            Some('=') => value == wanted,
+            Some('=') => value.as_ref() == wanted,
             Some('~') => value.split_ascii_whitespace().any(|word| word == wanted),
             Some('|') => {
                 value.strip_prefix(wanted).is_some_and(|after| after.is_empty() || after.starts_with('-'))
@@ -154,6 +215,10 @@ impl Styles {
         for sheet in sheets {
             styles.read(sheet);
         }
+        let ranks = styles.layers.ranks();
+        for rule in styles.steps.iter_mut().filter_map(|step| step.rule.as_mut()) {
+            rule.layer = ranks[rule.layer];
+        }
         styles.open = vec![0; styles.steps.len()];
         for name in ["html", "body"] {
             let steps = styles.on(name, &HashMap::new(), None).1;
@@ -184,41 +249,70 @@ impl Styles {
     }
 
     fn read(&mut self, sheet: &str) {
-        let mut open = 0_usize;
+        let mut open: Vec<usize> = Vec::new();
         let mut rest = without_gaps(sheet);
         while !rest.is_empty() {
-            if let Some(after) = rest.strip_prefix('}').filter(|_| open > 0) {
-                open -= 1;
+            if let Some(after) = rest.strip_prefix('}').filter(|_| !open.is_empty()) {
+                open.pop();
                 rest = without_gaps(after);
                 continue;
             }
             let is_at_rule = rest.starts_with('@');
-            let ends: &[char] = match (is_at_rule, open > 0) {
+            let ends: &[char] = match (is_at_rule, !open.is_empty()) {
                 (true, true) => &['{', ';', '}'],
                 (true, false) => &['{', ';'],
                 (false, true) => &['{', '}'],
                 (false, false) => &['{'],
             };
             let (start, after) = rest.split_at(end_of(rest, ends));
+            let layer = open.last().copied().unwrap_or(OUTSIDE_LAYERS);
             rest = match after.strip_prefix('{') {
-                Some(inside) if is_at_rule && opens_for_screens(start) => {
-                    open += 1;
-                    inside
-                }
+                Some(inside) if is_at_rule => match self.layer_inside(start, layer) {
+                    Some(layer) => {
+                        open.push(layer);
+                        inside
+                    }
+                    None => block(inside).1,
+                },
                 Some(inside) => {
                     let (body, after) = block(inside);
-                    if !is_at_rule {
-                        self.add(start, body);
-                    }
+                    self.add(start, body, layer);
                     after
                 }
-                None => after.strip_prefix(';').unwrap_or(after),
+                None => {
+                    if is_at_rule {
+                        self.name_layers(start, layer);
+                    }
+                    after.strip_prefix(';').unwrap_or(after)
+                }
             };
             rest = without_gaps(rest);
         }
     }
 
-    fn add(&mut self, selectors: &str, body: &str) {
+    fn layer_inside(&mut self, start: &str, around: usize) -> Option<usize> {
+        let (name, about) = at_rule(start);
+        match name.as_str() {
+            "media" => is_for_screens(&about).then_some(around),
+            "supports" => is_supported(&about).then_some(around),
+            "layer" if about.trim().is_empty() => Some(self.layers.add(around)),
+            "layer" => Some(self.layers.named(around, layer_path(&about)?)),
+            _ => None,
+        }
+    }
+
+    fn name_layers(&mut self, start: &str, around: usize) {
+        let (name, about) = at_rule(start);
+        if name != "layer" {
+            return;
+        }
+        let paths: Option<Vec<Vec<String>>> = about.split(',').map(layer_path).collect();
+        for path in paths.unwrap_or_default() {
+            self.layers.named(around, path);
+        }
+    }
+
+    fn add(&mut self, selectors: &str, body: &str, layer: usize) {
         let Some(selectors) = listed(selectors) else {
             return;
         };
@@ -240,7 +334,7 @@ impl Styles {
                 self.steps.push(Step {
                     selector,
                     inside: (at > 0).then(|| (step - 1, is_child)),
-                    rule: (at == last).then(|| Rule { weight, declared: Rc::clone(&declared) }),
+                    rule: (at == last).then(|| Rule { layer, weight, declared: Rc::clone(&declared) }),
                 });
             }
         }
@@ -270,7 +364,7 @@ impl Styles {
             .map(|class| format!(".{class}"))
             .chain(attributes.get("id").map(|id| format!("#{id}")))
             .chain([name.to_string(), "*".to_string()]);
-        let mut matching: Vec<(Weight, usize, &Declarations)> = Vec::new();
+        let mut matching: Vec<(usize, Weight, usize, &Declarations)> = Vec::new();
         for at in places.filter_map(|place| self.places.get(&place)).flatten() {
             let step = &self.steps[*at];
             self.work += step.selector.work(attributes);
@@ -287,14 +381,20 @@ impl Styles {
             match &step.rule {
                 Some(rule) => {
                     self.work += rule.declared.len();
-                    matching.push((rule.weight, *at, rule.declared.as_ref()));
+                    matching.push((rule.layer, rule.weight, *at, rule.declared.as_ref()));
                 }
                 None => steps.push(*at),
             }
         }
-        matching.sort_unstable_by_key(|(weight, at, _)| (*weight, *at));
-        for (_, _, declared) in matching {
-            for (name, declared) in declared {
+        matching.sort_unstable_by_key(|(layer, weight, at, _)| (*layer, *weight, *at));
+        for (.., declared) in &matching {
+            for (name, declared) in declared.iter().filter(|(_, declared)| !declared.is_important()) {
+                declare(&mut found, name, *declared);
+            }
+        }
+        matching.sort_unstable_by_key(|(layer, weight, at, _)| (Reverse(*layer), *weight, *at));
+        for (.., declared) in &matching {
+            for (name, declared) in declared.iter().filter(|(_, declared)| declared.is_important()) {
                 declare(&mut found, name, *declared);
             }
         }
@@ -306,15 +406,68 @@ impl Styles {
 pub(super) fn is_for_screens(media: &str) -> bool {
     let is_shown = |query: &str| {
         let words: Vec<&str> = query.split_whitespace().collect();
-        matches!(words.join(" ").to_ascii_lowercase().as_str(), "all" | "screen" | "only all" | "only screen")
+        words.join(" ").to_ascii_lowercase().split(" and ").enumerate().all(|(at, part)| {
+            at == 0 && matches!(part, "all" | "screen" | "only all" | "only screen") || is_true_on_any_screen(part)
+        })
     };
     media.trim().is_empty() || media.split(',').any(is_shown)
 }
 
-fn opens_for_screens(start: &str) -> bool {
+fn in_brackets(text: &str) -> Option<&str> {
+    text.trim().strip_prefix('(')?.strip_suffix(')')
+}
+
+fn is_true_on_any_screen(condition: &str) -> bool {
+    let Some(condition) = in_brackets(condition) else {
+        return false;
+    };
+    let Some((name, value)) = condition.split_once(':').or_else(|| condition.split_once(">=")) else {
+        return false;
+    };
+    let is_range = !condition.contains(':');
+    let most = match (name.trim(), is_range) {
+        ("min-width" | "min-device-width", false) | ("width" | "device-width", true) => NARROWEST_SCREEN,
+        ("min-height" | "min-device-height", false) | ("height" | "device-height", true) => LOWEST_SCREEN,
+        _ => return false,
+    };
+    measure(value.trim()).is_some_and(|(number, unit)| match unit {
+        "" => number == 0.0,
+        "px" | "em" | "rem" | "pt" | "pc" | "in" | "cm" | "mm" => in_pixels((number, unit)) <= most,
+        _ => false,
+    })
+}
+
+fn is_supported(condition: &str) -> bool {
+    let words: Vec<&str> = condition.split_whitespace().collect();
+    words.join(" ").to_ascii_lowercase().split(" and ").all(|part| {
+        in_brackets(part).and_then(|part| part.split_once(':')).is_some_and(|(name, value)| {
+            match name.trim() {
+                "display" => WIDELY_SUPPORTED_DISPLAYS.contains(&value.trim()),
+                "position" => matches!(value.trim(), "static" | "relative" | "absolute" | "fixed" | "sticky"),
+                _ => false,
+            }
+        })
+    })
+}
+
+fn at_rule(start: &str) -> (String, String) {
     let start = without_comments(start);
-    let (name, media) = start.split_once(char::is_whitespace).unwrap_or((start.as_str(), ""));
-    name.eq_ignore_ascii_case("@media") && is_for_screens(media)
+    let start = start.strip_prefix('@').unwrap_or(&start);
+    let end = start.find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '-')).unwrap_or(start.len());
+    (start[..end].to_ascii_lowercase(), start[end..].to_string())
+}
+
+fn layer_path(text: &str) -> Option<Vec<String>> {
+    let mut path = Vec::new();
+    let mut rest = text.trim();
+    loop {
+        let (name, after) = identifier(rest)?;
+        path.push(name);
+        if after.is_empty() {
+            return Some(path);
+        }
+        rest = after.strip_prefix('.')?;
+    }
 }
 
 fn quoted(text: &str, quote: char) -> Option<(String, &str)> {

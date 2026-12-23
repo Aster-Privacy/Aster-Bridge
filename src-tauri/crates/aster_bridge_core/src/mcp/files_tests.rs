@@ -25,7 +25,7 @@ use serde_json::json;
 use super::activity::Outcome;
 use super::blocks::{self, Target};
 use super::changes_tests::{office, office_at, Office};
-use super::files::{readable, safe_name, save};
+use super::files::{self, readable, safe_name, save};
 use super::policy::Mode;
 use super::reading_tests::{outside_frames, Letter, LETTER, NOW};
 use crate::db::{CachedAttachment, ATTACHMENTS_ON_DEMAND};
@@ -193,6 +193,72 @@ fn an_attached_email_is_read_like_an_email() {
     assert!(text.contains("Meet at noon") && !text.contains("X-Trace"), "{text}");
 }
 
+fn mail_of(kind: &str, parts: &[(&str, &str)]) -> String {
+    let parts: String = parts.iter().map(|(kind, body)| format!("--b\r\nContent-Type: {kind}\r\n\r\n{body}\r\n")).collect();
+    format!("From: Ann <ann@friends.test>\r\nContent-Type: multipart/{kind}; boundary=b\r\n\r\n{parts}--b--\r\n")
+}
+
+#[test]
+fn every_part_of_an_attached_email_is_read_once() {
+    const HIDDEN: &str = "<p>Second</p><p style=\"display:none\">secret</p>";
+    const BOTH: &str = "--c\r\nContent-Type: text/plain\r\n\r\nPlain copy\r\n--c\r\nContent-Type: text/html\r\n\r\n<p>Second</p>\r\n--c--";
+    const PLAIN: &str = "--c\r\nContent-Type: text/plain\r\n\r\nSecond\r\n--c--";
+    let (text, page, both) = ("text/plain", "text/html", "multipart/alternative; boundary=c");
+    for (kind, parts, wanted, hides_text) in [
+        ("mixed", vec![(text, "First"), (page, HIDDEN), (text, "Third")], "First\n\nSecond\n\nThird", true),
+        ("mixed", vec![(page, "<p>First</p>"), (page, HIDDEN)], "First\n\nSecond", true),
+        ("mixed", vec![(text, "First"), ("image/png", "x"), (text, "Second")], "First\n\nSecond", false),
+        ("mixed", vec![(text, "First"), (both, BOTH), (text, "Third")], "First\n\nSecond\n\nThird", false),
+        ("mixed", vec![(page, "<p>First</p>"), (both, PLAIN), (text, "Third")], "First\n\nSecond\n\nThird", false),
+        ("mixed", vec![(text, "First"), ("text/plain; name=\"a.txt\"", "Other")], "First", false),
+        ("alternative", vec![(text, "Plain copy"), (page, HIDDEN)], "Second", true),
+        ("alternative", vec![(text, "Plain copy"), (both, BOTH)], "Second", false),
+    ] {
+        let mail = mail_of(kind, &parts);
+        let wanted = format!("From: Ann <ann@friends.test>\n\n{wanted}");
+        let seen = files::seen("a.eml", "message/rfc822", mail.as_bytes()).unwrap();
+        assert_eq!((seen.text.trim_end(), seen.hides_text), (wanted.as_str(), hides_text), "{parts:?}");
+        let mailbox = format!("From a@b.test Fri Dec 18 12:00:00 2026\r\n{mail}\r\n").repeat(2);
+        let seen = files::seen("a.mbox", "application/mbox", mailbox.as_bytes()).unwrap();
+        assert_eq!((seen.text.matches(&wanted).count(), seen.hides_text), (2, hides_text), "{parts:?}");
+    }
+}
+
+#[test]
+fn an_email_with_parts_deep_inside_parts_is_read() {
+    let open: String = (0..20_000).map(|at| format!("Content-Type: multipart/mixed; boundary=b{at:05}\r\n\r\n--b{at:05}\r\n")).collect();
+    let mail = format!("From: Ann <ann@friends.test>\r\n{open}Content-Type: text/plain\r\n\r\nDeep");
+    assert!(readable("a.eml", "message/rfc822", mail.as_bytes()).unwrap().contains("Deep"));
+}
+
+#[test]
+fn an_email_that_is_cut_off_or_damaged_shows_what_can_be_read() {
+    const UNREAD: &str = "[Part of this email couldn't be read, so it isn't shown.]";
+    let first = "--b\r\nContent-Type: text/plain\r\n\r\nFirst\r\n";
+    let coded = "Content-Transfer-Encoding: base64\r\n\r\n";
+    let page = "--b\r\nContent-Type: text/html\r\n";
+    let mut wrong = Vec::new();
+    for (kind, body, wanted, hides_text) in [
+        ("mixed", format!("{first}--b\r\nContent-Type: text/plain\r\n\r\nSecond"), "First\n\nSecond".to_string(), false),
+        ("mixed", format!("{first}{page}\r\n<p>Second</p><p style=\"display:none\">secret"), "First\n\nSecond".into(), true),
+        ("mixed", format!("{first}{page}{coded}PHA+U2Vjb25kPC9wPg=="), "First\n\nSecond".into(), false),
+        ("mixed", format!("{first}{page}{coded}<b>!</b>\r\n{first}--b--\r\n"), format!("First\n\n{UNREAD}\n\nFirst"), false),
+        ("mixed", "Never opened".into(), UNREAD.into(), false),
+        ("mixed", String::new(), String::new(), false),
+        ("mixed", format!("{first}--b\r\nContent-Type: image/png\r\n{coded}iVBO"), "First".into(), false),
+        ("alternative", format!("{first}{page}\r\n<p>Second</p>"), "Second".into(), false),
+        ("alternative", format!("{first}{page}{coded}<b>!</b>\r\n--b--\r\n"), "First".into(), false),
+    ] {
+        let mail = format!("From: Ann <ann@friends.test>\r\nContent-Type: multipart/{kind}; boundary=b\r\n\r\n{body}");
+        let seen = files::seen("a.eml", "message/rfc822", mail.as_bytes()).unwrap();
+        let wanted = format!("From: Ann <ann@friends.test>\n\n{wanted}");
+        if (seen.text.trim_end(), seen.hides_text) != (wanted.trim_end(), hides_text) {
+            wrong.push(format!("{body:?} gave {:?}, {}", seen.text, seen.hides_text));
+        }
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
 const MAILBOX: &[u8] = b"From ann@friends.test Fri Dec 18 12:00:00 2026\r\nFrom: Ann <ann@friends.test>\r\nSubject: Plan\r\n\r\nMeet at noon\r\n\r\nFrom eve@blocked.test Fri Dec 18 13:00:00 2026\r\nFrom: Eve <eve@blocked.test>\r\nSubject: Map\r\nContent-Transfer-Encoding: base64\r\n\r\nYnVyaWVkIHRyZWFzdXJl\r\n";
 
 #[test]
@@ -236,9 +302,11 @@ fn a_web_page_is_read_without_its_hidden_text() {
 async fn a_page_with_styles_too_complex_to_check_says_so() {
     let page = super::reading_tests::a_page_too_complex_to_check();
     let mail = format!("From: Ann <ann@friends.test>\r\nContent-Type: text/html\r\n\r\n{page}");
+    let later = mail_of("mixed", &[("text/plain", "First"), ("text/html", &page)]);
     for (page, is_noted) in [
         (file("a.html", "text/html", page.as_bytes()), true),
         (file("a.eml", "message/rfc822", mail.as_bytes()), true),
+        (file("a.eml", "message/rfc822", later.as_bytes()), true),
         (file("a.html", "text/html", b"<style>.x{color:red}</style><p class=\"x\">a</p>"), false),
     ] {
         let office = office_with(&[page]).await;

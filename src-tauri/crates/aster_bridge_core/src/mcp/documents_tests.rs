@@ -29,7 +29,7 @@ use super::blocks::{self, Target};
 use super::changes::{files_on, Job};
 use super::changes_tests::{carried_out_within, note_to_rosa, office, Office};
 use super::documents::{
-    ask_in_turn, asked, read, Budget, Family, Problem, Reply, Turns, CHILD_ARGUMENT, LONGEST_CALL,
+    ask_in_turn, asked, read, Budget, Contents, Family, Problem, Reply, Turns, CHILD_ARGUMENT, LONGEST_CALL,
 };
 use super::reading_tests::{LETTER, NOW};
 use crate::db::CachedAttachment;
@@ -574,6 +574,46 @@ fn cells_with_a_format_that_shows_nothing_are_left_out() {
         assert!(!contents.text.contains(part) && contents.unseen.contains(part), "{part}: {contents:?}");
     }
     assert!(contents.left_out, "{contents:?}");
+}
+
+fn seen_in_sheet(before: &str) -> Contents {
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let cell = |place: &str, text: &str| format!("<c r=\"{place}\" t=\"str\"><v>{text}</v></c>");
+    let row = |more: &str, cells: &[String]| format!("<row {more}>{}</row>", cells.concat());
+    let rows = row("r=\"1\"", &[cell("A1", "first"), cell("B1", "second"), cell("C1", "third")])
+        + &row("r=\"2\" hidden=\"1\"", &[cell("B2", "fourth")])
+        + &row("r=\"3\" hidden=\"0\"", &[cell("B3", "fifth")]);
+    let sheet = format!("<worksheet>{before}<sheetData>{rows}</sheetData></worksheet>");
+    reply("xlsx", &sheets(book, "<sst/>", "<styleSheet/>", &[&sheet])).unwrap()
+}
+
+#[test]
+fn columns_with_no_width_unless_they_set_one_are_left_out() {
+    let none = "<sheetFormatPr defaultRowHeight=\"15\" defaultColWidth=\"0\"/>";
+    let with = |cols: &str| format!("{none}<cols>{cols}</cols>");
+    let wide = "<col min=\"2\" max=\"2\" width=\"9\"/>";
+    for (before, shown) in [
+        (none.to_string(), vec![]),
+        (with(wide), vec!["second", "fifth"]),
+        (with("<col min=\"1\" max=\"16384\" width=\"9\"/>"), vec!["first", "second", "third", "fifth"]),
+        (with("<col min=\"1\" max=\"1\" width=\"9\" hidden=\"1\"/><col min=\"3\" max=\"3\" width=\"9\"/>"), vec!["third"]),
+        (with("<col min=\"1\" max=\"3\"/>"), vec![]),
+        ("<sheetFormatPr defaultColWidth=\"9\"/>".to_string(), vec!["first", "second", "third", "fifth"]),
+    ] {
+        let contents = seen_in_sheet(&before);
+        for word in ["first", "second", "third", "fourth", "fifth"] {
+            assert_eq!(contents.text.contains(word), shown.contains(&word), "{word} {before}: {contents:?}");
+            assert_eq!(contents.unseen.contains(word), !shown.contains(&word), "{word} {before}: {contents:?}");
+        }
+        assert!(contents.left_out, "{before}");
+    }
+}
+
+#[test]
+fn rows_written_in_a_sheet_that_hides_unused_rows_are_kept() {
+    let contents = seen_in_sheet("<sheetFormatPr defaultRowHeight=\"15\" zeroHeight=\"1\"/>");
+    assert_eq!(contents.text, "Sheet Costs:\nfirst\tsecond\tthird\n\n\tfifth", "{contents:?}");
+    assert!(contents.unseen.contains("fourth") && contents.left_out, "{contents:?}");
 }
 
 fn text_box(place: &str, text: &str) -> String {

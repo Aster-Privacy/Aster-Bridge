@@ -18,12 +18,14 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::borrow::Cow;
+use std::collections::HashSet;
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use mail_parser::decoders::charsets::map::charset_decoder;
-use mail_parser::{Message, MessageParser, MimeHeaders, PartType};
+use mail_parser::{Message, MessageParser, MessagePart, MimeHeaders, PartType};
 
 use super::documents::{self, Budget, Contents, Problem};
 use super::text::{self, Seen};
@@ -35,6 +37,7 @@ const MOST_NESTED: usize = 10;
 const LONGEST_FIELD_NAME: usize = 80;
 const MOST_COPIES: usize = 1_000;
 const NO_NAME: &str = "attachment";
+const UNREAD_PART: &str = "[Part of this email couldn't be read, so it isn't shown.]";
 
 const TEXT_ENDINGS: &[&str] = &[
     "txt", "text", "md", "markdown", "csv", "tsv", "log", "json", "jsonl", "ndjson", "xml", "yaml",
@@ -282,6 +285,118 @@ fn emails<'d>(name: &str, content_type: &str, data: &'d [u8]) -> Vec<&'d [u8]> {
     found
 }
 
+fn together(parts: impl Iterator<Item = Seen>) -> Option<Seen> {
+    let mut texts = Vec::new();
+    let (mut hides_text, mut unchecked) = (false, false);
+    for part in parts {
+        hides_text |= part.hides_text;
+        unchecked |= part.unchecked;
+        texts.push(part.text);
+    }
+    let is_found = !texts.is_empty();
+    texts.retain(|text| !text.is_empty());
+    is_found.then(|| Seen { text: texts.join("\n\n"), hides_text, unchecked })
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Holds {
+    Nothing,
+    Unread,
+    Words,
+    Page,
+}
+
+enum Body<'m> {
+    Unread,
+    Words(Cow<'m, str>),
+    Page(Cow<'m, str>),
+}
+
+impl Body<'_> {
+    fn holds(&self) -> Holds {
+        match self {
+            Self::Unread => Holds::Unread,
+            Self::Words(_) => Holds::Words,
+            Self::Page(_) => Holds::Page,
+        }
+    }
+
+    fn seen(&self) -> Seen {
+        match self {
+            Self::Unread => Seen::plain(UNREAD_PART.to_string()),
+            Self::Words(words) => Seen::plain(text::clean(words)),
+            Self::Page(page) => Seen::of_html(page),
+        }
+    }
+}
+
+fn damaged_body<'m>(mail: &'m Message<'_>, part: &MessagePart<'_>) -> Option<Body<'m>> {
+    let is_file = part.attachment_name().is_some()
+        || part.content_disposition().is_some_and(|kind| kind.is_attachment());
+    let inside = mail.raw_message.get(part.offset_body..part.offset_end).unwrap_or_default();
+    if is_file || inside.trim_ascii().is_empty() {
+        return None;
+    }
+    let kind = part.content_type().map(|kind| (kind.ctype().to_ascii_lowercase(), kind.subtype()));
+    let is_body = match &kind {
+        Some((kind, _)) if kind == "multipart" => return Some(Body::Unread),
+        Some((kind, Some(subtype))) => {
+            kind == "text" && ["plain", "html"].iter().any(|body| subtype.eq_ignore_ascii_case(body))
+        }
+        Some(_) => false,
+        None => true,
+    };
+    (part.is_encoding_problem && is_body).then(|| read_alone(mail, part).unwrap_or(Body::Unread))
+}
+
+fn read_alone<'m>(mail: &'m Message<'_>, part: &MessagePart<'_>) -> Option<Body<'m>> {
+    let alone = mail.raw_message.get(part.offset_header..part.offset_end)?;
+    let part = MessageParser::default().parse(alone)?.parts.into_iter().next()?;
+    match part.body {
+        _ if part.is_encoding_problem => None,
+        PartType::Html(page) => Some(Body::Page(page)),
+        PartType::Text(words) => Some(Body::Words(words)),
+        _ => None,
+    }
+}
+
+fn bodies<'m>(mail: &'m Message<'_>) -> Vec<Body<'m>> {
+    let listed: HashSet<usize> = mail.html_body.iter().chain(&mail.text_body).copied().collect();
+    let read = |(at, part): (usize, &'m MessagePart<'_>)| match &part.body {
+        PartType::Html(page) if listed.contains(&at) => Some(Body::Page(Cow::Borrowed(page.as_ref()))),
+        PartType::Text(words) if listed.contains(&at) => Some(Body::Words(Cow::Borrowed(words.as_ref()))),
+        PartType::Text(_) => damaged_body(mail, part),
+        _ => None,
+    };
+    let mut bodies: Vec<Option<Body<'m>>> = mail.parts.iter().enumerate().map(read).collect();
+    let mut holds: Vec<Holds> =
+        bodies.iter().map(|body| body.as_ref().map_or(Holds::Nothing, Body::holds)).collect();
+    for (at, part) in mail.parts.iter().enumerate().rev() {
+        if let PartType::Multipart(inner) = &part.body {
+            holds[at] = inner.iter().filter_map(|at| holds.get(*at)).max().copied().unwrap_or(Holds::Nothing);
+        }
+    }
+    let held = |at: usize| holds.get(at).copied().unwrap_or(Holds::Nothing);
+    let mut found = Vec::new();
+    let mut left = vec![0];
+    while let Some(at) = left.pop() {
+        if held(at) == Holds::Nothing {
+            continue;
+        }
+        let part = &mail.parts[at];
+        let is_choice = part
+            .content_type()
+            .and_then(|kind| kind.subtype())
+            .is_some_and(|kind| kind.eq_ignore_ascii_case("alternative"));
+        match &part.body {
+            PartType::Multipart(inner) if is_choice => left.extend(inner.iter().max_by_key(|at| held(**at))),
+            PartType::Multipart(inner) => left.extend(inner.iter().rev()),
+            _ => found.extend(bodies[at].take()),
+        }
+    }
+    found
+}
+
 fn seen_mail(mail: &Message<'_>) -> Seen {
     let people = |list: Option<&mail_parser::Address<'_>>| {
         let list: Vec<String> = list?
@@ -304,11 +419,7 @@ fn seen_mail(mail: &Message<'_>) -> Seen {
         .into_iter()
         .filter_map(|(name, value)| Some(format!("{name}: {}", text::line(&value?, 1_000))))
         .collect();
-    let body = match mail.html_part(0).filter(|part| part.is_text_html()) {
-        Some(_) => mail.body_html(0).map(|page| Seen::of_html(&page)),
-        None => mail.body_text(0).map(|body| Seen::plain(text::clean(&body))),
-    };
-    let body = body.unwrap_or_default();
+    let body = together(bodies(mail).iter().map(Body::seen)).unwrap_or_default();
     shown.push(String::new());
     shown.push(body.text);
     Seen { text: shown.join("\n"), ..body }
@@ -411,11 +522,7 @@ pub(super) fn seen(name: &str, content_type: &str, data: &[u8]) -> Option<Seen> 
         Kind::Page => decoded(content_type, data).map(|page| Seen::of_html(&page)),
         Kind::Mail => {
             let parsed = emails(name, content_type, data).into_iter().filter_map(|email| MessageParser::default().parse(email));
-            parsed.map(|mail| seen_mail(&mail)).reduce(|one, next| Seen {
-                text: one.text + "\n\n" + &next.text,
-                hides_text: one.hides_text || next.hides_text,
-                unchecked: one.unchecked || next.unchecked,
-            })
+            together(parsed.map(|mail| seen_mail(&mail)))
         }
     }
 }
