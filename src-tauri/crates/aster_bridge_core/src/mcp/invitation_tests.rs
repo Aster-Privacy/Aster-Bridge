@@ -1068,3 +1068,33 @@ async fn switching_to_ask_first_stops_only_a_mailing_nobody_approved() {
         assert_eq!(diary.sent().len(), expected, "{text}");
     }
 }
+
+#[tokio::test]
+async fn an_event_without_a_shared_name_can_invite_people() {
+    let diary = diary().await;
+    diary.add("Party", "2025-12-22", json!({"uid": null}));
+    let id = diary.id_of("Party").await;
+    trust(&diary, &[ROSA]);
+    diary
+        .ok("send_invitation", json!({"event_id": id, "people": [ROSA]}))
+        .await;
+    let first = files_in(&diary)[0].2.clone();
+    let name = |file: &str| {
+        file.lines()
+            .find(|line| line.starts_with("UID:"))
+            .map(str::to_string)
+    };
+    assert!(
+        name(&first).is_some_and(|name| name.ends_with("@aster.calendar")),
+        "{first}"
+    );
+    assert_eq!(answer_of(&diary.named("Party"), ROSA), "needs_action");
+    diary
+        .ok(
+            "save_event",
+            json!({"event_id": id, "start": "2025-12-23T09:00", "end": "2025-12-23T10:00"}),
+        )
+        .await;
+    diary.ok("send_invitation", json!({"event_id": id})).await;
+    assert_eq!(name(&files_in(&diary).last().unwrap().2), name(&first));
+}

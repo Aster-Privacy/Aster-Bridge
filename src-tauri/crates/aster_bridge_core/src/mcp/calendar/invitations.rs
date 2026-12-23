@@ -159,7 +159,11 @@ fn letter(from: &str, to: Vec<String>, subject: String, body: String) -> Letter 
 
 fn saved_as(entry: &Entry, event: &[Event]) -> Result<SavedEvent, Stop> {
     let refs: Vec<&Event> = event.iter().collect();
-    let Ok(body) = ics::render_resource(&refs, None, &entry.resource.stamps) else {
+    let Ok(body) = ics::render_resource(
+        &refs,
+        entry.resource.uid_override.as_deref(),
+        &entry.resource.stamps,
+    ) else {
         return not_saved();
     };
     Ok(SavedEvent {
@@ -553,6 +557,10 @@ impl Hosted<'_> {
             .map(|person| Guest { email: email_of(person), response: field(person, "response").to_string() })
             .filter(|guest| compose::address(&guest.email).is_ok())
             .collect();
+        let mut event = self.event.clone();
+        if let Some(uid) = &self.entry.resource.uid_override {
+            event.insert("uid".to_string(), Value::from(uid.clone()));
+        }
         let mut mails = Vec::new();
         for reader in &letter.to {
             let is_shown = |guest: &&Guest| match only_the_reader || hides_guests {
@@ -564,7 +572,7 @@ impl Hosted<'_> {
                 .filter(is_shown)
                 .map(|guest| Guest { email: guest.email.clone(), response: guest.response.clone() })
                 .collect();
-            let Ok(file) = guest_file(&self.event, method, &self.me, &guests) else {
+            let Ok(file) = guest_file(&event, method, &self.me, &guests) else {
                 return explain("Aster Bridge couldn't write an invitation for this event, so nothing was sent.");
             };
             mails.push(Mail { letter: Letter { to: vec![reader.clone()], ..letter.clone() }, file });

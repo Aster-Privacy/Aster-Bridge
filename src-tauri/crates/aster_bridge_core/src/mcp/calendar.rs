@@ -981,7 +981,11 @@ fn change_event(desk: &Desk<'_>, id: &str, mut args: Args) -> Result<Plan, Stop>
     }
     let edit = changes.iter().map(|one| one.edit).max().unwrap_or(Edit::Adds);
     let refs: Vec<&Event> = members.iter().collect();
-    let Ok(body) = ics::render_resource(&refs, None, &entry.resource.stamps) else {
+    let Ok(body) = ics::render_resource(
+        &refs,
+        entry.resource.uid_override.as_deref(),
+        &entry.resource.stamps,
+    ) else {
         return not_saved();
     };
     let mut fields = vec![("Event".to_string(), old_title)];

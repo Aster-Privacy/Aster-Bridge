@@ -253,18 +253,23 @@ where
 pub struct OpenedResource {
     pub href: String,
     pub etag: String,
+    pub uid_override: Option<String>,
     pub members: Vec<SecretBlob>,
     pub stamps: Vec<(i64, i64)>,
 }
 
-fn open_chunk(
-    ring: &CalendarKeyring,
-    chunk: Vec<(String, String, Vec<CachedRow>)>,
-) -> (Vec<OpenedResource>, bool) {
+struct SealedResource {
+    href: String,
+    etag: String,
+    uid_override: Option<String>,
+    rows: Vec<CachedRow>,
+}
+
+fn open_chunk(ring: &CalendarKeyring, chunk: Vec<SealedResource>) -> (Vec<OpenedResource>, bool) {
     let mut lost_some = false;
     let opened = chunk
         .into_iter()
-        .filter_map(|(href, etag, rows)| {
+        .filter_map(|SealedResource { href, etag, uid_override, rows }| {
             let Ok(members) = rows.iter().map(|row| row.open(ring)).collect::<Result<Vec<SecretBlob>, _>>() else {
                 lost_some = true;
                 return None;
@@ -274,7 +279,7 @@ fn open_chunk(
                 .map(|row| row.stamps())
                 .map(|stamps| (stamps.created_ms, stamps.updated_ms))
                 .collect();
-            (!members.is_empty()).then_some(OpenedResource { href, etag, members, stamps })
+            (!members.is_empty()).then_some(OpenedResource { href, etag, uid_override, members, stamps })
         })
         .collect();
     (opened, lost_some)
@@ -696,12 +701,14 @@ impl CalendarStore {
             let Some(index) = cache.index(&calendar_id) else {
                 return Ok((Vec::new(), lost_some));
             };
-            let groups: Vec<(String, String, Vec<CachedRow>)> = index
+            let groups: Vec<SealedResource> = index
                 .groups
                 .values()
-                .map(|group| {
-                    let rows = group.members.iter().filter_map(|id| cache.row(id).cloned()).collect();
-                    (group.href.clone(), group.etag.clone(), rows)
+                .map(|group| SealedResource {
+                    href: group.href.clone(),
+                    etag: group.etag.clone(),
+                    uid_override: group.uid_override.clone(),
+                    rows: group.members.iter().filter_map(|id| cache.row(id).cloned()).collect(),
                 })
                 .collect();
             (groups, lost_some)

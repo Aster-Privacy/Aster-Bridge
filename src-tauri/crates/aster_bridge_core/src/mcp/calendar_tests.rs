@@ -1482,3 +1482,47 @@ async fn a_series_is_not_moved_into_the_second_pass_of_the_repeated_hour() {
     }
     diary.ok("save_event", moved("2026-10-25T02:30:00+02:00", "2026-10-25T03:00:00+01:00", "every_date")).await;
 }
+
+#[tokio::test]
+async fn an_event_without_a_shared_name_can_be_changed() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    diary.add("Yoga", "2025-12-22", json!({"uid": null}));
+    let id = diary.id_of("Yoga").await;
+    diary
+        .ok("save_event", json!({"event_id": id, "place": "Garden"}))
+        .await;
+    let rows = diary.live();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        (&rows[0]["location"], &rows[0]["title"]),
+        (&json!("Garden"), &json!("Yoga"))
+    );
+}
+
+#[tokio::test]
+async fn the_second_of_two_events_with_one_shared_name_can_be_changed() {
+    let diary = diary().await;
+    diary.mode(Mode::Automatic);
+    diary.add("Yoga", "2025-12-22", json!({"uid": "same@else.test"}));
+    diary.add("Lunch", "2025-12-23", json!({"uid": "same@else.test"}));
+    for title in ["Yoga", "Lunch"] {
+        let id = diary.id_of(title).await;
+        diary
+            .ok(
+                "save_event",
+                json!({"event_id": id, "place": format!("{title} place")}),
+            )
+            .await;
+    }
+    let rows = diary.live();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(
+        (&rows[0]["title"], &rows[0]["location"]),
+        (&json!("Yoga"), &json!("Yoga place"))
+    );
+    assert_eq!(
+        (&rows[1]["title"], &rows[1]["location"]),
+        (&json!("Lunch"), &json!("Lunch place"))
+    );
+}
