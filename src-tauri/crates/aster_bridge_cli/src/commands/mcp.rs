@@ -612,6 +612,15 @@ async fn block(
     Ok(EXIT_OK)
 }
 
+fn blocks_of<'a>(overview: &'a Value, kind: BlockKind, wanted: &str) -> Vec<&'a Value> {
+    let wanted = wanted.trim().to_lowercase();
+    list(overview, "blocks")
+        .iter()
+        .filter(|block| text(block, "kind") == kind.code())
+        .filter(|block| ["name", "value"].iter().any(|key| text(block, key).to_lowercase() == wanted))
+        .collect()
+}
+
 async fn unblock(
     ctx: &Context,
     target: BlockTarget,
@@ -639,12 +648,15 @@ async fn unblock(
         Some(app) => required_app(&overview, app)?["id"].clone(),
         None => Value::Null,
     };
-    let wanted = value.trim().to_lowercase();
-    let same: Vec<&Value> = list(&overview, "blocks")
-        .iter()
-        .filter(|block| text(block, "kind") == kind.code())
-        .filter(|block| [text(block, "name"), text(block, "value")].iter().any(|v| v.to_lowercase() == wanted))
-        .collect();
+    let mut same = blocks_of(&overview, kind, &value);
+    if same.is_empty() {
+        let request = json!({ "do": "look_up", "kind": kind.code(), "value": value });
+        match send(ctx, request).await {
+            Ok(answer) => same = blocks_of(&overview, kind, text(&answer.value, "value")),
+            Err(error) if error.code == CODE_NOT_FOUND => {}
+            Err(error) => return Err(error),
+        }
+    }
     let Some(found) = same.iter().find(|block| block["app_id"] == app_id) else {
         let error = CliError::coded(CODE_NOT_FOUND, format!("{} isn't blocked.", screens::shown(&value)));
         return Err(match same.first() {

@@ -47,6 +47,7 @@ const SUBCOMMANDS: &[&str] = &[
     "errors",
     "version",
     "healthcheck",
+    "mcp",
 ];
 
 pub fn in_container() -> bool {
@@ -145,6 +146,7 @@ fn ends_with_color_code(before: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clap::CommandFactory;
 
     #[test]
     fn hints_name_the_docker_command() {
@@ -168,6 +170,14 @@ mod tests {
             container_commands("process manager: aster-bridge serve --service"),
             "process manager: docker compose restart aster-bridge"
         );
+    }
+
+    #[test]
+    fn every_command_is_named_the_docker_way() {
+        for command in crate::cli::Cli::command().get_subcommands() {
+            let hint = format!("Run: aster-bridge {}", command.get_name());
+            assert_ne!(container_commands(&hint), hint);
+        }
     }
 
     #[test]

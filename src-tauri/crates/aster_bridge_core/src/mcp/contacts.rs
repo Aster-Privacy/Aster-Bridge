@@ -514,7 +514,9 @@ pub(super) fn save_contact(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop
     };
     let differences = differences(&mut contact, &mut args)?;
     finished(args)?;
-    needs_a_name(&contact)?;
+    if before.is_none_or(|entry| needs_a_name(&entry.payload).is_ok()) {
+        needs_a_name(&contact)?;
+    }
     let name = name_of(&contact);
     if before.is_some() && differences.is_empty() {
         let text = "This contact already has these details, so nothing changed.".to_string();

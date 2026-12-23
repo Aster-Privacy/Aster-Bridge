@@ -2097,6 +2097,31 @@ async fn mail_an_app_left_waiting_stops_when_the_app_loses_access() {
     }
 }
 
+#[tokio::test]
+async fn mail_an_app_left_waiting_is_not_sent_days_later_unless_you_ask() {
+    const SIX_DAYS: i64 = 6 * 24 * 60 * 60;
+    let office = office().await;
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
+    office.fail_sends(0);
+    let own = queued_by_a_mail_program(&office);
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE outbox SET queued_at = queued_at - ?1", [SIX_DAYS]))
+        .unwrap();
+    let before = office.sent().len();
+    let row = try_queued(&office, id).await;
+    assert_eq!(office.sent().len(), before);
+    assert_eq!(row.status, "failed");
+    assert!(row.last_error.unwrap().contains("more than 5 days"));
+    assert_eq!(notices_from_bridge(&office), 1);
+    assert_eq!(try_queued(&office, own).await.status, "sent");
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+    assert_eq!(office.sent().len(), before + 2);
+}
+
 fn notices_from_bridge(office: &Office) -> usize {
     office.asked_the_server("/emails").len()
 }

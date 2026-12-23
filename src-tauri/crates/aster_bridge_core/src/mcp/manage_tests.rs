@@ -286,6 +286,26 @@ fn blocks_are_listed_with_names_people_recognize() {
 }
 
 #[test]
+fn a_block_is_found_by_every_name_that_makes_one() {
+    let home = home();
+    home.folder("work", "Work", None);
+    home.folder("work-bills", "Bills", Some("work"));
+    home.tag("tag-1", "Private");
+    for (kind, value) in [
+        ("folder", "bills"),
+        ("folder", "Work/Bills"),
+        ("label", "private"),
+        ("sender", "@Shop.example"),
+    ] {
+        let made = home.ask(json!({"do": "block", "kind": kind, "value": value}));
+        let found = home.ask(json!({"do": "look_up", "kind": kind, "value": value}));
+        assert_eq!(found["value"], made["block"]["value"], "{value}");
+    }
+    let (code, _) = home.refused(json!({"do": "look_up", "kind": "folder", "value": "Gone"}));
+    assert_eq!(code, "not_found");
+}
+
+#[test]
 fn a_block_can_be_lifted_once() {
     let home = home();
     let block = home.ask(json!({"do": "block", "kind": "sender", "value": "a@b.test"}));

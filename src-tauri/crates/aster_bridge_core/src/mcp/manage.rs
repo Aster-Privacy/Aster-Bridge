@@ -71,6 +71,10 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         app: Option<String>,
     },
+    LookUp {
+        kind: String,
+        value: String,
+    },
     Unblock {
         id: i64,
     },
@@ -171,6 +175,11 @@ fn run(db: &Database, data_dir: &Path, request: Request, now: i64) -> Result<Val
             let app = app.map(|app| find_app(db, &app)).transpose()?;
             let block = blocks::add(db, &target, app.as_ref().map(|app| app.id.as_str()), now)?;
             Ok(json!({"block": Names::load(db)?.block_json(&block)}))
+        }
+        Request::LookUp { kind, value } => {
+            let (Target::Sender(value) | Target::Folder(value) | Target::Label(value)) =
+                target_named(db, &kind, &value)?;
+            Ok(json!({"value": value}))
         }
         Request::Unblock { id } => match blocks::remove(db, id)? {
             true => Ok(json!({"id": id})),

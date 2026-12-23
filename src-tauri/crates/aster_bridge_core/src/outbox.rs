@@ -64,6 +64,7 @@ const APP_IS_GONE: &str =
 const APPS_ARE_OFF: &str = "AI apps are turned off, so Aster Bridge stopped trying to send it.";
 const APP_MAY_NOT_SEND: &str =
     "The AI app that wrote this email isn't allowed to send anymore, so Aster Bridge stopped trying to send it.";
+const WAITED_TOO_LONG: &str = "This email waited more than 5 days, so Aster Bridge didn't send it.";
 
 enum Attempt {
     Sent,
@@ -81,8 +82,12 @@ fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, S
         return Ok(Some(APP_IS_GONE));
     };
     let sending = Action::SendMail(Recipients::AllKnown, MailContent::Written);
-    let is_refused = matches!(decide(&app.access, sending, Pace::Usual), Decision::Refuse(_));
-    Ok(is_refused.then_some(APP_MAY_NOT_SEND))
+    if matches!(decide(&app.access, sending, Pace::Usual), Decision::Refuse(_)) {
+        return Ok(Some(APP_MAY_NOT_SEND));
+    }
+    let is_retried_by_hand = row.status == "failed";
+    let is_late = now_secs() - row.queued_at >= LONGEST_OUTAGE_SECS;
+    Ok((is_late && !is_retried_by_hand).then_some(WAITED_TOO_LONG))
 }
 
 fn may_retry(error: &BridgeError) -> bool {

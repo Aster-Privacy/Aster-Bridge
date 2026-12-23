@@ -322,6 +322,15 @@ fn an_address_on_its_own_is_blocked_as_a_sender() {
 }
 
 #[test]
+fn a_block_is_lifted_by_the_words_that_made_it() {
+    let env = Env::new();
+    env.login();
+    env.json(&["mcp", "block", "@Shop.example"]).expect(0);
+    env.at_terminal(&["mcp", "unblock", "@Shop.example"], "y").expect(0);
+    assert_eq!(overview(&env)["blocks"], json!([]));
+}
+
+#[test]
 fn only_a_person_removes_a_block() {
     let env = Env::new();
     env.login();

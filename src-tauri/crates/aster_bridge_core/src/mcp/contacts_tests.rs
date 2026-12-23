@@ -186,6 +186,18 @@ async fn a_contact_needs_a_name_or_a_way_to_reach_them() {
 }
 
 #[tokio::test]
+async fn a_contact_saved_with_other_details_only_can_still_be_changed() {
+    let office = office().await;
+    office.contact("n1", json!({"nickname": "Sunny"}));
+    office.contact("n2", json!({"middle_name": "Lee"}));
+    office.contact("n3", json!({"notes": "Met at the fair"}));
+    for id in ["n1", "n2", "n3"] {
+        office.ok("save_contact", json!({"contact_id": id, "job_title": "Baker"})).await;
+    }
+    assert!(office.contacts().iter().all(|contact| contact["job_title"] == "Baker"));
+}
+
+#[tokio::test]
 async fn the_same_person_is_not_added_twice() {
     let office = office_with_rosa().await;
     let text = office
