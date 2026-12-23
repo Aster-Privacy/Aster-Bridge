@@ -160,7 +160,7 @@ async fn answer(ctx: &Context, id: &str, decided: Decided) -> CliResult<Decided>
 }
 
 async fn ask_bridge(ctx: &Context, request: Value) -> CliResult<Value> {
-    match control::call_running(&ctx.data_dir, "mcp", request).await {
+    match control::ask_running(&ctx.data_dir, "mcp", request).await {
         Ok(Some(reply)) => Ok(reply),
         Ok(None) => Err(CliError::not_running()),
         Err(error) if control::unknown_operation(&error) => Err(super::outdated()),

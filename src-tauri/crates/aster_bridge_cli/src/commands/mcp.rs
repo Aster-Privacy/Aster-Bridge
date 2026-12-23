@@ -118,7 +118,7 @@ async fn serve(ctx: &Context, app: String) -> CliResult<i32> {
 }
 
 async fn send(ctx: &Context, request: Value) -> CliResult<Answer> {
-    match control::call_running(&ctx.data_dir, "mcp", request.clone()).await {
+    match control::ask_running(&ctx.data_dir, "mcp", request.clone()).await {
         Ok(Some(value)) => Ok(Answer { value: settled(value)?, running: true }),
         Ok(None) => {
             let offline = common::open_offline(ctx)?;
@@ -699,7 +699,7 @@ async fn log(ctx: &Context, today: bool) -> CliResult<i32> {
 
 async fn new_events(ctx: &Context, after: i64, limit: usize) -> CliResult<Vec<Value>> {
     let request = json!({ "do": "activity", "after": after, "limit": limit });
-    let answer = control::call_running(&ctx.data_dir, "mcp", request)
+    let answer = control::ask_running(&ctx.data_dir, "mcp", request)
         .await?
         .ok_or_else(CliError::not_running)?;
     Ok(list(&settled(answer)?, "events").to_vec())
