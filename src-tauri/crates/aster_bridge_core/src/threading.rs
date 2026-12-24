@@ -93,13 +93,16 @@ fn header_field<'a>(meta: Option<&'a Value>, key: &str) -> Option<&'a str> {
     meta.and_then(|m| m.get(key)).and_then(|v| v.as_str())
 }
 
+pub fn usable_server_thread(token: &str) -> Option<&str> {
+    Some(token.trim()).filter(|t| !t.is_empty() && t.len() <= MAX_SERVER_THREAD_BYTES)
+}
+
 pub fn thread_keys_from_raw_headers(raw_headers: Option<&str>, message_id_column: Option<&str>) -> Vec<String> {
     let meta: Option<Value> = raw_headers.and_then(|raw| serde_json::from_str(raw).ok());
     let field = |key| header_field(meta.as_ref(), key);
     let own = field("message_id").filter(|v| !message_ids(&v[..floor_boundary(v, HEADER_HEAD_BYTES)]).is_empty());
     let mut keys = thread_keys(own.or(message_id_column), field("in_reply_to"), field("references"));
-    let server_thread = field(SERVER_THREAD_META_KEY).map(str::trim);
-    if let Some(token) = server_thread.filter(|t| !t.is_empty() && t.len() <= MAX_SERVER_THREAD_BYTES) {
+    if let Some(token) = field(SERVER_THREAD_META_KEY).and_then(usable_server_thread) {
         keys.truncate(MAX_THREAD_KEYS - 1);
         keys.push(format!("thread {token}"));
     }

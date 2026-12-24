@@ -2325,11 +2325,12 @@ fn matching_thread_on(
     let mut stmt = conn.prepare(
         "SELECT COALESCE(m.thread_id, m.aster_id), m.subject
          FROM message_thread_key k JOIN message_cache m ON m.aster_id = k.aster_id
-         WHERE k.msg_key = ?1 AND k.aster_id != ?2
+         WHERE k.msg_key = ?1 AND k.aster_id != ?2 AND COALESCE(m.thread_id, m.aster_id) != ?4
          LIMIT ?3",
     )?;
+    let own_thread = effective_thread_on(conn, aster_id)?.unwrap_or_else(|| aster_id.to_string());
     for key in keys {
-        let mut rows = stmt.query(rusqlite::params![key, aster_id, THREAD_CANDIDATE_LIMIT])?;
+        let mut rows = stmt.query(rusqlite::params![key, aster_id, THREAD_CANDIDATE_LIMIT, own_thread])?;
         while let Some(row) = rows.next()? {
             let candidate_subject: Option<String> = row.get(1)?;
             if crate::threading::base_subject(candidate_subject.as_deref().unwrap_or("")) == own_subject {
@@ -2358,6 +2359,37 @@ fn place_in_thread_on(
             record_jmap_changes_on(conn, "Thread", &[aster_id], "created")?;
         }
     }
+    Ok(())
+}
+
+fn rejoin_thread_on(conn: &Connection, aster_id: &str, keys: &[String]) -> rusqlite::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT subject, COALESCE(thread_id, aster_id) FROM message_cache WHERE aster_id = ?1",
+            [aster_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((subject, own_thread)) = row else {
+        return Ok(());
+    };
+    let Some(target) = matching_thread_on(conn, aster_id, subject.as_deref(), keys)? else {
+        return Ok(());
+    };
+    let moved = conn
+        .prepare(
+            "UPDATE message_cache SET thread_id = ?2 WHERE thread_id = ?1 OR (aster_id = ?1 AND thread_id IS NULL)
+             RETURNING aster_id",
+        )?
+        .query_map(rusqlite::params![own_thread, target], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
+    record_jmap_changes_on(conn, "Email", &moved, "updated")?;
+    record_jmap_changes_on(conn, "Thread", &[own_thread.as_str()], "destroyed")?;
+    record_jmap_changes_on(conn, "Thread", &[target.as_str()], "updated")?;
     Ok(())
 }
 
@@ -2880,7 +2912,28 @@ impl Database {
                 "UPDATE message_cache SET subject=?2 WHERE aster_id=?1",
                 rusqlite::params![aster_id, subject],
             )?;
-            Ok(())
+            let keys = refresh_thread_keys_on(conn, aster_id)?;
+            rejoin_thread_on(conn, aster_id, &keys)
+        })
+    }
+
+    pub fn note_server_thread(&self, aster_id: &str, token: &str) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT raw_headers FROM message_cache WHERE aster_id=?1", [aster_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let Some(serde_json::Value::Object(mut meta)) = raw.and_then(|raw| serde_json::from_str(&raw).ok()) else {
+                return Ok(false);
+            };
+            meta.insert(crate::threading::SERVER_THREAD_META_KEY.to_string(), token.into());
+            conn.execute(
+                "UPDATE message_cache SET raw_headers=?2 WHERE aster_id=?1",
+                rusqlite::params![aster_id, serde_json::Value::Object(meta).to_string()],
+            )?;
+            let keys = refresh_thread_keys_on(conn, aster_id)?;
+            rejoin_thread_on(conn, aster_id, &keys)?;
+            Ok(true)
         })
     }
 
@@ -7605,6 +7658,34 @@ mod db_tests {
         put_mail(&db, "reply", "Re: Lunch", Some(r#"{"message_id":"<r@x.test>","references":"<o@x.test> <b@x.test>"}"#));
         assert_eq!(thread_of(&db, "other"), "other");
         assert_eq!(thread_of(&db, "reply"), "orig");
+    }
+
+    #[test]
+    fn mail_apps_hear_about_messages_that_change_conversation() {
+        let (_d, db) = open_db();
+        let token = Some(r#"{"server_thread":"t1"}"#);
+        put_mail(&db, "sent", "Lunch", token);
+        put_mail(&db, "one", "", token);
+        put_mail(&db, "two", "", token);
+        assert_eq!(thread_of(&db, "two"), "one");
+        let emails = db.jmap_state_get("Email").unwrap();
+        let threads = db.jmap_state_get("Thread").unwrap();
+        db.update_cached_subject("one", "Re: Lunch").unwrap();
+        assert_eq!(thread_of(&db, "one"), "sent");
+        assert_eq!(thread_of(&db, "two"), "sent");
+        let changed = |ty: &str, since: i64| {
+            let mut entries: Vec<String> =
+                db.jmap_changes_since(ty, since).unwrap().0.iter().map(|entry| format!("{entry:?}")).collect();
+            entries.sort();
+            entries.join(" ")
+        };
+        let moved = changed("Email", emails);
+        assert!(moved.contains("one") && moved.contains("two") && !moved.contains("sent"), "{moved}");
+        let conversations = changed("Thread", threads);
+        assert!(conversations.contains("destroyed") && conversations.contains("sent"), "{conversations}");
+        let settled = (db.jmap_state_get("Email").unwrap(), db.jmap_state_get("Thread").unwrap());
+        db.update_cached_subject("one", "Re: Lunch").unwrap();
+        assert_eq!((db.jmap_state_get("Email").unwrap(), db.jmap_state_get("Thread").unwrap()), settled);
     }
 
     #[test]

@@ -672,6 +672,7 @@ fn index_page(
                 continue;
             }
         }
+        learn_server_thread(db, state, item);
         match cached_shortcut(state, &folder, item) {
             Some(CachedShortcut::Unchanged) => continue,
             Some(CachedShortcut::FlagsOnly(flags)) => {

@@ -1698,6 +1698,26 @@ fn cached_shortcut(
     }
 }
 
+fn learn_server_thread(db: &Database, state: Option<&CachedSyncState>, item: &MailItem) -> bool {
+    let Some(token) = item.thread_token.as_deref().and_then(crate::threading::usable_server_thread) else {
+        return false;
+    };
+    let Some(raw) = state.and_then(|state| state.raw_headers.as_deref()) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(meta)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    let known = meta.get(crate::threading::SERVER_THREAD_META_KEY).and_then(|v| v.as_str());
+    if known.map(str::trim) == Some(token) {
+        return false;
+    }
+    db.note_server_thread(&item.id, token).unwrap_or_else(|error| {
+        tracing::warn!("a conversation could not be updated: {error}");
+        false
+    })
+}
+
 struct PreparedMessage {
     subject: Option<String>,
     sender: Option<String>,
@@ -4847,6 +4867,7 @@ async fn run_sync_pass(
                         }
                         if id_counts.get(item.id.as_str()) == Some(&1) {
                             let state = snapshot.get(&item.id);
+                            learn_server_thread(db, state, item);
                             match cached_shortcut(state, &item_folder, item) {
                                 Some(CachedShortcut::Unchanged) => continue,
                                 Some(CachedShortcut::FlagsOnly(flags)) => {
@@ -6102,6 +6123,111 @@ mod tests {
                 assert_eq!(thread(&other.id), other.id);
             }
         }
+    }
+
+    #[test]
+    fn a_reply_joins_the_sent_mail_it_answers_by_the_servers_conversation() {
+        let mut wrong = Vec::new();
+        for (name, reply_first, token_later) in
+            [("sent first", false, false), ("reply first", true, false), ("token later", false, true), ("both", true, true)]
+        {
+            let (_dir, db) = temp_db();
+            let item = |id: &str, kind: &str, subject: &str, from: &str, to: &str| {
+                let mut item = item_with_envelope(
+                    id,
+                    &serde_json::json!({
+                        "subject": subject,
+                        "from": {"name": "", "email": from},
+                        "to": [to],
+                        "date": "Wed, 21 May 2026 10:00:00 +0000",
+                        "body_text": "hi",
+                    }),
+                );
+                item.item_type = kind.to_string();
+                item.thread_token = Some("Tok+A==".to_string());
+                item
+            };
+            let sent = item("sent", "sent", "Lunch", "a@aster.me", "b@astermail.org");
+            let reply = item("reply", "received", "Re: Lunch", "b@astermail.org", "a@aster.me");
+            let store = |folder: &str, item: &MailItem| {
+                cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]);
+                db.assign_uid_if_missing(folder, &item.id).unwrap();
+            };
+            if reply_first {
+                store("inbox", &reply);
+            }
+            if token_later {
+                store("sent", &MailItem { thread_token: None, ..sent.clone() });
+            } else {
+                store("sent", &sent);
+            }
+            if !reply_first {
+                store("inbox", &reply);
+            }
+            if token_later {
+                let state = |db: &Database| db.cached_sync_states(&["sent"]).unwrap().remove("sent");
+                if !learn_server_thread(&db, state(&db).as_ref(), &sent) {
+                    wrong.push(format!("{name}: skipped"));
+                }
+                if learn_server_thread(&db, state(&db).as_ref(), &sent) {
+                    wrong.push(format!("{name}: repeated"));
+                }
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            if thread("sent") != thread("reply") {
+                wrong.push(format!("{name}: apart"));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_opened_reply_joins_the_conversation_it_belongs_to() {
+        let mut wrong = Vec::new();
+        for (name, order, opened, subject, together) in [
+            ("sent first", vec!["sent", "one"], vec!["one"], "Re: Lunch", true),
+            ("reply first", vec!["one", "sent"], vec!["one"], "Re: Lunch", true),
+            ("two replies", vec!["sent", "one", "two"], vec!["one"], "Re: Lunch", true),
+            ("second opened", vec!["sent", "one", "two"], vec!["two"], "Re: Lunch", true),
+            ("opened twice", vec!["sent", "one"], vec!["one", "one"], "Re: Lunch", true),
+            ("another subject", vec!["sent", "one"], vec!["one"], "Budget", false),
+        ] {
+            let (_dir, db) = temp_db();
+            for id in &order {
+                let (folder, envelope) = if *id == "sent" {
+                    ("sent", serde_json::json!({"subject": "Lunch", "body_text": "hi"}))
+                } else {
+                    ("inbox", serde_json::json!({"type": "double_ratchet_v2", "body_text": "sealed"}))
+                };
+                let mut item = item_with_envelope(id, &envelope);
+                item.thread_token = Some("Tok+A==".to_string());
+                assert!(cache_mail_item(&db, folder, &item, b"pass", IK, &[], &[]).was_new);
+            }
+            for id in opened {
+                let bundle = crate::crypto::ratchet_recovery::SubjectBundle {
+                    subject: Some(subject.to_string()),
+                    body: "opened".to_string(),
+                    sender_unverified: false,
+                    sender_held: false,
+                    attachment_manifest: None,
+                    details: None,
+                };
+                assert!(store_unsealed_message(&db, id, &bundle));
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            for id in &order {
+                if (thread(id) == thread("sent")) != (together || *id == "sent") {
+                    wrong.push(format!("{name}: {id}"));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]
