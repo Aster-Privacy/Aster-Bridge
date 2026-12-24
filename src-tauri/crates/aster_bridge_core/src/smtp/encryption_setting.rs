@@ -19,61 +19,24 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Duration, Instant};
-
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
-use tokio::sync::RwLock;
-use uuid::Uuid;
 
 use crate::api_client::ApiClient;
-use crate::auth::session::Session;
 use crate::error::{
     BridgeError, Result, ENCRYPTION_REQUIRED_TEXT, ENCRYPTION_SETTING_UNKNOWN_TEXT,
 };
 
-const OFF_IS_CURRENT_FOR: Duration = Duration::from_secs(60);
 const ARMOR_BEGIN: &str = "-----BEGIN PGP MESSAGE-----";
 const ARMOR_END: &str = "-----END PGP MESSAGE-----";
 const ARMOR_HEADERS: [&str; 5] = ["Version", "Comment", "MessageID", "Hash", "Charset"];
 const PLAIN_TEXT_OPEN: &str = "<div style=\"white-space: pre-wrap\">";
 const PLAIN_TEXT_CLOSE: &str = "</div>";
 
-fn read_as_off() -> &'static Mutex<HashMap<Uuid, Instant>> {
-    static READ_AS_OFF: OnceLock<Mutex<HashMap<Uuid, Instant>>> = OnceLock::new();
-    READ_AS_OFF.get_or_init(|| Mutex::new(HashMap::new()))
-}
-
-fn remember_reading(user_id: Uuid, requires_encryption: bool, now: Instant) {
-    if let Ok(mut readings) = read_as_off().lock() {
-        if requires_encryption {
-            readings.remove(&user_id);
-        } else {
-            readings.insert(user_id, now);
-        }
-    }
-}
-
-fn recently_off(user_id: Uuid, now: Instant) -> bool {
-    read_as_off()
-        .lock()
-        .ok()
-        .and_then(|readings| readings.get(&user_id).copied())
-        .is_some_and(|read_at| now.saturating_duration_since(read_at) < OFF_IS_CURRENT_FOR)
-}
-
-async fn requires_encryption(user_id: Uuid, client: &ApiClient, access_token: &str) -> Result<bool> {
-    if recently_off(user_id, Instant::now()) {
-        return Ok(false);
-    }
+async fn requires_encryption(client: &ApiClient, access_token: &str) -> Result<bool> {
     match client.get_require_encryption(access_token).await {
-        Ok(required) => {
-            remember_reading(user_id, required, Instant::now());
-            Ok(required)
-        }
+        Ok(required) => Ok(required),
         Err(
             error @ (BridgeError::PlanUpgradeRequired(_)
             | BridgeError::ClientUpgradeRequired(_)
@@ -92,12 +55,10 @@ async fn requires_encryption(user_id: Uuid, client: &ApiClient, access_token: &s
 pub(crate) async fn apply_encryption_setting(
     payload: &mut Value,
     copy_recipients: &[String],
-    session: &Arc<RwLock<Session>>,
     client: &ApiClient,
     access_token: &str,
 ) -> Result<()> {
-    let user_id = session.read().await.user_id;
-    let setting = requires_encryption(user_id, client, access_token).await;
+    let setting = requires_encryption(client, access_token).await;
     if matches!(setting, Ok(false)) {
         return Ok(());
     }
@@ -216,6 +177,7 @@ pub(crate) mod test_support {
     use axum::routing::{get, post};
     use axum::{Json, Router};
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
 
     pub(crate) struct SendBackend {
         pub base: String,
@@ -288,6 +250,7 @@ pub(crate) mod test_support {
 mod tests {
     use super::test_support::{armored, send_backend};
     use super::*;
+    use std::sync::Arc;
 
     const PUBLIC_KEY_PACKET: u8 = 0xc1;
     const PASSWORD_PACKET: u8 = 0xc3;
@@ -305,44 +268,15 @@ mod tests {
         )
     }
 
-    #[test]
-    fn an_off_reading_is_reused_for_one_minute() {
-        let user_id = Uuid::new_v4();
-        let read_at = Instant::now();
-        assert!(!recently_off(user_id, read_at));
-        remember_reading(user_id, false, read_at);
-        assert!(recently_off(user_id, read_at + Duration::from_secs(59)));
-        assert!(!recently_off(user_id, read_at + Duration::from_secs(60)));
-        assert!(!recently_off(Uuid::new_v4(), read_at));
-    }
-
-    #[test]
-    fn an_on_reading_replaces_an_off_reading() {
-        let user_id = Uuid::new_v4();
-        let read_at = Instant::now();
-        remember_reading(user_id, false, read_at);
-        remember_reading(user_id, true, read_at);
-        assert!(!recently_off(user_id, read_at));
-    }
-
     #[tokio::test]
-    async fn an_off_setting_is_read_once_for_several_messages() {
-        let backend = send_backend(Some(false)).await;
-        let client = backend.client();
-        let user_id = Uuid::new_v4();
-        assert!(!requires_encryption(user_id, &client, "token").await.unwrap());
-        assert!(!requires_encryption(user_id, &client, "token").await.unwrap());
-        assert_eq!(backend.readings(), 1);
-    }
-
-    #[tokio::test]
-    async fn an_on_setting_is_read_for_each_message() {
-        let backend = send_backend(Some(true)).await;
-        let client = backend.client();
-        let user_id = Uuid::new_v4();
-        assert!(requires_encryption(user_id, &client, "token").await.unwrap());
-        assert!(requires_encryption(user_id, &client, "token").await.unwrap());
-        assert_eq!(backend.readings(), 2);
+    async fn the_setting_is_read_for_each_message() {
+        for setting in [false, true] {
+            let backend = send_backend(Some(setting)).await;
+            let client = backend.client();
+            assert_eq!(requires_encryption(&client, "token").await.unwrap(), setting);
+            assert_eq!(requires_encryption(&client, "token").await.unwrap(), setting);
+            assert_eq!(backend.readings(), 2);
+        }
     }
 
     #[tokio::test]
@@ -352,7 +286,7 @@ mod tests {
             backend.client(),
             Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1")),
         ] {
-            let error = requires_encryption(Uuid::new_v4(), &client, "token").await.unwrap_err();
+            let error = requires_encryption(&client, "token").await.unwrap_err();
             assert!(matches!(error, BridgeError::EncryptionSettingUnknown(_)), "{:?}", error);
         }
     }

@@ -1110,6 +1110,7 @@ pub async fn seal_internal_body(
     db: &Database,
     access_token: &str,
 ) -> Result<()> {
+    use_bare_addresses(payload);
     let require_post_quantum = crate::config::require_post_quantum();
     let internal_only = requires_internal_seal(payload);
     let prepared = prepare_internal_seal(payload, session, client, db, access_token).await?;
@@ -1118,7 +1119,6 @@ pub async fn seal_internal_body(
         crate::smtp::encryption_setting::apply_encryption_setting(
             payload,
             &outside.addresses,
-            session,
             client,
             access_token,
         )
@@ -1170,6 +1170,20 @@ fn bare_address(recipient: &str) -> &str {
     match (recipient.rfind('<'), recipient.rfind('>')) {
         (Some(open), Some(close)) if open < close => recipient[open + 1..close].trim(),
         _ => recipient.trim(),
+    }
+}
+
+fn use_bare_addresses(payload: &mut Value) {
+    for field in ["to", "cc", "bcc"] {
+        let Some(list) = payload.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in list {
+            let bare = entry.as_str().map(bare_address).unwrap_or_default().to_string();
+            if !bare.is_empty() {
+                *entry = Value::String(bare);
+            }
+        }
     }
 }
 
@@ -4111,6 +4125,44 @@ secret body
             .await
             .unwrap_err();
         assert!(matches!(error, BridgeError::EncryptionSettingUnknown(_)), "{:?}", error);
+    }
+
+    #[tokio::test]
+    async fn an_aster_recipient_with_a_display_name_gets_a_sealed_copy() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account = owner("amy");
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &account);
+        directory.set_key(
+            "amy@astermail.org",
+            Some(json!({"public_key": account.public_key, "internal": true})),
+        );
+        directory.set_bundle("amy@astermail.org", Some(bundle_json(&keys.bundle)));
+
+        let mut payload = message_to(&["amy@astermail.org"]);
+        payload["to"] = json!(["Amy <amy@astermail.org>"]);
+        seal_internal_body(&mut payload, &session, &client, &db, "token").await.unwrap();
+        assert_eq!(payload["is_e2e_encrypted"], true);
+        assert_eq!(payload["to"], json!(["amy@astermail.org"]));
+    }
+
+    #[test]
+    fn listed_names_are_dropped_from_every_recipient_field() {
+        let mut payload = json!({
+            "to": ["Amy <amy@astermail.org>", "bob@example.com"],
+            "cc": ["<cal@example.com>"],
+            "bcc": ["Dea < dea@example.com >", "Nobody <>"],
+        });
+        use_bare_addresses(&mut payload);
+        assert_eq!(payload["to"], json!(["amy@astermail.org", "bob@example.com"]));
+        assert_eq!(payload["cc"], json!(["cal@example.com"]));
+        assert_eq!(payload["bcc"], json!(["dea@example.com", "Nobody <>"]));
     }
 
     #[tokio::test]
