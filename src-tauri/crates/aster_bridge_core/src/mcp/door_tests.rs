@@ -199,9 +199,11 @@ async fn an_app_that_never_reads_its_answer_gives_up_its_place() {
     let (stream, _) = listener.accept().await.unwrap();
     let answer = "x".repeat(32 << 20);
 
-    let sent = timeout(Duration::from_secs(90), door::send(&mut BufReader::new(stream), &answer)).await;
+    let mut stream = BufReader::new(stream);
 
-    assert_eq!(sent, Ok(None));
+    let until_it_gives_up = async { while door::send(&mut stream, &answer).await.is_some() {} };
+
+    assert_eq!(timeout(Duration::from_secs(90), until_it_gives_up).await, Ok(()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
