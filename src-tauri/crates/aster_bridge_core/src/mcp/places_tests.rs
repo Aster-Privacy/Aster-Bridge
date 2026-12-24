@@ -272,6 +272,7 @@ async fn deleting_a_folder_asks_and_keeps_its_mail() {
     let call = office.start("delete_folder", json!({"folder": "Work/Taxes"}));
     let question = office.question().await;
     assert!(question.to_string().contains("Work/Taxes") && question.to_string().contains("inbox"), "{question}");
+    assert!(question.to_string().contains("including any you blocked"), "{question}");
     assert_eq!(calls_for_places(&office), 0);
     office.reply_to_question(true, false).await;
     let reply = Office::finish(call).await;

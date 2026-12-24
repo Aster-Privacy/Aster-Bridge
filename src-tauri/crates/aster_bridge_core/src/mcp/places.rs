@@ -205,7 +205,7 @@ pub(super) fn delete_folder(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Sto
         }
         return Err(Stop::Blocked(format!("The folder \"{}\" can't be deleted.", folder.path)));
     }
-    let result = "Its emails move to the inbox. Mail rules that use this folder stop using it.";
+    let result = "Its emails move to the inbox, including any you blocked. Mail rules that use this folder stop using it.";
     let fields = vec![("Folder", folder.path.clone()), ("Result", result.to_string())];
     Ok(plan(Action::DeleteFolder, "Delete a folder", fields, Place::GoneFolder { token, path: folder.path }))
 }
