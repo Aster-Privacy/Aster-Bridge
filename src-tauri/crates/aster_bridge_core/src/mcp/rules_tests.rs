@@ -391,14 +391,33 @@ async fn a_rule_that_could_move_blocked_mail_asks() {
         }),
     );
     let shown = office.reply_to_question(false, false).await.to_string();
-    assert!(shown.contains("folders or labels that you blocked"), "{shown}");
+    assert!(shown.contains("could also change mail that you blocked"), "{shown}");
     assert!(Office::finish(call).await.failed);
-    office
-        .ok(
-            "save_rule",
-            json!({"name": "Read", "conditions": invoices(), "actions": marks_read()}),
-        )
-        .await;
+}
+
+#[tokio::test]
+async fn any_rule_that_could_change_blocked_mail_asks_and_says_so() {
+    let sender = || Target::Sender("clinic@health.test".to_string());
+    for (target, actions, run) in [
+        (sender(), marks_read(), false),
+        (sender(), json!([{"type": "skip_inbox"}]), false),
+        (sender(), marks_read(), true),
+        (sender(), json!([{"type": "delete"}]), false),
+        (Target::Folder("spam".to_string()), marks_read(), false),
+    ] {
+        let office = office_with_places().await;
+        office.mode(Mode::Automatic);
+        block(&office, target);
+        let mut args = json!({"name": "Sort", "conditions": invoices(), "actions": actions});
+        if run {
+            office.rule("r1", "Old", invoices(), marks_read());
+            args = json!({"rule_id": "r1", "run_on_existing": true});
+        }
+        let call = office.start("save_rule", args);
+        let shown = office.reply_to_question(false, false).await.to_string();
+        assert!(shown.contains("could also change mail that you blocked"), "{shown}");
+        assert!(Office::finish(call).await.failed);
+    }
 }
 
 #[tokio::test]

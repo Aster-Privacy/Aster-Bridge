@@ -725,12 +725,6 @@ fn read_actions(desk: &Desk<'_>, args: &mut Args) -> Result<Option<Vec<Value>>, 
     given.into_iter().map(|one| read_action(desk, one)).collect::<Result<Vec<_>, _>>().map(Some)
 }
 
-fn does(rule: &Value, kinds: &[&str]) -> bool {
-    list(rule, "actions")
-        .iter()
-        .any(|action| action["type"].as_str().is_some_and(|kind| kinds.contains(&kind)))
-}
-
 const SORTING: [&str; 9] = [
     "move_to",
     "apply_labels",
@@ -749,12 +743,14 @@ fn only_sorts(rule: &Value) -> bool {
         .all(|action| action["type"].as_str().is_some_and(|kind| SORTING.contains(&kind)))
 }
 
-fn effect(blocks: &BlockSet, before: Option<&Value>, after: &Value, new_content: bool, run: bool) -> RuleEffect {
-    let turned_on = before.is_some_and(|before| !is_on(before)) && is_on(after);
-    let active = new_content || turned_on || run;
-    if active && !only_sorts(after) {
+fn starts_acting(before: Option<&Value>, after: &Value, new_content: bool, run: bool) -> bool {
+    new_content || run || (before.is_some_and(|before| !is_on(before)) && is_on(after))
+}
+
+fn effect(before: Option<&Value>, after: &Value, new_content: bool, run: bool, near_blocked: bool) -> RuleEffect {
+    if starts_acting(before, after, new_content, run) && !only_sorts(after) {
         RuleEffect::ForwardsOrDeletes
-    } else if active && blocks.has_places() && does(after, &["move_to", "skip_inbox", "snooze"]) {
+    } else if near_blocked {
         RuleEffect::TouchesBlocked
     } else if run {
         RuleEffect::SortsOldMail
@@ -826,7 +822,9 @@ pub(super) fn save_rule(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let mut merged = before.and_then(Value::as_object).cloned().unwrap_or_default();
     merged.extend(change.clone());
     let after = Value::Object(merged);
-    let effect = effect(desk.blocks, before, &after, new_content, run);
+    let near_blocked = starts_acting(before, &after, new_content, run)
+        && (desk.blocks.has_places() || desk.blocks.hides_any_sender());
+    let effect = effect(before, &after, new_content, run, near_blocked);
     let names = Names::load(desk)?;
     let was = |shown: &dyn Fn(&Value) -> String| before.map(shown);
     let title = if before.is_some() { "Change a mail rule" } else { "Add a mail rule" };
@@ -843,8 +841,8 @@ pub(super) fn save_rule(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     if run {
         show("Runs on", "New mail and existing mail".to_string());
     }
-    if effect == RuleEffect::TouchesBlocked {
-        show("Note", "This rule could move mail out of folders or labels that you blocked.".to_string());
+    if near_blocked {
+        show("Note", "This rule could also change mail that you blocked.".to_string());
     }
     Ok(Plan {
         action: Action::ChangeRule(effect),
