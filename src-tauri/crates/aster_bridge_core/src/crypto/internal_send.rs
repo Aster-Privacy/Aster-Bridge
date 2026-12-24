@@ -1114,7 +1114,7 @@ pub async fn seal_internal_body(
     let require_post_quantum = crate::config::require_post_quantum();
     let internal_only = requires_internal_seal(payload);
     let prepared = prepare_internal_seal(payload, session, client, db, access_token).await?;
-    let outside = outside_mail(payload, &session.read().await, &prepared.lookup.hosted);
+    let outside = outside_mail(payload, &*session.read().await, &prepared.lookup.hosted);
     if outside.has_readable_copy {
         crate::smtp::encryption_setting::apply_encryption_setting(
             payload,
