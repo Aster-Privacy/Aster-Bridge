@@ -336,10 +336,10 @@ async fn respond(gateway: &Arc<Gateway>, request: Request) -> Answer {
     }
 }
 
-async fn send(stream: &mut BufReader<TcpStream>, message: &impl Serialize) -> Option<()> {
+pub(super) async fn send(stream: &mut BufReader<TcpStream>, message: &impl Serialize) -> Option<()> {
     let mut line = Zeroizing::new(serde_json::to_vec(message).ok()?);
     line.push(b'\n');
-    stream.get_mut().write_all(&line).await.ok()
+    timeout(ANSWER_TIME, stream.get_mut().write_all(&line)).await.ok()?.ok()
 }
 
 async fn receive<T: DeserializeOwned>(stream: &mut BufReader<TcpStream>, limit: u64) -> Option<T> {

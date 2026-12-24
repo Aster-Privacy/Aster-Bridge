@@ -22,6 +22,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::time::timeout;
 
 use super::asking::Said;
 use super::door::{self, tools, AskError, Door, Pass};
@@ -189,6 +190,18 @@ async fn idle_connections_do_not_block_an_app() {
         idle.push(dial(dir.path()).await);
     }
     assert!(tools(dir.path(), &pass(&desk)).await.unwrap().is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_app_that_never_reads_its_answer_gives_up_its_place() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let _silent = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+    let (stream, _) = listener.accept().await.unwrap();
+    let answer = "x".repeat(32 << 20);
+
+    let sent = timeout(Duration::from_secs(90), door::send(&mut BufReader::new(stream), &answer)).await;
+
+    assert_eq!(sent, Ok(None));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
