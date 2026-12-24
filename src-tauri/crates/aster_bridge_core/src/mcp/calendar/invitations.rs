@@ -296,6 +296,7 @@ impl Answered {
     }
 }
 
+const REPLACES_NOTES: &str = "This answer replaces the notes in this event with the ones in the invitation.";
 const MAYBE_TWICE: &str = "Some events couldn't be opened, so this one may now be in the calendar twice.";
 
 fn chosen_response(args: &mut Args) -> Result<(&'static str, &'static str), Stop> {
@@ -351,7 +352,7 @@ fn answered_entry(
     invitation: &Invitation,
     incoming: &Event,
     who: &Answered,
-) -> Result<(SavedEvent, &'static str), Stop> {
+) -> Result<(SavedEvent, &'static str, bool), Stop> {
     if is_hidden(desk, entry) {
         return blocked();
     }
@@ -370,6 +371,7 @@ fn answered_entry(
     }
     let mut members: Vec<Event> = entry.members().into_iter().cloned().collect();
     let is_newer = sent > held;
+    let mut replaces_notes = false;
     let note = match (is_newer, who.can_change_event()) {
         (true, true) if members.len() > 1 => {
             return explain(
@@ -385,6 +387,9 @@ fn answered_entry(
                 let kept = entry.base().get(name).cloned().unwrap_or(Value::Null);
                 updated.insert(name.to_string(), kept);
             }
+            let notes = |event: &Event| field(event, "description").replace("\r\n", "\n").trim().to_string();
+            let held_notes = notes(entry.base());
+            replaces_notes = !held_notes.is_empty() && held_notes != notes(&updated);
             members = vec![updated];
             "Updates the event to match the invitation"
         }
@@ -393,7 +398,7 @@ fn answered_entry(
     for event in &mut members {
         set_response(event, &who.me, who.response);
     }
-    Ok((saved_as(entry, &members)?, note))
+    Ok((saved_as(entry, &members)?, note, replaces_notes))
 }
 
 pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
@@ -421,13 +426,13 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
 
     let uid = invitation.component.uid.as_str();
     let stored = desk.calendar.events.iter().find(|entry| field(entry.base(), "uid") == uid);
-    let (first, change) = match stored {
+    let (first, change, replaces_notes) = match stored {
         Some(entry) => {
-            let (saved, change) = answered_entry(desk, entry, &invitation, &event, &who)?;
-            (Some(saved), change)
+            let (saved, change, replaces_notes) = answered_entry(desk, entry, &invitation, &event, &who)?;
+            (Some(saved), change, replaces_notes)
         }
-        None if who.response == "declined" => (None, "Doesn't add the event"),
-        None => (Some(new_event(desk, &invitation, &event)?), "Adds the event"),
+        None if who.response == "declined" => (None, "Doesn't add the event", false),
+        None => (Some(new_event(desk, &invitation, &event)?), "Adds the event", false),
     };
 
     let zone = ics::host_tz();
@@ -448,6 +453,11 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
     if let Some(warning) = who.warning() {
         note.push_str(&format!(" {warning}"));
         preview.fields.push(("Check this".to_string(), warning));
+        content = MailContent::WithFiles;
+    }
+    if replaces_notes {
+        note.push_str(&format!(" {REPLACES_NOTES}"));
+        preview.fields.push(("Check this".to_string(), REPLACES_NOTES.to_string()));
         content = MailContent::WithFiles;
     }
     if stored.is_none() && first.is_some() && desk.calendar.is_incomplete() {

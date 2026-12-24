@@ -233,6 +233,32 @@ async fn a_newer_invitation_updates_the_event_and_keeps_private_settings() {
 }
 
 #[tokio::test]
+async fn a_newer_invitation_asks_before_it_replaces_notes() {
+    for (notes, asks) in [("My salary notes", true), (" Bring the plan\n", false), ("", false)] {
+        let diary = diary().await;
+        diary.add(
+            "Old review",
+            "2025-12-20",
+            json!({"uid": "review@friends.test", "sequence": 1, "organizer_email": ROSA, "description": notes,
+                   "attendees": [{"email": "maya@aster.test", "response": "accepted"}]}),
+        );
+        invited(&diary, LETTER.sender, &file("REQUEST", &REVIEW));
+        trust(&diary, &[ROSA]);
+        if !asks {
+            diary.ok("respond_to_invitation", answer("accepted")).await;
+            assert_eq!(diary.named("Review")["description"], "Bring the plan");
+            continue;
+        }
+        let call = diary.start("respond_to_invitation", answer("accepted"));
+        let question = diary.reply_to_question(false, false).await.to_string();
+        assert!(question.contains("replaces the notes in this event"), "{question}");
+        assert!(finish(call).await.failed);
+        assert_eq!(diary.named("Old review")["description"], notes);
+        assert!(diary.sent().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn an_organizer_who_is_not_the_sender_always_asks_and_is_named() {
     let diary = diary().await;
     invited(&diary, "Mallory <mallory@else.test>", &file("REQUEST", &REVIEW));
