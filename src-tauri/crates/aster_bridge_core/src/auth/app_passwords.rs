@@ -583,10 +583,8 @@ mod tests {
     async fn a_watch_ends_only_when_its_own_password_is_deleted() {
         let (_dir, db) = test_db();
         let ap = AppPasswords::new(db.clone());
-        ap.store("kept", "abcd-efgh-jkmn-pqrs").unwrap();
-        ap.store("removed", "bcde-fghj-kmnp-qrst").unwrap();
-        let id_of = |label: &str| ap.list().into_iter().find(|e| e.label == label).unwrap().id;
-        let (kept, removed) = (id_of("kept"), id_of("removed"));
+        let kept = ap.store("kept", &generate_app_password()).unwrap();
+        let removed = ap.store("removed", &generate_app_password()).unwrap();
         let kept_watch = ap.watch(&kept);
         let removed_watch = ap.watch(&removed);
         let wait = PASSWORD_RECHECK_INTERVAL * 3;
