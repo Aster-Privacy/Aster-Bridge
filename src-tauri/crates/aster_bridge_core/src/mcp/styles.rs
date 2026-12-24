@@ -211,7 +211,8 @@ impl Selector {
 
     fn work(&self, attributes: &HashMap<String, String>) -> usize {
         let read = self.tests.iter().filter_map(|test| attributes.get(&test.name)).map(|value| value.len() / 32);
-        1 + self.weight().iter().sum::<usize>() + read.sum::<usize>()
+        let names = self.classes.iter().chain(self.tests.iter().map(|test| &test.name)).map(|name| name.len() / 32);
+        1 + self.weight().iter().sum::<usize>() + read.chain(names).sum::<usize>()
     }
 
     fn matches(&self, name: &str, attributes: &HashMap<String, String>, classes: &HashSet<&str>) -> bool {
@@ -410,7 +411,7 @@ impl Styles {
             }
             match &step.rule {
                 Some(rule) => {
-                    self.work += rule.declared.len();
+                    self.work += rule.declared.keys().map(|name| 1 + name.len() / 32).sum::<usize>();
                     matching.push((rule.layer, rule.weight, *at, rule.declared.as_ref()));
                 }
                 None => steps.push(*at),

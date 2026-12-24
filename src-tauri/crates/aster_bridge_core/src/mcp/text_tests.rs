@@ -828,6 +828,27 @@ fn a_long_name_is_measured_once() {
 }
 
 #[test]
+fn long_names_in_rules_do_not_slow_every_part() {
+    let long = "a".repeat(500_000);
+    let time = |rule: &str, part: &str, count: usize| {
+        let html = format!("<style>{rule}</style>{}", part.repeat(count));
+        let started = std::time::Instant::now();
+        assert!(from_html(&html).starts_with('a'));
+        started.elapsed()
+    };
+    for (rule, part) in [
+        ("p{--LONG:1}", "<p>a</p>"),
+        ("[LONG]{color:red}", "<p a>a</p>"),
+        (".x.LONG{color:red}", "<p class=x>a</p>"),
+    ] {
+        let slow = rule.replace("LONG", &long);
+        let apart = time(&slow, part, 1) + time(&rule.replace("LONG", "b"), part, 1_500);
+        let together = time(&slow, part, 1_500);
+        assert!(together < apart * 10 + std::time::Duration::from_millis(200), "{rule} {together:?} {apart:?}");
+    }
+}
+
+#[test]
 fn text_drawn_off_the_page_is_left_out() {
     for hidden in [
         "<text transform='translate(-9999,0)'>SECRET</text>",
