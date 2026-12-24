@@ -4949,9 +4949,11 @@ async fn handle_fetch(
             continue;
         };
         let size_needs_body = wants_size
-            && folder_attachment_meta
-                .get(&meta.aster_id)
-                .is_some_and(|parts| crate::message_render::has_inline_candidate(parts));
+            && !needs_body
+            && (crate::message_render::size_needs_body(meta)
+                || folder_attachment_meta
+                    .get(&meta.aster_id)
+                    .is_some_and(|parts| crate::message_render::has_inline_candidate(parts)));
         let with_body = if needs_body || size_needs_body {
             let Ok(Some(stored)) = db.get_cached_message(&meta.aster_id) else {
                 continue;
@@ -11835,5 +11837,29 @@ pub(crate) mod tests {
         for folder in ["trash", "inbox", "archive"] {
             assert!(db.unless_listing_predates_append("msg-purged", folder, listed_at, || ()).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn notice_text_sizes_and_partial_fetches_agree() {
+        let (addr, db, _tx, _dir) = start_test_server().await;
+        seed(&db, "flagged", "inbox", "flagged");
+        db.update_cached_body(
+            "flagged",
+            "<style>p{}</style><p>Hello &amp; <a href=\"https://b.example\">welcome</a></p>",
+            Some(r#"{"is_html":true,"sender_unverified":true}"#),
+        )
+        .unwrap();
+        let message = db.get_cached_message("flagged").unwrap().unwrap();
+        let rendered = crate::message_render::render(&message, &[], true);
+        assert!(rendered.text.ends_with("\r\n\r\nHello & welcome (https://b.example)"), "{}", rendered.text);
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        let size = imap_cmd_lines(&mut reader, &mut writer, "n1", "FETCH 1 (RFC822.SIZE)").await;
+        assert!(size.contains(&format!("RFC822.SIZE {})", rendered.text.len())), "{size}");
+        let structure = imap_cmd_lines(&mut reader, &mut writer, "n2", "FETCH 1 (RFC822.SIZE BODYSTRUCTURE)").await;
+        assert!(structure.contains(&format!("RFC822.SIZE {} BODYSTRUCTURE {})", rendered.text.len(), rendered.bodystructure)), "{structure}");
+        let from = rendered.text.len() - 20;
+        let partial = imap_cmd_bytes(&mut reader, &mut writer, "n3", &format!("FETCH 1 (BODY.PEEK[]<{from}.100>)")).await;
+        let expected = format!("BODY[]<{from}> {{20}}\r\n{})", &rendered.text[from..]);
+        assert!(String::from_utf8_lossy(&partial).contains(&expected), "{}", String::from_utf8_lossy(&partial));
     }
 }

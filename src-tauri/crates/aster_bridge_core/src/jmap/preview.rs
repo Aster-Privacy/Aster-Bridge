@@ -106,14 +106,14 @@ impl Collector {
     }
 }
 
-fn is_invisible(c: char) -> bool {
+pub(crate) fn is_invisible(c: char) -> bool {
     matches!(
         c,
         '\u{00AD}' | '\u{034F}' | '\u{200B}' | '\u{200C}' | '\u{200E}' | '\u{200F}' | '\u{2060}'..='\u{2064}' | '\u{FEFF}'
     )
 }
 
-fn entity_len(s: &str) -> Option<usize> {
+pub(crate) fn entity_len(s: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let end = bytes.iter().take(33).position(|&b| b == b';')?;
     if end < 2 {
@@ -125,7 +125,7 @@ fn entity_len(s: &str) -> Option<usize> {
         .then_some(end + 1)
 }
 
-fn tag_end(s: &str) -> Option<usize> {
+pub(crate) fn tag_end(s: &str) -> Option<usize> {
     let mut quote = 0u8;
     let mut value_next = false;
     for (i, &b) in s.as_bytes().iter().enumerate() {
@@ -149,7 +149,7 @@ fn tag_end(s: &str) -> Option<usize> {
     s.find('>')
 }
 
-fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
+pub(crate) fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
     let bytes = s.as_bytes();
     let needle = name.as_bytes();
     let mut from = 0;
@@ -167,14 +167,14 @@ fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
     None
 }
 
-fn tag_name(s: &str) -> &str {
+pub(crate) fn tag_name(s: &str) -> &str {
     let end = s
         .find(|c: char| !(c.is_ascii_alphanumeric() || c == '-'))
         .unwrap_or(s.len());
     &s[..end]
 }
 
-fn in_list(name: &str, list: &[&str]) -> bool {
+pub(crate) fn in_list(name: &str, list: &[&str]) -> bool {
     list.iter().any(|e| name.eq_ignore_ascii_case(e))
 }
 
