@@ -1533,6 +1533,9 @@ pub(super) fn send_problem(error: &BridgeError) -> String {
             let reason = crate::protocol_text::response_text(reason);
             format!("The email wasn't sent. {}", text::line(&reason, 300))
         }
+        BridgeError::EncryptionRequired(reason) | BridgeError::EncryptionSettingUnknown(reason) => {
+            text::line(&crate::protocol_text::response_text(reason), 300)
+        }
         BridgeError::SendingDisabled(_) => SENDING_DISABLED_TEXT.to_string(),
         _ => "Aster didn't accept the email, so it wasn't sent.".into(),
     }

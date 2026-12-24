@@ -194,6 +194,7 @@ fn router(inner: Arc<Inner>) -> Router {
         .route("/core/v1/billing/plan", get(plan))
         .route("/bridge/v1/messages/sync", get(sync))
         .route("/bridge/v1/messages", get(list_mail))
+        .route("/settings/v1/encryption", get(encryption_setting))
         .route("/bridge/v1/send", post(send_mail))
         .route("/mail/v1/drafts", get(list_drafts))
         .route("/addresses/v1/aliases", get(list_aliases))
@@ -317,6 +318,10 @@ async fn device_login(State(inner): State<Arc<Inner>>) -> Response {
         "vault_nonce": vault_nonce,
     }))
     .into_response()
+}
+
+async fn encryption_setting() -> Json<Value> {
+    Json(json!({ "require_encryption": false }))
 }
 
 async fn refresh() -> Json<Value> {

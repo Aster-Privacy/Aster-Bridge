@@ -696,6 +696,7 @@ async fn settle(
             }
             Some(End::Sent)
         }
+        Err(BridgeError::EncryptionSettingUnknown(_)) => None,
         Err(error) if is_transient_send_error(&error) || !is_running() => None,
         Err(_) if was_tried => Some(End::Unsure),
         Err(error) => Some(End::NotSent(changes::send_problem(&error))),

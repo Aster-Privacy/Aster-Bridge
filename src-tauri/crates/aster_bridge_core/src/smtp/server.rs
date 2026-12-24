@@ -87,8 +87,12 @@ fn send_failure_reply(err: &BridgeError) -> String {
             crate::protocol_text::response_text(msg)
         ),
         BridgeError::SendingDisabled(_) => sending_disabled_reply(),
-        BridgeError::SendingLimited(msg) => format!(
+        BridgeError::SendingLimited(msg) | BridgeError::EncryptionRequired(msg) => format!(
             "550 5.7.1 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
+        BridgeError::EncryptionSettingUnknown(msg) => format!(
+            "451 4.7.1 {}\r\n",
             crate::protocol_text::response_text(msg)
         ),
         _ => "550 Send rejected\r\n".to_string(),
@@ -1611,6 +1615,94 @@ mod tests {
             out
         );
         assert!(!out.contains("\r\n500"), "{:?}", out);
+    }
+
+    async fn submit_with_setting(
+        setting: Option<bool>,
+        recipients: &[&str],
+        body: &str,
+    ) -> (String, Vec<serde_json::Value>, usize, usize) {
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        let crate::sign_in_notice::test_support::Fixture { session, db, client: _, passwords, tls, dir } =
+            crate::sign_in_notice::test_support::fixture();
+        let credentials = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("\0tester@aster.test\0{}", crate::sign_in_notice::test_support::APP_PASSWORD),
+        );
+        let envelope: String = recipients
+            .iter()
+            .map(|recipient| format!("RCPT TO:<{}>\r\n", recipient))
+            .collect();
+        let script = format!(
+            "EHLO test\r\nAUTH PLAIN {}\r\nMAIL FROM:<tester@aster.test>\r\n{}DATA\r\nFrom: tester@aster.test\r\nTo: {}\r\nSubject: hi\r\n\r\n{}\r\n.\r\nQUIT\r\n",
+            credentials,
+            envelope,
+            recipients.join(", "),
+            body.replace('\n', "\r\n")
+        );
+        let client = backend.client();
+        let outbox = db.clone();
+        let out = crate::sign_in_notice::test_support::transcript(&script, move |stream| {
+            handle_session(stream, session, client, passwords, db, None, true)
+        })
+        .await;
+        let queued = outbox.outbox_list_pending().unwrap().len();
+        drop(tls);
+        drop(dir);
+        (out, backend.sent(), backend.readings(), queued)
+    }
+
+    #[tokio::test]
+    async fn outside_mail_is_refused_while_encryption_is_required() {
+        for recipients in [
+            vec!["bob@example.com"],
+            vec!["amy@astermail.org", "bob@example.com"],
+        ] {
+            let (out, sent, _, queued) = submit_with_setting(Some(true), &recipients, "body").await;
+            assert!(
+                out.contains(&format!("\r\n550 5.7.1 {}\r\n", crate::error::ENCRYPTION_REQUIRED_TEXT)),
+                "{:?}",
+                out
+            );
+            assert!(sent.is_empty(), "{:?}", sent);
+            assert_eq!(queued, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn outside_mail_is_deferred_while_the_encryption_setting_is_unknown() {
+        let (out, sent, _, queued) = submit_with_setting(None, &["bob@example.com"], "body").await;
+        assert!(
+            out.contains(&format!("\r\n451 4.7.1 {}\r\n", crate::error::ENCRYPTION_SETTING_UNKNOWN_TEXT)),
+            "{:?}",
+            out
+        );
+        assert!(sent.is_empty(), "{:?}", sent);
+        assert_eq!(queued, 0);
+    }
+
+    #[tokio::test]
+    async fn outside_mail_is_sent_unchanged_while_encryption_is_optional() {
+        let (out, sent, readings, _) = submit_with_setting(Some(false), &["bob@example.com"], "body").await;
+        assert!(!out.contains("\r\n550") && !out.contains("\r\n451"), "{:?}", out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(readings, 1);
+        assert!(sent[0]["body"].as_str().unwrap().contains("body"));
+        assert!(sent[0].get("external_pgp_bodies").is_none());
+        assert!(sent[0].get("obscure_subject").is_none());
+    }
+
+    #[tokio::test]
+    async fn mail_encrypted_in_the_mail_app_is_sent_as_an_encrypted_copy() {
+        let armor = crate::smtp::encryption_setting::test_support::armored(0xc1);
+        for setting in [Some(true), None] {
+            let (out, sent, _, _) = submit_with_setting(setting, &["bob@example.com"], &armor).await;
+            assert!(!out.contains("\r\n550") && !out.contains("\r\n451"), "{:?}", out);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["external_pgp_bodies"], serde_json::json!({"bob@example.com": armor}));
+            assert_eq!(sent[0]["obscure_subject"], false);
+        }
     }
 
     async fn blocks_server(primary: bool) -> Arc<ApiClient> {

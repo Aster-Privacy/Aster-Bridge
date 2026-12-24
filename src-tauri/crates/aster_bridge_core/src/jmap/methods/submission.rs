@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::error::BridgeError;
 use crate::jmap::dispatcher::MethodError;
 use crate::jmap::state::JmapContext;
 
@@ -676,6 +677,14 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
     Ok(Some(Envelope { mail_from, rcpt_to }))
 }
 
+fn send_error_json(error: &BridgeError) -> Value {
+    let kind = match error {
+        BridgeError::EncryptionSettingUnknown(_) => "serverFail",
+        _ => "forbiddenToSend",
+    };
+    json!({"type": kind, "description": error.to_string()})
+}
+
 fn too_many_recipients() -> Value {
     json!({
         "type": "tooManyRecipients",
@@ -1163,10 +1172,7 @@ pub(crate) async fn set_if(
                 )
                 .await
                 {
-                    not_created.insert(
-                        creation_id,
-                        json!({"type": "forbiddenToSend", "description": e.to_string()}),
-                    );
+                    not_created.insert(creation_id, send_error_json(&e));
                     continue;
                 }
                 (b, unsealed, stored_envelope)
@@ -1234,7 +1240,7 @@ pub(crate) async fn set_if(
                 created_ids_out.insert(creation_id, sub_id);
             }
             Err(e) => {
-                let mut problem = json!({"type": "forbiddenToSend", "description": e.to_string()});
+                let mut problem = send_error_json(&e);
                 if send_id.is_some() && crate::smtp::server::is_transient_send_error(&e) {
                     problem["mayHaveBeenSent"] = json!(true);
                 }
@@ -2446,6 +2452,71 @@ mod tests {
         let patch = json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_sent": true});
         assert!(!files_draft_as_sent(&ctx, "e7", &patch));
         assert!(!files_draft_as_sent(&ctx, "missing", &patch));
+    }
+
+    async fn submit_with_setting(
+        setting: Option<bool>,
+        recipients: &str,
+        body: &str,
+    ) -> (Value, Vec<Value>) {
+        let (ctx, account, _d) = test_ctx();
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        ctx.db
+            .upsert_cached_message("s1", "drafts", Some("S"), Some("tester@aster.test"), Some(recipients), Some("2026-01-01T00:00:00Z"), 10, Some(body), Some("{}"))
+            .unwrap();
+        let ctx = Arc::new(JmapContext::new(
+            ctx.session.clone(),
+            ctx.db.clone(),
+            backend.client(),
+            ctx.broadcaster.clone(),
+        ));
+        let args = json!({
+            "create": {"c1": {"emailId": "s1", "identityId": format!("identity-{}", account)}}
+        });
+        let result = ok(set(&ctx, args, &mut HashMap::new()).await);
+        (result, backend.sent())
+    }
+
+    #[tokio::test]
+    async fn an_outside_submission_is_refused_while_encryption_is_required() {
+        for recipients in ["to@x.com", "Amy <amy@astermail.org>, Bob <to@x.com>"] {
+            let (result, sent) = submit_with_setting(Some(true), recipients, "body").await;
+            assert_eq!(result["notCreated"]["c1"]["type"], "forbiddenToSend");
+            assert_eq!(
+                result["notCreated"]["c1"]["description"],
+                crate::error::ENCRYPTION_REQUIRED_TEXT
+            );
+            assert!(sent.is_empty(), "{:?}", sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outside_submission_can_be_retried_while_the_encryption_setting_is_unknown() {
+        let (result, sent) = submit_with_setting(None, "to@x.com", "body").await;
+        assert_eq!(result["notCreated"]["c1"]["type"], "serverFail");
+        assert_eq!(
+            result["notCreated"]["c1"]["description"],
+            crate::error::ENCRYPTION_SETTING_UNKNOWN_TEXT
+        );
+        assert!(sent.is_empty(), "{:?}", sent);
+    }
+
+    #[tokio::test]
+    async fn an_outside_submission_is_sent_while_encryption_is_optional() {
+        let (result, sent) = submit_with_setting(Some(false), "to@x.com", "body").await;
+        assert!(result["created"]["c1"].is_object(), "{:?}", result);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["body"], "body");
+        assert!(sent[0].get("external_pgp_bodies").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_submission_carries_a_copy_for_each_bare_address() {
+        let armor = crate::smtp::encryption_setting::test_support::armored(0xc1);
+        let (result, sent) = submit_with_setting(Some(true), "Bob <Bob@x.com>", &armor).await;
+        assert!(result["created"]["c1"].is_object(), "{:?}", result);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["external_pgp_bodies"], json!({"bob@x.com": armor}));
     }
 
     #[tokio::test]

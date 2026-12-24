@@ -55,6 +55,7 @@ pub(super) struct Backend {
     calls: Mutex<Vec<(String, Value)>>,
     send_status: AtomicU16,
     draft_status: AtomicU16,
+    encryption_setting: Mutex<Option<Value>>,
     after_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     contacts: Mutex<Vec<Value>>,
     contacts_fail: AtomicBool,
@@ -242,6 +243,10 @@ async fn answer(
     }
     if path.contains("/mail/v1/mail-rules") || path.contains("/addresses/v1/aliases") || path.contains("/vacation_reply") {
         return backend.settings(&method, &path, body);
+    }
+    if path.ends_with("/settings/v1/encryption") {
+        let saved = backend.encryption_setting.lock().unwrap().clone();
+        return (StatusCode::OK, Json(saved.unwrap_or_else(|| json!({"require_encryption": false}))));
     }
     if path.ends_with("/bridge/v1/send") {
         let status = backend.send_status.load(Ordering::SeqCst);
@@ -607,6 +612,10 @@ impl Office {
 
     pub(super) fn plan_ends(&self) {
         self.backend.plan_ended.store(true, Ordering::SeqCst);
+    }
+
+    pub(super) fn encryption_setting(&self, saved: Value) {
+        *self.backend.encryption_setting.lock().unwrap() = Some(saved);
     }
 
     pub(super) fn sends_answer(&self, status: u16) {
@@ -1682,6 +1691,26 @@ async fn a_draft_whose_answer_never_arrives_is_not_sent_twice() {
     let ids: Vec<Value> = office.backend.sent().iter().map(|sent| sent["client_send_id"].clone()).collect();
     assert!(ids.len() >= 2 && ids[0].is_string(), "{ids:?}");
     assert!(ids.iter().all(|id| *id == ids[0]), "{ids:?}");
+}
+
+#[tokio::test]
+async fn an_app_hears_that_required_encryption_stopped_its_email() {
+    let office = office().await;
+    people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+    office.ok("save_draft", hello()).await;
+    for (saved, expected) in [
+        (json!({"require_encryption": true}), crate::error::ENCRYPTION_REQUIRED_TEXT),
+        (json!({}), crate::error::ENCRYPTION_SETTING_UNKNOWN_TEXT),
+    ] {
+        office.encryption_setting(saved);
+        let text = office.refused("send_mail", hello()).await;
+        assert!(text.contains(expected), "{text}");
+        assert!(!text.contains("The email wasn't sent."), "{text}");
+        let text = office.refused("send_draft", json!({"message_id": DRAFT})).await;
+        assert!(text.contains("still in Drafts") && text.contains(expected), "{text}");
+    }
+    assert!(office.sent().is_empty());
+    assert!(office.db.outbox_list_pending().unwrap().is_empty());
 }
 
 #[tokio::test]

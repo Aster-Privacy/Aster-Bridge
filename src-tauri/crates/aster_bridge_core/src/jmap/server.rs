@@ -2197,6 +2197,10 @@ mod e2e_tests {
         let sends = calls.clone();
         let app = Router::new()
             .route(
+                "/settings/v1/encryption",
+                axum::routing::get(|| async { Json(json!({"require_encryption": false})) }),
+            )
+            .route(
                 "/mail/v1/drafts/:id",
                 delete(move |Path(id): Path<String>| {
                     let calls = removals.clone();

@@ -730,6 +730,31 @@ async fn a_scheduled_email_the_server_wants_again_stays_unsent_once_access_ends(
 }
 
 #[tokio::test]
+async fn a_scheduled_email_waits_until_the_encryption_setting_is_known() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.encryption_setting(json!({}));
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+    assert_eq!(notices(&office), 0);
+    office.encryption_setting(json!({"require_encryption": false}));
+    tick(&office, DUE + 60).await;
+    assert_eq!(office.sent().len(), 1);
+}
+
+#[tokio::test]
+async fn a_scheduled_email_says_that_required_encryption_stopped_it() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.encryption_setting(json!({"require_encryption": true}));
+    tick(&office, DUE).await;
+    assert!(office.sent().is_empty());
+    assert_eq!(notices(&office), 1);
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && text.contains("Require encryption is on"), "{text}");
+}
+
+#[tokio::test]
 async fn an_email_that_never_left_before_bridge_closed_is_not_called_unsure() {
     let office = office().await;
     approved(&office, later()).await;
