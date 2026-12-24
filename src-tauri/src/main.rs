@@ -761,10 +761,7 @@ fn a_new_sign_in_starts_only_after_an_earlier_sign_out_is_finished() {
 #[test]
 fn a_new_link_is_not_kept_when_it_cannot_be_noted() {
     let dir = tempfile::tempdir().unwrap();
-    aster_bridge_core::secrets::install_backend(aster_bridge_core::secrets::SecretBackend::File {
-        dir: dir.path().to_path_buf(),
-        key: zeroize::Zeroizing::new([7u8; 32]),
-    });
+    use_test_secrets();
     let db = Arc::new(db::Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
     let mut identity = auth::device_identity::get_or_create_identity(dir.path()).unwrap();
     let device_id = "11111111-1111-4111-8111-111111111111".parse().unwrap();
@@ -838,7 +835,7 @@ async fn desktop_sign_out_preserves_account_history_and_clears_session_data() {
 }
 
 #[cfg(test)]
-fn state_in(data_dir: &std::path::Path) -> BridgeState {
+fn use_test_secrets() {
     static KEY_FILE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
     KEY_FILE.get_or_init(|| {
         let dir = tempfile::tempdir().unwrap();
@@ -848,6 +845,11 @@ fn state_in(data_dir: &std::path::Path) -> BridgeState {
         });
         dir
     });
+}
+
+#[cfg(test)]
+fn state_in(data_dir: &std::path::Path) -> BridgeState {
+    use_test_secrets();
     BridgeState {
         config: config::BridgeConfig { data_dir: data_dir.to_path_buf(), ..Default::default() },
         session: None,
