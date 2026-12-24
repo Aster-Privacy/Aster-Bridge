@@ -265,6 +265,32 @@ async fn emails_sent_right_away_count_when_an_app_schedules_more_for_soon() {
 }
 
 #[tokio::test]
+async fn an_email_that_left_in_the_same_second_as_a_yes_does_not_raise_the_limit() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    let mail = |number: i64| json!({"to": ["rosa@friends.test"], "subject": format!("Now {number}"), "body": "Hi"});
+    office.ok("send_mail", mail(0)).await;
+    change_rows(&office, "UPDATE mcp_activity SET covers_burst = 1");
+    waiting_rows(&office, 11, false);
+    change_rows(&office, &format!("UPDATE mcp_scheduled SET due_at = {}", NOW + 300));
+    change_rows(
+        &office,
+        "UPDATE mcp_scheduled SET state = 'sent', due_at = due_at - 90000,
+         finished_at = (SELECT MAX(at) FROM mcp_activity) WHERE id = 'row0'",
+    );
+    for number in 1..=15 {
+        office.ok("send_mail", mail(number)).await;
+    }
+    let due = chrono::DateTime::from_timestamp(NOW + 300, 0).unwrap();
+    let time = with(later(), "send_at", json!(due.format("%Y-%m-%dT%H:%M").to_string()));
+    let call = office.start("schedule_mail", with(time, "time_zone", json!("UTC")));
+    let question = office.reply_to_question(false, false).await.to_string();
+    assert!(question.contains("Many emails in a short time"), "{question}");
+    assert!(Office::finish(call).await.failed);
+}
+
+#[tokio::test]
 async fn a_yes_between_two_groups_covers_the_next_ones_once() {
     let office = office().await;
     office.mode(Mode::Automatic);

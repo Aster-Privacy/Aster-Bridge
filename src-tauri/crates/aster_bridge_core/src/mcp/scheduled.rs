@@ -126,7 +126,8 @@ impl Booking {
                      WHERE app_id = ?1 AND at >= ?2 AND action = 'send_mail'
                        AND outcome IN ('done', 'approved', 'failed') AND seq > (SELECT seq FROM yes))
                   - (SELECT COUNT(*) FROM mcp_scheduled
-                     WHERE app_id = ?1 AND state = 'sent' AND finished_at >= MAX(?2, (SELECT at FROM yes)))",
+                     WHERE app_id = ?1 AND state = 'sent' AND finished_at >= ?2
+                       AND finished_at > (SELECT at FROM yes))",
             params![self.app_id, near.0],
             |row| row.get(0),
         )?;
