@@ -102,7 +102,9 @@ fn failure_reason(err: &BridgeError) -> String {
         | BridgeError::MessageTooLarge(msg)
         | BridgeError::RecipientKey(msg)
         | BridgeError::SendingDisabled(msg)
-        | BridgeError::SendingLimited(msg) => msg.clone(),
+        | BridgeError::SendingLimited(msg)
+        | BridgeError::EncryptionRequired(msg)
+        | BridgeError::EncryptionSettingUnknown(msg) => msg.clone(),
         BridgeError::Network(_) | BridgeError::Io(_) => {
             "Aster Bridge couldn't reach the Aster server.".to_string()
         }
@@ -311,7 +313,9 @@ async fn process_one(
         }
         Err(e) => {
             let err_msg = format!("{}", e);
-            if !is_transient_send_error(&e) {
+            let can_retry = is_transient_send_error(&e)
+                || matches!(e, BridgeError::EncryptionSettingUnknown(_));
+            if !can_retry {
                 tracing::warn!("outbox id={} permanent failure: {}", row.id, err_msg);
                 let _ = db.outbox_mark_failed(row.id, &err_msg);
                 crate::sync::poller::notify_send_failed();
@@ -787,22 +791,29 @@ mod tests {
         let id = db.outbox_insert(raw, "me@aster.test", "bob@example.com").unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
         let seen = calls.clone();
-        let app = axum::Router::new().route(
-            "/bridge/v1/send",
-            axum::routing::post(move || {
-                seen.fetch_add(1, Ordering::SeqCst);
-                async {
-                    (
-                        axum::http::StatusCode::FORBIDDEN,
-                        axum::Json(serde_json::json!({
-                            "error": "Sending is limited",
-                            "code": "SENDING_LIMITED",
-                            "details": {"can_verify_by_upgrade": true}
-                        })),
-                    )
-                }
-            }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/settings/v1/encryption",
+                axum::routing::get(|| async {
+                    axum::Json(serde_json::json!({"require_encryption": false}))
+                }),
+            )
+            .route(
+                "/bridge/v1/send",
+                axum::routing::post(move || {
+                    seen.fetch_add(1, Ordering::SeqCst);
+                    async {
+                        (
+                            axum::http::StatusCode::FORBIDDEN,
+                            axum::Json(serde_json::json!({
+                                "error": "Sending is limited",
+                                "code": "SENDING_LIMITED",
+                                "details": {"can_verify_by_upgrade": true}
+                            })),
+                        )
+                    }
+                }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base = format!("http://{}", listener.local_addr().unwrap());
         tokio::spawn(async move {
@@ -818,6 +829,41 @@ mod tests {
         assert_eq!(kept.raw_mime, raw.to_vec());
         assert_eq!(kept.last_error.as_deref(), Some(crate::error::SENDING_LIMITED_VERIFY_TEXT));
         assert!(!due_for_automatic_send(&kept));
+    }
+
+    async fn queued_send_with_setting(setting: Option<bool>) -> (OutboxRow, usize) {
+        let (_dir, db) = test_db();
+        let raw = b"Message-ID: <queued@client.example>\r\nFrom: me@aster.test\r\nTo: bob@example.com\r\nSubject: invoice\r\n\r\nbody";
+        let id = db.outbox_insert(raw, "me@aster.test", "bob@example.com").unwrap();
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        let row = db.outbox_get(id).unwrap().unwrap();
+        process_one(&row, &stub_session(), &backend.client(), &db).await;
+        (db.outbox_get(id).unwrap().unwrap(), backend.sent().len())
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_waits_until_the_encryption_setting_is_known() {
+        let (row, sent) = queued_send_with_setting(None).await;
+        assert_eq!(sent, 0);
+        assert_eq!(row.status, "pending");
+        assert_eq!(row.attempts, 1);
+        assert_eq!(row.last_error.as_deref(), Some(crate::error::ENCRYPTION_SETTING_UNKNOWN_TEXT));
+    }
+
+    #[tokio::test]
+    async fn a_queued_outside_message_stops_while_encryption_is_required() {
+        let (row, sent) = queued_send_with_setting(Some(true)).await;
+        assert_eq!(sent, 0);
+        assert_eq!(row.status, "failed");
+        assert_eq!(row.last_error.as_deref(), Some(crate::error::ENCRYPTION_REQUIRED_TEXT));
+        assert!(!due_for_automatic_send(&row));
+    }
+
+    #[tokio::test]
+    async fn a_queued_outside_message_is_sent_while_encryption_is_optional() {
+        let (row, sent) = queued_send_with_setting(Some(false)).await;
+        assert_eq!(sent, 1);
+        assert_eq!(row.status, "sent");
     }
 
     fn notice_envelope(row: &OutboxRow, reason: &str) -> serde_json::Value {

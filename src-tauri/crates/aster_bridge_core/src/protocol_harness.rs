@@ -112,6 +112,12 @@ fn mock_contacts_routes() -> axum::Router {
 
     Router::new()
         .route(
+            "/settings/v1/encryption",
+            axum::routing::get(|| async {
+                Json(serde_json::json!({"require_encryption": false}))
+            }),
+        )
+        .route(
             "/contacts/v1",
             axum::routing::get(move || {
                 let rows = list.clone();

@@ -209,6 +209,13 @@ fn legacy_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
                     listed
                 ));
             }
+            if parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| text.starts_with(crate::error::ENCRYPTION_REQUIRED_PREFIX))
+            {
+                return BridgeError::EncryptionRequired(crate::error::ENCRYPTION_REQUIRED_TEXT.to_string());
+            }
             if parsed.get("code").and_then(|v| v.as_str()) == Some("ATTACHMENTS_TOO_LARGE") {
                 let msg = parsed
                     .get("error")
@@ -968,6 +975,11 @@ pub struct SentCopiesResponse {
     pub save_sent_copies: bool,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct EncryptionSettingResponse {
+    pub require_encryption: bool,
+}
+
 #[derive(Debug, Clone)]
 pub struct MailListQuery {
     pub item_type: Option<String>,
@@ -1340,6 +1352,21 @@ impl ApiClient {
 
         let body: SentCopiesResponse = resp.json().await.map_err(BridgeError::from)?;
         Ok(body.save_sent_copies)
+    }
+
+    pub async fn get_require_encryption(&self, access_token: &str) -> Result<bool> {
+        let resp = self.client
+            .get(format!("{}/settings/v1/encryption", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let body: EncryptionSettingResponse = resp.json().await.map_err(BridgeError::from)?;
+        Ok(body.require_encryption)
     }
 
     pub async fn get_sending_blocks(&self, access_token: &str) -> Result<SendingBlocks> {
@@ -2782,6 +2809,36 @@ mod tests {
         let err = limited_send_error(serde_json::json!({"can_verify_by_upgrade": false})).await;
         assert!(matches!(err, BridgeError::SendingLimited(_)), "{:?}", err);
         assert_eq!(err.to_string(), "Sending is limited.");
+    }
+
+    #[test]
+    fn a_send_without_a_required_key_explains_the_setting() {
+        let body = serde_json::json!({
+            "error": "Require encryption is on and Aster found no public key for bob@example.com."
+        })
+        .to_string();
+        let err = map_error_body(reqwest::StatusCode::BAD_REQUEST, &body);
+        assert!(matches!(err, BridgeError::EncryptionRequired(_)), "{:?}", err);
+        assert_eq!(err.to_string(), crate::error::ENCRYPTION_REQUIRED_TEXT);
+        let other = map_error_body(reqwest::StatusCode::BAD_REQUEST, r#"{"error":"subject too long"}"#);
+        assert!(matches!(other, BridgeError::Api(_)), "{:?}", other);
+    }
+
+    #[tokio::test]
+    async fn the_encryption_setting_must_be_present_in_the_answer() {
+        for (answer, expected) in [
+            (serde_json::json!({"require_encryption": true}), Some(true)),
+            (serde_json::json!({"require_encryption": false}), Some(false)),
+            (serde_json::json!({}), None),
+        ] {
+            let app = Router::new().route(
+                "/settings/v1/encryption",
+                axum::routing::get(move || async move { Json(answer) }),
+            );
+            let base = spawn(app).await;
+            let client = ApiClient::new_with_base_url(&base);
+            assert_eq!(client.get_require_encryption("token").await.ok(), expected);
+        }
     }
 
     #[tokio::test]
