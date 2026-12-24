@@ -107,6 +107,18 @@ pub fn pick_startup_port(host: &str, preferred: u16) -> Result<u16, String> {
 }
 
 pub fn pick_available_port(host: &str, preferred: u16) -> Result<u16, String> {
+    search_port(host, preferred, false)
+}
+
+fn moves_to_next_port(kind: std::io::ErrorKind, skip_reserved: bool) -> bool {
+    match kind {
+        std::io::ErrorKind::AddrInUse => true,
+        std::io::ErrorKind::PermissionDenied => skip_reserved,
+        _ => false,
+    }
+}
+
+fn search_port(host: &str, preferred: u16, skip_reserved: bool) -> Result<u16, String> {
     let host_ip: std::net::IpAddr = host
         .trim_start_matches('[')
         .trim_end_matches(']')
@@ -134,7 +146,7 @@ pub fn pick_available_port(host: &str, preferred: u16) -> Result<u16, String> {
                 }
                 return Ok(candidate);
             }
-            Err(e) if e.kind() == std::io::ErrorKind::AddrInUse => {
+            Err(e) if moves_to_next_port(e.kind(), skip_reserved) => {
                 continue;
             }
             Err(e) => {
@@ -155,7 +167,7 @@ const MAX_ALTERNATE_ROUNDS: u32 = 10;
 pub fn pick_free_port_avoiding(host: &str, preferred: u16, avoid: &[u16]) -> Result<u16, String> {
     let mut start = preferred;
     for _ in 0..MAX_ALTERNATE_ROUNDS {
-        let candidate = pick_available_port(host, start)?;
+        let candidate = search_port(host, start, true)?;
         if !avoid.contains(&candidate) {
             return Ok(candidate);
         }
@@ -355,6 +367,16 @@ mod tests {
         drop(probe);
         assert_eq!(probe_occupant("127.0.0.1", port), Occupant::Free);
         assert_eq!(pick_startup_port("127.0.0.1", port), Ok(port));
+    }
+
+    #[test]
+    fn a_reserved_port_is_skipped_only_when_any_free_port_will_do() {
+        use std::io::ErrorKind;
+        assert!(moves_to_next_port(ErrorKind::PermissionDenied, true));
+        assert!(!moves_to_next_port(ErrorKind::PermissionDenied, false));
+        assert!(moves_to_next_port(ErrorKind::AddrInUse, true));
+        assert!(moves_to_next_port(ErrorKind::AddrInUse, false));
+        assert!(!moves_to_next_port(ErrorKind::AddrNotAvailable, true));
     }
 
     #[test]
