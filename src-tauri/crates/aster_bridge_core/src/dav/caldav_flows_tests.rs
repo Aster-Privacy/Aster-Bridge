@@ -826,7 +826,7 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     let reply = h.xml("PROPPATCH", &h.collection(), None, &body).await;
     assert_eq!(reply.status, 207);
     assert!(reply.body.contains("HTTP/1.1 200 OK"));
-    assert!(!reply.body.contains("403"));
+    assert!(!reply.body.contains("HTTP/1.1 403"));
     assert!(reply.body.contains("calendar-order"));
     assert!(reply.body.contains("calendar-timezone"));
     assert!(!h.calls()[calls_before..].iter().any(|call| call == "calendar update"));
@@ -836,7 +836,7 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     );
     let reply = h.xml("PROPPATCH", &h.collection(), None, &mixed).await;
     assert_eq!(reply.status, 207);
-    assert!(!reply.body.contains("403"));
+    assert!(!reply.body.contains("HTTP/1.1 403"));
     assert!(h.calls().iter().any(|call| call == "calendar update"));
 
     let protected = propertyupdate(
@@ -845,7 +845,7 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     let calls_before = h.calls().len();
     let reply = h.xml("PROPPATCH", &h.collection(), None, &protected).await;
     assert_eq!(reply.status, 207);
-    let forbidden = reply.body.split("<D:propstat>").find(|chunk| chunk.contains("403")).unwrap();
+    let forbidden = reply.body.split("<D:propstat>").find(|chunk| chunk.contains("HTTP/1.1 403")).unwrap();
     assert!(forbidden.contains("getetag"));
     assert!(!forbidden.contains("calendar-order"));
     assert!(reply.body.contains("424 Failed Dependency"));
