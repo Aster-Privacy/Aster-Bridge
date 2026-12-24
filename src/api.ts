@@ -500,8 +500,8 @@ export async function outbox_count(): Promise<number> {
   return tauri_invoke<number>("outbox_count");
 }
 
-export async function outbox_retry_now(id: number): Promise<void> {
-  return tauri_invoke("outbox_retry_now", { id });
+export async function outbox_retry_now(id: number, had_failed: boolean): Promise<void> {
+  return tauri_invoke("outbox_retry_now", { id, had_failed });
 }
 
 export async function open_tls_cert(): Promise<void> {

@@ -2773,15 +2773,16 @@ async fn outbox_count(state: State<'_, AppState>) -> Result<usize, String> {
     db.outbox_pending_count()
 }
 
-#[tauri::command]
-async fn outbox_retry_now(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn outbox_retry_now(state: State<'_, AppState>, id: i64, had_failed: bool) -> Result<(), String> {
+    let request = aster_bridge_core::outbox::SendRequest::from_user(id, had_failed);
     let trigger = {
         let guard = state.0.lock().await;
         guard.runtime.as_ref().and_then(|r| r.outbox_trigger()).ok_or_else(|| "bridge is not running".to_string())?
             .clone()
     };
     trigger
-        .send(id)
+        .send(request)
         .await
         .map_err(|_| "outbox worker not available".to_string())
 }

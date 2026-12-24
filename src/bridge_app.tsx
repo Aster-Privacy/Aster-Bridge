@@ -2327,10 +2327,10 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     return () => window.clearInterval(timer);
   }, [load_outbox]);
 
-  const handle_outbox_retry = async (id: number) => {
+  const handle_outbox_retry = async (id: number, had_failed: boolean) => {
     set_outbox_retrying_id(id);
     try {
-      await api.outbox_retry_now(id);
+      await api.outbox_retry_now(id, had_failed);
       show_toast(t("toast_retry_queued"), "success");
       setTimeout(load_outbox, 1500);
     } catch {
@@ -2750,7 +2750,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
                 disabled={!bridge_running || item.status === "sending"}
                 is_loading={outbox_retrying_id === item.id}
                 title={!bridge_running ? t("start_bridge_to_retry") : undefined}
-                onClick={() => handle_outbox_retry(item.id)}
+                onClick={() => handle_outbox_retry(item.id, item.status === "failed")}
               >
                 {t("retry_now")}
               </Button>

@@ -430,7 +430,7 @@ impl Inner {
 pub struct RunningBridge {
     inner: Arc<Inner>,
     ports: BoundPorts,
-    outbox_trigger: mpsc::Sender<i64>,
+    outbox_trigger: mpsc::Sender<crate::outbox::SendRequest>,
     stop_rx: watch::Receiver<Option<StopReason>>,
     broadcaster: tokio::sync::broadcast::Sender<crate::jmap::state::StateChange>,
     ai_shutdown: crate::shutdown::ConnectionShutdown,
@@ -525,7 +525,7 @@ impl RunningBridge {
         self.is_running().then(|| self.inner.sync_trigger.clone())
     }
 
-    pub fn outbox_trigger(&self) -> Option<mpsc::Sender<i64>> {
+    pub fn outbox_trigger(&self) -> Option<mpsc::Sender<crate::outbox::SendRequest>> {
         self.is_running().then(|| self.outbox_trigger.clone())
     }
 

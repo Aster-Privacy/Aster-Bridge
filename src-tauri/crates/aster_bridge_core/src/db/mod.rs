@@ -5302,7 +5302,7 @@ impl Database {
         })
     }
 
-    pub fn outbox_mark_sending(&self, id: i64) -> Result<usize, String> {
+    pub fn outbox_mark_sending(&self, id: i64, retried_at: Option<i64>) -> Result<usize, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5310,10 +5310,9 @@ impl Database {
             .unwrap_or(0);
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE outbox SET retried_at = CASE WHEN status = 'failed' THEN ?2 ELSE retried_at END,
-                     status = 'sending', last_attempt_at = ?2
-                 WHERE id = ?1 AND status IN ('pending', 'failed')",
-                rusqlite::params![id, now],
+                "UPDATE outbox SET retried_at = COALESCE(?3, retried_at), status = 'sending', last_attempt_at = ?2
+                 WHERE id = ?1 AND (status = 'pending' OR (status = 'failed' AND ?3 IS NOT NULL))",
+                rusqlite::params![id, now, retried_at],
             )?;
             Ok(n)
         })
@@ -9318,7 +9317,7 @@ mod db_tests {
         let failed = db.outbox_insert(b"c", "f", "t").unwrap();
         db.outbox_insert(b"d", "f", "t").unwrap();
         db.outbox_mark_sent(sent).unwrap();
-        db.outbox_mark_sending(sending).unwrap();
+        db.outbox_mark_sending(sending, None).unwrap();
         db.outbox_mark_failed(failed, "refused").unwrap();
         assert_eq!(db.outbox_pending_count().unwrap(), 3);
         assert_eq!(db.outbox_pending_count().unwrap(), db.outbox_list_pending().unwrap().len());
@@ -9328,9 +9327,9 @@ mod db_tests {
     fn outbox_mark_sending_transitions() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 1);
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 1);
         assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "sending");
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 0, "already sending cannot re-mark");
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 0, "already sending cannot re-mark");
     }
 
     #[test]
@@ -9353,7 +9352,7 @@ mod db_tests {
     fn outbox_try_later_records_the_attempt_and_requeues() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        db.outbox_mark_sending(id).unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
         db.outbox_try_later(id, 1, "retry").unwrap();
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.attempts, 1);
@@ -9365,7 +9364,7 @@ mod db_tests {
     fn outbox_reset_stale_sending_reclaims_row() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        db.outbox_mark_sending(id).unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
         let n = db.outbox_reset_stale_sending(0).unwrap();
         assert_eq!(n, 1);
         assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "pending");
@@ -9375,7 +9374,7 @@ mod db_tests {
     fn a_send_claimed_before_the_clock_moved_back_is_reclaimed() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        db.outbox_mark_sending(id).unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
         db.with_conn(|conn| {
             conn.execute(
                 "UPDATE outbox SET last_attempt_at = last_attempt_at + 86400, queued_at = queued_at + 86400",

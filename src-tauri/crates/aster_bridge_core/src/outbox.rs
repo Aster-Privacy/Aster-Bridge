@@ -71,12 +71,28 @@ const NAMES_SOMEONE_BLOCKED: &str =
     "This email is to or from someone you blocked for AI apps, so Aster Bridge stopped trying to send it.";
 const WAITED_TOO_LONG: &str = "This email waited more than 5 days, so Aster Bridge didn't send it.";
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SendRequest {
+    pub id: i64,
+    pub(crate) retried_at: Option<i64>,
+}
+
+impl SendRequest {
+    pub fn if_waiting(id: i64) -> Self {
+        Self { id, retried_at: None }
+    }
+
+    pub fn from_user(id: i64, had_failed: bool) -> Self {
+        Self { id, retried_at: had_failed.then(now_secs) }
+    }
+}
+
 enum Attempt {
     Sent,
     Stopped(&'static str),
 }
 
-fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, String> {
+fn why_stopped(db: &Database, row: &OutboxRow, retried_at: Option<i64>) -> Result<Option<&'static str>, String> {
     let Some(app_id) = &row.app_id else {
         return Ok(None);
     };
@@ -91,17 +107,15 @@ fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, S
     if matches!(decision, Decision::Refuse(_)) {
         return Ok(Some(APP_MAY_NOT_SEND));
     }
-    if row.status == "failed" {
-        return Ok(None);
-    }
-    if row.needs_automatic && row.retried_at.is_none() && matches!(decision, Decision::Ask(_)) {
+    let last_retry = retried_at.or(row.retried_at);
+    if row.needs_automatic && last_retry.is_none() && matches!(decision, Decision::Ask(_)) {
         return Ok(Some(NOT_APPROVED));
     }
     let people = format!("{} {}", row.envelope_from, row.envelope_to);
-    if BlockSet::senders_since(db, app_id, row.retried_at.unwrap_or(row.queued_at))?.names_hidden(&people) {
+    if BlockSet::senders_since(db, app_id, last_retry.unwrap_or(row.queued_at))?.names_hidden(&people) {
         return Ok(Some(NAMES_SOMEONE_BLOCKED));
     }
-    let is_late = now_secs() - row.queued_at >= LONGEST_OUTAGE_SECS;
+    let is_late = retried_at.is_none() && now_secs() - row.queued_at >= LONGEST_OUTAGE_SECS;
     Ok(is_late.then_some(WAITED_TOO_LONG))
 }
 
@@ -127,6 +141,7 @@ fn attempts_after(row: &OutboxRow, error: &BridgeError) -> Option<i64> {
 
 async fn try_send_row(
     row: &OutboxRow,
+    retried_at: Option<i64>,
     session: &Arc<RwLock<Session>>,
     client: &Arc<ApiClient>,
     db: &Database,
@@ -153,7 +168,7 @@ async fn try_send_row(
             db,
         )
         .await?;
-        let stopped = why_stopped(db, row).map_err(|error| BridgeError::Io(std::io::Error::other(error)))?;
+        let stopped = why_stopped(db, row, retried_at).map_err(|error| BridgeError::Io(std::io::Error::other(error)))?;
         if let Some(reason) = stopped {
             return Ok(Attempt::Stopped(reason));
         }
@@ -387,11 +402,12 @@ fn may_send_now(row: &OutboxRow, is_signed_in: bool) -> bool {
 
 pub(crate) async fn process_one(
     row: &OutboxRow,
+    retried_at: Option<i64>,
     session: &Arc<RwLock<Session>>,
     client: &Arc<ApiClient>,
     db: &Arc<Database>,
 ) {
-    match db.outbox_mark_sending(row.id) {
+    match db.outbox_mark_sending(row.id, retried_at) {
         Ok(0) => {
             tracing::debug!("outbox id={} already claimed, skipping", row.id);
             return;
@@ -412,7 +428,7 @@ pub(crate) async fn process_one(
         }
         return;
     }
-    match try_send_row(row, session, client, db).await {
+    match try_send_row(row, retried_at, session, client, db).await {
         Ok(Attempt::Stopped(reason)) => {
             tracing::info!("outbox id={} stopped: {}", row.id, reason);
             give_up(row, reason, reason, session, client, db).await;
@@ -436,11 +452,28 @@ pub(crate) async fn process_one(
     }
 }
 
+pub(crate) async fn process_request(
+    request: SendRequest,
+    session: &Arc<RwLock<Session>>,
+    client: &Arc<ApiClient>,
+    db: &Arc<Database>,
+) {
+    match db.outbox_get(request.id) {
+        Ok(Some(row)) => {
+            if row.status != "sent" && may_send_now(&row, !session_rejected()) {
+                process_one(&row, request.retried_at, session, client, db).await;
+            }
+        }
+        Ok(None) => tracing::debug!("outbox request: id {} not found", request.id),
+        Err(e) => tracing::warn!("outbox get failed for {}: {}", request.id, e),
+    }
+}
+
 pub async fn run_outbox_loop(
     session: Arc<RwLock<Session>>,
     client: Arc<ApiClient>,
     db: Arc<Database>,
-    mut trigger_rx: tokio::sync::mpsc::Receiver<i64>,
+    mut trigger_rx: tokio::sync::mpsc::Receiver<SendRequest>,
 ) {
     match db.outbox_reset_stale_sending(0) {
         Ok(n) if n > 0 => tracing::info!("outbox: reclaimed {} interrupted send(s) from previous run", n),
@@ -464,32 +497,19 @@ pub async fn run_outbox_loop(
                     if !due_for_automatic_send(&row) || !may_send_now(&row, !session_rejected()) {
                         continue;
                     }
-                    process_one(&row, &session, &client, &db).await;
+                    process_one(&row, None, &session, &client, &db).await;
                 }
             }
-            maybe_id = trigger_rx.recv() => {
-                let Some(id) = maybe_id else { return; };
-                match db.outbox_get(id) {
-                    Ok(Some(row)) => {
-                        if row.status == "sent" || !may_send_now(&row, !session_rejected()) {
-                            continue;
-                        }
-                        process_one(&row, &session, &client, &db).await;
-                    }
-                    Ok(None) => {
-                        tracing::debug!("outbox retry_now: id {} not found", id);
-                    }
-                    Err(e) => {
-                        tracing::warn!("outbox get failed for {}: {}", id, e);
-                    }
-                }
+            maybe_request = trigger_rx.recv() => {
+                let Some(request) = maybe_request else { return; };
+                process_request(request, &session, &client, &db).await;
                 tick.reset();
             }
         }
     }
 }
 
-pub fn outbox_trigger_channel() -> (tokio::sync::mpsc::Sender<i64>, tokio::sync::mpsc::Receiver<i64>) {
+pub fn outbox_trigger_channel() -> (tokio::sync::mpsc::Sender<SendRequest>, tokio::sync::mpsc::Receiver<SendRequest>) {
     tokio::sync::mpsc::channel(16)
 }
 
@@ -608,7 +628,7 @@ mod tests {
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.status, "failed");
         assert!(!due_for_automatic_send(&row));
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 1);
+        assert_eq!(db.outbox_mark_sending(id, Some(now_secs())).unwrap(), 1);
     }
 
     #[test]
@@ -640,9 +660,9 @@ mod tests {
     fn mark_sending_claims_once() {
         let (_dir, db) = test_db();
         let id = db.outbox_insert(b"m", "a@x", "b@x").unwrap();
-        let first = db.outbox_mark_sending(id).unwrap();
+        let first = db.outbox_mark_sending(id, None).unwrap();
         assert_eq!(first, 1);
-        let second = db.outbox_mark_sending(id).unwrap();
+        let second = db.outbox_mark_sending(id, None).unwrap();
         assert_eq!(second, 0);
     }
 
@@ -650,7 +670,7 @@ mod tests {
     fn mark_sent_removes_from_pending() {
         let (_dir, db) = test_db();
         let id = db.outbox_insert(b"m", "a@x", "b@x").unwrap();
-        db.outbox_mark_sending(id).unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
         db.outbox_mark_sent(id).unwrap();
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.status, "sent");
@@ -683,7 +703,7 @@ mod tests {
         let (_dir, db) = test_db();
         let id = db.outbox_insert(b"m", "a@x", "b@x").unwrap();
         db.outbox_try_later(id, 1, "503").unwrap();
-        let claimed = db.outbox_mark_sending(id).unwrap();
+        let claimed = db.outbox_mark_sending(id, None).unwrap();
         assert_eq!(claimed, 1);
     }
 
@@ -697,12 +717,12 @@ mod tests {
     fn stale_sending_rows_are_reclaimable() {
         let (_dir, db) = test_db();
         let id = db.outbox_insert(b"m", "a@x", "b@x").unwrap();
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 1);
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 0, "sending row unclaimable");
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 1);
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 0, "sending row unclaimable");
 
         assert_eq!(db.outbox_reset_stale_sending(600).unwrap(), 0, "fresh row must not reset");
         assert_eq!(db.outbox_reset_stale_sending(0).unwrap(), 1, "age 0 reclaims");
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 1, "claimable after reclaim");
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 1, "claimable after reclaim");
     }
 
     fn seed_sent(db: &Database, id: &str, subject: &str, recipients: &str, date: &str) {
@@ -916,13 +936,13 @@ mod tests {
         let client = Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1"));
         for _ in 0..MAX_ATTEMPTS + 3 {
             let row = db.outbox_get(id).unwrap().unwrap();
-            process_one(&row, &stub_session(), &client, &db).await;
+            process_one(&row, None, &stub_session(), &client, &db).await;
             let row = db.outbox_get(id).unwrap().unwrap();
             assert_eq!((row.status.as_str(), row.attempts), ("pending", 1));
         }
         let mut row = db.outbox_get(id).unwrap().unwrap();
         row.queued_at = now_secs() - 6 * 86400;
-        process_one(&row, &stub_session(), &client, &db).await;
+        process_one(&row, None, &stub_session(), &client, &db).await;
         assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "failed");
     }
 
@@ -970,7 +990,7 @@ mod tests {
         seed_sent(&db, "sc-earlier", "invoice", "bob@example.com", &chrono::Utc::now().to_rfc3339());
         let row = db.outbox_get(id).unwrap().unwrap();
         let client = Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1"));
-        process_one(&row, &stub_session(), &client, &db).await;
+        process_one(&row, None, &stub_session(), &client, &db).await;
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_ne!(row.status, "sent");
         assert!(row.last_error.is_some());
@@ -996,7 +1016,7 @@ mod tests {
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.attempts, 0);
         let client = Arc::new(ApiClient::new_with_base_url("http://127.0.0.1:1"));
-        process_one(&row, &stub_session(), &client, &db).await;
+        process_one(&row, None, &stub_session(), &client, &db).await;
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.status, "sent");
         assert_eq!(row.attempts, 0);
@@ -1033,7 +1053,7 @@ mod tests {
         });
         let client = Arc::new(ApiClient::new_with_base_url(&base));
         let row = db.outbox_get(id).unwrap().unwrap();
-        process_one(&row, &stub_session(), &client, &db).await;
+        process_one(&row, None, &stub_session(), &client, &db).await;
 
         let kept = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
@@ -1133,10 +1153,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn trigger_channel_delivers_ids() {
+    async fn trigger_channel_delivers_requests() {
         let (tx, mut rx) = outbox_trigger_channel();
-        tx.send(42).await.unwrap();
-        assert_eq!(rx.recv().await, Some(42));
+        tx.send(SendRequest::if_waiting(42)).await.unwrap();
+        assert_eq!(rx.recv().await, Some(SendRequest::if_waiting(42)));
     }
 
     #[tokio::test]

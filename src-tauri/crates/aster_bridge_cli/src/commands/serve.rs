@@ -35,6 +35,7 @@ use aster_bridge_core::db::Database;
 use aster_bridge_core::mcp::door::Door;
 use aster_bridge_core::mcp::gateway::Gateway;
 use aster_bridge_core::network::{self, NetworkPolicy};
+use aster_bridge_core::outbox::SendRequest;
 use aster_bridge_core::runtime::{
     self, BridgeRuntime, ClientProfile, RunningBridge, RuntimeDeps, Service, StartError,
     StartOptions, StopReason, LOOPBACK_HOST,
@@ -841,7 +842,7 @@ async fn shutdown(ctx: &Context, running: &RunningBridge, db: &Database, ndjson:
         tracing::info!("draining {} queued messages before stopping", initial.len());
         if let Some(trigger) = running.outbox_trigger() {
             for id in initial.keys() {
-                let _ = trigger.try_send(*id);
+                let _ = trigger.try_send(SendRequest::if_waiting(*id));
             }
         }
         let deadline = tokio::time::Instant::now() + context::drain_timeout();
@@ -1048,7 +1049,7 @@ impl Shared {
             .running
             .outbox_trigger()
             .ok_or_else(CliError::not_running)?;
-        let ids: Vec<i64> = match id {
+        let requests: Vec<SendRequest> = match id {
             Some(id) => {
                 let row = self
                     .db
@@ -1069,7 +1070,7 @@ impl Shared {
                         format!("Message {} was already sent.", id),
                     ));
                 }
-                vec![id]
+                vec![SendRequest::from_user(id, row.status == "failed")]
             }
             None => self
                 .db
@@ -1077,11 +1078,11 @@ impl Shared {
                 .map_err(|e| CliError::coded(CODE_OUTBOX_READ, format!("Couldn't read the outbox: {}", e)))?
                 .into_iter()
                 .filter(|row| row.status != "sending")
-                .map(|row| row.id)
+                .map(|row| SendRequest::from_user(row.id, row.status == "failed"))
                 .collect(),
         };
-        for id in &ids {
-            match tokio::time::timeout(Duration::from_secs(5), trigger.send(*id)).await {
+        for request in &requests {
+            match tokio::time::timeout(Duration::from_secs(5), trigger.send(*request)).await {
                 Ok(Ok(())) => {}
                 _ => {
                     return Err(CliError::coded(
@@ -1091,7 +1092,8 @@ impl Shared {
                 }
             }
         }
-        Ok(json!({ "queued": ids }))
+        let queued: Vec<i64> = requests.iter().map(|request| request.id).collect();
+        Ok(json!({ "queued": queued }))
     }
 
     async fn access_token(&self) -> Zeroizing<String> {

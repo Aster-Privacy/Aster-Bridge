@@ -47,6 +47,7 @@ use crate::calendar::store::CalendarStore;
 use crate::dav::caldav_flows_tests::{calendar_api, Shared};
 use crate::dav::store::ContactsStore;
 use crate::db::{CachedAttachment, ATTACHMENTS_FAILED, ATTACHMENTS_ON_DEMAND, ATTACHMENTS_PENDING};
+use crate::outbox::SendRequest;
 use crate::runtime::StopReason;
 
 #[derive(Default)]
@@ -2199,9 +2200,13 @@ async fn a_refusal_after_an_unconfirmed_draft_still_says_to_check_sent() {
 
 pub(super) async fn try_queued(office: &Office, id: i64) -> crate::db::OutboxRow {
     let row = office.db.outbox_get(id).unwrap().unwrap();
+    try_asked(office, SendRequest::from_user(id, row.status == "failed")).await
+}
+
+async fn try_asked(office: &Office, request: SendRequest) -> crate::db::OutboxRow {
     let ctx = &office.ctx;
-    crate::outbox::process_one(&row, &ctx.session, &ctx.client, &ctx.db).await;
-    office.db.outbox_get(id).unwrap().unwrap()
+    crate::outbox::process_request(request, &ctx.session, &ctx.client, &ctx.db).await;
+    office.db.outbox_get(request.id).unwrap().unwrap()
 }
 
 fn queued_by_a_mail_program(office: &Office) -> i64 {
@@ -2250,6 +2255,13 @@ async fn left_waiting(office: &Office) -> i64 {
     office.db.outbox_list_pending().unwrap()[0].id
 }
 
+fn queued_an_hour_ago(office: &Office) {
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE outbox SET queued_at = queued_at - 3600", []))
+        .unwrap();
+}
+
 fn block_rosa(office: &Office, now: i64) {
     let rosa = Target::Sender("rosa@friends.test".to_string());
     blocks::add(&office.db, &rosa, None, now).unwrap();
@@ -2259,8 +2271,9 @@ fn block_rosa(office: &Office, now: i64) {
 async fn mail_an_app_left_waiting_stops_when_you_block_the_person() {
     let office = office().await;
     let id = left_waiting(&office).await;
+    queued_an_hour_ago(&office);
     let before = office.sent().len();
-    block_rosa(&office, chrono::Utc::now().timestamp() + 1);
+    block_rosa(&office, chrono::Utc::now().timestamp() - 60);
     let row = try_queued(&office, id).await;
     assert_eq!(office.sent().len(), before);
     assert_eq!(row.status, "failed");
@@ -2348,10 +2361,7 @@ async fn mail_you_try_again_yourself_keeps_trying_after_an_outage() {
         office.fail_sends(503);
         office.ok("send_mail", hello()).await;
         let id = office.db.outbox_list_pending().unwrap()[0].id;
-        office
-            .db
-            .with_conn(|conn| conn.execute("UPDATE outbox SET queued_at = queued_at - 3600", []))
-            .unwrap();
+        queued_an_hour_ago(&office);
         change(&office);
         let stopped = try_queued(&office, id).await;
         assert!(stopped.last_error.unwrap().contains(reason), "{reason}");
@@ -2359,6 +2369,64 @@ async fn mail_you_try_again_yourself_keeps_trying_after_an_outage() {
         office.fail_sends(0);
         assert_eq!(try_queued(&office, id).await.status, "sent", "{reason}");
     }
+}
+
+#[tokio::test]
+async fn mail_that_stopped_meanwhile_ignores_an_earlier_request() {
+    let changes: [fn(&Office); 2] = [
+        |office| office.mode(Mode::AskFirst),
+        |office| block_rosa(office, chrono::Utc::now().timestamp() - 60),
+    ];
+    for change in changes {
+        let office = office().await;
+        office.mode(Mode::Automatic);
+        office.wrote_to_rosa();
+        office.fail_sends(503);
+        office.ok("send_mail", hello()).await;
+        office.fail_sends(0);
+        let id = office.db.outbox_list_pending().unwrap()[0].id;
+        queued_an_hour_ago(&office);
+        let requests = [SendRequest::if_waiting(id), SendRequest::from_user(id, false)];
+        change(&office);
+        let before = office.sent().len();
+        assert_eq!(try_queued(&office, id).await.status, "failed");
+        for request in requests {
+            let row = try_asked(&office, request).await;
+            assert_eq!((row.status.as_str(), row.retried_at), ("failed", None));
+        }
+        assert_eq!(office.sent().len(), before);
+    }
+}
+
+#[tokio::test]
+async fn a_block_added_right_after_you_try_again_still_counts() {
+    let office = office().await;
+    let id = left_waiting(&office).await;
+    let now = chrono::Utc::now().timestamp();
+    office.db.outbox_mark_failed(id, "refused").unwrap();
+    let request = SendRequest { id, retried_at: Some(now - 60) };
+    block_rosa(&office, now - 30);
+    let before = office.sent().len();
+    let row = try_asked(&office, request).await;
+    assert_eq!((row.status.as_str(), office.sent().len()), ("failed", before));
+    assert!(row.last_error.unwrap().contains("blocked"));
+}
+
+#[tokio::test]
+async fn mail_bridge_tries_again_by_itself_still_needs_your_approval() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
+    let row = try_asked(&office, SendRequest::if_waiting(id)).await;
+    assert_eq!((row.status.as_str(), row.retried_at), ("pending", None));
+    office.fail_sends(0);
+    office.mode(Mode::AskFirst);
+    let before = office.sent().len();
+    let row = try_asked(&office, SendRequest::if_waiting(id)).await;
+    assert_eq!((row.status.as_str(), office.sent().len()), ("failed", before));
 }
 
 #[tokio::test]
