@@ -441,6 +441,16 @@ async fn a_saved_program_comes_with_a_warning() {
 }
 
 #[tokio::test]
+async fn less_common_programs_come_with_a_warning() {
+    for ending in ["msc", "msp", "vb", "ws", "wsc", "application", "pyw", "jnlp", "xlam"] {
+        let name = format!("invoice.{ending}");
+        let office = office_with(&[file(&name, "application/octet-stream", b"a")]).await;
+        let text = office.ok("save_attachment", json!({"message_id": "m1"})).await;
+        assert!(text.contains("Don't open"), "{name}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn read_only_reads_attachments_but_saves_nothing() {
     let office = office_with(&[file("a.txt", "text/plain", b"a")]).await;
     office.mode(Mode::ReadOnly);

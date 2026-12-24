@@ -99,9 +99,14 @@ fn visible<'a>(desk: &Desk<'a>) -> impl Iterator<Item = &'a Alias> {
 
 fn known<'a>(desk: &Desk<'a>, args: &mut Args) -> Result<&'a Alias, Stop> {
     let wanted = args.required("alias").map_err(Stop::Explain)?.to_lowercase();
-    let found = visible(desk)
-        .find(|alias| alias.id == wanted)
-        .or_else(|| visible(desk).find(|alias| alias.address.to_lowercase() == wanted));
+    let mut same = visible(desk).filter(|alias| alias.address.to_lowercase() == wanted);
+    let found = visible(desk).find(|alias| alias.id == wanted).or_else(|| same.next());
+    if found.is_some_and(|alias| alias.id != wanted) && same.next().is_some() {
+        return explain(format!(
+            "More than one alias is shown as \"{}\". Use its ID from find_aliases.",
+            text::line(&wanted, 100)
+        ));
+    }
     match found {
         Some(alias) => Ok(alias),
         None => explain(format!(

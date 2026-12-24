@@ -156,6 +156,7 @@ async fn header_tricks_are_refused() {
         "<https://127.0.0.1/u>".to_string(),
         "<https://[::1]/u>".to_string(),
         "<https://localhost/u>".to_string(),
+        "<https://localhost./u>".to_string(),
         "<https://news.shop.test:8443/u>".to_string(),
         "<https://news.shop.test/a b>".to_string(),
         "<ftp://news.shop.test/u>".to_string(),

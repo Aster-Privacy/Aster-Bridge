@@ -44,6 +44,19 @@ async fn aliases_are_listed_with_their_notes() {
 }
 
 #[tokio::test]
+async fn two_aliases_shown_with_the_same_address_need_an_id() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.alias("a1", "shop", false, None);
+    office.alias("a2", "shop", false, None);
+    let text = office.refused("save_alias", json!({"alias": "shop@aster.test", "on": true})).await;
+    assert!(text.contains("More than one alias") && text.contains("ID"), "{text}");
+    let text = office.ok("save_alias", json!({"alias": "a2", "on": true})).await;
+    assert!(text.contains("shop@aster.test"), "{text}");
+    assert_eq!(office.asked_the_server("PATCH /addresses/v1/aliases/a2").len(), 1);
+}
+
+#[tokio::test]
 async fn a_long_list_continues() {
     let office = office().await;
     for number in 0..5 {

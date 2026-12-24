@@ -98,7 +98,7 @@ fn link(written: &str) -> Option<Link> {
     let url = Url::parse(written).ok()?;
     let domain = url.domain()?.to_string();
     let is_plain = url.username().is_empty() && url.password().is_none() && url.port().is_none();
-    (is_plain && domain.contains('.')).then(|| Link { url: url.to_string(), domain })
+    (is_plain && domain.trim_end_matches('.').contains('.')).then(|| Link { url: url.to_string(), domain })
 }
 
 fn decoded(written: &str) -> Option<String> {
