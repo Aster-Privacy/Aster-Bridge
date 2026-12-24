@@ -599,7 +599,8 @@ fn named_people(desk: &Desk<'_>, args: &mut Args) -> Result<Vec<String>, Stop> {
 }
 
 fn can_be_written_to(guests: &[String]) -> Result<(), Stop> {
-    if guests.iter().all(|guest| compose::address(guest).is_ok()) {
+    let is_bare = |guest: &String| !guest.contains(['<', '>']) && compose::address(guest).is_ok();
+    if guests.iter().all(is_bare) {
         return Ok(());
     }
     explain(

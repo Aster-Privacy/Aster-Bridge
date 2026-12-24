@@ -506,7 +506,7 @@ async fn canceling_tells_every_guest_and_trashes_the_event() {
 
 #[tokio::test]
 async fn an_event_with_a_broken_guest_address_is_not_sent_to_everyone() {
-    for broken in ["lee@else.test,kim@else.test", "lee@else.test\r\nBcc: kim@else.test", "lee"] {
+    for broken in ["lee@else.test,kim@else.test", "lee@else.test\r\nBcc: kim@else.test", "lee", "lee,root<kim@else.test>"] {
         let diary = diary().await;
         diary.add("Party", "2025-12-22", party(&[(ROSA, "accepted"), (broken, "accepted")]));
         let id = diary.id_of("Party").await;
