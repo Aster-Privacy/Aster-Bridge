@@ -245,7 +245,7 @@ async fn a_setup_that_fails_halfway_is_undone() {
         .unwrap();
     assert_eq!(answer["problem"]["code"], "setup");
     assert_eq!(computer.apps().await, 0);
-    assert!(!std::fs::read_to_string(first).unwrap().contains("aster-mail"));
+    assert!(!first.exists());
     assert_eq!(std::fs::read_to_string(store).unwrap(), "{}");
 }
 
