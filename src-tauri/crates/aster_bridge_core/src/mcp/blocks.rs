@@ -520,20 +520,23 @@ fn mixed_starts(chars: &[char]) -> Vec<usize> {
     let mut at = 0;
     while at < chars.len() {
         let start = at;
-        let (mut total, mut switches, mut before) = (0, 0, None);
+        let (mut total, mut digits, mut switches, mut before) = (0, 0, 0, None);
         while at < chars.len() {
             let ch = chars[at];
             if joins_number(ch) {
                 let is_digit = ch.is_ascii_digit();
                 switches += usize::from(before.is_some_and(|before| before != is_digit));
                 before = Some(is_digit);
+                digits += usize::from(is_digit);
                 total += 1;
             } else if ch != '-' || at == start || !chars.get(at + 1).is_some_and(|next| joins_number(*next)) {
                 break;
             }
             at += 1;
         }
-        if (4..=10).contains(&total) && switches >= 2 {
+        let is_mostly_digits = total >= 5 && digits >= 3 && total - digits <= 3;
+        let is_mixed = switches >= 2 || (switches == 1 && is_mostly_digits && !is_amount(chars, start, at));
+        if (4..=10).contains(&total) && is_mixed {
             starts.push(start);
         }
         at = at.max(start + 1);

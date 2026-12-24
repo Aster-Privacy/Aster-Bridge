@@ -754,6 +754,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
                 name: host.entry.resource.href.clone(),
                 etag: host.entry.resource.etag.clone(),
                 title: title.clone(),
+                note: "",
             };
             (After::Trash(trashed), "The event is in the trash.")
         }

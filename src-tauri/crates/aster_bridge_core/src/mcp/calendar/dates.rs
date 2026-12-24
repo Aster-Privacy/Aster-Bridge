@@ -201,7 +201,8 @@ fn find_date(entry: &Entry, wanted: Moment) -> Result<Date, Stop> {
         (When::Times { start, .. }, wanted) => start.div_euclid(60_000) == wanted.ms(zone).div_euclid(60_000),
     };
     let mut found = Vec::new();
-    for one in ics::occurrences(&members, midnight - 2 * DAY_MS, midnight + 3 * DAY_MS).found {
+    let dates = ics::occurrences(&members, midnight - 2 * DAY_MS, midnight + 3 * DAY_MS);
+    for one in dates.found {
         let when = When::of(one.starts_ms, one.ends_ms, one.all_day);
         if !is_wanted(when) {
             continue;
@@ -215,6 +216,9 @@ fn find_date(entry: &Entry, wanted: Moment) -> Result<Date, Stop> {
     }
     match found.as_slice() {
         [date] => Ok(*date),
+        [] if dates.partial => {
+            explain(format!("Bridge couldn't work out every date of this event, so nothing was done. {OPEN_THE_APP}"))
+        }
         [] => explain(format!(
             "This event has no date on {}. To see its dates, use find_events.",
             day.format("%Y-%m-%d")

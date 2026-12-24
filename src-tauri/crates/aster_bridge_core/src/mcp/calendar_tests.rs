@@ -986,12 +986,34 @@ async fn dates_of_a_hidden_repeating_event_stay_out_of_reach() {
 }
 
 #[tokio::test]
+async fn a_date_bridge_cannot_work_out_is_not_called_missing() {
+    let diary = diary().await;
+    let mut with_period = series("Yoga");
+    with_period["ics_extra"] = json!({"v": 1, "props": ["RDATE;VALUE=PERIOD:20260102T090000Z/PT1H"]});
+    diary.add("Yoga", "2025-12-22", with_period);
+    let id = diary.id_of("Yoga").await;
+    let args = json!({"event_id": id, "applies_to": "one_date", "date": "2026-01-02"});
+    let text = diary.refused("trash_event", args).await;
+    assert!(text.contains("couldn't work out every date") && !text.contains("has no date"), "{text}");
+}
+
+#[tokio::test]
+async fn trashing_an_event_with_guests_says_they_were_not_told() {
+    let diary = diary().await;
+    diary.add("Lunch", "2025-12-22", json!({"attendees": [{"email": "lee@else.test", "display_name": "Lee"}]}));
+    let id = diary.id_of("Lunch").await;
+    let text = diary.ok("trash_event", json!({"event_id": id})).await;
+    assert!(text.contains("Aster didn't tell the other people on this event."), "{text}");
+}
+
+#[tokio::test]
 async fn an_event_goes_to_the_trash_without_a_prompt() {
     let diary = diary().await;
     diary.add("Dentist", "2025-12-22", json!({}));
     let id = diary.id_of("Dentist").await;
     let text = diary.ok("trash_event", json!({"event_id": id})).await;
     assert!(text.contains("Moved the event to the trash") && text.contains("Event: Dentist"), "{text}");
+    assert!(!text.contains("other people"), "{text}");
     assert!(diary.named("Dentist")["trashed_at"].is_string());
     let text = diary.ok("find_events", json!({})).await;
     assert!(text.contains("No events"), "{text}");

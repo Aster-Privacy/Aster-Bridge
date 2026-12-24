@@ -96,6 +96,7 @@ pub(super) struct TrashedEvent {
     name: String,
     etag: String,
     title: String,
+    note: &'static str,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1040,6 +1041,7 @@ fn trash_whole(entry: &Entry) -> Plan {
             name: entry.resource.href.clone(),
             etag: entry.resource.etag.clone(),
             title: title_of(entry.base()),
+            note: untold(entry),
         }),
     }
 }
@@ -1075,7 +1077,7 @@ pub(super) async fn trash(store: &CalendarStore, event: &TrashedEvent) -> Result
     match store.delete(event.calendar, &event.name, &pre).await {
         Ok(()) => {
             let report = Report {
-                said: "Moved the event to the trash.".to_string(),
+                said: format!("Moved the event to the trash.{}", event.note),
                 details: format!("Event: {}", event.title),
             };
             Ok(Answer { text: report.shown(), items: 1 })

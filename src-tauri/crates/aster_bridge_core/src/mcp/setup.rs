@@ -226,8 +226,14 @@ pub(super) struct Edit {
 
 impl Edit {
     pub(super) fn undo(&self) {
-        if let (Some(before), Some(text)) = (&self.before, &self.text) {
-            let _ = replace(&self.target, Some(text), before);
+        match (&self.before, &self.text) {
+            (Some(before), Some(text)) => {
+                let _ = replace(&self.target, Some(text), before);
+            }
+            (None, Some(text)) if fs::read(&self.target).is_ok_and(|now| now == text.as_bytes()) => {
+                let _ = fs::remove_file(&self.target);
+            }
+            _ => {}
         }
     }
 }

@@ -327,6 +327,28 @@ fn a_setup_that_fails_halfway_brings_back_the_earlier_entry() {
 }
 
 #[test]
+fn a_setup_that_fails_halfway_removes_the_file_it_made() {
+    let computer = computer();
+    let (app, second) = with_a_second_file_that_cannot_be_saved(&computer);
+    let first = app.files[0].clone();
+    assert!(!first.exists());
+    assert!(app.add(&entry(ID)).unwrap_err().contains("second.json"));
+    assert!(!first.exists());
+    assert_eq!(read(&second), "{}");
+}
+
+#[test]
+fn undoing_a_setup_keeps_a_new_file_the_app_wrote_to_since() {
+    let computer = computer();
+    let app = computer.app("cursor");
+    let path = app.files[0].clone();
+    let edit = app.apply(&path, |_| Some(Some("{\"ours\": true}".to_string()))).unwrap().unwrap();
+    fs::write(&path, "{\"theme\": \"light\"}").unwrap();
+    edit.undo();
+    assert_eq!(read(&path), "{\"theme\": \"light\"}");
+}
+
+#[test]
 fn undoing_a_setup_keeps_what_the_app_wrote_since() {
     let computer = computer();
     let path = computer.seed("cursor", "{}");
