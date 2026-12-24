@@ -696,7 +696,10 @@ fn opened(
     let head = head.join("\n");
     let mut lines = Vec::new();
     if sender_unverified(&meta_of(message)) {
-        lines.push("Warning: the sender could not be verified.".to_string());
+        lines.push(
+            "Note: Bridge couldn't confirm the sender. This is normal for the first message from an address. If you've had mail from this address before, or the message asks for something important, check with the sender another way."
+                .to_string(),
+        );
     }
     let body = match mailbox.seen(message, usize::MAX) {
         Ok(body) => body,
@@ -742,18 +745,19 @@ pub(super) fn read_conversation(mailbox: &Mailbox<'_>, mut args: Args) -> Result
     let id = args.required("message_id").map_err(Stop::Explain)?;
     args.finish().map_err(Stop::Explain)?;
     let message = mailbox.message(&id)?;
-    let ids = match message.thread_id.filter(|thread| !thread.is_empty()) {
-        Some(thread) => mailbox.db.with_conn(|conn| {
-            conn.prepare(
-                "SELECT aster_id FROM message_cache
-                 WHERE thread_id = ?1 OR (thread_id IS NULL AND aster_id = ?1)
-                 ORDER BY julianday(date), aster_id",
-            )?
-            .query_map([thread], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<String>>>()
-        })?,
-        None => vec![id],
-    };
+    let thread = message
+        .thread_id
+        .filter(|thread| !thread.is_empty())
+        .unwrap_or(id);
+    let ids = mailbox.db.with_conn(|conn| {
+        conn.prepare(
+            "SELECT aster_id FROM message_cache
+             WHERE thread_id = ?1 OR (COALESCE(thread_id, '') = '' AND aster_id = ?1)
+             ORDER BY julianday(date), aster_id",
+        )?
+        .query_map([thread], |row| row.get(0))?
+        .collect::<rusqlite::Result<Vec<String>>>()
+    })?;
     let ids = mailbox.blocks.visible(mailbox.db, &ids)?;
     let (earlier, latest) = ids.split_at(ids.len().saturating_sub(MAX_CONVERSATION));
     let messages = mailbox.db.get_cached_messages(latest, true)?;

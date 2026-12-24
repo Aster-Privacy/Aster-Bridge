@@ -15,6 +15,8 @@ const MAX_IN_REPLY_TO_KEYS: usize = 4;
 const HEADER_HEAD_BYTES: usize = 1024;
 const HEADER_TAIL_BYTES: usize = 8 * 1024;
 const MAX_SUBJECT_CHARS: usize = 1024;
+const MAX_SERVER_THREAD_BYTES: usize = 512;
+pub const SERVER_THREAD_META_KEY: &str = "server_thread";
 const REPLY_PREFIXES: &[&str] = &["re", "fwd", "fw", "aw", "wg", "sv", "vs", "antw", "rif", "tr", "enc", "odp"];
 
 fn floor_boundary(value: &str, index: usize) -> usize {
@@ -95,7 +97,13 @@ pub fn thread_keys_from_raw_headers(raw_headers: Option<&str>, message_id_column
     let meta: Option<Value> = raw_headers.and_then(|raw| serde_json::from_str(raw).ok());
     let field = |key| header_field(meta.as_ref(), key);
     let own = field("message_id").filter(|v| !message_ids(&v[..floor_boundary(v, HEADER_HEAD_BYTES)]).is_empty());
-    thread_keys(own.or(message_id_column), field("in_reply_to"), field("references"))
+    let mut keys = thread_keys(own.or(message_id_column), field("in_reply_to"), field("references"));
+    let server_thread = field(SERVER_THREAD_META_KEY).map(str::trim);
+    if let Some(token) = server_thread.filter(|t| !t.is_empty() && t.len() <= MAX_SERVER_THREAD_BYTES) {
+        keys.truncate(MAX_THREAD_KEYS - 1);
+        keys.push(format!("thread {token}"));
+    }
+    keys
 }
 
 pub fn reply_header_ids(value: &str) -> Vec<String> {

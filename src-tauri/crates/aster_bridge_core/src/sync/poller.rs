@@ -2242,6 +2242,12 @@ fn commit_prepared(
     if let Some(ref value) = prepared.references {
         raw_headers_map.insert("references".to_string(), serde_json::json!(value));
     }
+    if let Some(token) = item.thread_token.as_deref().filter(|token| !token.is_empty()) {
+        raw_headers_map.insert(
+            crate::threading::SERVER_THREAD_META_KEY.to_string(),
+            serde_json::json!(token),
+        );
+    }
     prepared.addresses.write_to(&mut raw_headers_map);
     prepared.unsubscribe.write_to(&mut raw_headers_map);
     if prepared.unencrypted {
@@ -6055,6 +6061,47 @@ mod tests {
         let raw = cached.raw_headers.unwrap();
         assert!(raw.contains("\"is_html\":true"));
         assert!(raw.contains("mid-1@test"));
+    }
+
+    #[test]
+    fn mail_between_aster_accounts_is_threaded_by_the_servers_conversation() {
+        for original_first in [true, false] {
+            let (_dir, db) = temp_db();
+            let item = |id: &str, subject: &str, token: Option<&str>| {
+                let mut item = item_with_envelope(
+                    id,
+                    &serde_json::json!({
+                        "subject": subject,
+                        "from": {"name": "A", "email": "a@aster.me"},
+                        "to": ["b@astermail.org"],
+                        "date": "Wed, 21 May 2026 10:00:00 +0000",
+                        "body_text": "hi",
+                    }),
+                );
+                item.thread_token = token.map(str::to_string);
+                item
+            };
+            let original = item("orig", "Lunch on Friday", Some("Tok+A=="));
+            let reply = item("reply", "Re: Lunch on Friday", Some("Tok+A=="));
+            let others = [
+                item("other_subject", "Budget", Some("Tok+A==")),
+                item("other_case", "Lunch on Friday", Some("tok+a==")),
+                item("empty", "Lunch on Friday", Some("")),
+                item("none", "Lunch on Friday", None),
+            ];
+            let first = if original_first { [&original, &reply] } else { [&reply, &original] };
+            for item in first.into_iter().chain(&others) {
+                assert!(cache_mail_item(&db, "inbox", item, b"pass", IK, &[], &[]).was_new);
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            assert_eq!(thread("orig"), thread("reply"), "original first: {}", original_first);
+            for other in &others {
+                assert_eq!(thread(&other.id), other.id);
+            }
+        }
     }
 
     #[test]

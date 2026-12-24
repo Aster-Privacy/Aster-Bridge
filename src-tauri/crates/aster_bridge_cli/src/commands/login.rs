@@ -193,7 +193,7 @@ fn show_code(out: &Output, pending: &PendingLogin, fingerprint: &str, no_wait: b
     out.line(format!("    {}", out.heading(&pending.code)));
     out.blank();
     out.line(format!("Device fingerprint: {}", out.bold(fingerprint)));
-    out.line("If Aster Mail shows a device fingerprint when you enter the code, make sure that it matches this one before you approve the device.");
+    out.line("If Aster Mail asks for the device fingerprint, enter this one.");
     out.blank();
     if no_wait {
         out.line(format!(

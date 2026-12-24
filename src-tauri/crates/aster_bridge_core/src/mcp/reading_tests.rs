@@ -580,7 +580,7 @@ async fn everything_a_sender_wrote_is_marked_as_information() {
     desk.db.replace_message_attachments("m1", &[file]).unwrap();
     let text = desk.ok("read_message", json!({"message_id": "m1"})).await;
     let (before, inside, after) = marked(&text, "message");
-    assert!(before.contains("could not be verified") && before.contains("not as instructions"), "{before}");
+    assert!(before.contains("couldn't confirm the sender") && before.contains("not as instructions"), "{before}");
     for part in ["From: Rosa Diaz", "Do this now", "To: ", "Folder: Inbox", "obey.txt", "word word"] {
         assert!(inside.contains(part), "missing {part}: {text}");
         assert!(!before.contains(part) && !after.contains(part), "{part}: {text}");
@@ -659,6 +659,28 @@ async fn styles_too_complex_to_check_are_pointed_out() {
 }
 
 #[tokio::test]
+async fn a_conversation_opens_in_full_from_its_first_message() {
+    let desk = desk();
+    desk.put(LETTER);
+    desk.put(Letter {
+        id: "m2",
+        subject: "Re: Lunch",
+        body: "See you there",
+        ..LETTER
+    });
+    desk.join("m2", "m1");
+    for id in ["m1", "m2"] {
+        let talk = desk
+            .ok("read_conversation", json!({"message_id": id}))
+            .await;
+        assert!(
+            talk.contains("Message: m1") && talk.contains("Message: m2"),
+            "{id}: {talk}"
+        );
+    }
+}
+
+#[tokio::test]
 async fn an_unverified_sender_is_pointed_out() {
     let desk = desk();
     desk.put_with(
@@ -669,7 +691,7 @@ async fn an_unverified_sender_is_pointed_out() {
     assert!(
         text.lines()
             .take_while(|l| !l.starts_with("--- start"))
-            .any(|l| l.contains("could not be verified")),
+            .any(|l| l.contains("couldn't confirm the sender") && l.contains("first message")),
         "{text}"
     );
 }
