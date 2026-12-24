@@ -10,6 +10,8 @@ use std::time::Duration;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 use tokio::time::Instant;
 
+use crate::auth::app_passwords::PasswordWatch;
+
 const MAX_CONNECTIONS_PER_PROTOCOL: usize = 256;
 pub const PRE_AUTH_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 pub const PRE_AUTH_DEADLINE: Duration = Duration::from_secs(300);
@@ -20,6 +22,7 @@ pub const PRE_AUTH_FAREWELL_TIMEOUT: Duration = Duration::from_secs(5);
 pub struct PreAuthClock {
     deadline: Instant,
     signed_in: Arc<AtomicBool>,
+    password: Arc<OnceLock<PasswordWatch>>,
 }
 
 impl PreAuthClock {
@@ -27,6 +30,19 @@ impl PreAuthClock {
         Self {
             deadline: Instant::now() + PRE_AUTH_DEADLINE,
             signed_in: Arc::new(AtomicBool::new(false)),
+            password: Arc::new(OnceLock::new()),
+        }
+    }
+
+    pub fn mark_signed_in_with(&self, password: PasswordWatch) {
+        let _ = self.password.set(password);
+        self.mark_signed_in();
+    }
+
+    pub async fn password_removed(&self) {
+        match self.password.get() {
+            Some(password) => password.removed().await,
+            None => std::future::pending().await,
         }
     }
 
@@ -69,7 +85,11 @@ impl PreAuthClock {
         future: F,
     ) -> Option<F::Output> {
         if authenticated {
-            Some(future.await)
+            tokio::select! {
+                biased;
+                _ = self.password_removed() => None,
+                output = future => Some(output),
+            }
         } else {
             self.bound(future).await
         }
