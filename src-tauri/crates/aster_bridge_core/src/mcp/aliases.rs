@@ -28,6 +28,7 @@ use super::contacts::{explain, tell, written};
 use super::mail::{framed, Answer, Stop};
 use super::policy::{Action, AliasEffect};
 use super::text;
+use crate::auth::session::{forget_alias_identity, refresh_send_identities};
 use crate::crypto::alias::{encrypt_alias_note, open_aliases};
 use crate::crypto::ratchet_recovery::is_public_storage_key;
 use crate::error::BridgeError;
@@ -261,6 +262,12 @@ pub(super) async fn save(ctx: &Arc<JmapContext>, alias: &SavedAlias) -> Result<A
     }
     let saved = ctx.client.update_alias(&access_token, &alias.id, &Value::Object(change)).await;
     saved.map_err(|error| problem(&error))?;
+    if let Some(on) = alias.on {
+        if !on {
+            forget_alias_identity(&ctx.session, &alias.address).await;
+        }
+        refresh_send_identities(&ctx.session, &ctx.client).await;
+    }
     Ok(Answer { text: done.join(" "), items: 1 })
 }
 
@@ -268,5 +275,7 @@ pub(super) async fn delete(ctx: &Arc<JmapContext>, id: &str, address: &str) -> R
     let access_token = ctx.session.read().await.access_token.clone();
     let deleted = ctx.client.delete_alias(&access_token, id).await;
     deleted.map_err(|error| problem(&error))?;
+    forget_alias_identity(&ctx.session, address).await;
+    refresh_send_identities(&ctx.session, &ctx.client).await;
     Ok(Answer { text: format!("Deleted {address}. Mail sent to it no longer arrives."), items: 1 })
 }

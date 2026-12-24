@@ -3824,6 +3824,42 @@ fn clear_sealed_retry(aster_id: &str) {
     }
 }
 
+const IDENTITY_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(600);
+const IDENTITY_REFRESH_GAP_FOR_NEW_MAIL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static SEEN_ADDRESSES: OnceLock<StdMutex<HashMap<uuid::Uuid, HashSet<String>>>> = OnceLock::new();
+
+fn is_newly_sealed(aster_id: &str) -> bool {
+    let Ok(state) = sealed_retry_state().lock() else {
+        return false;
+    };
+    state.get(aster_id).is_none_or(|(attempts, _)| *attempts <= 1)
+}
+
+fn sealed_ids(db: &Database) -> Vec<String> {
+    db.list_ids_with_body(RATCHET_PLACEHOLDER, SEALED_RETRY_SCAN_LIMIT).unwrap_or_default()
+}
+
+async fn refresh_addresses_if_due(session: &Arc<RwLock<Session>>, client: &Arc<ApiClient>, db: &Database) {
+    let has_new_sealed_mail = sealed_ids(db).iter().any(|id| is_valid_item_id(id) && is_newly_sealed(id));
+    let gap = match has_new_sealed_mail {
+        true => IDENTITY_REFRESH_GAP_FOR_NEW_MAIL,
+        false => IDENTITY_REFRESH_GAP,
+    };
+    crate::auth::session::refresh_send_identities_if_older_than(session, client, gap).await;
+}
+
+fn has_new_address(user_id: uuid::Uuid, addresses: &[&str]) -> bool {
+    let now: HashSet<String> = addresses.iter().map(|address| address.to_lowercase()).collect();
+    let state = SEEN_ADDRESSES.get_or_init(|| StdMutex::new(HashMap::new()));
+    let Ok(mut seen) = state.lock() else {
+        return false;
+    };
+    let is_new = seen.get(&user_id).is_some_and(|before| !now.is_subset(before));
+    seen.insert(user_id, now);
+    is_new
+}
+
 fn db_body_is_placeholder(db: &Database, aster_id: &str) -> bool {
     matches!(
         db.get_cached_message(aster_id),
@@ -4671,12 +4707,13 @@ async fn run_sync_pass(
     let indexing_history = history::is_enabled(db);
     let mut listing_totals: Vec<(String, usize)> = Vec::new();
 
-    let (access_token, account_id, passphrase, identity_key, previous_keys, our_email, ratchet_keys, inbound_keys, recovery, identities) = {
+    refresh_addresses_if_due(session, client, db).await;
+    let (access_token, user_id, passphrase, identity_key, previous_keys, our_email, ratchet_keys, inbound_keys, recovery, identities) = {
         let s = session.read().await;
         crate::crypto::internal_send::note_aster_sender_scope(db, &s);
         (
             s.access_token.clone(),
-            s.user_id.to_string(),
+            s.user_id,
             Zeroizing::new(s.vault_passphrase.clone()),
             s.identity_key.clone(),
             s.previous_keys.clone(),
@@ -4687,6 +4724,7 @@ async fn run_sync_pass(
             s.send_identities.clone(),
         )
     };
+    let account_id = user_id.to_string();
     refresh_external_key_if_due(session, client).await;
     let external_key = session.read().await.external_pgp_key.clone();
     let sync_keys = recovery.sync_keys();
@@ -4712,6 +4750,9 @@ async fn run_sync_pass(
 
     backfill_missing_message_ids(db);
     sweep_account_unbound_openings(db);
+    if has_new_address(user_id, &aliases) {
+        sealed_ids(db).iter().for_each(|id| clear_sealed_retry(id));
+    }
 
     updated_ids.extend(retry_sealed_messages(db, &ratchet_ctx).await);
 
@@ -11560,6 +11601,117 @@ mod tests {
             let _ = axum::serve(listener, with_empty_drafts(app)).await;
         });
         format!("http://127.0.0.1:{}", port)
+    }
+
+    const ALIAS_KEY: [u8; 32] = [5u8; 32];
+
+    #[derive(Default)]
+    struct AddressBook {
+        aliases: StdMutex<Vec<serde_json::Value>>,
+        opened: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AddressBook {
+        fn add(&self, local_part: &str) {
+            let (sealed, nonce) = crate::crypto::alias::encrypt_alias_note(&ALIAS_KEY, local_part).unwrap();
+            self.aliases.lock().unwrap().push(serde_json::json!({
+                "id": local_part,
+                "encrypted_local_part": sealed,
+                "local_part_nonce": nonce,
+                "alias_address_hash": local_part,
+                "domain": "aster.test",
+                "is_enabled": true,
+                "is_random": false,
+            }));
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    async fn serve_address_book(book: Arc<AddressBook>) -> Arc<ApiClient> {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        let (list, opened) = (book.clone(), book);
+        let app = Router::new()
+            .route(
+                "/addresses/v1/aliases",
+                get(move || {
+                    let aliases = list.aliases.lock().unwrap().clone();
+                    async move { Json(serde_json::json!({"aliases": aliases, "has_more": false})) }
+                }),
+            )
+            .route(
+                "/bridge/v1/messages/:id",
+                get(move || {
+                    opened.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { StatusCode::NOT_FOUND }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, with_empty_drafts(app)).await;
+        });
+        Arc::new(ApiClient::new_with_base_url(&base))
+    }
+
+    async fn session_with_alias_key() -> Arc<RwLock<crate::auth::session::Session>> {
+        let session = mock_session();
+        session.write().await.ratchet_recovery.storage_keys = vec![Zeroizing::new(ALIAS_KEY)];
+        session
+    }
+
+    fn cache_unopened(db: &Database, id: &str) {
+        db.upsert_cached_message(
+            id,
+            "INBOX",
+            Some(""),
+            Some("alice@astermail.org"),
+            Some("fresh@aster.test"),
+            None,
+            1,
+            Some(RATCHET_PLACEHOLDER),
+            Some("{\"is_html\":false,\"message_id\":\"<m@x>\"}"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_notices_an_alias_created_while_bridge_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        let book = Arc::new(AddressBook::default());
+        book.add("fresh");
+        let client = serve_address_book(book).await;
+        let session = session_with_alias_key().await;
+
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+
+        let known: Vec<String> =
+            session.read().await.send_identities.iter().map(|one| one.address.clone()).collect();
+        assert_eq!(known, ["tester@aster.test", "fresh@aster.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_address_gives_unopened_mail_another_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        let book = Arc::new(AddressBook::default());
+        let client = serve_address_book(book.clone()).await;
+        let session = session_with_alias_key().await;
+        cache_unopened(&db, &uuid::Uuid::new_v4().to_string());
+
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+        let first = book.opened();
+        assert_eq!(first, 1);
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+        assert_eq!(book.opened(), first, "nothing changed, so the wait stays");
+
+        book.add("fresh");
+        crate::auth::session::refresh_send_identities(&session, &client).await;
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+        assert_eq!(book.opened(), first + 1);
     }
 
     fn server_item_json(id: &str, subject: &str) -> serde_json::Value {

@@ -875,6 +875,7 @@ async fn a_reply_goes_to_the_sender_from_the_address_that_got_the_mail() {
 #[tokio::test]
 async fn only_the_users_own_addresses_can_send() {
     let office = office().await;
+    office.alias("alias-1", "shop", true, None);
     let mut args = hello();
     args["from"] = json!("boss@aster.test");
     let text = office.refused("send_mail", args).await;
@@ -2131,6 +2132,7 @@ async fn saving_a_draft_says_when_its_sender_is_not_kept() {
 #[tokio::test]
 async fn a_draft_goes_out_from_the_address_the_app_named() {
     let office = office().await;
+    office.alias("alias-1", "shop", true, None);
     office.ok("save_draft", from_shop(hello())).await;
     let stranger = json!({"message_id": DRAFT, "from": "eve@evil.test"});
     office.refused("send_draft", stranger).await;

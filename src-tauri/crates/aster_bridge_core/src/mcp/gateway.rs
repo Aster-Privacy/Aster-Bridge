@@ -38,6 +38,7 @@ use super::asking::{Answered, Said, Taken};
 use super::blocks::{self, Block, BlockSet};
 use super::calendar::{self, Diary};
 use super::changes::{self, Desk, Job, Plan, Prepare};
+use super::compose;
 use super::contacts;
 use super::mail::{self, Answer, Mailbox, Stop};
 use super::manage;
@@ -52,6 +53,7 @@ use super::senders::{self, SenderBlocks};
 use super::text;
 use super::unsubscribe;
 use super::vacation::{self, Reply as VacationReply};
+use crate::auth::session::refresh_send_identities_if_older_than;
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -129,6 +131,7 @@ struct Offer {
 const CHECK_REQUEST: &str = "check_request";
 pub(super) const REPLY_WITHIN: Duration = Duration::from_secs(40);
 const WAITS_AT_ONCE: usize = 4;
+const ADDRESS_REFRESH_GAP: Duration = Duration::from_secs(10);
 const LOOK_FOR_MAIL: Duration = Duration::from_millis(if cfg!(test) { 50 } else { 2_000 });
 
 pub type SignedIn = Arc<dyn Fn() -> bool + Send + Sync>;
@@ -608,12 +611,25 @@ impl Gateway {
         }
     }
 
+    async fn own_for(&self, change: &Change) -> Own {
+        let own = self.own().await;
+        let written = change.args.get("from").and_then(Value::as_str).unwrap_or_default();
+        let Ok(address) = compose::address(written) else {
+            return own;
+        };
+        if changes::own_address(&own, &address).is_some() {
+            return own;
+        }
+        refresh_send_identities_if_older_than(&self.ctx.session, &self.ctx.client, ADDRESS_REFRESH_GAP).await;
+        self.own().await
+    }
+
     async fn consider(
         &self,
         change: &Arc<Change>,
         approved: Option<Arc<Plan>>,
     ) -> Result<Considered, Reply> {
-        let own = self.own().await;
+        let own = self.own_for(change).await;
         self.fetch_invitation(change).await?;
         let contacts = self.contacts_for(change, approved.is_some()).await;
         let diary = self.calendar_for(change, approved.is_some()).await;

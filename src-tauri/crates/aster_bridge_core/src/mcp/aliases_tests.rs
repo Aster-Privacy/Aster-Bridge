@@ -113,6 +113,38 @@ async fn deleting_an_alias_always_asks() {
 }
 
 #[tokio::test]
+async fn an_alias_created_while_bridge_runs_can_send() {
+    let office = office().await;
+    office.alias("a9", "fresh", true, None);
+    office
+        .ok("save_draft", json!({"to": ["rosa@example.com"], "from": "fresh@aster.test", "body": "Hello"}))
+        .await;
+    let text = office
+        .refused("save_draft", json!({"to": ["rosa@example.com"], "from": "other@aster.test", "body": "Hello"}))
+        .await;
+    assert!(text.contains("other@aster.test") && text.contains("fresh@aster.test"), "{text}");
+}
+
+#[tokio::test]
+async fn an_alias_that_was_deleted_or_turned_off_no_longer_sends() {
+    for (tool, args) in [
+        ("delete_alias", json!({"alias": "shop@aster.test"})),
+        ("save_alias", json!({"alias": "shop@aster.test", "on": false})),
+    ] {
+        let office = office().await;
+        office.alias("a1", "shop", true, None);
+        let call = office.start(tool, args);
+        office.reply_to_question(true, false).await;
+        let reply = Office::finish(call).await;
+        assert!(!reply.failed, "{tool}: {}", reply.text);
+        let text = office
+            .refused("save_draft", json!({"to": ["rosa@example.com"], "from": "shop@aster.test", "body": "Hello"}))
+            .await;
+        assert!(text.contains("can't send mail from this account"), "{tool}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn a_refusal_to_delete_is_passed_on() {
     let office = office_with_aliases().await;
     office.server_refuses(403, json!({"error": "Wait 30 days"}));
