@@ -170,10 +170,15 @@ pub fn display_sender_is_unknown(display_sender_id: Option<&str>, identities: &[
 }
 
 const IDENTITY_REFRESH_ATTEMPTS: usize = 3;
+const IDENTITY_REFRESH_DEADLINE: Duration = Duration::from_secs(45);
+const UNSETTLED_REFRESH_GAP: Duration = Duration::from_secs(60);
+const ALIAS_DOUBT: Duration = Duration::from_secs(120);
 
 #[derive(Default)]
 struct IdentityRefresh {
     refreshed_at: Option<Instant>,
+    settled: bool,
+    doubted: HashMap<String, Instant>,
     forgotten: u64,
     blocks_applied: u64,
     turn: std::sync::Arc<tokio::sync::Mutex<()>>,
@@ -189,7 +194,20 @@ fn identity_refreshes() -> std::sync::MutexGuard<'static, HashMap<Uuid, Identity
 }
 
 fn note_identity_refresh(owner: Uuid, now: Instant) {
-    identity_refreshes().entry(owner).or_default().refreshed_at = Some(now);
+    let mut refreshes = identity_refreshes();
+    let refresh = refreshes.entry(owner).or_default();
+    refresh.refreshed_at = Some(now);
+    refresh.settled = false;
+}
+
+fn settle_identity_refresh(owner: Uuid) {
+    identity_refreshes().entry(owner).or_default().settled = true;
+}
+
+fn was_refreshed_since(owner: Uuid, arrival: Instant) -> bool {
+    identity_refreshes()
+        .get(&owner)
+        .is_some_and(|refresh| refresh.settled && refresh.refreshed_at.is_some_and(|at| at > arrival))
 }
 
 fn clear_identity_refresh(owner: Uuid) {
@@ -208,10 +226,12 @@ async fn identity_refresh_turn(owner: Uuid) -> tokio::sync::OwnedMutexGuard<()> 
 }
 
 fn identity_refresh_is_due(owner: Uuid, now: Instant, gap: Duration) -> bool {
-    identity_refreshes()
-        .get(&owner)
-        .and_then(|refresh| refresh.refreshed_at)
-        .is_none_or(|last| now.duration_since(last) >= gap)
+    let refreshes = identity_refreshes();
+    let Some(refresh) = refreshes.get(&owner) else {
+        return true;
+    };
+    let gap = if refresh.settled { gap } else { gap.min(UNSETTLED_REFRESH_GAP) };
+    refresh.refreshed_at.is_none_or(|last| now.duration_since(last) >= gap)
 }
 
 pub async fn refresh_send_identities_if_older_than(
@@ -220,12 +240,15 @@ pub async fn refresh_send_identities_if_older_than(
     gap: Duration,
 ) -> bool {
     let owner = session.read().await.user_id;
-    let _turn = identity_refresh_turn(owner).await;
-    if !identity_refresh_is_due(owner, Instant::now(), gap) {
-        return false;
-    }
-    refresh_identities_in_turn(session, client).await;
-    true
+    let refresh = async {
+        let _turn = identity_refresh_turn(owner).await;
+        if !identity_refresh_is_due(owner, Instant::now(), gap) {
+            return false;
+        }
+        refresh_identities_in_turn(session, client).await;
+        true
+    };
+    tokio::time::timeout(IDENTITY_REFRESH_DEADLINE, refresh).await.unwrap_or(false)
 }
 
 pub async fn forget_alias_identity(session: &std::sync::Arc<tokio::sync::RwLock<Session>>, address: &str) {
@@ -234,6 +257,24 @@ pub async fn forget_alias_identity(session: &std::sync::Arc<tokio::sync::RwLock<
         identity.kind != SendIdentityKind::Alias || !identity.address.eq_ignore_ascii_case(address)
     });
     identity_refreshes().entry(session.user_id).or_default().forgotten += 1;
+}
+
+pub async fn doubt_alias_identity(session: &std::sync::Arc<tokio::sync::RwLock<Session>>, address: &str) {
+    let owner = session.read().await.user_id;
+    let until = Instant::now() + ALIAS_DOUBT;
+    identity_refreshes().entry(owner).or_default().doubted.insert(address.to_lowercase(), until);
+    forget_alias_identity(session, address).await;
+}
+
+pub fn trust_alias_identity(owner: Uuid, address: &str) {
+    identity_refreshes().entry(owner).or_default().doubted.remove(&address.to_lowercase());
+}
+
+fn is_doubted(owner: Uuid, address: &str, now: Instant) -> bool {
+    identity_refreshes()
+        .get(&owner)
+        .and_then(|refresh| refresh.doubted.get(&address.to_lowercase()))
+        .is_some_and(|until| now < *until)
 }
 
 struct GatheredIdentities {
@@ -291,9 +332,17 @@ pub async fn refresh_send_identities(
     session: &std::sync::Arc<tokio::sync::RwLock<Session>>,
     client: &ApiClient,
 ) {
+    let arrival = Instant::now();
     let owner = session.read().await.user_id;
-    let _turn = identity_refresh_turn(owner).await;
-    refresh_identities_in_turn(session, client).await;
+    let refresh = async {
+        let _turn = identity_refresh_turn(owner).await;
+        if !was_refreshed_since(owner, arrival) {
+            refresh_identities_in_turn(session, client).await;
+        }
+    };
+    if tokio::time::timeout(IDENTITY_REFRESH_DEADLINE, refresh).await.is_err() {
+        tracing::warn!("refreshing the account's addresses took too long; trying again later");
+    }
 }
 
 async fn refresh_identities_in_turn(session: &std::sync::Arc<tokio::sync::RwLock<Session>>, client: &ApiClient) {
@@ -337,9 +386,16 @@ async fn refresh_identities_once(
     if forgotten_now != forgotten {
         return false;
     }
+    if fresh.is_complete() || fresh.slowed_down {
+        settle_identity_refresh(owner);
+    }
     fresh.blocks_read &= blocks_applied_now == blocks_applied;
     let known = std::mem::take(&mut s.send_identities);
     s.send_identities = fresh.merged_with(known);
+    let now = Instant::now();
+    s.send_identities.retain(|identity| {
+        identity.kind != SendIdentityKind::Alias || !is_doubted(owner, &identity.address, now)
+    });
     if default_sender_id.is_some() {
         s.default_sender_id = default_sender_id;
     }
@@ -437,7 +493,10 @@ pub async fn build_send_identities(
     )
     .await;
     match gathered.is_complete() {
-        true => note_identity_refresh(*owner, Instant::now()),
+        true => {
+            note_identity_refresh(*owner, Instant::now());
+            settle_identity_refresh(*owner);
+        }
         false => clear_identity_refresh(*owner),
     }
     gathered.identities
@@ -1742,6 +1801,7 @@ mod tests {
 
     struct HeldServer {
         aliases: std::sync::Mutex<Vec<serde_json::Value>>,
+        alias_reads: std::sync::atomic::AtomicUsize,
         primary_blocked: std::sync::atomic::AtomicBool,
         hold_at: std::sync::Mutex<Option<&'static str>>,
         reached: tokio::sync::Notify,
@@ -1754,6 +1814,7 @@ mod tests {
     ) -> axum::Json<serde_json::Value> {
         let answer = match uri.path() {
             "/addresses/v1/aliases" => {
+                server.alias_reads.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 serde_json::json!({"aliases": *server.aliases.lock().unwrap(), "has_more": false})
             }
             "/addresses/v1/domains" => serde_json::json!({"domains": []}),
@@ -1784,6 +1845,7 @@ mod tests {
                 "is_enabled": true,
                 "is_random": false
             })]),
+            alias_reads: std::sync::atomic::AtomicUsize::new(0),
             primary_blocked: std::sync::atomic::AtomicBool::new(false),
             hold_at: std::sync::Mutex::new(Some(hold_at)),
             reached: tokio::sync::Notify::new(),
@@ -1882,6 +1944,85 @@ mod tests {
 
         assert!(knows_shop(&session).await);
         running.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn waiting_connections_share_one_refresh() {
+        let (server, client) = held_server("/addresses/v1/domains").await;
+        let session = session_with_storage_key();
+
+        let running = start_refresh(&session, &client);
+        server.reached.notified().await;
+        let waiting: Vec<_> = (0..3).map(|_| start_refresh(&session, &client)).collect();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        server.release.notify_one();
+        running.await.unwrap();
+        for one in waiting {
+            one.await.unwrap();
+        }
+
+        assert_eq!(server.alias_reads.load(std::sync::atomic::Ordering::SeqCst), 2);
+        refresh_send_identities(&session, &client).await;
+        assert_eq!(server.alias_reads.load(std::sync::atomic::Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_refresh_does_not_wait_forever_for_its_turn() {
+        let session = session_with_storage_key();
+        let client = ApiClient::new_with_base_url("http://127.0.0.1:9");
+        let owner = session.read().await.user_id;
+        let _turn = identity_refresh_turn(owner).await;
+
+        let limit = Duration::from_secs(120);
+        assert!(tokio::time::timeout(limit, refresh_send_identities(&session, &client)).await.is_ok());
+        let if_older = refresh_send_identities_if_older_than(&session, &client, Duration::ZERO);
+        assert_eq!(tokio::time::timeout(limit, if_older).await, Ok(false));
+    }
+
+    #[tokio::test]
+    async fn a_partial_refresh_is_repeated_sooner() {
+        let is_due_after = |owner: Uuid, seconds: u64| {
+            identity_refresh_is_due(owner, Instant::now() + Duration::from_secs(seconds), Duration::from_secs(600))
+        };
+        let (server, client) = held_server("/nowhere").await;
+        let partial = serve_app(axum::Router::new()).await;
+        let slowed = axum::Router::new().fallback(|| async { axum::http::StatusCode::TOO_MANY_REQUESTS });
+        let slowed = serve_app(slowed).await;
+
+        let session = session_with_storage_key();
+        let owner = session.read().await.user_id;
+        refresh_send_identities(&session, &partial).await;
+        assert!(!is_due_after(owner, 30));
+        assert!(is_due_after(owner, 61));
+
+        refresh_send_identities(&session, &client).await;
+        assert!(!is_due_after(owner, 61));
+        assert!(is_due_after(owner, 601));
+
+        refresh_send_identities(&session, &slowed).await;
+        assert!(!is_due_after(owner, 61));
+        assert!(server.alias_reads.load(std::sync::atomic::Ordering::SeqCst) > 0);
+    }
+
+    #[tokio::test]
+    async fn an_alias_in_doubt_stays_away_until_that_settles() {
+        let (server, client) = held_server("/nowhere").await;
+        let session = session_with_storage_key();
+        let owner = session.read().await.user_id;
+        refresh_known_shop(&session, &server, &client).await;
+
+        doubt_alias_identity(&session, "Shop@astermail.org").await;
+        assert!(!knows_shop(&session).await);
+        refresh_send_identities(&session, &client).await;
+        assert!(!knows_shop(&session).await);
+
+        trust_alias_identity(owner, "shop@astermail.org");
+        refresh_send_identities(&session, &client).await;
+        assert!(knows_shop(&session).await);
+
+        doubt_alias_identity(&session, "shop@astermail.org").await;
+        assert!(is_doubted(owner, "shop@astermail.org", Instant::now()));
+        assert!(!is_doubted(owner, "shop@astermail.org", Instant::now() + ALIAS_DOUBT));
     }
 
     async fn spawn_device_login_server(encrypted_vault: String, vault_nonce: String) -> String {

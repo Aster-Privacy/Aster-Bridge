@@ -342,6 +342,7 @@ impl Action {
                 | Action::ChangeEvent(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeAlias(_)
+                | Action::DeleteAlias
                 | Action::ChangeFolder
                 | Action::DeleteFolder
                 | Action::ChangeLabel

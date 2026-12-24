@@ -28,7 +28,9 @@ use super::contacts::{explain, tell, written};
 use super::mail::{framed, Answer, Stop};
 use super::policy::{Action, AliasEffect};
 use super::text;
-use crate::auth::session::{forget_alias_identity, refresh_send_identities};
+use crate::auth::session::{
+    doubt_alias_identity, forget_alias_identity, refresh_send_identities, trust_alias_identity,
+};
 use crate::crypto::alias::{encrypt_alias_note, open_aliases};
 use crate::crypto::ratchet_recovery::is_public_storage_key;
 use crate::error::BridgeError;
@@ -229,14 +231,24 @@ fn problem(error: &BridgeError) -> Stop {
     })
 }
 
-async fn follow_change(ctx: &Arc<JmapContext>, saved: &crate::error::Result<()>, address: &str, still_sends: bool) {
-    if let Err(error) = saved {
-        if matches!(server_said(error), ServerSaid::Refused(_) | ServerSaid::PlanLimit) {
-            return;
+async fn follow_change(
+    ctx: &Arc<JmapContext>,
+    saved: &crate::error::Result<()>,
+    address: &str,
+    still_sends: Option<bool>,
+) {
+    match (saved.as_ref().map_err(server_said), still_sends) {
+        (Err(ServerSaid::Refused(_) | ServerSaid::PlanLimit), _) => return,
+        (Err(ServerSaid::Missing), _) | (Err(ServerSaid::Unclear), Some(false)) => {
+            doubt_alias_identity(&ctx.session, address).await;
         }
-    }
-    if !still_sends {
-        forget_alias_identity(&ctx.session, address).await;
+        (_, None) => return,
+        (Ok(()), Some(false)) => forget_alias_identity(&ctx.session, address).await,
+        (Ok(()), Some(true)) => {
+            let owner = ctx.session.read().await.user_id;
+            trust_alias_identity(owner, address);
+        }
+        (Err(ServerSaid::Unclear), Some(true)) => {}
     }
     refresh_send_identities(&ctx.session, &ctx.client).await;
 }
@@ -273,9 +285,7 @@ pub(super) async fn save(ctx: &Arc<JmapContext>, alias: &SavedAlias) -> Result<A
         });
     }
     let saved = ctx.client.update_alias(&access_token, &alias.id, &Value::Object(change)).await;
-    if let Some(on) = alias.on {
-        follow_change(ctx, &saved, &alias.address, on).await;
-    }
+    follow_change(ctx, &saved, &alias.address, alias.on).await;
     saved.map_err(|error| problem(&error))?;
     Ok(Answer { text: done.join(" "), items: 1 })
 }
@@ -283,7 +293,7 @@ pub(super) async fn save(ctx: &Arc<JmapContext>, alias: &SavedAlias) -> Result<A
 pub(super) async fn delete(ctx: &Arc<JmapContext>, id: &str, address: &str) -> Result<Answer, Stop> {
     let access_token = ctx.session.read().await.access_token.clone();
     let deleted = ctx.client.delete_alias(&access_token, id).await;
-    follow_change(ctx, &deleted, address, false).await;
+    follow_change(ctx, &deleted, address, Some(false)).await;
     deleted.map_err(|error| problem(&error))?;
     Ok(Answer { text: format!("Deleted {address}. Mail sent to it no longer arrives."), items: 1 })
 }

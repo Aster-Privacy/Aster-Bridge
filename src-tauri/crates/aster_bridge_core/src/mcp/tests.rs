@@ -1052,3 +1052,8 @@ fn a_burst_counts_emails_and_not_calls() {
         assert_eq!(activity::pace(&db, &a.id, send, 1, 1001).unwrap(), expected, "{rows:?}");
     }
 }
+
+#[test]
+fn deleting_an_alias_waits_for_other_changes() {
+    assert!(Action::DeleteAlias.takes_turns());
+}
