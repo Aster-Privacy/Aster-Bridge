@@ -2,6 +2,18 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.24 - 2026-12-24
+
+### What's new
+- The post-quantum setting now applies to attachments as well as message text.
+
+### Fixed
+- Local data stays tied to the account it belongs to when you use more than one account.
+- Aster Bridge no longer picks a reserved port when it chooses a free one.
+- When you delete an app password, mail apps that were using it disconnect right away.
+- A new link to your account is kept only after the server records it.
+- Messages with many inline images or attachments load faster.
+
 ## 1.0.23 - 2026-12-23
 
 ### What's new
