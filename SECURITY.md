@@ -35,7 +35,7 @@ Aster Bridge decrypts your mail locally on your device using keys derived from y
 | Aster Bridge to Aster backend | TLS 1.2+ (HTTPS), bearer token auth with Ed25519 device keys |
 | Bridge to mail client (default) | Plaintext or self-signed TLS on loopback only |
 | Bridge to mail client (network mode) | TLS required, private addresses unless you set other ranges |
-| Aster to Aster | X3DH and Double Ratchet with ML-KEM-768 (post-quantum) |
+| Aster to Aster | X3DH and Double Ratchet with a hybrid ML-KEM-768 and P-256 key exchange when both sides support it. Older sessions and OpenPGP delivery use classical encryption. Attachment keys are also sealed to the recipient's OpenPGP key, which is classical. |
 | Aster to external recipients | Ed25519 OpenPGP when the recipient publishes a key, with portable keys that work with any OpenPGP client |
 
 App passwords are stored as salted Argon2id hashes in the bridge's encrypted local database. The key for that database is kept in the OS credential store (Windows Credential Manager, macOS Keychain, Linux Secret Service), or in a key file if you choose the file backend. Access tokens are zeroed from memory on drop.

@@ -835,6 +835,20 @@ fn enforce_routed_like_external(hosted: &HostedRecipients, required: bool) -> Re
     }
 }
 
+fn enforce_attachment_protection(payload: &Value, routed: &[RoutedRecipient], required: bool) -> Result<()> {
+    let has_attachments = payload
+        .get("attachments")
+        .and_then(Value::as_array)
+        .is_some_and(|list| !list.is_empty());
+    match routed.first() {
+        Some(recipient) if required && has_attachments => Err(BridgeError::RecipientKey(format!(
+            "Attachments to {} cannot have post-quantum protection yet, and Aster Bridge is set to require it, so the message was not sent. To send it, remove the attachments, or turn off Require post-quantum protection for Aster recipients in the Aster Bridge settings.",
+            recipient.address
+        ))),
+        _ => Ok(()),
+    }
+}
+
 struct KnownKeys {
     address: String,
     username: String,
@@ -1227,6 +1241,7 @@ async fn seal_internal_body_with(
     }
 
     enforce_post_quantum(&routed, require_post_quantum)?;
+    enforce_attachment_protection(payload, &routed, require_post_quantum)?;
     let own_recipients = own_copy_recipients(session, &own_forms).await?;
     if split.has_external {
         let everyone: Vec<&RoutedRecipient> = routed.iter().chain(own_recipients.iter()).collect();
@@ -1897,6 +1912,27 @@ mod tests {
                 }
                 other => panic!("expected a refusal, got {:?}", other.map(|_| ())),
             }
+        }
+    }
+
+    #[test]
+    fn requiring_post_quantum_refuses_attachments_to_other_aster_recipients() {
+        let recipient = RoutedRecipient {
+            address: "amy@astermail.org".to_string(),
+            route: SendRoute::AccountKey,
+            account_key: None,
+        };
+        let others = std::slice::from_ref(&recipient);
+        let with_file = json!({ "attachments": [{ "recipient_encrypted_meta": "" }] });
+
+        match enforce_attachment_protection(&with_file, others, true) {
+            Err(BridgeError::RecipientKey(message)) => assert!(message.contains("amy@astermail.org")),
+            other => panic!("expected a refusal, got {other:?}"),
+        }
+        assert!(enforce_attachment_protection(&with_file, others, false).is_ok());
+        assert!(enforce_attachment_protection(&with_file, &[], true).is_ok());
+        for without_file in [json!({}), json!({ "attachments": [] })] {
+            assert!(enforce_attachment_protection(&without_file, others, true).is_ok());
         }
     }
 
