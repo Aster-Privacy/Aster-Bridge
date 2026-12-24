@@ -2372,6 +2372,16 @@ async fn mail_you_try_again_yourself_keeps_trying_after_an_outage() {
 }
 
 #[tokio::test]
+async fn your_own_mail_is_retried_even_if_it_failed_as_you_clicked() {
+    let office = office().await;
+    let id = queued_by_a_mail_program(&office);
+    let request = SendRequest::from_user(id, false);
+    office.db.outbox_mark_failed(id, "422: refused").unwrap();
+    assert_eq!(try_asked(&office, request).await.status, "sent");
+    assert_eq!(office.sent().len(), 1);
+}
+
+#[tokio::test]
 async fn mail_that_stopped_meanwhile_ignores_an_earlier_request() {
     let changes: [fn(&Office); 2] = [
         |office| office.mode(Mode::AskFirst),

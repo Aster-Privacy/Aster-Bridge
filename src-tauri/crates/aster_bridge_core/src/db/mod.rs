@@ -5311,7 +5311,7 @@ impl Database {
         self.with_conn(|conn| {
             let n = conn.execute(
                 "UPDATE outbox SET retried_at = COALESCE(?3, retried_at), status = 'sending', last_attempt_at = ?2
-                 WHERE id = ?1 AND (status = 'pending' OR (status = 'failed' AND ?3 IS NOT NULL))",
+                 WHERE id = ?1 AND (status = 'pending' OR (status = 'failed' AND (?3 IS NOT NULL OR app_id IS NULL)))",
                 rusqlite::params![id, now, retried_at],
             )?;
             Ok(n)
