@@ -33,6 +33,7 @@ use aster_bridge_core::db::Database;
 use aster_bridge_core::error::BridgeError;
 use aster_bridge_core::runtime;
 use serde_json::{json, Value};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::guard_text;
@@ -79,16 +80,30 @@ pub fn save_state(data_dir: &Path, f: impl FnOnce(&mut CliState)) {
 pub fn take_over_data(
     db: &Database,
     data_dir: &Path,
-    user_id: &str,
+    session: &Session,
+    device_id: Option<Uuid>,
     last_known: Option<&str>,
 ) -> CliResult<()> {
-    data_owner::take_over(db, data_dir, user_id, last_known).map_err(|e| {
+    let user_id = session.user_id.to_string();
+    let device_id = device_id.map(|id| id.to_string()).unwrap_or_default();
+    let addresses = session.addresses();
+    let arrival = data_owner::Arrival { user_id: &user_id, device_id: &device_id, addresses: &addresses };
+    data_owner::take_over(db, data_dir, &arrival, last_known).map_err(|e| {
         CliError::coded(
             CODE_CACHE_REBUILD,
             format!("Couldn't clear the previous account's cache: {}", e),
         )
     })?;
     Ok(())
+}
+
+pub fn note_new_link(data_dir: &Path, device_id: Option<Uuid>) -> CliResult<()> {
+    let noted = Database::open(data_dir)
+        .and_then(|db| db.note_pairing(&device_id.map(|id| id.to_string()).unwrap_or_default()));
+    noted.map_err(|e| {
+        forget_device(data_dir);
+        map_store_error("Couldn't create the mail cache", e)
+    })
 }
 
 pub fn forget_device(data_dir: &Path) {

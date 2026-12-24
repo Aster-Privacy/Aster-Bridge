@@ -89,6 +89,12 @@ pub struct Session {
 }
 
 impl Session {
+    pub fn addresses(&self) -> Vec<String> {
+        std::iter::once(self.email.clone())
+            .chain(self.send_identities.iter().map(|identity| identity.address.clone()))
+            .collect()
+    }
+
     pub fn use_only_its_storage_keys(&self) {
         let data_kek = self.data_kek.as_deref().map(|key| key.as_str());
         crate::crypto::envelope::forget_storage_envelope_keys();

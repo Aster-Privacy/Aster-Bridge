@@ -18,15 +18,41 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::fmt;
 use std::path::Path;
 
 use uuid::Uuid;
 
 use crate::auth::vault_floor;
+use crate::db::owner::OWNER_KEY;
 use crate::db::Database;
 use crate::mcp::keys;
 
-pub(crate) const OWNER_KEY: &str = "data_owner";
+pub struct Arrival<'a> {
+    pub user_id: &'a str,
+    pub device_id: &'a str,
+    pub addresses: &'a [String],
+}
+
+#[derive(Debug, PartialEq)]
+pub enum TakeOverError {
+    NotCleared(String),
+    Storage(String),
+}
+
+impl fmt::Display for TakeOverError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotCleared(reason) | Self::Storage(reason) => f.write_str(reason),
+        }
+    }
+}
+
+impl From<String> for TakeOverError {
+    fn from(reason: String) -> Self {
+        Self::Storage(reason)
+    }
+}
 
 pub fn settle(db: &Database, data_dir: &Path) -> Result<(), String> {
     if db.get_sync_state(OWNER_KEY)?.is_some() {
@@ -42,29 +68,29 @@ pub fn settle(db: &Database, data_dir: &Path) -> Result<(), String> {
 pub fn take_over(
     db: &Database,
     data_dir: &Path,
-    user_id: &str,
+    arrival: &Arrival,
     last_known: Option<&str>,
-) -> Result<bool, String> {
+) -> Result<bool, TakeOverError> {
     let recorded = db.get_sync_state(OWNER_KEY)?;
-    let is_other = |owners: &str| !owners.split(',').any(|owner| owner == user_id);
-    let has_changed = [recorded.as_deref(), last_known].into_iter().flatten().any(is_other);
+    let has_changed = last_known.is_some_and(|owner| owner != arrival.user_id)
+        || !db.cache_belongs_to(arrival.user_id, arrival.device_id, arrival.addresses)?;
     let needs_clear = has_changed || Database::clear_pending(data_dir);
     if needs_clear {
         if let Err(error) = clear(db, data_dir) {
             keep_owner(db, recorded.as_deref().or(last_known));
-            return Err(error);
+            return Err(TakeOverError::NotCleared(error));
         }
     }
-    record(db, user_id)?;
+    record(db, arrival.user_id)?;
     Ok(needs_clear)
 }
 
 pub fn record(db: &Database, user_id: &str) -> Result<(), String> {
-    db.set_sync_state(OWNER_KEY, user_id)
+    db.record_cache_owner(user_id)
 }
 
 fn keep_owner(db: &Database, owner: Option<&str>) {
-    if let Some(Err(error)) = owner.map(|owner| record(db, owner)) {
+    if let Some(Err(error)) = owner.map(|owner| db.set_sync_state(OWNER_KEY, owner)) {
         tracing::warn!(error, "the owner of the stored data could not be saved");
     }
 }
@@ -103,8 +129,18 @@ mod tests {
             Place { dir, db, app_id: added.app.id }
         }
 
-        fn take_over(&self, user_id: &str) -> Result<bool, String> {
-            take_over(&self.db, self.dir.path(), user_id, None)
+        fn take_over(&self, user_id: &str) -> Result<bool, TakeOverError> {
+            self.arrive(user_id, None)
+        }
+
+        fn arrive(&self, user_id: &str, last_known: Option<&str>) -> Result<bool, TakeOverError> {
+            let addresses = [format!("{user_id}@astermail.org")];
+            let arrival = Arrival { user_id, device_id: "this device", addresses: &addresses };
+            take_over(&self.db, self.dir.path(), &arrival, last_known)
+        }
+
+        fn link_again(&self) {
+            self.db.note_pairing("this device").unwrap();
         }
 
         fn settle(&self) {
@@ -268,11 +304,42 @@ mod tests {
     }
 
     #[test]
+    fn a_new_link_does_not_inherit_ai_apps_of_an_unknown_account() {
+        let place = Place::used();
+        place.link_again();
+        assert_eq!(place.take_over(ONE), Ok(true));
+        assert!(!place.has_its_data());
+
+        let place = Place::used();
+        place.remember(ONE);
+        place.remember(TWO);
+        place.settle();
+        place.link_again();
+        assert_eq!(place.take_over(TWO), Ok(true));
+        assert!(!place.has_its_data());
+    }
+
+    #[test]
+    fn a_failed_clear_still_applies_after_a_new_link() {
+        let place = Place::used();
+        place.remember(ONE);
+        place.remember(TWO);
+        place.settle();
+        place.link_again();
+        place.rename("outbox", "outbox_aside");
+        assert!(place.take_over(TWO).is_err());
+        assert!(place.has_its_data());
+        place.rename("outbox_aside", "outbox");
+        assert_eq!(place.take_over(TWO), Ok(true));
+        assert!(!place.has_its_data());
+    }
+
+    #[test]
     fn an_owner_the_caller_knows_counts_too() {
         let place = Place::used();
-        assert_eq!(take_over(&place.db, place.dir.path(), ONE, Some(ONE)), Ok(false));
+        assert_eq!(place.arrive(ONE, Some(ONE)), Ok(false));
         assert!(place.has_its_data());
-        assert_eq!(take_over(&place.db, place.dir.path(), ONE, Some(TWO)), Ok(true));
+        assert_eq!(place.arrive(ONE, Some(TWO)), Ok(true));
         assert!(!place.has_its_data());
     }
 }

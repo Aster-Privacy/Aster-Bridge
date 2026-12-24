@@ -53,6 +53,7 @@ describe("bridge status mapping", () => {
     expect(kept_previous_data("user_data_not_cleared")).toBe(true);
     expect(kept_previous_data(new Error("user_data_not_cleared"))).toBe(true);
     expect(kept_previous_data("401 Unauthorized")).toBe(false);
+    expect(kept_previous_data("network error")).toBe(false);
     expect(kept_previous_data(null)).toBe(false);
   });
 

@@ -29,6 +29,7 @@ use zeroize::Zeroize;
 use crate::message_render::shows_every_picture;
 
 mod history;
+pub(crate) mod owner;
 #[cfg(test)]
 pub(crate) use history::page_size_bytes;
 
@@ -4974,9 +4975,9 @@ impl Database {
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM account_unbound_opening;
                  DELETE FROM system_message;
-                 DELETE FROM server_echo;",
+                 DELETE FROM server_echo;
+                 DELETE FROM sync_state WHERE key NOT IN ('cache_owner', 'cache_pairing');",
             )?;
-            tx.execute("DELETE FROM sync_state WHERE key <> ?1", [crate::data_owner::OWNER_KEY])?;
             tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
             for ty in JMAP_STATE_TYPES {
                 tx.execute("INSERT OR IGNORE INTO jmap_state (type, counter) VALUES (?1, 0)", [ty])?;

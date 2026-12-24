@@ -34,6 +34,7 @@ use aster_bridge_core::runtime::{self, ClientProfile, StartError};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
 
 use super::common;
 use super::guard_text;
@@ -110,10 +111,13 @@ pub async fn run(ctx: &Context, no_wait: bool) -> CliResult<i32> {
         return Ok(EXIT_OK);
     }
 
-    match wait_for_confirmation(&out, &client, &mut identity, &dir, &pending).await? {
+    let confirmation = wait_for_confirmation(&out, &client, &mut identity, &dir, &pending).await?;
+    let device_id = identity.device_id;
+    common::note_new_link(&dir, device_id)?;
+    match confirmation {
         Confirmation::Signed(session) => {
             drop(identity);
-            finish(ctx, &client, *session).await
+            finish(ctx, &client, *session, device_id).await
         }
         Confirmation::Held(activates_at) => Ok(hold(ctx, activates_at)),
     }
@@ -127,7 +131,7 @@ enum Confirmation {
 async fn resume_held(ctx: &Context, client: &ApiClient, identity: &DeviceIdentity) -> CliResult<i32> {
     let config = common::load_config()?;
     match session::restore_or_login(&config, identity, client).await {
-        Ok(session) => finish(ctx, client, session).await,
+        Ok(session) => finish(ctx, client, session, identity.device_id).await,
         Err(BridgeError::GuardPending { activates_at, .. }) => Ok(hold(ctx, activates_at)),
         Err(error) => Err(common::map_login_error(&ctx.data_dir, error)),
     }
@@ -302,7 +306,7 @@ fn waiting_detail(expires_at: i64) -> String {
     )
 }
 
-async fn finish(ctx: &Context, client: &ApiClient, session: Session) -> CliResult<i32> {
+async fn finish(ctx: &Context, client: &ApiClient, session: Session, device_id: Option<Uuid>) -> CliResult<i32> {
     let dir = &ctx.data_dir;
     let out = &ctx.out;
     state::clear_pending(dir);
@@ -330,7 +334,7 @@ async fn finish(ctx: &Context, client: &ApiClient, session: Session) -> CliResul
 
     let db = Database::open(dir).map_err(|e| map_store_error("Couldn't create the mail cache", e))?;
     let previous_owner = state::load(dir).cache_user_id;
-    common::take_over_data(&db, dir, &user_id, previous_owner.as_deref())?;
+    common::take_over_data(&db, dir, &session, device_id, previous_owner.as_deref())?;
     drop(db);
 
     let config = common::load_config()?;

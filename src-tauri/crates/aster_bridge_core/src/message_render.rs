@@ -233,7 +233,6 @@ fn header_name_params(name: &str) -> (String, String) {
 }
 
 const MAX_CONTENT_ID_BYTES: usize = 1_000;
-const CONTENT_SOURCES: &[&str] = &["src", "srcset", "href", "xlink:href", "background", "poster", "data"];
 
 pub(crate) fn clean_content_id(cid: &str) -> String {
     sanitize_header(cid)
@@ -245,6 +244,31 @@ pub(crate) fn clean_content_id(cid: &str) -> String {
 
 pub(crate) fn has_inline_candidate(attachments: &[CachedAttachment]) -> bool {
     attachments.iter().any(|a| a.is_inline && a.content_id.is_some())
+}
+
+const LINK_ATTRIBUTES: [&str; 7] =
+    ["src", "srcset", "href", "xlink:href", "background", "poster", "data"];
+const MAX_CONTENT_LINK_BYTES: usize = 3072;
+
+fn ends_with_link_attribute(text: &str) -> bool {
+    let text = text.trim_end_matches(|c: char| c.is_ascii_whitespace());
+    LINK_ATTRIBUTES.iter().any(|name| {
+        text.strip_suffix(name).is_some_and(|before| {
+            before.is_empty() || before.ends_with(|c: char| c.is_ascii_whitespace())
+        })
+    })
+}
+
+fn content_link_value(text: &str, limit: usize) -> Option<&str> {
+    let end = text
+        .bytes()
+        .take(limit + 1)
+        .position(|b| b.is_ascii_whitespace() || matches!(b, b'"' | b'\'' | b')' | b'<' | b'>'));
+    match end {
+        Some(end) => Some(&text[..end]),
+        None if text.len() <= limit => Some(text),
+        None => None,
+    }
 }
 
 pub(crate) fn inline_parts(
@@ -301,33 +325,23 @@ fn shown_in(html: &str, mut candidates: HashMap<String, i64>) -> HashSet<i64> {
     let Some(longest) = candidates.keys().map(String::len).max() else {
         return inline;
     };
+    let value_limit = longest.saturating_mul(3).min(MAX_CONTENT_LINK_BYTES);
     let html = html.to_ascii_lowercase();
     let mut rest = html.as_str();
     while !rest.is_empty() {
         let (visible, tail) = rest.split_once("<!--").unwrap_or((rest, ""));
-        let mut end = 0;
         for (at, _) in visible.match_indices("cid:") {
             let before = visible[..at].trim_end().trim_end_matches(['\'', '"']).trim_end();
             if !before.ends_with("url(") {
                 let Some(attr) = before.strip_suffix('=') else { continue };
-                let attr = attr.trim_ascii_end();
-                let is_source = CONTENT_SOURCES.iter().filter_map(|name| attr.strip_suffix(name)).any(|before| {
-                    before.is_empty() || before.ends_with(|c: char| c.is_ascii_whitespace())
-                });
-                if !is_source {
+                if !ends_with_link_attribute(attr) {
                     continue;
                 }
             }
-            let start = at + 4;
-            if end < start {
-                end = visible[start..]
-                    .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | ')' | '<' | '>'))
-                    .map_or(visible.len(), |length| start + length);
-            }
-            if end - start > longest * 3 {
+            let Some(value) = content_link_value(&visible[at + 4..], value_limit) else {
                 continue;
-            }
-            let Ok(id) = percent_encoding::percent_decode_str(&visible[start..end]).decode_utf8() else {
+            };
+            let Ok(id) = percent_encoding::percent_decode_str(value).decode_utf8() else {
                 continue;
             };
             if let Some(seq) = candidates.remove(&id.to_ascii_lowercase()) {
@@ -1564,6 +1578,26 @@ X-Evil"
         assert!(render(&body, &[part.clone()], true).text.contains("Content-Disposition: inline"));
         part.is_inline = false;
         assert!(!render(&body, &[part], true).text.contains("Content-Disposition: inline"));
+    }
+
+    #[test]
+    fn a_long_body_with_repeated_references_renders_promptly() {
+        let parts = [photo(1, "a.png", "photo@example.com")];
+        for unit in ["=cid:", "url(cid:"] {
+            let mut body = unit.repeat(2 * 1024 * 1024 / unit.len());
+            let started = std::time::Instant::now();
+            assert!(inline_parts(&parts, true, Some(&body)).is_empty());
+            body.push_str(" <img src = \"cid:photo%40example.com\">");
+            assert_eq!(inline_parts(&parts, true, Some(&body)).len(), 1);
+            assert!(started.elapsed() < std::time::Duration::from_secs(20));
+        }
+    }
+
+    #[test]
+    fn a_fully_encoded_reference_at_the_end_of_the_body_is_found() {
+        let parts = [photo(1, "a.png", "a@b")];
+        assert_eq!(inline_parts(&parts, true, Some("<img src=cid:%61%40%62")).len(), 1);
+        assert!(inline_parts(&parts, true, Some("<img src=cid:%61%40%62%63")).is_empty());
     }
 
     #[test]
