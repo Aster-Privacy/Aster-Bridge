@@ -151,10 +151,14 @@ fn decode_record_for(
     record: &ContactRecord,
     owner: Option<uuid::Uuid>,
 ) -> std::result::Result<ContactEntry, DecodeError> {
-    let (Some(hash), Some(CONTACT_DATA_VERSION)) = (record.integrity_hash.as_deref(), record.data_version) else {
-        return Err(DecodeError::Integrity);
+    let intact = match (record.integrity_hash.as_deref(), record.data_version) {
+        (None, None) => true,
+        (Some(hash), Some(CONTACT_DATA_VERSION)) => {
+            keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, CONTACT_DATA_VERSION, hash)
+        }
+        _ => false,
     };
-    if !keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, CONTACT_DATA_VERSION, hash) {
+    if !intact {
         return Err(DecodeError::Integrity);
     }
 
@@ -680,6 +684,29 @@ mod tests {
         record.data_version = Some(CONTACT_DATA_VERSION);
         record.integrity_hash = None;
         assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
+    }
+
+    #[test]
+    fn contacts_open_when_the_server_sends_no_hash_or_version() {
+        let keys = ContactsKeys::from_raw(&[8u8; 32]);
+        let sealed = record_sealed_with(&keys, &serde_json::json!({"first_name": "Ada"}));
+        let mut reply = serde_json::json!({
+            "id": sealed.id,
+            "contact_token": sealed.contact_token,
+            "encrypted_data": sealed.encrypted_data,
+            "data_nonce": sealed.data_nonce,
+            "created_at": sealed.created_at,
+            "updated_at": sealed.updated_at,
+            "revision": 1,
+        });
+        let record: ContactRecord = serde_json::from_value(reply.clone()).unwrap();
+        let entry = decode_record(&keys, &record).ok().expect("opens without a hash");
+        assert!(entry.vcard.contains("Ada"));
+
+        let first = if sealed.encrypted_data.starts_with('A') { "B" } else { "A" };
+        reply["encrypted_data"] = format!("{first}{}", &sealed.encrypted_data[1..]).into();
+        let changed: ContactRecord = serde_json::from_value(reply).unwrap();
+        assert!(matches!(decode_record(&keys, &changed), Err(DecodeError::Decrypt(_))));
     }
 
     #[test]
