@@ -33,7 +33,7 @@ vi.mock("@aster/ui", () => ({
 }));
 
 import "./i18n";
-import { guard_pending_from_status, requires_bridge_update, setup_confirmation_from } from "./api";
+import { guard_pending_from_status, requires_bridge_update, setup_confirmation_from, sign_in_not_kept } from "./api";
 import { should_notify_activation } from "./notify";
 import { format_countdown, GuardPendingPanel, seconds_until } from "./guard_pending_panel";
 
@@ -47,6 +47,13 @@ describe("bridge status mapping", () => {
     expect(requires_bridge_update("plan_upgrade_required: upgrade")).toBe(false);
     expect(requires_bridge_update("401 Unauthorized")).toBe(false);
     expect(requires_bridge_update(null)).toBe(false);
+  });
+
+  it("recognizes a sign-in that was not kept", () => {
+    expect(sign_in_not_kept("user_data_not_cleared")).toBe(true);
+    expect(sign_in_not_kept(new Error("user_data_not_cleared"))).toBe(true);
+    expect(sign_in_not_kept("network error")).toBe(false);
+    expect(sign_in_not_kept(null)).toBe(false);
   });
 
   it("reads the held activation time only while signed out", () => {

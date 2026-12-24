@@ -26,6 +26,7 @@ use std::sync::Mutex;
 use zeroize::Zeroize;
 
 mod history;
+mod owner;
 #[cfg(test)]
 pub(crate) use history::page_size_bytes;
 
@@ -4895,7 +4896,7 @@ impl Database {
                  DELETE FROM account_unbound_opening;
                  DELETE FROM system_message;
                  DELETE FROM server_echo;
-                 DELETE FROM sync_state;",
+                 DELETE FROM sync_state WHERE key NOT IN ('cache_owner', 'cache_pairing');",
             )?;
             tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
             for ty in JMAP_STATE_TYPES {

@@ -538,6 +538,65 @@ fn finish_earlier_sign_out(
     }
 }
 
+fn unlink_device(guard: &mut BridgeState) {
+    let data_dir = guard.config.data_dir.clone();
+    let _ = auth::device_identity::clear_device_id(&data_dir);
+    auth::device_identity::clear_passphrase(&data_dir);
+    aster_bridge_core::guard::pending::clear(&data_dir);
+    guard.identity.device_id = None;
+    guard.session = None;
+    guard.display_name = None;
+    guard.profile_picture = None;
+    guard.profile_color = None;
+    guard.plan_code = None;
+    guard.has_bridge_access = false;
+    guard.passwords = None;
+    guard.stop_runtime(runtime::StopReason::UserRequested);
+    crypto::envelope::forget_storage_envelope_keys();
+}
+
+fn note_pairing(guard: &BridgeState) -> Result<(), String> {
+    let device_id = guard.identity.device_id.map(|id| id.to_string()).unwrap_or_default();
+    guard.db.note_pairing(&device_id)
+}
+
+async fn prepare_storage_for(
+    guard: &mut BridgeState,
+    session: &auth::session::Session,
+) -> Result<(), String> {
+    let user_id = session.user_id.to_string();
+    let device_id = guard.identity.device_id.map(|id| id.to_string()).unwrap_or_default();
+    let addresses: Vec<String> = std::iter::once(session.email.clone())
+        .chain(session.send_identities.iter().map(|identity| identity.address.clone()))
+        .collect();
+    let db = guard.db.clone();
+    let kept = db.cache_belongs_to(&user_id, &device_id, &addresses).map_err(|e| {
+        tracing::error!("could not check whose data is stored: {}", e);
+        "user_data_not_cleared".to_string()
+    })?;
+    if !kept {
+        guard.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
+        aster_bridge_core::crypto::own_address::clear_all_learned();
+        aster_bridge_core::crypto::sender_key_directory::invalidate_all();
+        guard.session = None;
+        guard.passwords = None;
+        guard.display_name = None;
+        guard.profile_picture = None;
+        guard.profile_color = None;
+        let data_dir = guard.config.data_dir.clone();
+        if let Err(e) = db.clear_user_data_or_defer(&data_dir).await {
+            tracing::error!("stored user data was not cleared, so the sign-in was not kept: {}", e);
+            unlink_device(guard);
+            return Err("user_data_not_cleared".to_string());
+        }
+        tracing::info!("cleared stored user data for a new account");
+    }
+    if let Err(e) = db.record_cache_owner(&user_id) {
+        tracing::warn!("could not record whose data is stored: {}", e);
+    }
+    Ok(())
+}
+
 #[test]
 fn a_new_sign_in_starts_only_after_an_earlier_sign_out_is_finished() {
     let dir = tempfile::tempdir().unwrap();
@@ -639,6 +698,12 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
     guard.db.forget_openings().map_err(|e| e.to_string())?;
     if let Err(e) = auth::vault_floor::forget_all(&guard.config.data_dir) {
         tracing::warn!("the saved record of account keys was not removed: {}", e);
+    }
+    if let Some(session) = guard.session.clone() {
+        let user_id = session.read().await.user_id.to_string();
+        if let Err(e) = guard.db.record_cache_owner(&user_id) {
+            tracing::warn!("could not record whose data is stored: {}", e);
+        }
     }
     tracing::info!("bridge data reset");
     Ok(())
@@ -788,6 +853,20 @@ async fn check_setup_status(
 
     match poll {
         ops::SignInPoll::Confirmed(session) => {
+            let prepared = match note_pairing(&guard) {
+                Ok(()) => prepare_storage_for(&mut guard, &session).await,
+                Err(e) => {
+                    tracing::error!("could not note the new link: {}", e);
+                    Err("user_data_not_cleared".to_string())
+                }
+            };
+            if let Err(e) = prepared {
+                unlink_device(&mut guard);
+                guard.pending_code = None;
+                guard.pending_code_normalized = None;
+                guard.pending_expires_in = None;
+                return Err(e);
+            }
             aster_bridge_core::account_state::clear_guard_state();
             let token = session.access_token.clone();
             guard.session = Some(Arc::new(RwLock::new(*session)));
@@ -862,6 +941,9 @@ async fn check_setup_status(
             guard.pending_code_normalized = None;
             guard.pending_expires_in = None;
             aster_bridge_core::account_state::record_pending(activates_at);
+            if let Err(e) = note_pairing(&guard) {
+                tracing::warn!("could not note the new link: {}", e);
+            }
             drop(guard);
             watch_activation(app_handle.clone());
             let _ = app_handle.emit("state_updated", ());
@@ -896,6 +978,13 @@ async fn adopt_session(
         if signed_out {
             aster_bridge_core::guard::pending::clear(&data_dir);
         }
+        return;
+    }
+    if prepare_storage_for(&mut guard, &session).await.is_err() {
+        let unlinked = guard.identity.device_id.is_none();
+        drop(guard);
+        let _ = app_handle.emit(if unlinked { "session_expired" } else { "state_updated" }, ());
+        shell::refresh_tray(app_handle);
         return;
     }
     aster_bridge_core::account_state::clear_guard_state();
@@ -939,20 +1028,7 @@ async fn forget_device(app_handle: &tauri::AppHandle, generation: u64) {
     if !guard_status::SIGN_IN_GENERATION.is_current(generation) {
         return;
     }
-    let data_dir = guard.config.data_dir.clone();
-    let _ = auth::device_identity::clear_device_id(&data_dir);
-    auth::device_identity::clear_passphrase(&data_dir);
-    aster_bridge_core::guard::pending::clear(&data_dir);
-    guard.identity.device_id = None;
-    guard.session = None;
-    guard.display_name = None;
-    guard.profile_picture = None;
-    guard.profile_color = None;
-    guard.plan_code = None;
-    guard.has_bridge_access = false;
-    guard.passwords = None;
-    guard.stop_runtime(runtime::StopReason::UserRequested);
-    crypto::envelope::forget_storage_envelope_keys();
+    unlink_device(&mut guard);
     drop(guard);
     let _ = app_handle.emit("session_expired", ());
 }

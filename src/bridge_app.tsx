@@ -881,6 +881,12 @@ function SetupView({
               set_state("update_required");
               return;
             }
+            if (api.sign_in_not_kept(error)) {
+              stop_polling();
+              set_code(null);
+              set_state("error");
+              return;
+            }
             /* keep polling on transient errors */
           }
           schedule_poll();
