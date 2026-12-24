@@ -53,6 +53,8 @@ const NOT_SYNCED: &str =
     "The text of this message isn't on this computer yet. Try again in a few minutes.";
 const NOT_OPENED: &str =
     "Aster Bridge couldn't open this message. You can read it in the Aster Mail app.";
+const NOT_CHECKED: &str =
+    "Aster Bridge couldn't check this message for blocked mail. Try again.";
 const HAS_ATTACHMENT: &str = "(CASE
     WHEN COALESCE(CASE WHEN json_valid(m.raw_headers)
         THEN json_extract(m.raw_headers, '$.attachment_count') END, 0)
@@ -178,8 +180,9 @@ impl<'a> Mailbox<'a> {
 
     pub(super) fn seen(&self, message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
         let mut body = seen(message, max_bytes)?;
-        if self.blocks.hides_any_sender() {
-            let shown = quotes::without(&body.text, |line| self.blocks.names_hidden(line));
+        let hidden = self.blocks.for_quotes(&self.db, message).map_err(|_| NOT_CHECKED)?;
+        if hidden.hides_any_sender() {
+            let shown = quotes::without(&body.text, |line| hidden.names_hidden(line));
             body.omits_quotes = shown != body.text;
             body.text = shown;
         }
@@ -187,7 +190,7 @@ impl<'a> Mailbox<'a> {
     }
 
     fn matching_as_shown(&self, ids: Vec<String>, words: &str) -> Result<Vec<String>, Stop> {
-        if !self.blocks.hides_any_sender() {
+        if !self.blocks.hides_any_sender() && !self.blocks.has_places() {
             return Ok(ids);
         }
         let messages = self.db.get_cached_messages(&ids, true)?;
@@ -627,7 +630,9 @@ pub(super) fn seen(message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'
         .unwrap_or(0);
     let part = &body[..end];
     Ok(if detect_html(&meta_of(message), body) {
-        Seen::of_html(part)
+        let mut shown = Seen::of_html(part);
+        shown.unchecked |= end < body.len();
+        shown
     } else {
         Seen::plain(text::clean(part))
     })

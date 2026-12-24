@@ -428,7 +428,10 @@ async fn submission_body(
     } else if msg.attachments_state != crate::db::ATTACHMENTS_STORED {
         return Ok(body);
     }
-    let stored = ctx.db.get_message_attachments(resolved_id).unwrap_or_default();
+    let stored = ctx
+        .db
+        .get_message_attachments(resolved_id)
+        .map_err(|_| "the attachments of this message could not be read; try again later".to_string())?;
     if stored.is_empty() {
         return Ok(body);
     }
@@ -945,6 +948,10 @@ pub async fn set(
     set_if(ctx, args, created_ids_out, None, &|_| true, &AtomicBool::new(false)).await
 }
 
+fn changed_before_sending() -> Value {
+    json!({"type": "forbiddenToSend", "description": "It changed before it was sent."})
+}
+
 pub(crate) async fn set_if(
     ctx: &Arc<JmapContext>,
     args: Value,
@@ -1007,10 +1014,7 @@ pub(crate) async fn set_if(
         };
 
         if !may_send(&msg) {
-            not_created.insert(
-                creation_id.clone(),
-                json!({"type": "forbiddenToSend", "description": "It changed before it was sent."}),
-            );
+            not_created.insert(creation_id.clone(), changed_before_sending());
             continue;
         }
 
@@ -1111,6 +1115,10 @@ pub(crate) async fn set_if(
         )
         .await
         {
+            Ok(_) if !may_send(&msg) => {
+                not_created.insert(creation_id, changed_before_sending());
+                continue;
+            }
             Ok(mut b) => {
                 if let Some(envelope) = &envelope {
                     if let Err(error) = apply_envelope(&mut b, &envelope.rcpt_to) {
@@ -1174,6 +1182,10 @@ pub(crate) async fn set_if(
 
         let (body, unsealed, stored_envelope) = body;
         sealed.store(crate::smtp::server::is_sealed(&body), Ordering::Relaxed);
+        if !may_send(&msg) {
+            not_created.insert(creation_id, changed_before_sending());
+            continue;
+        }
         let mut outcome = ctx.client.send_mail(&access_token, &body).await;
         if let Err(error) = &outcome {
             if crate::crypto::internal_send::learn_self_copy_required(&ctx.session, error).await {
@@ -1187,6 +1199,10 @@ pub(crate) async fn set_if(
                 )
                 .await
                 {
+                    Ok(()) if !may_send(&msg) => {
+                        not_created.insert(creation_id, changed_before_sending());
+                        continue;
+                    }
                     Ok(()) => {
                         sealed.store(crate::smtp::server::is_sealed(&again), Ordering::Relaxed);
                         ctx.client.send_mail(&access_token, &again).await
@@ -1438,6 +1454,35 @@ mod tests {
         assert_eq!(plain, b"notes");
         assert_eq!(meta["filename"], "notes.txt");
         assert_eq!(meta["content_type"], "text/plain");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_changes_while_it_is_prepared_is_not_sent() {
+        let (ctx, account, _dir) = ctx_with_disabled_sender(false).await;
+        add_msg(&ctx, "e1");
+        for unchanged_checks in [1, 2] {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let may_send =
+                |_: &crate::db::CachedMessage| asked.fetch_add(1, Ordering::SeqCst) < unchanged_checks;
+            let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{account}")}}});
+            let sealed = AtomicBool::new(false);
+            let res = ok(set_if(&ctx, args, &mut HashMap::new(), None, &may_send, &sealed).await);
+            assert_eq!(res["notCreated"]["c1"]["type"], "forbiddenToSend", "{res}");
+            assert_eq!(res["notCreated"]["c1"]["description"], "It changed before it was sent.");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_attachments_cannot_be_read_is_not_sent() {
+        let (ctx, _account, _dir) = test_ctx();
+        add_msg(&ctx, "p1");
+        ctx.db.set_attachments_state("p1", crate::db::ATTACHMENTS_STORED).unwrap();
+        let msg = ctx.db.get_cached_message("p1").unwrap().unwrap();
+        ctx.db
+            .with_conn(|conn| conn.execute_batch("ALTER TABLE message_attachment RENAME TO elsewhere"))
+            .unwrap();
+        let body = submission_body(&ctx, &msg, "p1", "tester@aster.test".to_string(), None, None).await;
+        assert!(body.is_err(), "{body:?}");
     }
 
     #[tokio::test]

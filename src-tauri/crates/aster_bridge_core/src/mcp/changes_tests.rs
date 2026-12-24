@@ -1742,6 +1742,20 @@ async fn a_forward_says_when_hidden_text_is_left_out() {
 }
 
 #[tokio::test]
+async fn a_draft_says_when_a_quote_from_a_blocked_sender_is_not_shown() {
+    let office = office().await;
+    office.block_sender("eve@secret.test");
+    let body = "Hello\n\nOn Friday, Eve <eve@secret.test> wrote:\n> A private note";
+    office.put(Letter { id: "d1", folder: "drafts", body, ..LETTER });
+    office.addressed_to("d1", "rosa@friends.test");
+    let call = office.start("send_draft", json!({"message_id": "d1"}));
+    let question = office.reply_to_question(false, false).await.to_string();
+    assert!(question.contains("This draft quotes text that may be from blocked mail."), "{question}");
+    assert!(!question.contains("eve@secret.test") && !question.contains("A private note"), "{question}");
+    Office::finish(call).await;
+}
+
+#[tokio::test]
 async fn a_forward_says_when_a_quote_from_a_blocked_sender_is_left_out() {
     let office = office().await;
     office.block_sender("eve@secret.test");
@@ -1749,7 +1763,7 @@ async fn a_forward_says_when_a_quote_from_a_blocked_sender_is_left_out() {
     let args = json!({"message_id": "m1", "to": ["rosa@friends.test"]});
     let call = office.start("forward_message", args);
     let question = office.reply_to_question(false, false).await.to_string();
-    assert!(question.contains("Quoted text that may be from a blocked sender won't be forwarded."), "{question}");
+    assert!(question.contains("Quoted text that may be from blocked mail won't be forwarded."), "{question}");
     assert!(!question.contains("eve@secret.test") && !question.contains("A private note"), "{question}");
     Office::finish(call).await;
 }
@@ -2348,6 +2362,30 @@ async fn mail_sent_without_asking_stops_once_the_app_has_to_ask() {
 }
 
 #[tokio::test]
+async fn mail_to_someone_always_allowed_stops_once_you_undo_that() {
+    for undo in [true, false] {
+        let office = office().await;
+        people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+        office.fail_sends(503);
+        office.ok("send_mail", hello()).await;
+        office.fail_sends(0);
+        let id = office.db.outbox_list_pending().unwrap()[0].id;
+        let before = office.sent().len();
+        if undo {
+            assert!(people::forget(&office.db, &office.app_id, "rosa@friends.test").unwrap());
+        }
+        let row = try_queued(&office, id).await;
+        if undo {
+            assert_eq!((row.status.as_str(), office.sent().len()), ("failed", before));
+            let reason = row.last_error.unwrap();
+            assert!(reason.contains("didn't approve"), "{reason}");
+        } else {
+            assert_eq!(row.status, "sent");
+        }
+    }
+}
+
+#[tokio::test]
 async fn mail_you_try_again_yourself_keeps_trying_after_an_outage() {
     type Change = fn(&Office);
     let changes: [(&str, Change); 2] = [
@@ -2642,6 +2680,27 @@ async fn a_change_under_way_ends_when_the_sign_in_does() {
     assert_eq!(office.contacts().len(), 2, "{}", reply.text);
     assert!(reply.text.contains("Deleted 1 of 3"), "{}", reply.text);
     assert!(reply.text.contains(SIGN_IN_AGAIN), "{}", reply.text);
+    let logged = activity::since(&office.db, 0, 0, 50).unwrap();
+    assert!(!logged.is_empty(), "finished work stays in the activity log");
+}
+
+#[tokio::test]
+async fn nothing_is_logged_for_an_account_that_was_removed_meanwhile() {
+    let office = office().await;
+    for id in ["c1", "c2"] {
+        office.contact(id, json!({"first_name": id, "last_name": "", "emails": []}));
+    }
+    let signed_in = office.signed_in.clone();
+    let db = office.db.clone();
+    *office.backend.after_change.lock().unwrap() = Some(Box::new(move || {
+        signed_in.store(false, Ordering::SeqCst);
+        db.clear_all_user_data().unwrap();
+        signed_in.store(true, Ordering::SeqCst);
+    }));
+    let call = office.start("delete_contacts", json!({"contact_ids": ["c1", "c2"]}));
+    office.reply_to_question(true, false).await;
+    Office::finish(call).await;
+    assert_eq!(activity::since(&office.db, 0, 0, 50).unwrap().len(), 0);
 }
 
 #[tokio::test]

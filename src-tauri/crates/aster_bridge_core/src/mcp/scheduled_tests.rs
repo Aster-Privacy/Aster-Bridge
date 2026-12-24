@@ -179,12 +179,175 @@ async fn only_so_many_can_wait() {
     let office = office().await;
     office.mode(Mode::Automatic);
     office.wrote_to_rosa();
-    approved_rows(&office, 50);
+    waiting_rows(&office, 50, true);
     let text = office.refused("schedule_mail", later()).await;
     assert!(text.contains("50"), "{text}");
 }
 
-fn approved_rows(office: &Office, count: usize) {
+#[tokio::test]
+async fn many_emails_scheduled_for_the_same_time_need_your_approval() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    waiting_rows(&office, 24, false);
+    office.ok("schedule_mail", later()).await;
+    let mut next = later();
+    next["subject"] = json!("One more");
+    let call = office.start("schedule_mail", next.clone());
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    next["subject"] = json!("Another");
+    office.ok("schedule_mail", next).await;
+}
+
+#[tokio::test]
+async fn a_yes_to_one_email_does_not_cover_the_others_at_that_time() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    waiting_rows(&office, 25, false);
+    let call = office.start("schedule_mail", with(later(), "to", json!(["new@elsewhere.test"])));
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    let call = office.start("schedule_mail", later());
+    let question = office.reply_to_question(false, false).await;
+    assert!(question.to_string().contains("Many emails in a short time"), "{question}");
+    assert!(Office::finish(call).await.failed);
+}
+
+fn change_rows(office: &Office, change: &str) {
+    office.db.with_conn(|conn| conn.execute_batch(change)).unwrap();
+}
+
+#[tokio::test]
+async fn emails_about_to_go_out_count_when_an_app_sends_more() {
+    for (due_in, asks) in [(60, true), (3600, false)] {
+        let office = office().await;
+        office.mode(Mode::Automatic);
+        office.wrote_to_rosa();
+        waiting_rows(&office, 25, false);
+        change_rows(&office, &format!("UPDATE mcp_scheduled SET due_at = {}", NOW + due_in));
+        let mail = json!({"to": ["rosa@friends.test"], "subject": "Now", "body": "Hi"});
+        if asks {
+            let call = office.start("send_mail", mail.clone());
+            let question = office.reply_to_question(true, false).await.to_string();
+            assert!(question.contains("Many emails in a short time"), "{question}");
+            assert!(!Office::finish(call).await.failed);
+        }
+        office.ok("send_mail", with(mail, "subject", json!("Next"))).await;
+    }
+}
+
+#[tokio::test]
+async fn emails_sent_right_away_count_when_an_app_schedules_more_for_soon() {
+    for (minutes, asks) in [(5, true), (60, false)] {
+        let office = office().await;
+        office.mode(Mode::Automatic);
+        office.wrote_to_rosa();
+        waiting_rows(&office, 13, false);
+        change_rows(&office, &format!("UPDATE mcp_scheduled SET due_at = {}", NOW + minutes * 60));
+        for number in 0..12 {
+            let mail = json!({"to": ["rosa@friends.test"], "subject": format!("Now {number}"), "body": "Hi"});
+            office.ok("send_mail", mail).await;
+        }
+        let due = chrono::DateTime::from_timestamp(NOW + minutes * 60, 0).unwrap();
+        let time = with(later(), "send_at", json!(due.format("%Y-%m-%dT%H:%M").to_string()));
+        let soon = with(time, "time_zone", json!("UTC"));
+        if asks {
+            let call = office.start("schedule_mail", soon);
+            let question = office.reply_to_question(false, false).await.to_string();
+            assert!(question.contains("Many emails in a short time"), "{question}");
+            assert!(Office::finish(call).await.failed);
+        } else {
+            office.ok("schedule_mail", soon).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_yes_between_two_groups_covers_the_next_ones_once() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    waiting_rows(&office, 25, false);
+    change_rows(&office, "UPDATE mcp_scheduled SET id = 'early' || id, due_at = due_at - 600");
+    waiting_rows(&office, 25, false);
+    change_rows(&office, "UPDATE mcp_scheduled SET due_at = due_at + 600 WHERE id NOT LIKE 'early%'");
+    change_rows(&office, "UPDATE mcp_scheduled SET state = 'sent', finished_at = 1766000000");
+    let call = office.start("schedule_mail", later());
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    let early = with(later(), "send_at", json!("2025-12-18T08:50"));
+    for number in 0..25 {
+        office.ok("schedule_mail", with(early.clone(), "subject", json!(format!("Early {number}")))).await;
+    }
+    change_rows(&office, "UPDATE mcp_activity SET at = at - 700");
+    let call = office.start("schedule_mail", with(later(), "send_at", json!("2025-12-18T09:10")));
+    let question = office.reply_to_question(false, false).await.to_string();
+    assert!(question.contains("Many emails in a short time"), "{question}");
+    assert!(Office::finish(call).await.failed);
+}
+
+#[tokio::test]
+async fn a_yes_to_many_emails_counts_when_an_older_one_moved() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    let first = with(with(later(), "send_at", json!("2025-12-18T12:00")), "subject", json!("First"));
+    office.ok("schedule_mail", first).await;
+    let id: String = office
+        .db
+        .with_conn(|conn| conn.query_row("SELECT id FROM mcp_scheduled", [], |row| row.get(0)))
+        .unwrap();
+    waiting_rows(&office, 25, false);
+    let args = json!({"scheduled_id": id, "send_at": "2025-12-18T09:00", "time_zone": "Europe/Berlin"});
+    let call = office.start("change_scheduled_time", args);
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    office.ok("schedule_mail", later()).await;
+}
+
+#[tokio::test]
+async fn emails_moved_to_the_same_time_count_after_a_yes() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    waiting_rows(&office, 25, false);
+    let call = office.start("schedule_mail", later());
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    for time in ["2025-12-18T12:00", "2025-12-18T09:00"] {
+        for number in 0..25 {
+            let args = json!({"scheduled_id": format!("row{number}"), "send_at": time, "time_zone": "Europe/Berlin"});
+            office.ok("change_scheduled_time", args).await;
+        }
+        office
+            .db
+            .with_conn(|conn| conn.execute("UPDATE mcp_activity SET at = at - 700", []))
+            .unwrap();
+    }
+    change_rows(&office, "UPDATE mcp_scheduled SET state = 'sent', finished_at = 1766000000");
+    for number in 0..25 {
+        office.ok("schedule_mail", with(later(), "subject", json!(format!("Next {number}")))).await;
+    }
+    change_rows(&office, "UPDATE mcp_activity SET at = at - 700");
+    let call = office.start("schedule_mail", with(later(), "subject", json!("One more")));
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+}
+
+#[tokio::test]
+async fn emails_scheduled_for_other_times_do_not_add_up() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    waiting_rows(&office, 25, false);
+    let mut args = later();
+    args["send_at"] = json!("2025-12-18T10:00");
+    office.ok("schedule_mail", args).await;
+}
+
+fn waiting_rows(office: &Office, count: usize, approved: bool) {
     for number in 0..count {
         let raw = format!(
             "Message-ID: <row{number}@aster.test>\r\nFrom: maya@aster.test\r\nTo: rosa@friends.test\r\n\
@@ -196,7 +359,7 @@ fn approved_rows(office: &Office, count: usize) {
                 conn.execute(
                     "INSERT INTO mcp_scheduled
                         (id, app_id, letter, raw, zone, due_at, approved, named_hidden, state)
-                     VALUES (?1, ?2, ?3, ?5, 'UTC', ?4, 1, 0, 'waiting')",
+                     VALUES (?1, ?2, ?3, ?5, 'UTC', ?4, ?6, 0, 'waiting')",
                     rusqlite::params![
                         format!("row{number}"),
                         office.app_id,
@@ -204,7 +367,8 @@ fn approved_rows(office: &Office, count: usize) {
                                "subject": number.to_string(), "body": "Hi", "answers": null})
                         .to_string(),
                         DUE,
-                        raw.as_bytes()
+                        raw.as_bytes(),
+                        approved
                     ],
                 )
             })
@@ -443,7 +607,7 @@ async fn the_loop_sends_what_is_due_and_stops_with_bridge() {
 #[tokio::test]
 async fn a_long_pause_between_two_emails_stops_the_second() {
     let office = office().await;
-    approved_rows(&office, 2);
+    waiting_rows(&office, 2, true);
     let clock = || if office.sent().is_empty() { DUE } else { DUE + 3600 };
     scheduled::send_due(&office.ctx, &clock, &|| true).await;
     assert_eq!(office.sent().len(), 1);
@@ -468,7 +632,7 @@ async fn an_accepted_mention_of_a_blocked_sender_lasts_until_the_blocks_change()
 #[tokio::test]
 async fn an_older_entry_is_checked_against_the_blocks() {
     let office = office().await;
-    approved_rows(&office, 1);
+    waiting_rows(&office, 1, true);
     office
         .db
         .with_conn(|conn| conn.execute("UPDATE mcp_scheduled SET named_hidden = 1", []))

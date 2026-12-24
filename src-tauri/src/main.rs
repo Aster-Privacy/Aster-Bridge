@@ -34,6 +34,7 @@ mod webkit_sandbox;
 use aster_bridge_core::{api_client, auth, cert_trust, config, crypto, data_owner, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
 
 use aster_bridge_core::mcp::documents;
+use aster_bridge_core::mcp::relay::note_plan;
 use aster_bridge_core::mcp::requests::Waiting;
 use aster_bridge_core::mcp::setup::{known_apps, KnownApp, Places};
 
@@ -367,6 +368,10 @@ async fn retry_restore(app_handle: tauri::AppHandle, state: State<'_, AppState>)
     Ok(true)
 }
 
+fn is_current<T>(current: &Option<Arc<T>>, used: &Arc<T>) -> bool {
+    current.as_ref().is_some_and(|current| Arc::ptr_eq(current, used))
+}
+
 static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 
 fn show_requests() -> impl Fn(Vec<Waiting>) + Send + 'static {
@@ -385,7 +390,7 @@ fn show_requests() -> impl Fn(Vec<Waiting>) + Send + 'static {
                 .notification()
                 .builder()
                 .title(format!("{} is asking first", request.app))
-                .body(request.preview.title.clone())
+                .body(ai_apps::notice(&request.preview.title, cfg!(target_os = "linux")))
                 .show();
             shell::show_main_window(app);
         }
@@ -587,11 +592,15 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
     if guard.running() {
         return Ok(());
     }
+    if !is_current(&guard.session, &session) {
+        return Err(runtime::StartError::NotSignedIn);
+    }
     let grant = match plan_result {
         Ok(grant) => {
             guard.has_bridge_access = true;
             guard.plan_code = Some(grant.plan_code().to_string());
             guard.plan_info_loaded = true;
+            note_plan(&guard.config.data_dir, true);
             grant
         }
         Err(e) => {
@@ -601,17 +610,11 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
                     guard.plan_code = plan_code.clone();
                 }
                 guard.plan_info_loaded = true;
+                note_plan(&guard.config.data_dir, false);
             }
             return Err(e);
         }
     };
-    if !guard
-        .session
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, &session))
-    {
-        return Err(runtime::StartError::NotSignedIn);
-    }
     let device_id = guard
         .identity
         .device_id
@@ -701,6 +704,7 @@ fn finish_earlier_sign_out(
 
 fn unlink_device(guard: &mut BridgeState) {
     let data_dir = guard.config.data_dir.clone();
+    note_plan(&data_dir, true);
     let _ = auth::device_identity::clear_device_id(&data_dir);
     auth::device_identity::clear_passphrase(&data_dir);
     aster_bridge_core::guard::pending::clear(&data_dir);
@@ -1064,6 +1068,7 @@ async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> R
 
     let data_dir = guard.config.data_dir.clone();
     let cleared = clear_signed_out_storage(&guard.db, &data_dir).await;
+    note_plan(&data_dir, true);
     aster_bridge_core::account_state::clear_guard_state();
     auth::device_identity::clear_identity(&data_dir);
     auth::device_identity::clear_passphrase(&data_dir);
@@ -1133,9 +1138,13 @@ async fn refresh_plan_info(state: State<'_, AppState>) -> Result<(), String> {
     let plan_info = plan_result.map_err(|e| e.to_string())?;
 
     let mut guard = state.0.lock().await;
+    if !is_current(&guard.session, &session_arc) {
+        return Err("not authenticated".to_string());
+    }
     guard.has_bridge_access = plan_info.has_bridge_access;
     guard.plan_code = Some(plan_info.plan_code);
     guard.plan_info_loaded = true;
+    note_plan(&guard.config.data_dir, guard.has_bridge_access);
 
     Ok(())
 }
@@ -2858,8 +2867,11 @@ impl aster_bridge_core::events::BridgeEvents for TauriEvents {
             let state: State<AppState> = handle.state();
             {
                 let mut guard = state.0.lock().await;
-                guard.has_bridge_access = false;
-                guard.plan_info_loaded = true;
+                if guard.session.is_some() {
+                    guard.has_bridge_access = false;
+                    guard.plan_info_loaded = true;
+                    note_plan(&guard.config.data_dir, false);
+                }
                 guard.stop_runtime(runtime::StopReason::AccessRevoked);
             }
             shell::refresh_tray(&handle);

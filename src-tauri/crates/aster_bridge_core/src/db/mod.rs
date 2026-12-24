@@ -1159,6 +1159,7 @@ pub struct Database {
     pub(crate) tag_lock: tokio::sync::Mutex<()>,
     pub(crate) sending_lock: tokio::sync::Mutex<()>,
     pub(crate) tag_writes: std::sync::atomic::AtomicU64,
+    clears: std::sync::atomic::AtomicU64,
     append_pins: Mutex<HashMap<String, AppendPin>>,
     append_pin_sweep_len: std::sync::atomic::AtomicUsize,
     sync_passes: Mutex<Vec<std::time::Instant>>,
@@ -1249,6 +1250,7 @@ impl Database {
             tag_lock: tokio::sync::Mutex::new(()),
             sending_lock: tokio::sync::Mutex::new(()),
             tag_writes: std::sync::atomic::AtomicU64::new(0),
+            clears: std::sync::atomic::AtomicU64::new(0),
             append_pins: Mutex::new(HashMap::new()),
             append_pin_sweep_len: std::sync::atomic::AtomicUsize::new(APPEND_PIN_SWEEP_LEN),
             sync_passes: Mutex::new(Vec::new()),
@@ -1668,6 +1670,7 @@ impl Database {
         let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN answered_in TEXT", []);
         let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN covers_burst INTEGER NOT NULL DEFAULT 0", []);
         let _ = conn.execute("ALTER TABLE mcp_scheduled ADD COLUMN accepted_blocks TEXT", []);
+        let _ = conn.execute("ALTER TABLE mcp_scheduled ADD COLUMN covers_next INTEGER NOT NULL DEFAULT 0", []);
 
         conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
@@ -2802,6 +2805,10 @@ fn sanitize_fts_query(input: &str) -> String {
 }
 
 impl Database {
+
+    pub(crate) fn clears(&self) -> u64 {
+        self.clears.load(std::sync::atomic::Ordering::SeqCst)
+    }
 
     pub fn with_conn<F, R>(&self, f: F) -> Result<R, String>
     where
@@ -5900,7 +5907,9 @@ impl Database {
             }
             tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
             tx.execute_batch("INSERT INTO message_fts(message_fts) VALUES('optimize');")?;
-            tx.commit()
+            tx.commit()?;
+            self.clears.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         });
         self.app_password_cache.clear();
         {

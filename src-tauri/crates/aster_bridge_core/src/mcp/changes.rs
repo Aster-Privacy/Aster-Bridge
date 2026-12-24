@@ -463,7 +463,7 @@ pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
     let from = chosen
         .or_else(|| first_own(desk.own, &sender))
         .unwrap_or_else(|| desk.own.default.clone());
-    let body = mail::seen(&draft, usize::MAX).or_else(explain)?;
+    let body = desk.mailbox.seen(&draft, usize::MAX).or_else(explain)?;
     let files = files_on(desk.db, &id, true)?;
     let content = if files.is_empty() { MailContent::Written } else { MailContent::WithFiles };
     let shown = Shown {
@@ -479,6 +479,7 @@ pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
     let mut preview = preview(desk, shown)?;
     preview.fields.extend(notes_on([
         (body.hides_text, "This draft has hidden text that isn't shown here."),
+        (body.omits_quotes, "This draft quotes text that may be from blocked mail. That text isn't shown here."),
         (body.unchecked, "The styles in this draft are too complex to check for hidden text."),
     ]));
     Ok(Plan {
@@ -624,7 +625,7 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
     let mut preview = letter_preview(desk, "Forward an email", &letter, names_of(&files))?;
     preview.fields.extend(notes_on([
         (quoted.hides_text, "This email has hidden text that won't be forwarded."),
-        (quoted.omits_quotes, "Quoted text that may be from a blocked sender won't be forwarded."),
+        (quoted.omits_quotes, "Quoted text that may be from blocked mail won't be forwarded."),
         (quoted.unchecked, "The styles in this email are too complex to check for hidden text."),
     ]));
     Ok(Plan {
@@ -1246,6 +1247,13 @@ async fn read_file(
 ) -> Result<Answer, Stop> {
     let wanted = std::slice::from_ref(wanted);
     let (found, blocks) = allowed_files(ctx, app_id, wanted, may_go_on).await?;
+    let hidden = match wanted.first() {
+        Some(file) => {
+            let message = Mailbox::open(&ctx.db, &blocks).message(&file.message)?;
+            blocks.for_quotes(&ctx.db, &message)?
+        }
+        None => BlockSet::default(),
+    };
     working(move || {
         let Some(file) = found.first() else {
             return explain("The attachments on this message changed. Try again.");
@@ -1283,8 +1291,8 @@ async fn read_file(
                 "{name} is a kind of file that can't be read here. To put it in the user's Downloads folder, use save_attachment."
             ));
         };
-        if blocks.hides_any_sender() {
-            whole = quotes::without(&whole, |line| blocks.names_hidden(line));
+        if hidden.hides_any_sender() {
+            whole = quotes::without(&whole, |line| hidden.names_hidden(line));
         }
         let (part, next) = text::page(&whole, start, mail::PART_CHARS);
         let mut shown = format!("{}{notes}", mail::as_information("file", &format!("File: {name}\n{part}")));
@@ -1578,9 +1586,7 @@ async fn send_saved(
     let send_id = smtp::send_idempotency_key(ready.as_bytes(), None, &[id.to_string()]);
     let sealed = AtomicBool::new(false);
     let still_wanted = |draft: &CachedMessage| {
-        may_go_on()
-            && is_version(&ctx.db, draft, version)
-            && version_of(&ctx.db, draft).is_ok_and(|now| now == ready)
+        may_go_on() && is_version(&ctx.db, draft, version) && is_version(&ctx.db, draft, &ready)
     };
     let result = submission::set_if(ctx, args, &mut HashMap::new(), Some(&send_id), &still_wanted, &sealed)
         .await

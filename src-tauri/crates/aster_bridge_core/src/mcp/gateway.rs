@@ -53,7 +53,7 @@ use super::senders::{self, SenderBlocks};
 use super::text;
 use super::unsubscribe;
 use super::vacation::{self, Reply as VacationReply};
-use crate::auth::session::refresh_send_identities_if_older_than;
+use crate::auth::session::{refresh_send_identities_if_older_than, Session};
 use crate::calendar::codec_ics::IcsCodec;
 use crate::calendar::store::CalendarStore;
 use crate::dav::store::{ContactEntry, ContactsStore};
@@ -142,6 +142,7 @@ pub struct Gateway {
     calendar: CalendarStore,
     stopped: watch::Receiver<Option<StopReason>>,
     is_signed_in: SignedIn,
+    clears: u64,
     shutdown: ConnectionShutdown,
     requests: Requests,
     turns: Mutex<()>,
@@ -236,6 +237,7 @@ impl Gateway {
         Gateway {
             contacts: ContactsStore::new(ctx.client.clone(), ctx.session.clone()),
             calendar: CalendarStore::new(ctx.client.clone(), ctx.session.clone(), Arc::new(IcsCodec)),
+            clears: ctx.db.clears(),
             ctx,
             stopped,
             is_signed_in,
@@ -724,7 +726,10 @@ impl Gateway {
                 );
                 return Err(refuse(reply, 0, Outcome::Failed));
             }
-            let pace = activity::pace(db, &app.id, plan.action, plan.items, now).map_err(trouble)?;
+            let mut pace = activity::pace(db, &app.id, plan.action, plan.items, now).map_err(trouble)?;
+            if let (Pace::Usual, Job::Schedule(booking)) = (pace, &plan.job) {
+                pace = booking.pace(db).map_err(trouble)?;
+            }
             match decide(&app.access, plan.action, pace) {
                 Decision::Allow => Ok(Considered::Ready(app, plan, considered_under)),
                 Decision::Ask(reason) => Ok(Considered::Ask(app, plan, reason)),
@@ -859,9 +864,12 @@ impl Gateway {
         blocks: InForce,
         approved: Option<Approval>,
     ) -> Reply {
-        let needs_automatic = approved.is_none() && plan.action.sends_to() == Some(Recipients::AllKnown);
+        let needs_automatic = approved.is_none() && plan.action.sends_to().is_some();
         match &mut plan.job {
-            Job::Schedule(booking) => booking.approved = approved.is_some(),
+            Job::Schedule(booking) => {
+                booking.approved = approved.is_some();
+                booking.covers_burst = approved.as_ref().is_some_and(|approval| approval.covers_burst);
+            }
             Job::Send { needs_automatic: needs, .. } => *needs = needs_automatic,
             Job::Invite(mailing) => mailing.needs_automatic = needs_automatic,
             _ => {}
@@ -948,8 +956,9 @@ impl Gateway {
     ) {
         let answered_in = self.requests.answered_in(id);
         let db = self.ctx.db.clone();
+        let clears = self.clears;
         let noted = tokio::task::spawn_blocking(move || {
-            activity::record_result(&db, &app, action, ended, answered_in, clock.now())
+            activity::record_result(&db, &app, action, ended, answered_in, clock.now(), clears)
         })
         .await
         .unwrap_or_else(|error| Err(error.to_string()));
@@ -1215,7 +1224,10 @@ fn invites(offer: Offer) -> Offer {
 }
 
 pub(super) async fn own_of(ctx: &JmapContext) -> Own {
-    let session = ctx.session.read().await;
+    own_in(&*ctx.session.read().await)
+}
+
+pub(crate) fn own_in(session: &Session) -> Own {
     let mut addresses = vec![session.email.to_string()];
     for identity in &session.send_identities {
         let known = addresses

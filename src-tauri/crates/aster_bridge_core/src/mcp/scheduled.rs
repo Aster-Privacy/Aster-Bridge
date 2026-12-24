@@ -24,7 +24,7 @@ use std::time::Duration;
 
 use chrono::{DateTime, LocalResult, NaiveDateTime, TimeZone, Utc};
 use chrono_tz::Tz;
-use rusqlite::{params, Row};
+use rusqlite::{params, Connection, OptionalExtension, Row};
 use tokio::sync::watch;
 
 use super::activity::{self, Outcome};
@@ -95,12 +95,61 @@ impl State {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct Booking {
     pub approved: bool,
+    pub covers_burst: bool,
     app_id: String,
     moves: Option<String>,
     letter: Letter,
     due_at: i64,
     zone: Tz,
     accepted_blocks: Option<String>,
+}
+
+impl Booking {
+    fn near(&self) -> (i64, i64) {
+        (self.due_at - activity::BURST_SECONDS, self.due_at + activity::BURST_SECONDS)
+    }
+
+    fn is_crowded(&self, conn: &Connection) -> rusqlite::Result<bool> {
+        let near = self.near();
+        let moved = self.moves.as_deref().unwrap_or_default();
+        let waiting: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM mcp_scheduled
+             WHERE app_id = ?1 AND due_at BETWEEN ?2 AND ?3 AND approved = 0 AND id <> ?4",
+            params![self.app_id, near.0, near.1, moved],
+            |row| row.get(0),
+        )?;
+        let sent_right_away: i64 = conn.query_row(
+            "WITH yes AS (SELECT COALESCE(MAX(seq), 0) AS seq, COALESCE(MAX(at), 0) AS at
+                          FROM mcp_activity WHERE app_id = ?1 AND covers_burst = 1)
+             SELECT (SELECT COALESCE(SUM(CASE outcome WHEN 'failed' THEN items ELSE MAX(items, 1) END), 0)
+                     FROM mcp_activity
+                     WHERE app_id = ?1 AND at >= ?2 AND action = 'send_mail'
+                       AND outcome IN ('done', 'approved', 'failed') AND seq > (SELECT seq FROM yes))
+                  - (SELECT COUNT(*) FROM mcp_scheduled
+                     WHERE app_id = ?1 AND state = 'sent' AND finished_at >= MAX(?2, (SELECT at FROM yes)))",
+            params![self.app_id, near.0],
+            |row| row.get(0),
+        )?;
+        Ok(waiting + sent_right_away.max(0) >= activity::BURST_SENDS)
+    }
+
+    fn covered_by(&self, conn: &Connection) -> rusqlite::Result<Option<String>> {
+        let near = self.near();
+        let moved = self.moves.as_deref().unwrap_or_default();
+        conn.query_row(
+            "SELECT id FROM mcp_scheduled
+             WHERE app_id = ?1 AND due_at BETWEEN ?2 AND ?3 AND covers_next > 0 AND id <> ?4
+             ORDER BY covers_next, id LIMIT 1",
+            params![self.app_id, near.0, near.1, moved],
+            |row| row.get(0),
+        )
+        .optional()
+    }
+
+    pub fn pace(&self, db: &Database) -> Result<Pace, String> {
+        let must_ask = db.with_conn(|conn| Ok(self.is_crowded(conn)? && self.covered_by(conn)?.is_none()))?;
+        Ok(if must_ask { Pace::Unusual } else { Pace::Usual })
+    }
 }
 
 struct Entry {
@@ -308,6 +357,7 @@ pub(super) fn schedule_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Sto
     let accepted_blocks = names_hidden(desk.blocks, &letter).then(|| desk.blocks.sender_fingerprint());
     let booking = Booking {
         approved: false,
+        covers_burst: false,
         app_id: desk.app_id.to_string(),
         moves: None,
         letter,
@@ -348,6 +398,7 @@ pub(super) fn change_scheduled_time(desk: &Desk<'_>, mut args: Args) -> Result<P
     finished(args)?;
     let booking = Booking {
         approved: false,
+        covers_burst: false,
         app_id: entry.app_id,
         moves: Some(entry.id),
         letter: entry.letter,
@@ -420,25 +471,19 @@ fn described(entry: &Entry) -> String {
     lines.join("\n")
 }
 
-pub(super) fn book(
-    db: &Database,
-    booking: &Booking,
-    may_go_on: &(dyn Fn() -> bool + Send + Sync),
-) -> Result<Answer, Stop> {
-    let id = booking.moves.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
-    let letter = serde_json::to_string(&booking.letter).map_err(|error| Stop::Broken(error.to_string()))?;
-    let raw = booking.letter.to_send(&id, booking.due_at, &[]);
+fn save(conn: &Connection, booking: &Booking, id: &str, letter: &str, raw: &[u8]) -> rusqlite::Result<usize> {
     let zone = booking.zone.to_string();
-    changes::still_allowed(may_go_on)?;
-    let saved = db.with_conn(|conn| match &booking.moves {
+    let covers_next = if booking.covers_burst { activity::BURST_SENDS } else { 0 };
+    match &booking.moves {
         Some(id) => conn.execute(
-            "UPDATE mcp_scheduled SET raw = ?3, due_at = ?4, zone = ?5, approved = ?6
+            "UPDATE mcp_scheduled SET raw = ?3, due_at = ?4, zone = ?5, approved = ?6, covers_next = ?7
              WHERE id = ?1 AND app_id = ?2 AND state = 'waiting'",
-            params![id, booking.app_id, raw, booking.due_at, zone, booking.approved],
+            params![id, booking.app_id, raw, booking.due_at, zone, booking.approved, covers_next],
         ),
         None => conn.execute(
-            "INSERT INTO mcp_scheduled (id, app_id, letter, raw, due_at, zone, approved, named_hidden, accepted_blocks, state)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 'waiting')",
+            "INSERT INTO mcp_scheduled (id, app_id, letter, raw, due_at, zone, approved, named_hidden, accepted_blocks,
+                 covers_next, state)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 'waiting')",
             params![
                 id,
                 booking.app_id,
@@ -448,9 +493,34 @@ pub(super) fn book(
                 zone,
                 booking.approved,
                 booking.accepted_blocks.is_some(),
-                booking.accepted_blocks
+                booking.accepted_blocks,
+                covers_next
             ],
         ),
+    }
+}
+
+pub(super) fn book(
+    db: &Database,
+    booking: &Booking,
+    may_go_on: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<Answer, Stop> {
+    let id = booking.moves.clone().unwrap_or_else(|| uuid::Uuid::new_v4().to_string());
+    let letter = serde_json::to_string(&booking.letter).map_err(|error| Stop::Broken(error.to_string()))?;
+    let raw = booking.letter.to_send(&id, booking.due_at, &[]);
+    changes::still_allowed(may_go_on)?;
+    let saved = db.with_conn(|conn| {
+        let change = conn.unchecked_transaction()?;
+        let covered_by = match !booking.approved && booking.is_crowded(&change)? {
+            true => booking.covered_by(&change)?,
+            false => None,
+        };
+        let saved = save(&change, booking, &id, &letter, &raw)?;
+        if let Some(earlier) = covered_by.filter(|_| saved > 0) {
+            change.execute("UPDATE mcp_scheduled SET covers_next = covers_next - 1 WHERE id = ?1", [earlier])?;
+        }
+        change.commit()?;
+        Ok(saved)
     })?;
     if saved == 0 {
         return explain("The time wasn't changed, because that email isn't waiting anymore.");

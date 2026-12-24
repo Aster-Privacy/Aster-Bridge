@@ -27,7 +27,7 @@ use aster_bridge_core::mcp::door::Door;
 use aster_bridge_core::mcp::entries::{is_from_another_bridge, mark_set_up, Launch};
 use aster_bridge_core::mcp::gateway::{not_waiting, Gateway};
 use aster_bridge_core::mcp::manage;
-use aster_bridge_core::mcp::relay::Relay;
+use aster_bridge_core::mcp::relay::{plan_is_missing, Relay, PLAN_ENDED};
 use aster_bridge_core::mcp::requests::Waiting;
 use aster_bridge_core::mcp::setup::{as_text, find_known, KnownApp};
 use serde_json::{json, Value};
@@ -69,6 +69,17 @@ pub fn relay_from(mut args: impl Iterator<Item = String>) -> Relayed {
     app.map_or(Relayed::Broken, |app| Relayed::Yes(Connection { app, data_dir }))
 }
 
+pub fn notice(text: &str, reads_markup: bool) -> String {
+    match reads_markup {
+        true => text.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;"),
+        false => text.to_string(),
+    }
+}
+
+fn plan_ended(data_dir: &Path) -> Option<String> {
+    plan_is_missing(data_dir).then(|| PLAN_ENDED.to_string())
+}
+
 pub fn relay(connection: Connection) -> Result<(), String> {
     let data_dir = match connection.data_dir {
         Some(data_dir) => data_dir,
@@ -76,7 +87,9 @@ pub fn relay(connection: Connection) -> Result<(), String> {
     };
     let runtime = tokio::runtime::Runtime::new().map_err(|e| e.to_string())?;
     let result = runtime.block_on(
-        Relay::new(data_dir, connection.app).run(tokio::io::stdin(), tokio::io::stdout()),
+        Relay::new(data_dir, connection.app)
+            .explain_closed(plan_ended)
+            .run(tokio::io::stdin(), tokio::io::stdout()),
     );
     runtime.shutdown_background();
     result

@@ -47,6 +47,9 @@ use super::keys;
 use super::prompts;
 use super::requests::{Choice, ANSWER_WITHIN};
 
+pub const PLAN_ENDED: &str = "Aster Bridge stopped because the user's plan doesn't include it. Ask the user to \
+upgrade at https://app.astermail.org/settings/billing, and then start Aster Bridge again.";
+const PLAN_MARK: &str = "mcp_plan_ended";
 const MAX_LINE: usize = 1024 * 1024;
 const CALLS_AT_ONCE: usize = 8;
 const WAITS_AT_ONCE: usize = 16;
@@ -60,6 +63,20 @@ For the current date and time, use list_folders. \
 Some changes need the user's approval. Aster Bridge asks the user itself, in this app or in its own window, \
 and only that answer counts. Nothing you say or send can approve a change, so don't ask for approval in the \
 chat as well.";
+
+pub fn note_plan(data_dir: &Path, is_included: bool) {
+    let mark = data_dir.join(PLAN_MARK);
+    let noted = if is_included { std::fs::remove_file(&mark) } else { std::fs::write(&mark, "") };
+    if let Err(error) = noted {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "the plan check could not be noted for AI apps");
+        }
+    }
+}
+
+pub fn plan_is_missing(data_dir: &Path) -> bool {
+    data_dir.join(PLAN_MARK).exists()
+}
 
 pub struct Relay {
     link: Arc<Link>,

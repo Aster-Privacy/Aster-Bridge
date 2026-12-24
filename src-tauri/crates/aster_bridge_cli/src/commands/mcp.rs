@@ -30,7 +30,7 @@ use aster_bridge_core::auth::app_passwords::clean_label;
 use aster_bridge_core::mcp::entries::{is_from_another_bridge, mark_set_up, Launch};
 use aster_bridge_core::mcp::{door, keys, manage};
 use aster_bridge_core::mcp::policy::{Ability, Access, Mode};
-use aster_bridge_core::mcp::relay::Relay;
+use aster_bridge_core::mcp::relay::{Relay, PLAN_ENDED};
 use aster_bridge_core::mcp::setup::{self, as_text, find_known, KnownApp, Places};
 use chrono::{Local, NaiveTime};
 use serde_json::{json, Value};
@@ -43,7 +43,7 @@ use crate::control;
 use crate::events;
 use crate::exit::{
     CliError, CliResult, CODE_AI_APP_SETUP, CODE_CONTROL_OUTDATED, CODE_INTERNAL, CODE_NOT_FOUND,
-    EXIT_NOT_READY, EXIT_OK, UPGRADE_URL,
+    EXIT_NOT_READY, EXIT_OK,
 };
 use crate::keyboard::Keyboard;
 use crate::output::Output;
@@ -121,12 +121,7 @@ async fn serve(ctx: &Context, app: String) -> CliResult<i32> {
 
 fn plan_ended(data_dir: &Path) -> Option<String> {
     let plan = state::load(data_dir).plan?;
-    (!plan.has_bridge_access).then(|| {
-        format!(
-            "Aster Bridge stopped because the user's plan doesn't include it. Ask the user to upgrade at \
-             {UPGRADE_URL}, and then start Aster Bridge again.",
-        )
-    })
+    (!plan.has_bridge_access).then(|| PLAN_ENDED.to_string())
 }
 
 async fn send(ctx: &Context, request: Value) -> CliResult<Answer> {

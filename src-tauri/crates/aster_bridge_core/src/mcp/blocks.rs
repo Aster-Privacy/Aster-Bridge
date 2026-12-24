@@ -24,7 +24,7 @@ use rusqlite::{params, params_from_iter, Connection};
 use sha2::{Digest, Sha256};
 
 use super::text::is_invisible;
-use crate::db::Database;
+use crate::db::{CachedMessage, Database};
 use crate::folders::LABEL_PREFIX;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -48,6 +48,7 @@ pub struct BlockSet {
     addresses: HashSet<String>,
     domains: HashSet<String>,
     codes: bool,
+    every_quote: bool,
 }
 
 const HIDES_CODES: &str = "hides_codes";
@@ -773,7 +774,7 @@ impl BlockSet {
     }
 
     pub(super) fn hides_any_sender(&self) -> bool {
-        !self.addresses.is_empty() || !self.domains.is_empty()
+        self.every_quote || !self.addresses.is_empty() || !self.domains.is_empty()
     }
 
     pub(super) fn sender_fingerprint(&self) -> String {
@@ -786,11 +787,54 @@ impl BlockSet {
         format!("{:x}", Sha256::digest(senders.to_string()))
     }
 
+    pub(super) fn for_quotes(&self, db: &Database, message: &CachedMessage) -> Result<Self, String> {
+        let mut set = Self {
+            addresses: self.addresses.clone(),
+            domains: self.domains.clone(),
+            ..Self::default()
+        };
+        if !self.has_places() {
+            return Ok(set);
+        }
+        let thread = message.thread_id.as_deref().filter(|thread| !thread.is_empty());
+        let thread = thread.unwrap_or(&message.aster_id);
+        for sender in db.with_conn(|conn| self.senders_in_hidden_places(conn, thread))? {
+            let mut written = Vec::new();
+            for address in addresses_in(&sender.unwrap_or_default()) {
+                for domain in address.domains.iter().flatten() {
+                    let locals = address.locals.iter().filter(|local| !local.is_empty());
+                    written.extend(locals.map(|local| format!("{local}@{domain}")));
+                }
+            }
+            set.every_quote |= written.is_empty();
+            set.addresses.extend(written);
+        }
+        Ok(set)
+    }
+
+    fn senders_in_hidden_places(&self, conn: &Connection, thread: &str) -> rusqlite::Result<Vec<Option<String>>> {
+        let mut found = conn.prepare_cached(
+            "SELECT m.sender, m.folder, t.tag_token FROM message_cache m
+             LEFT JOIN message_tag t ON t.aster_id = m.aster_id
+             WHERE m.thread_id = ?1 OR (m.aster_id = ?1 AND COALESCE(m.thread_id, '') = '')",
+        )?;
+        let mut rows = found.query([thread])?;
+        let mut senders = Vec::new();
+        while let Some(row) = rows.next()? {
+            let folder: String = row.get(1)?;
+            let label: Option<String> = row.get(2)?;
+            if self.hides_folder(&folder) || label.is_some_and(|label| self.hides_label(&label)) {
+                senders.push(row.get(0)?);
+            }
+        }
+        Ok(senders)
+    }
+
     pub(crate) fn names_hidden(&self, text: &str) -> bool {
         text.contains('@')
             && addresses_in(text)
                 .iter()
-                .any(|address| self.hides_one(address))
+                .any(|address| self.every_quote || self.hides_one(address))
     }
 
     fn hides_sender(&self, text: &str) -> bool {

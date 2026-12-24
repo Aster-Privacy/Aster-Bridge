@@ -23,12 +23,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use aster_bridge_core::db::Database;
+use aster_bridge_core::mcp::relay::note_plan;
 use aster_bridge_core::mcp::requests::{Preview, Waiting};
 use aster_bridge_core::mcp::setup::{known_apps, Entry, KnownApp, Places};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc, oneshot, watch};
 
-use super::{follow, program, relay_from, with_state, Connection, Owner, Relayed};
+use super::{follow, notice, plan_ended, program, relay_from, with_state, Connection, Owner, Relayed};
 
 const NOW: i64 = 1_766_000_000;
 
@@ -185,6 +186,25 @@ async fn a_failed_setup_leaves_no_app_behind() {
     assert_eq!(answer["problem"]["code"], "setup");
     assert_eq!(std::fs::read_to_string(&file).unwrap(), "{ broken");
     assert_eq!(computer.apps().await, 0);
+}
+
+#[test]
+fn a_notification_shows_a_folder_name_as_written() {
+    let title = "Move 2 messages to <b>Tom & Ana</b>";
+    assert_eq!(notice(title, false), title);
+    assert_eq!(notice(title, true), "Move 2 messages to &lt;b&gt;Tom &amp; Ana&lt;/b&gt;");
+}
+
+#[test]
+fn an_app_hears_when_the_plan_is_why_bridge_stopped() {
+    let dir = tempfile::tempdir().unwrap();
+    assert_eq!(plan_ended(dir.path()), None);
+    note_plan(dir.path(), false);
+    let why = plan_ended(dir.path()).unwrap();
+    assert!(why.contains("plan") && why.contains("https://app.astermail.org/settings/billing"), "{why}");
+    note_plan(dir.path(), true);
+    assert_eq!(plan_ended(dir.path()), None);
+    note_plan(dir.path(), true);
 }
 
 #[tokio::test]

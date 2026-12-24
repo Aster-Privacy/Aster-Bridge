@@ -28,7 +28,9 @@ use crate::db::{Database, OutboxRow};
 use crate::error::BridgeError;
 use crate::mcp::apps;
 use crate::mcp::blocks::BlockSet;
-use crate::mcp::policy::{decide, Action, Decision, MailContent, Pace, Recipients};
+use crate::mcp::gateway::own_in;
+use crate::mcp::people::{self, Own};
+use crate::mcp::policy::{decide, Action, Decision, MailContent, Pace};
 use crate::smtp::server::{build_threaded_send_payload, is_transient_send_error, log_send_failure};
 
 const TICK_SECS: u64 = 30;
@@ -92,7 +94,12 @@ enum Attempt {
     Stopped(&'static str),
 }
 
-fn why_stopped(db: &Database, row: &OutboxRow, retried_at: Option<i64>) -> Result<Option<&'static str>, String> {
+fn why_stopped(
+    db: &Database,
+    row: &OutboxRow,
+    retried_at: Option<i64>,
+    own: &Own,
+) -> Result<Option<&'static str>, String> {
     let Some(app_id) = &row.app_id else {
         return Ok(None);
     };
@@ -102,7 +109,13 @@ fn why_stopped(db: &Database, row: &OutboxRow, retried_at: Option<i64>) -> Resul
     let Some(app) = apps::list(db)?.into_iter().find(|app| app.id == *app_id) else {
         return Ok(Some(APP_IS_GONE));
     };
-    let sending = Action::SendMail(Recipients::AllKnown, MailContent::Written);
+    let everyone: Vec<String> = row
+        .envelope_to
+        .split(',')
+        .map(|one| one.trim().to_ascii_lowercase())
+        .filter(|one| !one.is_empty())
+        .collect();
+    let sending = Action::SendMail(people::standing(db, app_id, own, &everyone)?, MailContent::Written);
     let decision = decide(&app.access, sending, Pace::Usual);
     if matches!(decision, Decision::Refuse(_)) {
         return Ok(Some(APP_MAY_NOT_SEND));
@@ -168,7 +181,8 @@ async fn try_send_row(
             db,
         )
         .await?;
-        let stopped = why_stopped(db, row, retried_at).map_err(|error| BridgeError::Io(std::io::Error::other(error)))?;
+        let own = own_in(&*session.read().await);
+        let stopped = why_stopped(db, row, retried_at, &own).map_err(|error| BridgeError::Io(std::io::Error::other(error)))?;
         if let Some(reason) = stopped {
             return Ok(Attempt::Stopped(reason));
         }

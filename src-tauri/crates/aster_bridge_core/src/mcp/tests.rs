@@ -857,7 +857,7 @@ fn approving_a_burst_once_lets_the_work_continue() {
         Pace::Unusual
     );
     let ended = activity::Ended { items: 1, outcome: Outcome::Approved, covers_burst: true };
-    activity::record_result(&db, &a, send, ended, None, 1004).unwrap();
+    activity::record_result(&db, &a, send, ended, None, 1004, db.clears()).unwrap();
     assert_eq!(activity::pace(&db, &a.id, send, 25, 1005).unwrap(), Pace::Usual);
     assert_eq!(activity::pace(&db, &a.id, send, 26, 1005).unwrap(), Pace::Unusual);
 }
