@@ -65,6 +65,8 @@ const APP_IS_GONE: &str =
 const APPS_ARE_OFF: &str = "AI apps are turned off, so Aster Bridge stopped trying to send it.";
 const APP_MAY_NOT_SEND: &str =
     "The AI app that wrote this email isn't allowed to send anymore, so Aster Bridge stopped trying to send it.";
+const NOT_APPROVED: &str =
+    "The AI app that wrote this email now has to ask before it sends, and you didn't approve this one, so Aster Bridge stopped trying to send it.";
 const NAMES_SOMEONE_BLOCKED: &str =
     "This email is to or from someone you blocked for AI apps, so Aster Bridge stopped trying to send it.";
 const WAITED_TOO_LONG: &str = "This email waited more than 5 days, so Aster Bridge didn't send it.";
@@ -85,11 +87,15 @@ fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, S
         return Ok(Some(APP_IS_GONE));
     };
     let sending = Action::SendMail(Recipients::AllKnown, MailContent::Written);
-    if matches!(decide(&app.access, sending, Pace::Usual), Decision::Refuse(_)) {
+    let decision = decide(&app.access, sending, Pace::Usual);
+    if matches!(decision, Decision::Refuse(_)) {
         return Ok(Some(APP_MAY_NOT_SEND));
     }
     if row.status == "failed" {
         return Ok(None);
+    }
+    if row.needs_automatic && matches!(decision, Decision::Ask(_)) {
+        return Ok(Some(NOT_APPROVED));
     }
     let people = format!("{} {}", row.envelope_from, row.envelope_to);
     if BlockSet::senders_since(db, app_id, row.queued_at)?.names_hidden(&people) {
@@ -511,6 +517,7 @@ mod tests {
             last_error: None,
             status: "pending".to_string(),
             app_id: None,
+            needs_automatic: false,
         }
     }
 
@@ -726,6 +733,7 @@ mod tests {
             last_error: None,
             status: "pending".to_string(),
             app_id: None,
+            needs_automatic: false,
         }
     }
 

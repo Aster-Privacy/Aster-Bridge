@@ -77,7 +77,7 @@ const STARRED: &str = "$flagged";
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) enum Job {
     Draft(Letter),
-    Send { app_id: String, letter: Letter },
+    Send { app_id: String, needs_automatic: bool, letter: Letter },
     SendDraft { app_id: String, id: String, from: String, version: String, files: Vec<FileRef> },
     Forward { app_id: String, letter: Letter, files: Vec<FileRef> },
     Update { ids: Vec<String>, patch: Value },
@@ -427,7 +427,7 @@ pub(super) fn send_mail(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
         action: Action::SendMail(standing(desk, &recipients)?, MailContent::Written),
         items: 1,
         preview: letter_preview(desk, "Send an email", &letter, None)?,
-        job: Job::Send { app_id: desk.app_id.to_string(), letter },
+        job: Job::Send { app_id: desk.app_id.to_string(), needs_automatic: false, letter },
     })
 }
 
@@ -995,13 +995,15 @@ pub(super) async fn carry_out_within(
     still_allowed(may_go_on)?;
     match &plan.job {
         Job::Draft(letter) => save(ctx, letter).await,
-        Job::Send { app_id, letter } => {
-            let sent = send(ctx, app_id, letter, &[], may_go_on).await?;
+        Job::Send { app_id, needs_automatic, letter } => {
+            let sender = Sender { app_id, needs_automatic: *needs_automatic };
+            let sent = send(ctx, sender, letter, &[], may_go_on).await?;
             Ok(sent.described(&plan.preview, Some(letter)))
         }
         Job::Forward { app_id, letter, files } => {
             let files = files_to_send(ctx, app_id, files, may_go_on, longest).await?;
-            let sent = send(ctx, app_id, letter, &files, may_go_on).await?;
+            let sender = Sender { app_id, needs_automatic: false };
+            let sent = send(ctx, sender, letter, &files, may_go_on).await?;
             Ok(sent.described(&plan.preview, Some(letter)))
         }
         Job::SendDraft { app_id, id, from, version, files } => {
@@ -1439,9 +1441,15 @@ impl Sent {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Sender<'a> {
+    pub app_id: &'a str,
+    pub needs_automatic: bool,
+}
+
 async fn send(
     ctx: &Arc<JmapContext>,
-    app_id: &str,
+    sender: Sender<'_>,
     letter: &Letter,
     files: &[Attached],
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
@@ -1468,7 +1476,10 @@ async fn send(
             })
         }
         Err(error) if is_transient_send_error(&error) => {
-            if let Err(error) = ctx.db.outbox_insert_for(&raw, &letter.from, &recipients.join(","), Some(app_id)) {
+            let Sender { app_id, needs_automatic } = sender;
+            let to = recipients.join(",");
+            let kept = ctx.db.outbox_insert_for(&raw, &letter.from, &to, Some(app_id), needs_automatic);
+            if let Err(error) = kept {
                 tracing::warn!(error, "an AI app's email could not be kept in the outbox");
                 return explain(
                     "Aster Bridge couldn't confirm that the email was sent, and it isn't in the outbox. Check Sent \
@@ -1493,12 +1504,12 @@ async fn send(
 
 pub(super) async fn send_file(
     ctx: &Arc<JmapContext>,
-    app_id: &str,
+    sender: Sender<'_>,
     letter: &Letter,
     file: Attached,
     may_go_on: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<String, Stop> {
-    send(ctx, app_id, letter, &[file], may_go_on).await.map(|sent| sent.text)
+    send(ctx, sender, letter, &[file], may_go_on).await.map(|sent| sent.text)
 }
 
 pub(super) fn send_problem(error: &BridgeError) -> String {

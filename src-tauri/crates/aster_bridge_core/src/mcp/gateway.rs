@@ -859,8 +859,12 @@ impl Gateway {
         blocks: InForce,
         approved: Option<Approval>,
     ) -> Reply {
-        if let Job::Schedule(booking) = &mut plan.job {
-            booking.approved = approved.is_some();
+        let needs_automatic = approved.is_none() && plan.action.sends_to() == Some(Recipients::AllKnown);
+        match &mut plan.job {
+            Job::Schedule(booking) => booking.approved = approved.is_some(),
+            Job::Send { needs_automatic: needs, .. } => *needs = needs_automatic,
+            Job::Invite(mailing) => mailing.needs_automatic = needs_automatic,
+            _ => {}
         }
         if let Err(reply) = self.ensure_running() {
             return reply;

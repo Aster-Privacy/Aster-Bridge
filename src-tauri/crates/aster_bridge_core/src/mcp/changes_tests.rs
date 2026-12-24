@@ -1958,7 +1958,7 @@ async fn files_stay_put_when_their_message_is_blocked_during_the_download() {
 #[tokio::test]
 async fn new_mail_is_not_sent_once_the_app_loses_access() {
     let office = office().await;
-    let refusal = carried_out(&office, changes::Job::Send { app_id: office.app_id.clone(), letter: note_to_rosa() }, false).await.unwrap_err();
+    let refusal = carried_out(&office, changes::Job::Send { app_id: office.app_id.clone(), needs_automatic: false, letter: note_to_rosa() }, false).await.unwrap_err();
     assert!(refusal.contains("access ended"), "{refusal}");
     assert!(office.backend.sent().is_empty());
 }
@@ -2197,7 +2197,7 @@ async fn a_refusal_after_an_unconfirmed_draft_still_says_to_check_sent() {
     assert!(!text.contains("wasn't sent"), "{text}");
 }
 
-async fn try_queued(office: &Office, id: i64) -> crate::db::OutboxRow {
+pub(super) async fn try_queued(office: &Office, id: i64) -> crate::db::OutboxRow {
     let row = office.db.outbox_get(id).unwrap().unwrap();
     let ctx = &office.ctx;
     crate::outbox::process_one(&row, &ctx.session, &ctx.client, &ctx.db).await;
@@ -2313,6 +2313,49 @@ async fn mail_an_app_left_waiting_goes_out_while_the_app_is_connected() {
     office.ok("send_mail", hello()).await;
     let id = office.db.outbox_list_pending().unwrap()[0].id;
     office.fail_sends(0);
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+}
+
+#[tokio::test]
+async fn mail_sent_without_asking_stops_once_the_app_has_to_ask() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    office.fail_sends(0);
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
+    let before = office.sent().len();
+    office.mode(Mode::AskFirst);
+    let row = try_queued(&office, id).await;
+    assert_eq!((row.status.as_str(), office.sent().len()), ("failed", before));
+    let reason = row.last_error.unwrap();
+    assert!(reason.contains("didn't approve"), "{reason}");
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+}
+
+#[tokio::test]
+async fn mail_sent_without_asking_goes_out_while_the_app_is_automatic() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    office.fail_sends(0);
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
+    assert_eq!(try_queued(&office, id).await.status, "sent");
+}
+
+#[tokio::test]
+async fn mail_you_approved_goes_out_even_if_the_app_asks_now() {
+    let office = office().await;
+    office.wrote_to_rosa();
+    office.fail_sends(503);
+    let call = office.start("send_mail", hello());
+    office.reply_to_question(true, false).await;
+    assert!(!Office::finish(call).await.failed);
+    office.fail_sends(0);
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
     assert_eq!(try_queued(&office, id).await.status, "sent");
 }
 

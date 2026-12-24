@@ -26,6 +26,7 @@ use super::activity::{self, Outcome};
 use super::apps;
 use super::blocks::{self, Target};
 use super::calendar_tests::{diary, Diary};
+use super::changes_tests::try_queued;
 use super::gateway::Reply;
 use super::people;
 use super::policy::{Access, Action, MailContent, Mode, Recipients};
@@ -550,6 +551,21 @@ async fn a_failed_answer_says_the_organizer_was_not_told_and_can_be_repeated() {
     diary.fail_sends(0);
     diary.ok("respond_to_invitation", answer("accepted")).await;
     assert_eq!(diary.stored().len(), 1);
+}
+
+#[tokio::test]
+async fn an_answer_sent_without_asking_stops_once_the_app_has_to_ask() {
+    let diary = invited_diary().await;
+    diary.mode(Mode::Automatic);
+    diary.wrote_to_rosa();
+    diary.fail_sends(503);
+    diary.ok("respond_to_invitation", answer("accepted")).await;
+    diary.fail_sends(0);
+    let id = diary.db.outbox_list_pending().unwrap()[0].id;
+    diary.mode(Mode::AskFirst);
+    let row = try_queued(&diary, id).await;
+    assert_eq!(row.status, "failed");
+    assert!(row.last_error.unwrap().contains("didn't approve"));
 }
 
 #[tokio::test]

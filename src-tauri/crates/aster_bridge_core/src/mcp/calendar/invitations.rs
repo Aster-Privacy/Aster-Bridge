@@ -21,7 +21,7 @@ use serde_json::{json, Value};
 
 use super::super::blocks::looks_like_code;
 use super::super::changes::{
-    letter_preview, names_sender, own_address, people, send_file, standing, still_allowed,
+    letter_preview, names_sender, own_address, people, send_file, standing, still_allowed, Sender,
 };
 use super::super::compose::{self, Attached, Letter};
 use super::super::mail::is_suspicious;
@@ -66,6 +66,7 @@ impl After {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(in crate::mcp) struct Mailing {
     app_id: String,
+    pub needs_automatic: bool,
     first: Option<SavedEvent>,
     mails: Vec<Mail>,
     told: Vec<String>,
@@ -466,6 +467,7 @@ pub(in crate::mcp) fn respond_to_invitation(desk: &Desk<'_>, mut args: Args) -> 
         preview,
         job: Job::Invite(Mailing {
             app_id: desk.app_id.to_string(),
+            needs_automatic: false,
             first,
             mails: vec![Mail { letter: reply, file }],
             told: Vec::new(),
@@ -678,6 +680,7 @@ pub(in crate::mcp) fn send_invitation(desk: &Desk<'_>, mut args: Args) -> Result
         preview,
         job: Job::Invite(Mailing {
             app_id: desk.app_id.to_string(),
+            needs_automatic: false,
             first: Some(saved_as(host.entry, std::slice::from_ref(&host.event))?),
             mails,
             told: Vec::new(),
@@ -761,6 +764,7 @@ pub(in crate::mcp) fn cancel_invitation(desk: &Desk<'_>, mut args: Args) -> Resu
         preview,
         job: Job::Invite(Mailing {
             app_id: desk.app_id.to_string(),
+            needs_automatic: false,
             first: None,
             mails,
             told,
@@ -798,13 +802,14 @@ pub(in crate::mcp) async fn deliver(
     let mut told = mailing.told.clone();
     let (mut lines, mut missed) = (Vec::new(), Vec::new());
     let mut last_reason = String::new();
+    let sender = Sender { app_id: &mailing.app_id, needs_automatic: mailing.needs_automatic };
     for mail in &mailing.mails {
         let file = Attached {
             name: FILE_NAME.to_string(),
             content_type: format!("text/calendar; method={}", mailing.method),
             data: stamped(&mail.file, Utc::now().timestamp()).into_bytes(),
         };
-        match send_file(ctx, &mailing.app_id, &mail.letter, file, may_go_on).await {
+        match send_file(ctx, sender, &mail.letter, file, may_go_on).await {
             Ok(said) => {
                 lines.push(said);
                 told.extend(mail.letter.to.iter().cloned());

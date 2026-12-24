@@ -618,7 +618,8 @@ const OUTBOX_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox (
     last_attempt_at INTEGER,
     last_error TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed')),
-    app_id TEXT
+    app_id TEXT,
+    needs_automatic INTEGER NOT NULL DEFAULT 0
 );";
 
 const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
@@ -733,6 +734,7 @@ fn repair_outbox_table(conn: &Connection) -> Result<(), String> {
             "TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed'))",
         ),
         ("app_id", "TEXT"),
+        ("needs_automatic", "INTEGER NOT NULL DEFAULT 0"),
     ];
     for (name, decl) in additions {
         if !has(name) {
@@ -5185,6 +5187,7 @@ pub struct OutboxRow {
     pub last_error: Option<String>,
     pub status: String,
     pub app_id: Option<String>,
+    pub needs_automatic: bool,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -5201,7 +5204,7 @@ impl Database {
         envelope_from: &str,
         envelope_to: &str,
     ) -> Result<i64, String> {
-        self.outbox_insert_for(raw_mime, envelope_from, envelope_to, None)
+        self.outbox_insert_for(raw_mime, envelope_from, envelope_to, None, false)
     }
 
     pub fn outbox_insert_for(
@@ -5210,6 +5213,7 @@ impl Database {
         envelope_from: &str,
         envelope_to: &str,
         app_id: Option<&str>,
+        needs_automatic: bool,
     ) -> Result<i64, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
@@ -5218,9 +5222,9 @@ impl Database {
             .unwrap_or(0);
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO outbox (raw_mime, envelope_from, envelope_to, queued_at, attempts, status, app_id)
-                 VALUES (?1, ?2, ?3, ?4, 0, 'pending', ?5)",
-                rusqlite::params![raw_mime, envelope_from, envelope_to, now, app_id],
+                "INSERT INTO outbox (raw_mime, envelope_from, envelope_to, queued_at, attempts, status, app_id, needs_automatic)
+                 VALUES (?1, ?2, ?3, ?4, 0, 'pending', ?5, ?6)",
+                rusqlite::params![raw_mime, envelope_from, envelope_to, now, app_id, needs_automatic],
             )?;
             Ok(conn.last_insert_rowid())
         })
@@ -5240,7 +5244,7 @@ impl Database {
     pub fn outbox_list_pending(&self) -> Result<Vec<OutboxRow>, String> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id
+                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic
                  FROM outbox
                  WHERE status IN ('pending','failed','sending')
                  ORDER BY queued_at ASC",
@@ -5257,6 +5261,7 @@ impl Database {
                     last_error: r.get(7)?,
                     status: r.get(8)?,
                     app_id: r.get(9)?,
+                    needs_automatic: r.get(10)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -5270,7 +5275,7 @@ impl Database {
     pub fn outbox_get(&self, id: i64) -> Result<Option<OutboxRow>, String> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id
+                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic
                  FROM outbox WHERE id = ?1",
                 [id],
                 |r| Ok(OutboxRow {
@@ -5284,6 +5289,7 @@ impl Database {
                     last_error: r.get(7)?,
                     status: r.get(8)?,
                     app_id: r.get(9)?,
+                    needs_automatic: r.get(10)?,
                 }),
             )
             .map(Some)
@@ -6072,8 +6078,10 @@ mod encryption_tests {
     fn an_outbox_from_before_apps_keeps_its_mail() {
         let dir = tempfile::tempdir().unwrap();
         let key = [5u8; 32];
-        let older = OUTBOX_TABLE_SQL.replace(",\n    app_id TEXT", "");
-        assert!(!older.contains("app_id"));
+        let older = OUTBOX_TABLE_SQL
+            .replace(",\n    app_id TEXT", "")
+            .replace(",\n    needs_automatic INTEGER NOT NULL DEFAULT 0", "");
+        assert!(!older.contains("app_id") && !older.contains("needs_automatic"));
         seed_foreign_schema(
             dir.path(),
             &key,
@@ -6083,9 +6091,10 @@ mod encryption_tests {
         let db = Database::open_with_key(dir.path(), &key).unwrap();
         let rows = db.outbox_list_pending().unwrap();
         assert_eq!(rows.len(), 1);
-        assert_eq!(rows[0].app_id, None);
-        let id = db.outbox_insert_for(b"raw", "from@x", "to@y", Some("app")).unwrap();
-        assert_eq!(db.outbox_get(id).unwrap().unwrap().app_id.as_deref(), Some("app"));
+        assert_eq!((&rows[0].app_id, rows[0].needs_automatic), (&None, false));
+        let id = db.outbox_insert_for(b"raw", "from@x", "to@y", Some("app"), true).unwrap();
+        let row = db.outbox_get(id).unwrap().unwrap();
+        assert_eq!((row.app_id.as_deref(), row.needs_automatic), (Some("app"), true));
         assert!(quarantined_files(dir.path()).is_empty());
     }
 
