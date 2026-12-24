@@ -6,6 +6,7 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
@@ -941,7 +942,7 @@ pub async fn set(
     args: Value,
     created_ids_out: &mut HashMap<String, String>,
 ) -> Result<Value, MethodError> {
-    set_if(ctx, args, created_ids_out, None, &|_| true).await
+    set_if(ctx, args, created_ids_out, None, &|_| true, &AtomicBool::new(false)).await
 }
 
 pub(crate) async fn set_if(
@@ -950,6 +951,7 @@ pub(crate) async fn set_if(
     created_ids_out: &mut HashMap<String, String>,
     send_id: Option<&str>,
     may_send: &(dyn Fn(&crate::db::CachedMessage) -> bool + Send + Sync),
+    sealed: &AtomicBool,
 ) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
     if let Some(error) = on_success_arguments_error(&args) {
@@ -1171,6 +1173,7 @@ pub(crate) async fn set_if(
         };
 
         let (body, unsealed, stored_envelope) = body;
+        sealed.store(crate::smtp::server::is_sealed(&body), Ordering::Relaxed);
         let mut outcome = ctx.client.send_mail(&access_token, &body).await;
         if let Err(error) = &outcome {
             if crate::crypto::internal_send::learn_self_copy_required(&ctx.session, error).await {
@@ -1184,7 +1187,10 @@ pub(crate) async fn set_if(
                 )
                 .await
                 {
-                    Ok(()) => ctx.client.send_mail(&access_token, &again).await,
+                    Ok(()) => {
+                        sealed.store(crate::smtp::server::is_sealed(&again), Ordering::Relaxed);
+                        ctx.client.send_mail(&access_token, &again).await
+                    }
                     Err(sealing_error) => Err(sealing_error),
                 };
             }

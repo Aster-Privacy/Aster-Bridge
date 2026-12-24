@@ -162,6 +162,19 @@ async fn a_label_is_created_renamed_and_recolored() {
 }
 
 #[tokio::test]
+async fn labels_are_listed_with_the_folders_unless_blocked() {
+    let office = office_with_places().await;
+    let listed = office.ok("list_folders", json!({})).await;
+    assert!(listed.contains("Labels: ") && listed.contains("Trips") && listed.contains("Paris"), "{listed}");
+    block_label(&office, "paris");
+    let listed = office.ok("list_folders", json!({})).await;
+    assert!(listed.contains("Trips") && !listed.contains("Paris"), "{listed}");
+    block_label(&office, "trips");
+    let listed = office.ok("list_folders", json!({})).await;
+    assert!(!listed.contains("Labels"), "{listed}");
+}
+
+#[tokio::test]
 async fn a_name_that_is_taken_is_refused() {
     let office = office_with_places().await;
     for (tool, args) in [

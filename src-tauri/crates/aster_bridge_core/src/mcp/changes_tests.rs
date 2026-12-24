@@ -1215,6 +1215,19 @@ async fn a_forward_always_asks_and_carries_the_attachments() {
 }
 
 #[tokio::test]
+async fn a_forward_shows_the_date_in_local_time() {
+    let office = office().await;
+    office.put(LETTER);
+    let kept = office.db.get_cached_message("m1").unwrap().unwrap();
+    let expected = super::mail::when(kept.date.as_deref(), "%a, %d %b %Y %H:%M %:z");
+    let call = office.start("forward_message", json!({"message_id": "m1", "to": ["rosa@friends.test"]}));
+    let question = office.reply_to_question(false, false).await;
+    let body = question["body"].as_str().unwrap();
+    assert!(body.contains(&format!("Date: {expected}")), "{expected}: {body}");
+    Office::finish(call).await;
+}
+
+#[tokio::test]
 async fn a_forward_leaves_out_what_a_blocked_sender_wrote() {
     let office = office().await;
     office.put(Letter {
@@ -1326,6 +1339,36 @@ async fn a_saved_draft_can_be_sent_after_a_yes() {
         .get_cached_message(id)
         .unwrap()
         .is_none_or(|kept| kept.folder != "drafts"));
+}
+
+#[tokio::test]
+async fn a_sent_draft_says_whether_it_was_encrypted_end_to_end() {
+    let office = office().await;
+    office.ok("save_draft", hello()).await;
+    let id = "7d4c1f0e-3f55-4a0e-9d0f-0a8a4a0f6b11";
+    let call = office.start("send_draft", json!({"message_id": id}));
+    office.reply_to_question(true, false).await;
+    let reply = Office::finish(call).await;
+    assert!(reply.text.contains("Encrypted end to end: not confirmed"), "{}", reply.text);
+
+    let office = self::office().await;
+    {
+        let account = crate::crypto::recipient_trust::tests::owner("sender");
+        let keys = crate::crypto::internal_send::tests::sending_session(&account);
+        let mut keys = keys.write().await;
+        let mut session = office.ctx.session.write().await;
+        session.username = keys.username.clone();
+        session.email = keys.email.clone();
+        session.identity_key = keys.identity_key.take();
+        session.ratchet_keys = std::mem::take(&mut keys.ratchet_keys);
+        session.send_identities = vec![identity("sender@astermail.org", SendIdentityKind::Primary, "primary")];
+    }
+    let mut letter = hello();
+    letter["to"] = json!(["sender@astermail.org"]);
+    office.ok("save_draft", letter).await;
+    let text = office.ok("send_draft", json!({"message_id": id})).await;
+    assert_eq!(office.backend.sent()[0]["is_e2e_encrypted"], true);
+    assert!(text.contains("Encrypted end to end: yes"), "{text}");
 }
 
 #[tokio::test]

@@ -20,6 +20,7 @@
 //
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -599,6 +600,7 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
         if let Some(value) = value.filter(|value| !value.trim().is_empty()) {
             let shown = match name {
                 "From" | "To" => text::people(value, 1_000),
+                "Date" => mail::when(Some(value), "%a, %d %b %Y %H:%M %:z"),
                 _ => text::line(value, 1_000),
             };
             body.push_str(&format!("{name}: {shown}\n"));
@@ -1551,11 +1553,13 @@ async fn send_saved(
         .ok_or_else(|| Stop::Explain("The draft is no longer in Drafts.".into()))?;
     let ready = version_of(&ctx.db, &draft)?;
     let send_id = smtp::send_idempotency_key(ready.as_bytes(), None, &[id.to_string()]);
-    let result = submission::set_if(ctx, args, &mut HashMap::new(), Some(&send_id), &|draft| {
+    let sealed = AtomicBool::new(false);
+    let still_wanted = |draft: &CachedMessage| {
         may_go_on()
             && is_version(&ctx.db, draft, version)
             && version_of(&ctx.db, draft).is_ok_and(|now| now == ready)
-    })
+    };
+    let result = submission::set_if(ctx, args, &mut HashMap::new(), Some(&send_id), &still_wanted, &sealed)
         .await
         .map_err(|_| Stop::Explain("Aster couldn't send the draft. It's still in Drafts.".into()))?;
     if let Some(problem) = result["notCreated"].get("s") {
@@ -1587,7 +1591,7 @@ async fn send_saved(
             true => "Sent. The draft couldn't be removed, so it's still in Drafts.".into(),
             false => "Sent.".into(),
         },
-        sealed: Sealed::NotConfirmed,
+        sealed: if sealed.into_inner() { Sealed::Yes } else { Sealed::NotConfirmed },
     })
 }
 

@@ -1443,7 +1443,7 @@ fn seal_shared_and_hidden(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2889,7 +2889,7 @@ mod tests {
         })
     }
 
-    fn sending_session(account: &crate::crypto::recipient_trust::tests::Owner) -> Arc<RwLock<Session>> {
+    pub(crate) fn sending_session(account: &crate::crypto::recipient_trust::tests::Owner) -> Arc<RwLock<Session>> {
         let prekey = <SecretKey as p256::elliptic_curve::Generate>::generate();
         Arc::new(RwLock::new(Session {
             data_kek: None,

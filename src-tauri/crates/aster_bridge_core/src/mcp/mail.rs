@@ -266,10 +266,31 @@ pub(super) fn list_folders(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answ
             lines.len(),
             folders.len()
         ));
+    } else {
+        text.push_str(&label_line(mailbox)?);
     }
     Ok(Answer {
         text,
         items: lines.len(),
+    })
+}
+
+fn label_line(mailbox: &Mailbox<'_>) -> Result<String, Stop> {
+    let tags = mailbox.db.list_custom_tags()?;
+    let names: Vec<String> = tags
+        .iter()
+        .filter(|tag| !mailbox.blocks.hides_label(&tag.tag_token))
+        .map(|tag| text::line(&tag.name, 100))
+        .collect();
+    let shown = text::fitting(names.iter().cloned());
+    Ok(match shown.len() {
+        0 => String::new(),
+        count if count < names.len() => format!(
+            "\nLabels (showing {count} of {}): {}",
+            names.len(),
+            shown.join(", ")
+        ),
+        _ => format!("\nLabels: {}", shown.join(", ")),
     })
 }
 

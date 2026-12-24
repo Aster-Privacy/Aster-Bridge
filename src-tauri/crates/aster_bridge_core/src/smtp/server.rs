@@ -1290,7 +1290,7 @@ pub(crate) struct Delivery {
     pub is_sealed: bool,
 }
 
-fn is_sealed(payload: &serde_json::Value) -> bool {
+pub(crate) fn is_sealed(payload: &serde_json::Value) -> bool {
     payload["is_e2e_encrypted"] == true && crate::crypto::internal_send::requires_internal_seal(payload)
 }
 
