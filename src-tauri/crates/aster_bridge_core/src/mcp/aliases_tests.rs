@@ -19,8 +19,10 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use serde_json::json;
 
+use super::changes::{server_said, ServerSaid};
 use super::changes_tests::{office, Office};
 use super::policy::Mode;
+use crate::error::BridgeError;
 
 async fn office_with_aliases() -> Office {
     let office = office().await;
@@ -152,6 +154,24 @@ async fn a_refusal_to_delete_is_passed_on() {
     office.reply_to_question(true, false).await;
     let reply = Office::finish(call).await;
     assert!(reply.failed && reply.text.contains("30 days"), "{}", reply.text);
+    assert!(!reply.text.contains(['{', '}']) && !reply.text.contains("error"), "{}", reply.text);
+}
+
+#[test]
+fn a_refusal_shows_the_servers_sentence_and_never_its_raw_answer() {
+    let shown = |said: &str| match server_said(&BridgeError::Api(said.into())) {
+        ServerSaid::Refused(reason) => reason,
+        _ => panic!("{said}"),
+    };
+    let sentence = r#"403 Forbidden: {"error":"You can delete this alias on Jan 23, 2027.","code":"FORBIDDEN"}"#;
+    assert_eq!(shown(sentence), "You can delete this alias on Jan 23, 2027.");
+    assert_eq!(shown(r#"400 Bad Request: {"message":"Too long"}"#), "Too long");
+    assert_eq!(shown("400 Bad Request: name is taken"), "name is taken");
+    let cut_short = r#"403 Forbidden: {"error":"Wait 30 days.","code":"FORBIDDEN","deta"#;
+    assert_eq!(shown(cut_short), "Wait 30 days.");
+    for odd in ["400 Bad Request: ", r#"400 Bad Request: {"code":7}"#, "400 Bad Request: <html>no</html>"] {
+        assert_eq!(shown(odd), "no reason was given.", "{odd}");
+    }
 }
 
 #[tokio::test]

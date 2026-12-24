@@ -839,10 +839,22 @@ pub(super) fn server_said(error: &BridgeError) -> ServerSaid {
     match status.get(..3).unwrap_or_default() {
         "404" => ServerSaid::Missing,
         code if code.starts_with('4') && !["401", "408"].contains(&code) => {
-            ServerSaid::Refused(text::line(reason, 200))
+            ServerSaid::Refused(text::line(&plain_reason(reason), 200))
         }
         _ => ServerSaid::Unclear,
     }
+}
+
+fn plain_reason(said: &str) -> String {
+    let said = said.trim();
+    let sentence = match said.starts_with(['{', '[', '<']) {
+        true => ["error", "message"].iter().find_map(|name| {
+            let (_, rest) = said.split_once(&format!("\"{name}\":"))?;
+            serde_json::Deserializer::from_str(rest).into_iter::<String>().next()?.ok()
+        }),
+        false => Some(said.to_string()),
+    };
+    sentence.filter(|text| !text.trim().is_empty()).unwrap_or_else(|| "no reason was given.".into())
 }
 
 pub(super) fn continued(start: usize, shown: usize, total: usize, noun: &str) -> String {
