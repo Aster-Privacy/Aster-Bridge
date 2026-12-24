@@ -1759,6 +1759,25 @@ async fn a_draft_says_when_a_quote_from_a_blocked_sender_is_not_shown() {
 }
 
 #[tokio::test]
+async fn a_draft_with_text_that_is_not_shown_always_asks() {
+    let quote = "Hello\n\nOn Friday, Eve <eve@secret.test> wrote:\n> A private note";
+    let complex = super::reading_tests::a_page_too_complex_to_check();
+    for (body, is_html) in [(quote, false), ("<p>Hi</p><p hidden>The codes are 1234</p>", true), (complex.as_str(), true)] {
+        let office = office().await;
+        office.block_sender("eve@secret.test");
+        office.put_with(Letter { id: "d1", folder: "drafts", body, ..LETTER }, json!({"is_html": is_html}));
+        office.addressed_to("d1", "rosa@friends.test");
+        people::allow_always(&office.db, &office.app_id, &["rosa@friends.test".to_string()], NOW).unwrap();
+        office.mode(Mode::Automatic);
+        let call = office.start("send_draft", json!({"message_id": "d1"}));
+        let question = office.reply_to_question(false, false).await.to_string();
+        assert!(question.contains("Note"), "{question}");
+        assert!(Office::finish(call).await.failed);
+        assert!(office.sent().is_empty());
+    }
+}
+
+#[tokio::test]
 async fn a_forward_says_when_a_quote_from_a_blocked_sender_is_left_out() {
     let office = office().await;
     office.block_sender("eve@secret.test");

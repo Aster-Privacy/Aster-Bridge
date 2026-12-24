@@ -465,7 +465,11 @@ pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
         .unwrap_or_else(|| desk.own.default.clone());
     let body = desk.mailbox.seen(&draft, usize::MAX).or_else(explain)?;
     let files = files_on(desk.db, &id, true)?;
-    let content = if files.is_empty() { MailContent::Written } else { MailContent::WithFiles };
+    let is_shown_in_full = !(body.hides_text || body.omits_quotes || body.unchecked);
+    let content = match files.is_empty() && is_shown_in_full {
+        true => MailContent::Written,
+        false => MailContent::WithFiles,
+    };
     let shown = Shown {
         title: "Send a draft",
         from: &from,
