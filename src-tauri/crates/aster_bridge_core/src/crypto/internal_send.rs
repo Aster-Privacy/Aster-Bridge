@@ -1110,10 +1110,23 @@ pub async fn seal_internal_body(
     db: &Database,
     access_token: &str,
 ) -> Result<()> {
+    use_bare_addresses(payload);
     let require_post_quantum = crate::config::require_post_quantum();
     let internal_only = requires_internal_seal(payload);
-    seal_internal_body_with(
+    let prepared = prepare_internal_seal(payload, session, client, db, access_token).await?;
+    let outside = outside_mail(payload, &*session.read().await, &prepared.lookup.hosted);
+    if outside.has_readable_copy {
+        crate::smtp::encryption_setting::apply_encryption_setting(
+            payload,
+            &outside.addresses,
+            client,
+            access_token,
+        )
+        .await?;
+    }
+    seal_prepared_body(
         payload,
+        prepared,
         session,
         client,
         db,
@@ -1128,6 +1141,78 @@ pub async fn seal_internal_body(
     Ok(())
 }
 
+struct PreparedSeal {
+    self_placeholder: Option<String>,
+    lookup: HostedLookup,
+}
+
+async fn prepare_internal_seal(
+    payload: &mut Value,
+    session: &Arc<RwLock<Session>>,
+    client: &ApiClient,
+    db: &Database,
+    access_token: &str,
+) -> Result<PreparedSeal> {
+    let self_placeholder = take_self_to_placeholder(payload);
+    let lookup = lookup_hosted_recipients(payload, session, client, db, access_token).await?;
+    if let Some(own_address) = self_placeholder.as_deref() {
+        drop_sealed_self_placeholder(payload, own_address, &lookup.hosted);
+    }
+    Ok(PreparedSeal { self_placeholder, lookup })
+}
+
+struct OutsideMail {
+    addresses: Vec<String>,
+    has_readable_copy: bool,
+}
+
+fn bare_address(recipient: &str) -> &str {
+    match (recipient.rfind('<'), recipient.rfind('>')) {
+        (Some(open), Some(close)) if open < close => recipient[open + 1..close].trim(),
+        _ => recipient.trim(),
+    }
+}
+
+fn use_bare_addresses(payload: &mut Value) {
+    for field in ["to", "cc", "bcc"] {
+        let Some(list) = payload.get_mut(field).and_then(Value::as_array_mut) else {
+            continue;
+        };
+        for entry in list {
+            let bare = entry.as_str().map(bare_address).unwrap_or_default().to_string();
+            if !bare.is_empty() {
+                *entry = Value::String(bare);
+            }
+        }
+    }
+}
+
+fn outside_mail(payload: &Value, session: &Session, hosted: &HostedRecipients) -> OutsideMail {
+    let mut outside = OutsideMail {
+        addresses: Vec::new(),
+        has_readable_copy: false,
+    };
+    for listed in payload_recipients(payload) {
+        let address = bare_address(&listed);
+        if is_internal_address(address) {
+            continue;
+        }
+        let is_own = is_own_address(session, address)
+            || crate::crypto::own_address::is_own_form(session, address);
+        let is_hosted = hosted.contains(&listed) || hosted.contains(address);
+        let is_routed_outside =
+            hosted.routed_like_external(&listed) || hosted.routed_like_external(address);
+        if is_routed_outside || !(is_own || is_hosted) {
+            outside.has_readable_copy = true;
+        }
+        if !outside.addresses.iter().any(|seen| seen.eq_ignore_ascii_case(address)) {
+            outside.addresses.push(address.to_string());
+        }
+    }
+    outside
+}
+
+#[cfg(test)]
 async fn seal_internal_body_with(
     payload: &mut Value,
     session: &Arc<RwLock<Session>>,
@@ -1137,11 +1222,32 @@ async fn seal_internal_body_with(
     require_post_quantum: bool,
     directory: &AddressEntryDirectory,
 ) -> Result<()> {
-    let self_placeholder = take_self_to_placeholder(payload);
-    let mut lookup = lookup_hosted_recipients(payload, session, client, db, access_token).await?;
-    if let Some(own_address) = self_placeholder.as_deref() {
-        drop_sealed_self_placeholder(payload, own_address, &lookup.hosted);
-    }
+    let prepared = prepare_internal_seal(payload, session, client, db, access_token).await?;
+    seal_prepared_body(
+        payload,
+        prepared,
+        session,
+        client,
+        db,
+        access_token,
+        require_post_quantum,
+        directory,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn seal_prepared_body(
+    payload: &mut Value,
+    prepared: PreparedSeal,
+    session: &Arc<RwLock<Session>>,
+    client: &ApiClient,
+    db: &Database,
+    access_token: &str,
+    require_post_quantum: bool,
+    directory: &AddressEntryDirectory,
+) -> Result<()> {
+    let PreparedSeal { self_placeholder, mut lookup } = prepared;
     let split = split_recipients_with(payload, &lookup.hosted);
     if split.internal.is_empty() {
         return Ok(());
@@ -3973,6 +4079,107 @@ secret body
         }
         assert!(!payload["internal_encrypted_body"].as_str().unwrap().contains("double_ratchet"));
         assert!(!bodies.contains_key("friend@example.org"));
+    }
+
+    fn message_to(recipients: &[&str]) -> Value {
+        let raw = format!(
+            "From: sender@astermail.org\r\nTo: {}\r\nSubject: hi\r\n\r\nbody\r\n",
+            recipients.join(", ")
+        );
+        let recipients: Vec<String> = recipients.iter().map(|r| r.to_string()).collect();
+        crate::smtp::server::build_send_payload(
+            raw.as_bytes(),
+            Some("sender@astermail.org"),
+            &recipients,
+            "sender@astermail.org",
+            None,
+            b"pass",
+        )
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn mail_between_aster_addresses_does_not_wait_for_the_encryption_setting() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account = owner("amy");
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &account);
+        directory.set_key(
+            "amy@astermail.org",
+            Some(json!({"public_key": account.public_key, "internal": true})),
+        );
+        directory.set_bundle("amy@astermail.org", Some(bundle_json(&keys.bundle)));
+
+        let mut payload = message_to(&["amy@astermail.org"]);
+        seal_internal_body(&mut payload, &session, &client, &db, "token").await.unwrap();
+        assert_eq!(payload["is_e2e_encrypted"], true);
+
+        let mut mixed = message_to(&["amy@astermail.org", "stranger@example.com"]);
+        let error = seal_internal_body(&mut mixed, &session, &client, &db, "token")
+            .await
+            .unwrap_err();
+        assert!(matches!(error, BridgeError::EncryptionSettingUnknown(_)), "{:?}", error);
+    }
+
+    #[tokio::test]
+    async fn an_aster_recipient_with_a_display_name_gets_a_sealed_copy() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account = owner("amy");
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &account);
+        directory.set_key(
+            "amy@astermail.org",
+            Some(json!({"public_key": account.public_key, "internal": true})),
+        );
+        directory.set_bundle("amy@astermail.org", Some(bundle_json(&keys.bundle)));
+
+        let mut payload = message_to(&["amy@astermail.org"]);
+        payload["to"] = json!(["Amy <amy@astermail.org>"]);
+        seal_internal_body(&mut payload, &session, &client, &db, "token").await.unwrap();
+        assert_eq!(payload["is_e2e_encrypted"], true);
+        assert_eq!(payload["to"], json!(["amy@astermail.org"]));
+    }
+
+    #[test]
+    fn listed_names_are_dropped_from_every_recipient_field() {
+        let mut payload = json!({
+            "to": ["Amy <amy@astermail.org>", "bob@example.com"],
+            "cc": ["<cal@example.com>"],
+            "bcc": ["Dea < dea@example.com >", "Nobody <>"],
+        });
+        use_bare_addresses(&mut payload);
+        assert_eq!(payload["to"], json!(["amy@astermail.org", "bob@example.com"]));
+        assert_eq!(payload["cc"], json!(["cal@example.com"]));
+        assert_eq!(payload["bcc"], json!(["dea@example.com", "Nobody <>"]));
+    }
+
+    #[tokio::test]
+    async fn outside_mail_reads_addresses_with_display_names() {
+        let session = sending_session(&crate::crypto::recipient_trust::tests::owner("sender"));
+        let guard = session.read().await;
+        let hosted = HostedRecipients {
+            hosted: vec!["Team <team@hosted.test>".to_string()],
+            routed_like_external: vec!["desk@routed.test".to_string()],
+        };
+        let listed = |to: &[&str]| outside_mail(&json!({"to": to}), &guard, &hosted);
+        assert!(!listed(&["Amy <amy@astermail.org>"]).has_readable_copy);
+        assert!(!listed(&["Team <team@hosted.test>"]).has_readable_copy);
+        assert!(listed(&["desk@routed.test"]).has_readable_copy);
+        let mixed = listed(&["Amy <amy@astermail.org>", "Bob <bob@example.com>"]);
+        assert!(mixed.has_readable_copy);
+        assert_eq!(mixed.addresses, vec!["bob@example.com".to_string()]);
     }
 
     #[tokio::test]

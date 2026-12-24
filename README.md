@@ -7,7 +7,7 @@
 
 Aster Bridge is a free, open-source local mail relay for Aster Mail. It lets any standard desktop email client connect to your Aster account over IMAP, SMTP, POP3, and JMAP. It also lets contacts and calendar apps sync your address book over CardDAV and your calendars over CalDAV.
 
-Your mail, contacts, and calendars are stored encrypted on Aster's servers. The bridge decrypts them locally on your machine so your client can read them, and it encrypts mail that you send to other Aster users before it leaves your device. Mail to an outside address is handed to the Aster mail server for delivery, unless the bridge can encrypt it with the recipient's OpenPGP key.
+Your mail, contacts, and calendars are stored encrypted on Aster's servers. The bridge decrypts them locally on your machine so your client can read them, and it encrypts mail that you send to other Aster users before it leaves your device. Mail to an outside address is handed to the Aster mail server over TLS for delivery. When Require encryption is on in your Aster settings, the bridge sends mail to an outside address only if your mail app already encrypted it with inline OpenPGP.
 
 You can sign up at [astermail.org](https://astermail.org). Aster Bridge requires a Star plan or higher.
 
