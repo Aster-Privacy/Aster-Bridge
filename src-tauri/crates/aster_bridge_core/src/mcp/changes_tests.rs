@@ -187,10 +187,16 @@ impl Backend {
                 if let Some(then) = self.after_change.lock().unwrap().take() {
                     then();
                 }
+                if self.replies_lost.load(Ordering::SeqCst) {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"error": "no"})));
+                }
                 (StatusCode::OK, Json(records[place].clone()))
             }
             ("DELETE", Some(place)) => {
                 records.remove(place);
+                if self.replies_lost.load(Ordering::SeqCst) {
+                    return (StatusCode::BAD_GATEWAY, Json(json!({"error": "no"})));
+                }
                 (StatusCode::OK, Json(json!({"status": "deleted"})))
             }
             _ => (StatusCode::NOT_FOUND, Json(json!({"error": "not found"}))),

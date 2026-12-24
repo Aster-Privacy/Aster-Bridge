@@ -163,9 +163,19 @@ pub fn display_sender_is_unknown(display_sender_id: Option<&str>, identities: &[
         .any(|identity| identity.sender_id.eq_ignore_ascii_case(wanted))
 }
 
-static IDENTITY_REFRESHES: OnceLock<Mutex<HashMap<Uuid, Instant>>> = OnceLock::new();
+const IDENTITY_REFRESH_ATTEMPTS: usize = 3;
 
-fn identity_refreshes() -> std::sync::MutexGuard<'static, HashMap<Uuid, Instant>> {
+#[derive(Default)]
+struct IdentityRefresh {
+    refreshed_at: Option<Instant>,
+    forgotten: u64,
+    blocks_applied: u64,
+    turn: std::sync::Arc<tokio::sync::Mutex<()>>,
+}
+
+static IDENTITY_REFRESHES: OnceLock<Mutex<HashMap<Uuid, IdentityRefresh>>> = OnceLock::new();
+
+fn identity_refreshes() -> std::sync::MutexGuard<'static, HashMap<Uuid, IdentityRefresh>> {
     IDENTITY_REFRESHES
         .get_or_init(|| Mutex::new(HashMap::new()))
         .lock()
@@ -173,11 +183,29 @@ fn identity_refreshes() -> std::sync::MutexGuard<'static, HashMap<Uuid, Instant>
 }
 
 fn note_identity_refresh(owner: Uuid, now: Instant) {
-    identity_refreshes().insert(owner, now);
+    identity_refreshes().entry(owner).or_default().refreshed_at = Some(now);
+}
+
+fn clear_identity_refresh(owner: Uuid) {
+    identity_refreshes().entry(owner).or_default().refreshed_at = None;
+}
+
+fn identity_changes(owner: Uuid) -> (u64, u64) {
+    let mut refreshes = identity_refreshes();
+    let refresh = refreshes.entry(owner).or_default();
+    (refresh.forgotten, refresh.blocks_applied)
+}
+
+async fn identity_refresh_turn(owner: Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+    let turn = identity_refreshes().entry(owner).or_default().turn.clone();
+    turn.lock_owned().await
 }
 
 fn identity_refresh_is_due(owner: Uuid, now: Instant, gap: Duration) -> bool {
-    identity_refreshes().get(&owner).is_none_or(|last| now.duration_since(*last) >= gap)
+    identity_refreshes()
+        .get(&owner)
+        .and_then(|refresh| refresh.refreshed_at)
+        .is_none_or(|last| now.duration_since(last) >= gap)
 }
 
 pub async fn refresh_send_identities_if_older_than(
@@ -186,17 +214,20 @@ pub async fn refresh_send_identities_if_older_than(
     gap: Duration,
 ) -> bool {
     let owner = session.read().await.user_id;
+    let _turn = identity_refresh_turn(owner).await;
     if !identity_refresh_is_due(owner, Instant::now(), gap) {
         return false;
     }
-    refresh_send_identities(session, client).await;
+    refresh_identities_in_turn(session, client).await;
     true
 }
 
 pub async fn forget_alias_identity(session: &std::sync::Arc<tokio::sync::RwLock<Session>>, address: &str) {
-    session.write().await.send_identities.retain(|identity| {
+    let mut session = session.write().await;
+    session.send_identities.retain(|identity| {
         identity.kind != SendIdentityKind::Alias || !identity.address.eq_ignore_ascii_case(address)
     });
+    identity_refreshes().entry(session.user_id).or_default().forgotten += 1;
 }
 
 struct GatheredIdentities {
@@ -254,7 +285,25 @@ pub async fn refresh_send_identities(
     session: &std::sync::Arc<tokio::sync::RwLock<Session>>,
     client: &ApiClient,
 ) {
-    let (access_token, email, passphrase, storage_keys, owner) = {
+    let owner = session.read().await.user_id;
+    let _turn = identity_refresh_turn(owner).await;
+    refresh_identities_in_turn(session, client).await;
+}
+
+async fn refresh_identities_in_turn(session: &std::sync::Arc<tokio::sync::RwLock<Session>>, client: &ApiClient) {
+    for _ in 0..IDENTITY_REFRESH_ATTEMPTS {
+        if refresh_identities_once(session, client).await {
+            return;
+        }
+    }
+    clear_identity_refresh(session.read().await.user_id);
+}
+
+async fn refresh_identities_once(
+    session: &std::sync::Arc<tokio::sync::RwLock<Session>>,
+    client: &ApiClient,
+) -> bool {
+    let (access_token, email, passphrase, storage_keys, owner, (forgotten, blocks_applied)) = {
         let s = session.read().await;
         (
             s.access_token.to_string(),
@@ -262,11 +311,12 @@ pub async fn refresh_send_identities(
             Zeroizing::new(s.vault_passphrase.clone()),
             s.ratchet_recovery.storage_keys.clone(),
             s.user_id,
+            identity_changes(s.user_id),
         )
     };
 
     note_identity_refresh(owner, Instant::now());
-    let fresh =
+    let mut fresh =
         gather_send_identities(client, &access_token, &owner, &email, None, &passphrase, &storage_keys).await;
     let default_sender_id = match fresh.slowed_down {
         true => None,
@@ -275,13 +325,19 @@ pub async fn refresh_send_identities(
 
     let mut s = session.write().await;
     if s.user_id != owner {
-        return;
+        return true;
     }
+    let (forgotten_now, blocks_applied_now) = identity_changes(owner);
+    if forgotten_now != forgotten {
+        return false;
+    }
+    fresh.blocks_read &= blocks_applied_now == blocks_applied;
     let known = std::mem::take(&mut s.send_identities);
     s.send_identities = fresh.merged_with(known);
     if default_sender_id.is_some() {
         s.default_sender_id = default_sender_id;
     }
+    true
 }
 
 pub fn apply_sending_blocks(
@@ -315,7 +371,9 @@ pub async fn refresh_sending_blocks(
     let access_token = session.read().await.access_token.to_string();
     match client.get_sending_blocks(&access_token).await {
         Ok(blocks) => {
-            apply_sending_blocks(&mut session.write().await.send_identities, &blocks);
+            let mut session = session.write().await;
+            apply_sending_blocks(&mut session.send_identities, &blocks);
+            identity_refreshes().entry(session.user_id).or_default().blocks_applied += 1;
             true
         }
         Err(e) => {
@@ -372,8 +430,9 @@ pub async fn build_send_identities(
         vault_storage_keys,
     )
     .await;
-    if gathered.is_complete() {
-        note_identity_refresh(*owner, Instant::now());
+    match gathered.is_complete() {
+        true => note_identity_refresh(*owner, Instant::now()),
+        false => clear_identity_refresh(*owner),
     }
     gathered.identities
 }
@@ -1671,6 +1730,152 @@ mod tests {
         let session = session.read().await;
         assert_eq!(session.send_identities.len(), 1);
         assert_eq!(session.send_identities[0].display_name.as_deref(), Some("Alice"));
+    }
+
+    const STORAGE_KEY: [u8; 32] = [7u8; 32];
+
+    struct HeldServer {
+        aliases: std::sync::Mutex<Vec<serde_json::Value>>,
+        primary_blocked: std::sync::atomic::AtomicBool,
+        hold_at: std::sync::Mutex<Option<&'static str>>,
+        reached: tokio::sync::Notify,
+        release: tokio::sync::Notify,
+    }
+
+    async fn answer_held(
+        axum::extract::State(server): axum::extract::State<std::sync::Arc<HeldServer>>,
+        uri: axum::http::Uri,
+    ) -> axum::Json<serde_json::Value> {
+        let answer = match uri.path() {
+            "/addresses/v1/aliases" => {
+                serde_json::json!({"aliases": *server.aliases.lock().unwrap(), "has_more": false})
+            }
+            "/addresses/v1/domains" => serde_json::json!({"domains": []}),
+            "/addresses/v1/aliases/sending-blocks" => serde_json::json!({
+                "primary": server.primary_blocked.load(std::sync::atomic::Ordering::SeqCst),
+                "alias_ids": [],
+                "domain_address_ids": []
+            }),
+            _ => serde_json::json!({"sender_id": null}),
+        };
+        let held = server.hold_at.lock().unwrap().take_if(|place| *place == uri.path()).is_some();
+        if held {
+            server.reached.notify_one();
+            server.release.notified().await;
+        }
+        axum::Json(answer)
+    }
+
+    async fn held_server(hold_at: &'static str) -> (std::sync::Arc<HeldServer>, std::sync::Arc<ApiClient>) {
+        let (sealed, nonce) = crate::crypto::alias::encrypt_alias_note(&STORAGE_KEY, "shop").unwrap();
+        let server = std::sync::Arc::new(HeldServer {
+            aliases: std::sync::Mutex::new(vec![serde_json::json!({
+                "id": "alias-1",
+                "encrypted_local_part": sealed,
+                "local_part_nonce": nonce,
+                "alias_address_hash": "aGFzaA==",
+                "domain": "astermail.org",
+                "is_enabled": true,
+                "is_random": false
+            })]),
+            primary_blocked: std::sync::atomic::AtomicBool::new(false),
+            hold_at: std::sync::Mutex::new(Some(hold_at)),
+            reached: tokio::sync::Notify::new(),
+            release: tokio::sync::Notify::new(),
+        });
+        let client = serve_app(axum::Router::new().fallback(answer_held).with_state(server.clone())).await;
+        (server, std::sync::Arc::new(client))
+    }
+
+    fn session_with_storage_key() -> std::sync::Arc<tokio::sync::RwLock<Session>> {
+        let mut session = sample_session();
+        session.ratchet_recovery.storage_keys = vec![Zeroizing::new(STORAGE_KEY)];
+        session.send_identities = vec![identity("alice@astermail.org", SendIdentityKind::Primary, true, "primary")];
+        std::sync::Arc::new(tokio::sync::RwLock::new(session))
+    }
+
+    fn start_refresh(
+        session: &std::sync::Arc<tokio::sync::RwLock<Session>>,
+        client: &std::sync::Arc<ApiClient>,
+    ) -> tokio::task::JoinHandle<()> {
+        let (session, client) = (session.clone(), client.clone());
+        tokio::spawn(async move { refresh_send_identities(&session, &client).await })
+    }
+
+    async fn knows_shop(session: &std::sync::Arc<tokio::sync::RwLock<Session>>) -> bool {
+        session.read().await.send_identities.iter().any(|one| one.address == "shop@astermail.org")
+    }
+
+    #[tokio::test]
+    async fn a_running_refresh_does_not_bring_back_a_forgotten_alias() {
+        let (server, client) = held_server("/addresses/v1/domains").await;
+        let session = session_with_storage_key();
+        refresh_known_shop(&session, &server, &client).await;
+
+        let running = start_refresh(&session, &client);
+        server.reached.notified().await;
+        server.aliases.lock().unwrap().clear();
+        forget_alias_identity(&session, "shop@astermail.org").await;
+        server.release.notify_one();
+        running.await.unwrap();
+
+        assert!(!knows_shop(&session).await);
+    }
+
+    async fn refresh_known_shop(
+        session: &std::sync::Arc<tokio::sync::RwLock<Session>>,
+        server: &HeldServer,
+        client: &ApiClient,
+    ) {
+        let place = server.hold_at.lock().unwrap().take();
+        refresh_send_identities(session, client).await;
+        assert!(knows_shop(session).await);
+        *server.hold_at.lock().unwrap() = place;
+    }
+
+    #[tokio::test]
+    async fn a_running_refresh_keeps_newer_sending_blocks() {
+        let (server, client) = held_server("/settings/v1/preferences/default-sender").await;
+        let session = session_with_storage_key();
+
+        let running = start_refresh(&session, &client);
+        server.reached.notified().await;
+        server.primary_blocked.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(refresh_sending_blocks(&session, &client).await);
+        server.release.notify_one();
+        running.await.unwrap();
+
+        assert!(session.read().await.send_identities[0].sending_disabled);
+        assert!(knows_shop(&session).await);
+    }
+
+    #[tokio::test]
+    async fn an_incomplete_sign_in_list_is_read_again_right_away() {
+        let client = serve_app(axum::Router::new()).await;
+        let owner = Uuid::new_v4();
+        note_identity_refresh(owner, Instant::now());
+
+        build_send_identities(&client, "token", &owner, "alice@astermail.org", None, b"", &[]).await;
+
+        assert!(identity_refresh_is_due(owner, Instant::now(), Duration::from_secs(600)));
+    }
+
+    #[tokio::test]
+    async fn a_new_address_is_known_after_waiting_for_a_running_refresh() {
+        let (server, client) = held_server("/settings/v1/preferences/default-sender").await;
+        let session = session_with_storage_key();
+
+        let running = start_refresh(&session, &client);
+        server.reached.notified().await;
+        let releasing = server.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            releasing.release.notify_one();
+        });
+        refresh_send_identities_if_older_than(&session, &client, Duration::from_secs(10)).await;
+
+        assert!(knows_shop(&session).await);
+        running.await.unwrap();
     }
 
     async fn spawn_device_login_server(encrypted_vault: String, vault_nonce: String) -> String {

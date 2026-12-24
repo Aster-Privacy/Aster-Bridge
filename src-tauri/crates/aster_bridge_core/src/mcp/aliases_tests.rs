@@ -147,6 +147,27 @@ async fn an_alias_that_was_deleted_or_turned_off_no_longer_sends() {
 }
 
 #[tokio::test]
+async fn an_alias_stops_sending_even_when_the_servers_reply_is_lost() {
+    for (tool, args) in [
+        ("delete_alias", json!({"alias": "shop@aster.test"})),
+        ("save_alias", json!({"alias": "shop@aster.test", "on": false})),
+    ] {
+        let office = office().await;
+        office.alias("a1", "shop", true, None);
+        office.ok("save_draft", json!({"to": ["rosa@example.com"], "from": "shop@aster.test", "body": "Hi"})).await;
+        office.replies_get_lost();
+        let call = office.start(tool, args);
+        office.reply_to_question(true, false).await;
+        let reply = Office::finish(call).await;
+        assert!(reply.failed && reply.text.contains("couldn't confirm"), "{tool}: {}", reply.text);
+        let text = office
+            .refused("save_draft", json!({"to": ["rosa@example.com"], "from": "shop@aster.test", "body": "Hello"}))
+            .await;
+        assert!(text.contains("can't send mail from this account"), "{tool}: {text}");
+    }
+}
+
+#[tokio::test]
 async fn a_refusal_to_delete_is_passed_on() {
     let office = office_with_aliases().await;
     office.server_refuses(403, json!({"error": "Wait 30 days"}));

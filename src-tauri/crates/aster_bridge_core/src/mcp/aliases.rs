@@ -229,6 +229,18 @@ fn problem(error: &BridgeError) -> Stop {
     })
 }
 
+async fn follow_change(ctx: &Arc<JmapContext>, saved: &crate::error::Result<()>, address: &str, still_sends: bool) {
+    if let Err(error) = saved {
+        if matches!(server_said(error), ServerSaid::Refused(_) | ServerSaid::PlanLimit) {
+            return;
+        }
+    }
+    if !still_sends {
+        forget_alias_identity(&ctx.session, address).await;
+    }
+    refresh_send_identities(&ctx.session, &ctx.client).await;
+}
+
 pub(super) async fn save(ctx: &Arc<JmapContext>, alias: &SavedAlias) -> Result<Answer, Stop> {
     let (access_token, key) = {
         let session = ctx.session.read().await;
@@ -261,21 +273,17 @@ pub(super) async fn save(ctx: &Arc<JmapContext>, alias: &SavedAlias) -> Result<A
         });
     }
     let saved = ctx.client.update_alias(&access_token, &alias.id, &Value::Object(change)).await;
-    saved.map_err(|error| problem(&error))?;
     if let Some(on) = alias.on {
-        if !on {
-            forget_alias_identity(&ctx.session, &alias.address).await;
-        }
-        refresh_send_identities(&ctx.session, &ctx.client).await;
+        follow_change(ctx, &saved, &alias.address, on).await;
     }
+    saved.map_err(|error| problem(&error))?;
     Ok(Answer { text: done.join(" "), items: 1 })
 }
 
 pub(super) async fn delete(ctx: &Arc<JmapContext>, id: &str, address: &str) -> Result<Answer, Stop> {
     let access_token = ctx.session.read().await.access_token.clone();
     let deleted = ctx.client.delete_alias(&access_token, id).await;
+    follow_change(ctx, &deleted, address, false).await;
     deleted.map_err(|error| problem(&error))?;
-    forget_alias_identity(&ctx.session, address).await;
-    refresh_send_identities(&ctx.session, &ctx.client).await;
     Ok(Answer { text: format!("Deleted {address}. Mail sent to it no longer arrives."), items: 1 })
 }
