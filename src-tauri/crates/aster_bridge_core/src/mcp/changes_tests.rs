@@ -2335,6 +2335,74 @@ async fn mail_sent_without_asking_stops_once_the_app_has_to_ask() {
 }
 
 #[tokio::test]
+async fn mail_you_try_again_yourself_keeps_trying_after_an_outage() {
+    type Change = fn(&Office);
+    let changes: [(&str, Change); 2] = [
+        ("approve", |office| office.mode(Mode::AskFirst)),
+        ("blocked", |office| block_rosa(office, chrono::Utc::now().timestamp() - 60)),
+    ];
+    for (reason, change) in changes {
+        let office = office().await;
+        office.mode(Mode::Automatic);
+        office.wrote_to_rosa();
+        office.fail_sends(503);
+        office.ok("send_mail", hello()).await;
+        let id = office.db.outbox_list_pending().unwrap()[0].id;
+        office
+            .db
+            .with_conn(|conn| conn.execute("UPDATE outbox SET queued_at = queued_at - 3600", []))
+            .unwrap();
+        change(&office);
+        let stopped = try_queued(&office, id).await;
+        assert!(stopped.last_error.unwrap().contains(reason), "{reason}");
+        assert_eq!(try_queued(&office, id).await.status, "pending", "{reason}");
+        office.fail_sends(0);
+        assert_eq!(try_queued(&office, id).await.status, "sent", "{reason}");
+    }
+}
+
+#[tokio::test]
+async fn mail_you_try_again_yourself_stops_if_you_block_the_person_afterwards() {
+    let office = office().await;
+    let id = left_waiting(&office).await;
+    let now = chrono::Utc::now().timestamp();
+    block_rosa(&office, now + 1);
+    assert_eq!(try_queued(&office, id).await.status, "failed");
+    office.fail_sends(503);
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE mcp_block SET created_at = ?1", [now - 60]))
+        .unwrap();
+    assert_eq!(try_queued(&office, id).await.status, "pending");
+    office.fail_sends(0);
+    office
+        .db
+        .with_conn(|conn| conn.execute("UPDATE mcp_block SET created_at = ?1", [now + 60]))
+        .unwrap();
+    let before = office.sent().len();
+    assert_eq!(try_queued(&office, id).await.status, "failed");
+    assert_eq!(office.sent().len(), before);
+}
+
+#[tokio::test]
+async fn mail_you_try_again_yourself_still_stops_when_the_app_may_not_send() {
+    let office = office().await;
+    office.mode(Mode::Automatic);
+    office.wrote_to_rosa();
+    office.fail_sends(503);
+    office.ok("send_mail", hello()).await;
+    let id = office.db.outbox_list_pending().unwrap()[0].id;
+    office.mode(Mode::AskFirst);
+    assert_eq!(try_queued(&office, id).await.status, "failed");
+    assert_eq!(try_queued(&office, id).await.status, "pending");
+    office.fail_sends(0);
+    office.mode(Mode::ReadOnly);
+    let before = office.sent().len();
+    assert_eq!(try_queued(&office, id).await.status, "failed");
+    assert_eq!(office.sent().len(), before);
+}
+
+#[tokio::test]
 async fn mail_sent_without_asking_goes_out_while_the_app_is_automatic() {
     let office = office().await;
     office.mode(Mode::Automatic);

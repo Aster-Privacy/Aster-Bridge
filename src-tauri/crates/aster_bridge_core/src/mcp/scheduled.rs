@@ -167,6 +167,7 @@ impl Entry {
             status: self.state.code().to_string(),
             app_id: Some(self.app_id.clone()),
             needs_automatic: false,
+            retried_at: None,
         }
     }
 

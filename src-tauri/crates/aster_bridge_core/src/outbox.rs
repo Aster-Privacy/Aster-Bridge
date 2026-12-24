@@ -94,11 +94,11 @@ fn why_stopped(db: &Database, row: &OutboxRow) -> Result<Option<&'static str>, S
     if row.status == "failed" {
         return Ok(None);
     }
-    if row.needs_automatic && matches!(decision, Decision::Ask(_)) {
+    if row.needs_automatic && row.retried_at.is_none() && matches!(decision, Decision::Ask(_)) {
         return Ok(Some(NOT_APPROVED));
     }
     let people = format!("{} {}", row.envelope_from, row.envelope_to);
-    if BlockSet::senders_since(db, app_id, row.queued_at)?.names_hidden(&people) {
+    if BlockSet::senders_since(db, app_id, row.retried_at.unwrap_or(row.queued_at))?.names_hidden(&people) {
         return Ok(Some(NAMES_SOMEONE_BLOCKED));
     }
     let is_late = now_secs() - row.queued_at >= LONGEST_OUTAGE_SECS;
@@ -518,6 +518,7 @@ mod tests {
             status: "pending".to_string(),
             app_id: None,
             needs_automatic: false,
+            retried_at: None,
         }
     }
 
@@ -734,6 +735,7 @@ mod tests {
             status: "pending".to_string(),
             app_id: None,
             needs_automatic: false,
+            retried_at: None,
         }
     }
 

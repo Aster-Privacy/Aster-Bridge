@@ -619,7 +619,8 @@ const OUTBOX_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox (
     last_error TEXT,
     status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed')),
     app_id TEXT,
-    needs_automatic INTEGER NOT NULL DEFAULT 0
+    needs_automatic INTEGER NOT NULL DEFAULT 0,
+    retried_at INTEGER
 );";
 
 const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
@@ -735,6 +736,7 @@ fn repair_outbox_table(conn: &Connection) -> Result<(), String> {
         ),
         ("app_id", "TEXT"),
         ("needs_automatic", "INTEGER NOT NULL DEFAULT 0"),
+        ("retried_at", "INTEGER"),
     ];
     for (name, decl) in additions {
         if !has(name) {
@@ -5188,6 +5190,7 @@ pub struct OutboxRow {
     pub status: String,
     pub app_id: Option<String>,
     pub needs_automatic: bool,
+    pub retried_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -5244,7 +5247,7 @@ impl Database {
     pub fn outbox_list_pending(&self) -> Result<Vec<OutboxRow>, String> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic
+                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic, retried_at
                  FROM outbox
                  WHERE status IN ('pending','failed','sending')
                  ORDER BY queued_at ASC",
@@ -5262,6 +5265,7 @@ impl Database {
                     status: r.get(8)?,
                     app_id: r.get(9)?,
                     needs_automatic: r.get(10)?,
+                    retried_at: r.get(11)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -5275,7 +5279,7 @@ impl Database {
     pub fn outbox_get(&self, id: i64) -> Result<Option<OutboxRow>, String> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic
+                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic, retried_at
                  FROM outbox WHERE id = ?1",
                 [id],
                 |r| Ok(OutboxRow {
@@ -5290,6 +5294,7 @@ impl Database {
                     status: r.get(8)?,
                     app_id: r.get(9)?,
                     needs_automatic: r.get(10)?,
+                    retried_at: r.get(11)?,
                 }),
             )
             .map(Some)
@@ -5305,7 +5310,9 @@ impl Database {
             .unwrap_or(0);
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE outbox SET status = 'sending', last_attempt_at = ?2 WHERE id = ?1 AND status IN ('pending', 'failed')",
+                "UPDATE outbox SET retried_at = CASE WHEN status = 'failed' THEN ?2 ELSE retried_at END,
+                     status = 'sending', last_attempt_at = ?2
+                 WHERE id = ?1 AND status IN ('pending', 'failed')",
                 rusqlite::params![id, now],
             )?;
             Ok(n)
@@ -6080,8 +6087,9 @@ mod encryption_tests {
         let key = [5u8; 32];
         let older = OUTBOX_TABLE_SQL
             .replace(",\n    app_id TEXT", "")
-            .replace(",\n    needs_automatic INTEGER NOT NULL DEFAULT 0", "");
-        assert!(!older.contains("app_id") && !older.contains("needs_automatic"));
+            .replace(",\n    needs_automatic INTEGER NOT NULL DEFAULT 0", "")
+            .replace(",\n    retried_at INTEGER", "");
+        assert!(["app_id", "needs_automatic", "retried_at"].iter().all(|name| !older.contains(name)));
         seed_foreign_schema(
             dir.path(),
             &key,
