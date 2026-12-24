@@ -56,6 +56,7 @@ const VERIFY_CACHE_TTL: Duration = Duration::from_secs(300);
 const VERIFY_CACHE_MAX: usize = 64;
 const RECORD_USE_INTERVAL: Duration = Duration::from_secs(60);
 const RECORD_USE_MAX: usize = 256;
+const PASSWORD_RECHECK_INTERVAL: Duration = Duration::from_secs(60);
 
 struct CachedVerify {
     id: String,
@@ -67,12 +68,56 @@ struct CachedVerify {
 pub struct VerifyCache {
     matches: Mutex<HashMap<[u8; 32], CachedVerify>>,
     last_recorded: Mutex<HashMap<String, Instant>>,
+    revision: tokio::sync::watch::Sender<u64>,
 }
 
 impl VerifyCache {
     pub fn clear(&self) {
         if let Ok(mut matches) = self.matches.lock() {
             matches.clear();
+        }
+        self.revision.send_modify(|revision| *revision = revision.wrapping_add(1));
+    }
+}
+
+pub struct PasswordWatch {
+    db: Arc<Database>,
+    id: String,
+    confirmed: Mutex<Option<(u64, tokio::time::Instant)>>,
+}
+
+impl PasswordWatch {
+    fn is_removed(&self) -> bool {
+        self.db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT NOT EXISTS (SELECT 1 FROM app_passwords WHERE id = ?1)",
+                    rusqlite::params![self.id],
+                    |row| row.get::<_, bool>(0),
+                )
+            })
+            .unwrap_or(false)
+    }
+
+    pub async fn removed(&self) {
+        let mut revisions = self.db.app_password_cache.revision.subscribe();
+        loop {
+            let revision = *revisions.borrow_and_update();
+            let confirmed = *self.confirmed.lock().unwrap_or_else(|e| e.into_inner());
+            let recheck_at = match confirmed {
+                Some((seen, at)) if seen == revision && at.elapsed() < PASSWORD_RECHECK_INTERVAL => {
+                    at + PASSWORD_RECHECK_INTERVAL
+                }
+                _ => {
+                    if self.is_removed() {
+                        return;
+                    }
+                    let now = tokio::time::Instant::now();
+                    *self.confirmed.lock().unwrap_or_else(|e| e.into_inner()) = Some((revision, now));
+                    now + PASSWORD_RECHECK_INTERVAL
+                }
+            };
+            let _ = tokio::time::timeout_at(recheck_at, revisions.changed()).await;
         }
     }
 }
@@ -512,6 +557,14 @@ impl AppPasswords {
             .unwrap_or_default()
     }
 
+    pub fn watch(&self, id: &str) -> PasswordWatch {
+        PasswordWatch {
+            db: self.db.clone(),
+            id: id.to_string(),
+            confirmed: Mutex::new(None),
+        }
+    }
+
     pub fn delete(&self, id: &str) -> Result<(), String> {
         let result = self.db.with_conn(|conn| {
             conn.execute("DELETE FROM app_passwords WHERE id = ?1", rusqlite::params![id])?;
@@ -525,6 +578,30 @@ impl AppPasswords {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test(start_paused = true)]
+    async fn a_watch_ends_only_when_its_own_password_is_deleted() {
+        let (_dir, db) = test_db();
+        let ap = AppPasswords::new(db.clone());
+        let kept = ap.store("kept", &generate_app_password()).unwrap();
+        let removed = ap.store("removed", &generate_app_password()).unwrap();
+        let kept_watch = ap.watch(&kept);
+        let removed_watch = ap.watch(&removed);
+        let wait = PASSWORD_RECHECK_INTERVAL * 3;
+        assert!(tokio::time::timeout(wait, removed_watch.removed()).await.is_err());
+
+        ap.delete(&removed).unwrap();
+        assert!(tokio::time::timeout(Duration::from_secs(1), removed_watch.removed()).await.is_ok());
+        assert!(tokio::time::timeout(wait, kept_watch.removed()).await.is_err());
+
+        db.with_conn(|conn| {
+            conn.execute("DELETE FROM app_passwords WHERE id = ?1", rusqlite::params![kept])?;
+            Ok(())
+        })
+        .unwrap();
+        let limit = PASSWORD_RECHECK_INTERVAL + Duration::from_secs(1);
+        assert!(tokio::time::timeout(limit, kept_watch.removed()).await.is_ok());
+    }
 
     async fn matched(ap: &AppPasswords, username: &str, password: &str) -> Option<String> {
         match ap.verify_mail_outcome(username, password).await {

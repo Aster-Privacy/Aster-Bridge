@@ -418,9 +418,14 @@ where
             .bound_until_auth(smtp.authenticated, read_line_bytes(&mut reader, &mut line_bytes, cap))
             .await;
         let Some(read) = read else {
+            let farewell: &[u8] = if smtp.authenticated {
+                b"421 4.7.0 App password removed, closing connection\r\n"
+            } else {
+                b"421 4.4.2 Idle timeout, closing connection\r\n"
+            };
             let _ = tokio::time::timeout(
                 crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT,
-                writer.write_all(b"421 4.4.2 Idle timeout, closing connection\r\n"),
+                writer.write_all(farewell),
             )
             .await;
             break;
@@ -704,7 +709,7 @@ where
                     }
                     if let Some(pw_id) = pw_match {
                         smtp.authenticated = true;
-                        pre_auth.mark_signed_in();
+                        pre_auth.mark_signed_in_with(passwords.watch(&pw_id));
                         smtp.state = SmtpState::Authenticated;
                         passwords.record_use(&pw_id, Some("smtp"));
                         crate::sign_in_notice::record_signed_in("smtp");
@@ -1508,6 +1513,37 @@ mod tests {
         let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(5)).await;
         assert!(!closed);
         assert!(!out.is_empty() && !out.starts_with("421"), "{:?}", out);
+        drop(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleting_an_app_password_ends_its_open_connections() {
+        use crate::conn_limit::test_support;
+        use tokio::io::AsyncWriteExt;
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } =
+            crate::sign_in_notice::test_support::fixture();
+        let store = passwords.clone();
+        let (mut reader, mut writer) = test_support::connect(move |stream| {
+            handle_session(stream, session, client, passwords, db, None, true)
+        });
+        let credentials = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("\0tester@aster.test\0{}", crate::sign_in_notice::test_support::APP_PASSWORD),
+        );
+        writer
+            .write_all(format!("EHLO test\r\nAUTH PLAIN {}\r\n", credentials).as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(120)).await;
+        assert!(!closed && out.contains("235 "), "{:?}", out);
+        for entry in store.list() {
+            store.delete(&entry.id).unwrap();
+        }
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(10)).await;
+        assert!(closed, "the connection outlived its app password: {:?}", out);
+        assert!(out.starts_with("421 4.7.0 "), "{:?}", out);
         drop(dir);
     }
 

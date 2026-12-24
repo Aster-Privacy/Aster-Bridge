@@ -1226,6 +1226,7 @@ struct ImapConnection {
     uids: Vec<u32>,
     read_only: bool,
     copied_out: std::collections::HashSet<String>,
+    password: Option<crate::auth::app_passwords::PasswordWatch>,
 }
 
 impl ImapConnection {
@@ -1543,6 +1544,7 @@ where
         uids: Vec::new(),
         read_only: false,
         copied_out: std::collections::HashSet::new(),
+        password: None,
     };
 
     let mut line = String::new();
@@ -1550,7 +1552,10 @@ where
 
     loop {
         if conn.state != ImapState::NotAuthenticated {
-            pre_auth.mark_signed_in();
+            match conn.password.take() {
+                Some(password) => pre_auth.mark_signed_in_with(password),
+                None => pre_auth.mark_signed_in(),
+            }
         }
         writer.disarm();
         writer.flush().await?;
@@ -1562,6 +1567,14 @@ where
             )
             .await;
         let Some(read) = read else {
+            if conn.state != ImapState::NotAuthenticated {
+                let _ = tokio::time::timeout(
+                    crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT,
+                    writer.write_all(b"* BYE App password removed\r\n"),
+                )
+                .await;
+                break;
+            }
             writer.write_all(b"* BYE Autologout; idle for too long\r\n").await?;
             break;
         };
@@ -1830,6 +1843,7 @@ where
                                             continue;
                                         }
                                         conn.state = ImapState::Authenticated;
+                                        conn.password = Some(passwords.watch(&pw_id));
                                         passwords.record_use(&pw_id, Some("imap"));
                                         crate::sign_in_notice::record_signed_in("imap");
                                         crate::sync::poller::try_kick_sync();
@@ -2325,11 +2339,16 @@ where
                 let mut buf: Vec<u8> = Vec::with_capacity(64);
                 let mut terminated = false;
                 let mut disconnected = false;
+                let mut password_removed = false;
 
                 loop {
                     let mut limited = tokio::io::AsyncReadExt::take(&mut reader, IDLE_LINE_LIMIT);
                     tokio::select! {
                         biased;
+                        _ = pre_auth.password_removed() => {
+                            password_removed = true;
+                            break;
+                        }
                         read_res = limited.read_until(b'\n', &mut buf) => {
                             match read_res {
                                 Ok(0) => {
@@ -2419,6 +2438,9 @@ where
                     }
                 }
 
+                if password_removed {
+                    continue;
+                }
                 if disconnected {
                     break;
                 }
@@ -3482,6 +3504,7 @@ async fn handle_login(
                 return Ok(true);
             }
             conn.state = ImapState::Authenticated;
+            conn.password = Some(passwords.watch(&pw_id));
             passwords.record_use(&pw_id, Some("imap"));
             crate::sign_in_notice::record_signed_in("imap");
             crate::sync::poller::try_kick_sync();
@@ -5367,6 +5390,40 @@ pub(crate) mod tests {
         assert!(!closed);
         assert!(out.contains("a2 OK"), "{:?}", out);
         drop(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleting_an_app_password_ends_its_open_connections() {
+        use crate::conn_limit::test_support;
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        for idle in [false, true] {
+            let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } =
+                crate::sign_in_notice::test_support::fixture();
+            let (tx, _rx) = broadcast::channel(16);
+            let store = passwords.clone();
+            let (mut reader, mut writer) = test_support::connect(move |stream| {
+                run_session(stream, session, db, client, passwords, tx, None)
+            });
+            writer
+                .write_all(b"a1 LOGIN tester@aster.test abcd-efgh-ijkl-mnop\r\n")
+                .await
+                .unwrap();
+            if idle {
+                writer.write_all(b"a2 IDLE\r\n").await.unwrap();
+            }
+            writer.flush().await.unwrap();
+            let (out, closed) = test_support::read_until_closed(&mut reader, Duration::from_secs(120)).await;
+            assert!(!closed, "{:?}", out);
+            assert!(out.contains("a1 OK"), "{:?}", out);
+            assert_eq!(out.contains("+ idling"), idle, "{:?}", out);
+            for entry in store.list() {
+                store.delete(&entry.id).unwrap();
+            }
+            let (out, closed) = test_support::read_until_closed(&mut reader, Duration::from_secs(10)).await;
+            assert!(closed, "the connection outlived its app password: {:?}", out);
+            assert!(out.contains("* BYE App password removed"), "{:?}", out);
+            drop(dir);
+        }
     }
 
     #[tokio::test]
@@ -10897,6 +10954,7 @@ pub(crate) mod tests {
             uids: session_uids,
             read_only: false,
             copied_out: std::collections::HashSet::new(),
+            password: None,
         };
         let mut out: Vec<u8> = Vec::new();
         report_mailbox_changes(&mut out, &mut conn, &current, true).await.unwrap();

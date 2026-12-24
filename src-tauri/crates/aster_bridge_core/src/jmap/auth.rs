@@ -427,6 +427,7 @@ async fn reject_credentials(slot: Option<AttemptSlot>, repeat: Option<FailureKey
 
 pub struct AuthedAccount {
     pub email: String,
+    pub password: crate::auth::app_passwords::PasswordWatch,
 }
 
 pub struct JmapAuth {
@@ -519,6 +520,7 @@ where
 
         Ok(AuthedAccount {
             email: expected_email,
+            password: auth_state.passwords.watch(&password_id),
         })
     }
 }

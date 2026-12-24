@@ -28,9 +28,10 @@ use super::dispatcher::{dispatch_request, DispatchError};
 use super::push::{push_state, StateTracker};
 use super::server::AppState;
 use super::state::snapshot_all_states;
+use crate::auth::app_passwords::PasswordWatch;
 
 pub async fn ws_upgrade(
-    _auth: AuthedAccount,
+    auth: AuthedAccount,
     State(state): State<AppState>,
     headers: HeaderMap,
     ws: WebSocketUpgrade,
@@ -51,7 +52,7 @@ pub async fn ws_upgrade(
         .max_frame_size(MAX_WS_MESSAGE_BYTES)
         .on_upgrade(move |socket| async move {
             let _held = held;
-            serve(socket, state).await
+            serve(socket, state, auth.password).await
         })
 }
 
@@ -65,7 +66,7 @@ fn subprotocol_offered(headers: &HeaderMap, want: &str) -> bool {
         .unwrap_or(false)
 }
 
-async fn serve(socket: WebSocket, state: AppState) {
+async fn serve(socket: WebSocket, state: AppState, password: PasswordWatch) {
     let (sender, receiver) = socket.split();
     let (out_tx, out_rx) = mpsc::channel::<Message>(64);
     let account_id = state.ctx.account_id().await;
@@ -90,7 +91,12 @@ async fn serve(socket: WebSocket, state: AppState) {
             send_task.abort();
             let _ = send_task.await;
         }
-        _ = shutdown.closed() => {
+        _ = async {
+            tokio::select! {
+                _ = shutdown.closed() => {}
+                _ = password.removed() => {}
+            }
+        } => {
             send_task.abort();
             recv_task.abort();
             let _ = send_task.await;

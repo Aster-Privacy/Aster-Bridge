@@ -351,7 +351,12 @@ where
             .bound_until_auth(authenticated, read_pop3_line(&mut reader, &mut line))
             .await;
         let Some(read) = read else {
-            let _ = tokio::time::timeout(crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT, writer.write_all(b"-ERR idle timeout\r\n")).await;
+            let farewell: &[u8] = if authenticated {
+                b"-ERR app password removed\r\n"
+            } else {
+                b"-ERR idle timeout\r\n"
+            };
+            let _ = tokio::time::timeout(crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT, writer.write_all(farewell)).await;
             break;
         };
         let n = match read {
@@ -455,7 +460,7 @@ where
                         attachment_meta = db.list_attachment_meta_for_folder("inbox").unwrap_or_default();
                         deleted = vec![false; messages.len()];
                         authenticated = true;
-                        pre_auth.mark_signed_in();
+                        pre_auth.mark_signed_in_with(passwords.watch(&pw_id));
                         writer.write_all(b"+OK maildrop ready\r\n").await?;
                     } else {
                         failed_auth = failed_auth.saturating_add(1);
@@ -1305,6 +1310,37 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         (format!("http://127.0.0.1:{}", port), calls)
+    }
+
+    #[tokio::test]
+    async fn deleting_an_app_password_ends_its_open_connections() {
+        use crate::conn_limit::test_support;
+        use tokio::io::AsyncWriteExt;
+        let _serial = AUTHENTICATED_SESSION_TESTS.lock().await;
+        wait_for_maildrop_release().await;
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } =
+            crate::sign_in_notice::test_support::fixture();
+        let store = passwords.clone();
+        let (mut reader, mut writer) = test_support::connect(move |stream| {
+            run_session(stream, session, db, client, passwords, None)
+        });
+        let sign_in = format!(
+            "USER tester@aster.test\r\nPASS {}\r\n",
+            crate::sign_in_notice::test_support::APP_PASSWORD
+        );
+        writer.write_all(sign_in.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(2)).await;
+        assert!(!closed && out.contains("+OK maildrop ready"), "{:?}", out);
+        for entry in store.list() {
+            store.delete(&entry.id).unwrap();
+        }
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(10)).await;
+        assert!(closed, "the connection outlived its app password: {:?}", out);
+        assert_eq!(out, "-ERR app password removed\r\n");
+        wait_for_maildrop_release().await;
+        drop(dir);
     }
 
     #[tokio::test(start_paused = true)]
