@@ -241,6 +241,29 @@ fn an_app_is_cut_off_when_the_plan_ends() {
 }
 
 #[test]
+fn an_app_says_when_the_plan_is_why_bridge_stopped() {
+    let env = Env::new();
+    env.login();
+    connect(&env, &["claude"]);
+    let mut serve = env.serve(&[]);
+    serve.wait_event("ready", READY_TIMEOUT);
+    let mut app = AiApp::start(&env, &claude_entry(&env).unwrap());
+
+    env.mock.set_plan(Plan::Deny);
+    serve.expect_exit(4, Some("bridge_access_required"));
+    let (failed, text) = app.call("list_folders", json!({}));
+    assert!(failed);
+    assert!(text.contains("plan"), "{text}");
+    assert!(text.contains("https://app.astermail.org/settings/billing"), "{text}");
+
+    env.mock.set_plan(Plan::Allow);
+    let mut serve = env.serve(&[]);
+    serve.wait_event("ready", READY_TIMEOUT);
+    let (failed, text) = app.call("list_folders", json!({}));
+    assert!(!failed, "{text}");
+}
+
+#[test]
 fn stopping_cuts_off_every_app_and_only_a_person_starts_them_again() {
     let env = Env::new();
     env.login();

@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -70,6 +70,7 @@ pub struct Relay {
 struct Link {
     data_dir: PathBuf,
     app_id: String,
+    why_closed: fn(&Path) -> Option<String>,
     asking: Mutex<HashMap<String, Question>>,
     listed: Mutex<Option<Vec<Tool>>>,
     telling: Mutex<Option<AbortHandle>>,
@@ -101,6 +102,7 @@ impl Relay {
             link: Arc::new(Link {
                 data_dir,
                 app_id,
+                why_closed: |_| None,
                 asking: Mutex::default(),
                 listed: Mutex::default(),
                 telling: Mutex::default(),
@@ -108,6 +110,13 @@ impl Relay {
             places: Semaphore::new(CALLS_AT_ONCE),
             waits: Semaphore::new(WAITS_AT_ONCE),
         }
+    }
+
+    pub fn explain_closed(mut self, why_closed: fn(&Path) -> Option<String>) -> Self {
+        if let Some(link) = Arc::get_mut(&mut self.link) {
+            link.why_closed = why_closed;
+        }
+        self
     }
 
     pub async fn run<R, W>(self, read: R, write: W) -> Result<(), String>
@@ -201,7 +210,13 @@ impl Link {
             Ok(token) => token,
             Err(reply) => return Ok(Said::Done(reply)),
         };
-        door::call(&self.data_dir, &self.pass(&token), tool, arguments, in_app).await
+        match door::call(&self.data_dir, &self.pass(&token), tool, arguments, in_app).await {
+            Err(AskError::NotRunning) => match (self.why_closed)(&self.data_dir) {
+                Some(why) => Ok(Said::Done(Reply::failure(why))),
+                None => Err(AskError::NotRunning),
+            },
+            said => said,
+        }
     }
 
     async fn follow(&self, id: &str, wait: Duration) -> Result<Said, AskError> {

@@ -23,6 +23,7 @@ mod screens;
 
 use std::collections::HashSet;
 use std::ffi::OsStr;
+use std::path::Path;
 use std::time::Duration;
 
 use aster_bridge_core::auth::app_passwords::clean_label;
@@ -42,7 +43,7 @@ use crate::control;
 use crate::events;
 use crate::exit::{
     CliError, CliResult, CODE_AI_APP_SETUP, CODE_CONTROL_OUTDATED, CODE_INTERNAL, CODE_NOT_FOUND,
-    EXIT_NOT_READY, EXIT_OK,
+    EXIT_NOT_READY, EXIT_OK, UPGRADE_URL,
 };
 use crate::keyboard::Keyboard;
 use crate::output::Output;
@@ -111,10 +112,21 @@ pub async fn run(ctx: &Context, args: McpArgs) -> CliResult<i32> {
 
 async fn serve(ctx: &Context, app: String) -> CliResult<i32> {
     Relay::new(ctx.data_dir.clone(), app)
+        .explain_closed(plan_ended)
         .run(tokio::io::stdin(), tokio::io::stdout())
         .await
         .map_err(|e| CliError::coded(CODE_INTERNAL, format!("The connection to the AI app ended: {}", e)))?;
     Ok(EXIT_OK)
+}
+
+fn plan_ended(data_dir: &Path) -> Option<String> {
+    let plan = state::load(data_dir).plan?;
+    (!plan.has_bridge_access).then(|| {
+        format!(
+            "Aster Bridge stopped because the user's plan doesn't include it. Ask the user to upgrade at \
+             {UPGRADE_URL}, and then start Aster Bridge again.",
+        )
+    })
 }
 
 async fn send(ctx: &Context, request: Value) -> CliResult<Answer> {
