@@ -704,7 +704,7 @@ fn read_action(desk: &Desk<'_>, mut args: Args) -> Result<Value, Stop> {
         },
         "notify" => json!({"type": kind, "enabled": read_flag(&mut args, "value")?}),
         "forward" | "auto_reply" => {
-            return explain("Rules can't forward mail or reply to it. To forward an email, use forward_mail.")
+            return explain("Rules can't forward mail or reply to it. To forward an email, use forward_message.")
         }
         _ => return explain(format!("\"type\" must be one of: {ACTIONS}.")),
     };
@@ -823,7 +823,7 @@ pub(super) fn save_rule(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     merged.extend(change.clone());
     let after = Value::Object(merged);
     let near_blocked = starts_acting(before, &after, new_content, run)
-        && (desk.blocks.has_places() || desk.blocks.hides_any_sender());
+        && (desk.blocks.has_places() || desk.blocks.hides_any_sender() || desk.blocks.hides_codes());
     let effect = effect(before, &after, new_content, run, near_blocked);
     let names = Names::load(desk)?;
     let was = |shown: &dyn Fn(&Value) -> String| before.map(shown);

@@ -421,6 +421,17 @@ async fn any_rule_that_could_change_blocked_mail_asks_and_says_so() {
 }
 
 #[tokio::test]
+async fn a_rule_that_could_change_hidden_codes_asks_and_says_so() {
+    let office = office_with_places().await;
+    office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, true).unwrap();
+    let call = office.start("save_rule", json!({"name": "Sort", "conditions": invoices(), "actions": marks_read()}));
+    let shown = office.reply_to_question(false, false).await.to_string();
+    assert!(shown.contains("could also change mail that you blocked"), "{shown}");
+    assert!(Office::finish(call).await.failed);
+}
+
+#[tokio::test]
 async fn a_rule_cannot_name_blocked_things() {
     let office = office_with_places().await;
     block(&office, Target::Label("tag-work".to_string()));
