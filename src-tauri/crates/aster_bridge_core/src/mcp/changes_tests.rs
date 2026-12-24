@@ -1573,6 +1573,9 @@ async fn tools_say_what_they_change() {
     assert_eq!(hints("find_events"), (true, false));
     assert_eq!(hints("save_event"), (false, true));
     assert_eq!(hints("trash_event"), (false, true));
+    for name in ["respond_to_invitation", "cancel_invitation", "change_folder", "change_label"] {
+        assert_eq!(hints(name), (false, true), "{name}");
+    }
     for (kind, one) in [("rules", "rule"), ("aliases", "alias")] {
         assert_eq!(hints(&format!("find_{kind}")), (true, false));
         assert_eq!(hints(&format!("save_{one}")), (false, true));

@@ -52,6 +52,8 @@ const PROGRAM_ENDINGS: &[&str] = &[
     "jse", "wsf", "wsh", "hta", "jar", "reg", "lnk", "url", "scf", "chm", "iso", "img", "vhd", "vhdx",
     "app", "dmg", "pkg", "command", "sh", "run", "deb", "rpm", "appimage", "desktop", "apk", "docm",
     "xlsm", "pptm", "xll", "xlam", "msc", "msp", "vb", "ws", "wsc", "application", "pyw", "jnlp",
+    "settingcontent-ms", "appref-ms", "msixbundle", "appxbundle", "appinstaller", "rdp", "psm1", "py",
+    "xlsb", "dotm", "xltm", "potm", "ppam", "ppsm",
 ];
 const ACTS_WHEN_SEEN: &[&str] = &[
     "lnk", "url", "website", "scf", "library-ms", "search-ms", "searchconnector-ms", "theme",

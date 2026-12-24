@@ -1144,6 +1144,8 @@ fn reads(
     }
 }
 
+const OVERWRITES: [&str; 4] = ["respond_to_invitation", "cancel_invitation", "change_folder", "change_label"];
+
 fn changes(
     action: Action,
     run: Prepare,
@@ -1172,7 +1174,7 @@ fn changes(
                 | Action::ChangeAlias(_)
                 | Action::CancelScheduled
                 | Action::SetVacation
-        ),
+        ) || OVERWRITES.contains(&name),
         open_world: matches!(
             action,
             Action::SendMail(..) | Action::ScheduleMail(..) | Action::SetVacation | Action::Unsubscribe

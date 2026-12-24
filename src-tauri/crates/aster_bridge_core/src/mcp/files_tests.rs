@@ -442,7 +442,10 @@ async fn a_saved_program_comes_with_a_warning() {
 
 #[tokio::test]
 async fn less_common_programs_come_with_a_warning() {
-    for ending in ["msc", "msp", "vb", "ws", "wsc", "application", "pyw", "jnlp", "xlam"] {
+    for ending in [
+        "msc", "msp", "vb", "ws", "wsc", "application", "pyw", "jnlp", "xlam", "settingcontent-ms", "appref-ms",
+        "msixbundle", "appxbundle", "appinstaller", "rdp", "psm1", "py", "xlsb", "dotm", "xltm", "potm", "ppam", "ppsm",
+    ] {
         let name = format!("invoice.{ending}");
         let office = office_with(&[file(&name, "application/octet-stream", b"a")]).await;
         let text = office.ok("save_attachment", json!({"message_id": "m1"})).await;
