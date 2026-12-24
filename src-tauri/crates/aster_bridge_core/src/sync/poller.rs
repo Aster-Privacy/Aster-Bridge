@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::sync::Mutex as StdMutex;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
@@ -306,15 +306,14 @@ fn manifest_entry_key(entry: &serde_json::Value) -> Option<String> {
 }
 
 fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Option<Vec<EnvelopeAttachment>> {
-    let mut listed: Vec<EnvelopeAttachment> = Vec::new();
+    let mut listed: BTreeMap<i64, EnvelopeAttachment> = BTreeMap::new();
     for entry in entries {
         if !entry.is_object() {
             return None;
         }
         let seq = manifest_entry_seq(entry)?;
         let key = manifest_entry_key(entry)?;
-        listed.retain(|a| a.seq != Some(seq));
-        listed.push(EnvelopeAttachment {
+        let parsed = EnvelopeAttachment {
             seq: Some(seq),
             filename: json_trimmed_string(entry, "filename"),
             content_type: normalize_content_type(json_trimmed_string(entry, "content_type")),
@@ -324,10 +323,10 @@ fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Option<Vec<Envelo
             sha256: json_trimmed_string(entry, "sha256").map(|h| h.to_ascii_lowercase()),
             is_inline: Some(entry.get("is_inline").and_then(|x| x.as_bool()).unwrap_or(false)),
             from_manifest: true,
-        });
+        };
+        listed.insert(seq, parsed);
     }
-    listed.sort_by_key(|a| a.seq.unwrap_or(0));
-    Some(listed)
+    Some(listed.into_values().collect())
 }
 
 fn envelope_attachment_manifest(v: &serde_json::Value) -> Option<Vec<EnvelopeAttachment>> {
@@ -499,7 +498,7 @@ fn parse_envelope_attachments(v: &serde_json::Value) -> Vec<EnvelopeAttachment> 
     let Some(entries) = v.get("attachment_keys").and_then(|x| x.as_array()) else {
         return Vec::new();
     };
-    let mut seen_seq: Vec<i64> = Vec::new();
+    let mut seen_seq: HashSet<i64> = HashSet::new();
     let mut keyed: Vec<EnvelopeAttachment> = Vec::new();
     let mut unkeyed: Vec<EnvelopeAttachment> = Vec::new();
     for entry in entries {
@@ -518,10 +517,9 @@ fn parse_envelope_attachments(v: &serde_json::Value) -> Vec<EnvelopeAttachment> 
         };
         match seq {
             Some(s) => {
-                if seen_seq.contains(&s) {
+                if !seen_seq.insert(s) {
                     continue;
                 }
-                seen_seq.push(s);
                 keyed.push(parsed);
             }
             None => unkeyed.push(parsed),
@@ -12856,6 +12854,42 @@ mod tests {
             parsed.iter().map(|a| a.seq).collect::<Vec<_>>(),
             vec![Some(0), Some(1), Some(2)]
         );
+    }
+
+    #[test]
+    fn long_attachment_lists_are_indexed_promptly() {
+        const ENTRIES: i64 = 60_000;
+        let entries: Vec<serde_json::Value> = (0..ENTRIES)
+            .rev()
+            .map(|seq| serde_json::json!({"seq": seq, "key": "k"}))
+            .collect();
+        for field in [crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD, "attachment_keys"] {
+            let mut envelope = serde_json::Map::new();
+            envelope.insert(field.to_string(), serde_json::Value::Array(entries.clone()));
+            let envelope = serde_json::Value::Object(envelope);
+            let started = std::time::Instant::now();
+            let parsed = parse_envelope_attachments(&envelope);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert_eq!(parsed.len(), ENTRIES as usize);
+            assert_eq!(parsed.first().and_then(|a| a.seq), Some(0));
+            assert_eq!(parsed.last().and_then(|a| a.seq), Some(ENTRIES - 1));
+        }
+    }
+
+    #[test]
+    fn a_repeated_manifest_seq_keeps_the_last_entry() {
+        let mut envelope = serde_json::Map::new();
+        envelope.insert(
+            crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD.to_string(),
+            serde_json::json!([
+                {"seq": 1, "key": "old", "filename": "a.txt"},
+                {"seq": 0, "key": "k0", "filename": "b.txt"},
+                {"seq": 1, "key": "new", "filename": "c.txt"}
+            ]),
+        );
+        let parsed = parse_envelope_attachments(&serde_json::Value::Object(envelope));
+        assert_eq!(parsed.iter().map(|a| a.seq).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        assert_eq!(parsed[1].key.as_deref(), Some("new"));
     }
 
     fn sealed_row(seq: i16, key: &[u8; 32], plain: &[u8]) -> crate::api_client::AttachmentResponse {
