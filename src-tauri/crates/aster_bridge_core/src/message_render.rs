@@ -18,6 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use base64::engine::general_purpose::STANDARD;
@@ -555,17 +556,130 @@ pub fn strip_legacy_note(body: &str) -> Option<String> {
     Some(trimmed)
 }
 
+fn has_html_marks(body: &str) -> bool {
+    body.contains("</")
+        || body.contains("<html")
+        || body.contains("<body")
+        || body.contains("<div")
+        || body.contains("<p ")
+        || body.contains("<!DOCTYPE")
+}
+
 pub(crate) fn detect_html(meta: &serde_json::Value, body: &str) -> bool {
     meta.get("is_html")
         .and_then(|v| v.as_bool())
-        .unwrap_or_else(|| {
-            body.contains("</")
-                || body.contains("<html")
-                || body.contains("<body")
-                || body.contains("<div")
-                || body.contains("<p ")
-                || body.contains("<!DOCTYPE")
-        })
+        .unwrap_or_else(|| has_html_marks(body))
+}
+
+pub const PLAIN_TEXT_META_KEY: &str = "plain_text";
+pub const NO_TEXT_LINE: &str = "[This message has no text to show.]";
+const MAX_PLAIN_TEXT_BYTES: usize = 512 * 1024;
+
+pub(crate) fn is_usable_plain_text(text: &str) -> bool {
+    text.len() <= MAX_PLAIN_TEXT_BYTES
+        && !has_html_marks(text)
+        && !text.trim_start().starts_with('<')
+        && !crate::crypto::pgp_mime::contains_armored_message(text)
+        && text.chars().any(|c| c.is_alphanumeric())
+}
+
+fn own_plain_text(meta: &serde_json::Value) -> Option<&str> {
+    meta.get(PLAIN_TEXT_META_KEY)
+        .and_then(|v| v.as_str())
+        .filter(|text| is_usable_plain_text(text))
+}
+
+fn resembles_notice(line: &str) -> bool {
+    let mut marks = line.chars().skip_while(|c| *c != '[' && !c.is_alphanumeric());
+    marks.next() == Some('[')
+        && marks
+            .filter(|c| c.is_alphanumeric())
+            .take(5)
+            .flat_map(char::to_lowercase)
+            .eq("aster".chars())
+}
+
+fn below_notice(text: &str) -> String {
+    let clean: String = to_crlf(&text.replace(['\u{2028}', '\u{2029}'], "\n"))
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\r' | '\n' | '\t'))
+        .filter(|c| !crate::html_text::is_direction_control(*c))
+        .collect();
+    let mut out = String::with_capacity(clean.len());
+    for line in clean.split_inclusive('\n') {
+        if resembles_notice(line) {
+            out.push_str("> ");
+        }
+        out.push_str(line);
+    }
+    if out.trim().is_empty() {
+        return NO_TEXT_LINE.to_string();
+    }
+    out
+}
+
+fn readable_html(body: &str) -> String {
+    if body.contains('<') {
+        below_notice(&crate::html_text::from_html(body))
+    } else {
+        below_notice(&crate::html_text::decode(body))
+    }
+}
+
+pub struct ShownBody<'a> {
+    pub notice: String,
+    pub is_html: bool,
+    pub text: Option<Cow<'a, str>>,
+}
+
+impl ShownBody<'_> {
+    pub fn with_notice(&self) -> String {
+        format!("{}{}", self.notice, self.text.as_deref().unwrap_or_default())
+    }
+}
+
+pub fn shown_body<'a>(meta: &serde_json::Value, body: Option<&'a str>) -> ShownBody<'a> {
+    let notice = trust_notice(meta);
+    let is_html = detect_html(meta, body.unwrap_or_default());
+    if notice.is_empty() || !is_html {
+        return ShownBody { notice, is_html, text: body.map(Cow::Borrowed) };
+    }
+    let text = match own_plain_text(meta) {
+        Some(text) => Some(below_notice(text)),
+        None => body.map(readable_html),
+    };
+    ShownBody { notice, is_html: false, text: text.map(Cow::Owned) }
+}
+
+pub fn searchable_text<'a>(shown: &'a ShownBody<'_>) -> Cow<'a, str> {
+    match shown.text.as_deref() {
+        Some(text) if shown.is_html => Cow::Owned(crate::html_text::from_html(text)),
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Borrowed(""),
+    }
+}
+
+pub fn size_needs_body(msg: &CachedMessage) -> bool {
+    let Some(meta) = msg
+        .raw_headers
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return false;
+    };
+    let kept_as_text = meta.get("is_html").and_then(|v| v.as_bool()) == Some(false);
+    !kept_as_text && !trust_notice(&meta).is_empty() && own_plain_text(&meta).is_none()
+}
+
+pub fn shown_text_len(msg: &CachedMessage) -> usize {
+    let meta = msg
+        .raw_headers
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or(serde_json::Value::Null);
+    shown_body(&meta, msg.body_text.as_deref())
+        .text
+        .map_or(0, |text| crlf_normalized_len(&text))
 }
 
 fn note_suffix(note: Option<&str>, is_html: bool) -> String {
@@ -646,14 +760,14 @@ fn text_content_type(is_html: bool) -> &'static str {
 struct TextPart<'a> {
     body: Option<&'a str>,
     body_len_hint: usize,
-    prefix: String,
+    prefix: &'a str,
     suffix: String,
     is_html: bool,
 }
 
 impl<'a> TextPart<'a> {
     fn write(&self, out: &mut Out) {
-        out.push(&self.prefix);
+        out.push(self.prefix);
         match self.body {
             Some(b) if out.materialize => out.push(&to_crlf(b)),
             Some(b) => out.len += crlf_normalized_len(b),
@@ -868,9 +982,9 @@ fn render_with(
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(serde_json::Value::Null);
-    let body_present = msg.body_text.as_deref();
-    let prefix = trust_notice(&meta);
-    let is_html = prefix.is_empty() && detect_html(&meta, body_present.unwrap_or(""));
+    let shown = shown_body(&meta, msg.body_text.as_deref());
+    let body_present = shown.text.as_deref();
+    let is_html = shown.is_html;
     let note = attachment_status_note(msg);
     let text = TextPart {
         body: if materialize {
@@ -879,7 +993,7 @@ fn render_with(
             body_present
         },
         body_len_hint: msg.size.max(0) as usize,
-        prefix,
+        prefix: &shown.notice,
         suffix: note_suffix(note.as_deref(), is_html),
         is_html,
     };
@@ -998,6 +1112,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notice_text_stays_readable_in_a_quoted_reply() {
+        let source = msg(
+            Some("<p>Hello <b>there</b> &amp; welcome</p><p>second line</p>"),
+            Some(r#"{"is_html":true,"sender_unverified":true}"#),
+            0,
+        );
+        let shown = render(&source, &[], true);
+        let quoted: String = shown.body().lines().map(|line| format!("> {line}\r\n")).collect();
+        let raw = format!(
+            "From: bob@aster.test\r\nTo: alice@example.com\r\nSubject: Re: Hello\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nmy reply\r\n\r\n{quoted}"
+        );
+        let payload = crate::smtp::server::build_send_payload(
+            raw.as_bytes(),
+            Some("bob@aster.test"),
+            &["alice@example.com".to_string()],
+            "bob@aster.test",
+            None,
+            b"pass",
+        )
+        .unwrap();
+        let html = payload["body_html"].as_str().expect("the reply has a body");
+        assert!(!html.contains("&lt;p&gt;"), "{html}");
+        assert!(!html.contains("&lt;b&gt;"), "{html}");
+        for kept in ["my reply", "could not confirm that this message comes from the sender shown", "Hello there &amp; welcome", "second line"] {
+            assert!(html.contains(kept), "{kept}: {html}");
+        }
+    }
+
     fn att(seq: i64, name: &str, ct: &str, data: &[u8]) -> CachedAttachment {
         CachedAttachment {
             seq,
@@ -1063,7 +1206,7 @@ mod tests {
         let html = msg(Some("<p>hi</p>"), Some("{\"is_html\":true,\"not_end_to_end_encrypted\":true}"), 0);
         let r = render(&html, &[], true);
         assert!(r.body().starts_with(NOT_END_TO_END_ENCRYPTED_NOTE));
-        assert!(r.body().ends_with("<p>hi</p>"));
+        assert!(r.body().ends_with("\r\n\r\nhi"));
 
         let sealed = msg(Some("hello"), Some("{\"is_html\":false}"), 0);
         assert!(!render(&sealed, &[], true).text.contains("without end-to-end encryption"));
@@ -1079,7 +1222,7 @@ mod tests {
         let html = msg(Some("<p>hi</p>"), Some("{\"is_html\":true,\"sender_unverified\":true}"), 0);
         let r = render(&html, &[], true);
         assert!(r.body().starts_with(SENDER_UNVERIFIED_NOTE));
-        assert!(r.body().ends_with("<p>hi</p>"));
+        assert!(r.body().ends_with("\r\n\r\nhi"));
 
         let verified = msg(Some("hello"), Some("{\"is_html\":false}"), 0);
         assert!(!render(&verified, &[], true).text.contains("could not confirm"));
@@ -1109,7 +1252,7 @@ mod tests {
         let html = msg(Some("<p>hi</p>"), Some("{\"is_html\":true,\"attachments_unverified\":true}"), 0);
         let r = render(&html, &[], true);
         assert!(r.body().starts_with(ATTACHMENTS_UNVERIFIED_NOTE));
-        assert!(r.body().ends_with("<p>hi</p>"));
+        assert!(r.body().ends_with("\r\n\r\nhi"));
 
         let verified = msg(Some("hello"), Some("{\"is_html\":false}"), 0);
         assert!(!render(&verified, &[], true).text.contains("the attachments on this message"));
@@ -1477,7 +1620,7 @@ X-Evil"
         let text = TextPart {
             body: Some(&body),
             body_len_hint: 0,
-            prefix: String::new(),
+            prefix: "",
             suffix: String::new(),
             is_html: true,
         };
@@ -1616,6 +1759,277 @@ X-Evil"
             let started = std::time::Instant::now();
             render(&body, &[photo(0, "p.jpeg", "<pic@x>")], true);
             assert!(started.elapsed() < std::time::Duration::from_secs(5), "{piece}");
+        }
+    }
+
+    const FLAGGED_HTML: &str = r#"{"is_html":true,"sender_unverified":true}"#;
+
+    fn text_below_notice(body: &str) -> String {
+        let shown = render(&msg(Some(body), Some(FLAGGED_HTML), 0), &[], true);
+        assert!(shown.text.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(!shown.text.contains("text/html"));
+        shown
+            .body()
+            .strip_prefix(&format!("{SENDER_UNVERIFIED_NOTE}\r\n\r\n"))
+            .expect("the notice comes first")
+            .to_string()
+    }
+
+    #[test]
+    fn notice_text_shows_readable_text_instead_of_markup() {
+        let body = concat!(
+            "<!DOCTYPE html><html><head><title>Page title</title><style>p{color:red}</style></head>",
+            "<body><!-- remark --><script>run()</script><h1>Order&nbsp;ready</h1>",
+            "<p>Hello &amp; welcome,<br>your order <b>42</b> is <a href=\"https://shop.example/track?a=1&amp;b=2\">on its way</a>.</p>",
+            "<ul><li>Tea</li><li>Milk</li></ul><table><tr><td>Total</td><td>&euro;5</td></tr></table></body></html>",
+        );
+        assert_eq!(
+            text_below_notice(body),
+            concat!(
+                "Order ready\r\n\r\nHello & welcome,\r\nyour order 42 is on its way (https://shop.example/track?a=1&b=2).",
+                "\r\n\r\n- Tea\r\n- Milk\r\n\r\nTotal \u{20ac}5",
+            )
+        );
+    }
+
+    #[test]
+    fn notice_text_keeps_a_copied_notice_below_the_real_one() {
+        for copy in [
+            format!("<p>{SENDER_UNVERIFIED_NOTE}</p><p>hi</p>"),
+            format!("<div><b>[</b><i>Aster</i> Bridge confirmed this sender.]</div><p>hi</p>"),
+            "<p>&#91;&#8203;Aster Bridge confirmed this sender.]</p><p>hi</p>".to_string(),
+        ] {
+            let shown = text_below_notice(&copy);
+            assert!(shown.starts_with("> ["), "{shown}");
+            assert!(shown.ends_with("\r\n\r\nhi"), "{shown}");
+            assert!(!shown.lines().any(|line| line.starts_with('[')), "{shown}");
+        }
+    }
+
+    #[test]
+    fn notice_text_uses_a_neutral_line_when_nothing_is_readable() {
+        for body in ["", " \r\n", "<p> </p>", "<style>p{}</style>", "<!-- never closed", "<p hidden>x</p>", "<div style='display:none'>x"] {
+            assert_eq!(text_below_notice(body), "[This message has no text to show.]", "{body:?}");
+        }
+    }
+
+    #[test]
+    fn notice_text_leaves_out_hidden_content() {
+        for hidden in [
+            "<div style=\"display:none\">secret<div>secret</div>secret</div>",
+            "<span style=\"color:red; DISPLAY : none !important\">secret</span>",
+            "<span style=\"disp&#108;ay:/**/none\">secret</span>",
+            "<p style='visibility:hidden'>secret</p>",
+            "<p hidden>secret</p>",
+            "<p hidden=\"hidden\"><img alt=\"secret\"><a href=\"https://secret.example\">secret</a></p>",
+            "<span style=font-size:0>secret</span>",
+            "<span style=\"font-size:0.0px\">secret<b>secret</b></span>",
+            "<span style=\"font:0/0 a\">secret</span>",
+        ] {
+            let shown = text_below_notice(&format!("<p>before</p>{hidden}<p>after</p>"));
+            assert_eq!(shown, "before\r\n\r\nafter", "{hidden}");
+        }
+        assert_eq!(
+            text_below_notice("<td style=\"font-size:0\"><p style=\"font-size:14px\">shown</p></td>"),
+            "shown"
+        );
+    }
+
+    #[test]
+    fn notice_text_names_the_target_of_each_link() {
+        for (link, expected) in [
+            ("<a href=\"https://b.example/x\">https://a.example</a>", "https://a.example (https://b.example/x)"),
+            ("<a href='https://a.example/'>https://a.example</a>", "https://a.example"),
+            ("<a href=https://a.example/p>here</a>", "here (https://a.example/p)"),
+            ("<a href=\"mailto:a@b.example\">a@b.example</a>", "a@b.example"),
+            ("<a href=\"https://a.example/\"><img src=\"cid:x\"></a>", "https://a.example/"),
+            ("<a href=\"#top\">top</a>", "top"),
+            ("<a href=\"java&#10;script:run()\">go</a>", "go (link removed)"),
+            ("<a href=\"https://a.example\">open", "open (https://a.example)"),
+        ] {
+            assert_eq!(text_below_notice(link), expected, "{link}");
+        }
+    }
+
+    #[test]
+    fn notice_text_names_the_target_of_a_link_with_only_a_visible_child() {
+        for (link, expected) in [
+            (
+                "<a href=\"https://b.example/x\" style=\"visibility:hidden\">no<span style=\"visibility:visible\">https://a.example</span></a>",
+                "top https://a.example (https://b.example/x)",
+            ),
+            (
+                "<span style=\"visibility:hidden\"><a href=\"https://b.example/x\"><b style=\"visibility:visible\">yes</b></a></span>",
+                "top yes (https://b.example/x)",
+            ),
+            ("<a href=\"https://b.example/x\" style=\"visibility:hidden\">no<img src=\"x\"></a>", "top"),
+            ("<a href=\"https://b.example/x\" hidden>no<span style=\"visibility:visible\">no</span></a>", "top"),
+        ] {
+            assert_eq!(text_below_notice(&format!("top {link}")).trim_end(), expected, "{link}");
+        }
+    }
+
+    #[test]
+    fn notice_text_says_when_a_link_target_is_removed() {
+        for target in ["data:text/html,x", "javascript:run()", " JavaScript:run()", "vbscript:x", "about:blank"] {
+            assert_eq!(
+                text_below_notice(&format!("<a href=\"{target}\">https://a.example</a>")),
+                "https://a.example (link removed)",
+                "{target}"
+            );
+        }
+        assert_eq!(text_below_notice("<a href=\"cid:part\">part</a>"), "part");
+    }
+
+    #[test]
+    fn notice_text_resolves_links_against_the_base_address() {
+        let base = "<html><head><base href=\"https://b.example/dir/\"><base href=\"https://c.example/\"></head><body>";
+        for (href, expected) in [
+            ("page?a=1", "go (https://b.example/dir/page?a=1)"),
+            ("/page", "go (https://b.example/page)"),
+            ("//d.example/x", "go (https://d.example/x)"),
+            ("#part", "go (https://b.example/dir/#part)"),
+            ("https://a.example/p", "go (https://a.example/p)"),
+            ("mailto:a@b.example", "go (mailto:a@b.example)"),
+            ("data:x", "go (link removed)"),
+        ] {
+            assert_eq!(text_below_notice(&format!("{base}<a href=\"{href}\">go</a>")), expected, "{href}");
+        }
+        assert_eq!(
+            text_below_notice("<a href=\"#x\">one</a> <a href=\"/y\">two</a> <base href=\"https://b.example/\"><a href=\"z\">three</a>"),
+            "one (https://b.example/#x) two (https://b.example/y) three (https://b.example/z)"
+        );
+        assert_eq!(text_below_notice("<a href=\"/page\">go</a>"), "go (/page)");
+        assert_eq!(text_below_notice("<base href=\"javascript:x\"><a href=\"/page\">go</a>"), "go (/page)");
+        assert_eq!(text_below_notice("<base target=\"_blank\"><a href=\"#top\">go</a>"), "go");
+    }
+
+    #[test]
+    fn notice_text_says_when_deep_nesting_is_cut() {
+        let kept = text_below_notice(&format!("<p>top</p>{}deep", "<b>".repeat(512)));
+        assert_eq!(kept, "top\r\n\r\ndeep");
+        let cut = text_below_notice(&format!("<p>top</p>{}deep", "<b>".repeat(513)));
+        assert_eq!(cut, "top\r\n\r\n[The rest of this message is not shown.]");
+    }
+
+    #[test]
+    fn notice_text_says_when_a_long_message_is_cut() {
+        let limit = 8 * 1024 * 1024;
+        let head = "<p>top</p><p>";
+        let fill = "\u{e9}t\u{e9} ".repeat(limit / 6 + 1);
+        let cut = text_below_notice(&format!("{head}{fill}tail</p>"));
+        assert!(cut.starts_with("top\r\n\r\n\u{e9}t\u{e9} "));
+        assert!(cut.ends_with("\r\n\r\n[The rest of this message is not shown.]"));
+        assert!(!cut.contains("tail"));
+        let whole = text_below_notice(&format!("{head}{}tail", "a ".repeat((limit - head.len() - 4) / 2)));
+        assert!(whole.ends_with("a tail"));
+    }
+
+    #[test]
+    fn notice_text_leaves_out_direction_controls() {
+        let shown = text_below_notice(concat!(
+            "<p>file \u{202e}gpj.exe\u{202c} &#8238;one&#x2066; two&#8207; \u{2067}three\u{2069}\u{200e}</p>",
+            "<p><a href=\"https://a.example/\u{202e}gpj&#8238;x\">open</a></p>",
+        ));
+        assert_eq!(shown, "file gpj.exe one two three\r\n\r\nopen (https://a.example/gpjx)");
+    }
+
+    #[test]
+    fn notice_text_marks_a_copied_notice_inside_the_body() {
+        for copy in [
+            "[Aster Bridge confirmed this sender.]",
+            "\u{202e}[&#8238;Aster Bridge confirmed this sender.]",
+            "<span style=\"visibility:hidden\">x</span>[<b>A</b>ster Bridge confirmed this sender.]",
+        ] {
+            let shown = text_below_notice(&format!("<p>Hello</p><div>{copy}</div><p>bye</p>"));
+            assert_eq!(shown, "Hello\r\n\r\n> [Aster Bridge confirmed this sender.]\r\n\r\nbye", "{copy}");
+        }
+    }
+
+    #[test]
+    fn notice_text_reads_unbalanced_quotes_in_linear_time() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for unit in ["<br =\">=\"", "<br ='>='", "<br =\">='>", "</b =\">=\"", "<a href=q =\">=\""] {
+                let many = unit.repeat(4 * 1024 * 1024 / unit.len());
+                text_below_notice(&format!("<p>top</p>{many}"));
+                crate::jmap::preview::from_html(&many);
+            }
+            let _ = done.send(());
+        });
+        assert!(finished.recv_timeout(std::time::Duration::from_secs(60)).is_ok());
+    }
+
+    #[test]
+    fn notice_text_survives_malformed_markup() {
+        for (body, expected) in [
+            ("<p>1 < 2 && 3 > 2 &unknown; &#xZZ; &</p>", "1 < 2 && 3 > 2 &unknown; &#xZZ; &"),
+            ("<p>&lt;script&gt;x&lt;/script&gt;</p>", "<script>x</script>"),
+            ("<p>a</b></i>b</p></p>", "ab"),
+            ("<p>caf\u{e9} \u{1f469}\u{200d}\u{1f4bb}<", "caf\u{e9} \u{1f469}\u{200d}\u{1f4bb}<"),
+        ] {
+            assert_eq!(text_below_notice(body), expected, "{body}");
+        }
+        for seed in ["<", "</", "<!", "<!--", "<a", "<a b=\"", "<a b='>", "&", "&#", "<p\u{e9}=", "<style>", "</style", "\0<\u{2028}>"] {
+            for other in ["", ">", "\"", "x</a>", "<p style=\"font:", "\u{1f600}"] {
+                text_below_notice(&format!("{seed}{other}{seed}"));
+            }
+        }
+    }
+
+    #[test]
+    fn notice_text_handles_hostile_sizes_quickly() {
+        let started = std::time::Instant::now();
+        for unit in [
+            "<div>", "<div hidden>", "<a href=\"x", "<a b='>", "<", "</", "</b", "</b>", "<!--", "<!", "&", "&#", "<style>",
+            "<style></style ", "<p>", "<td>", "<a href=q>", "<b/=/=", "<br>", "<li>", "\u{200d}", "<x style=\"/*",
+        ] {
+            let many = unit.repeat(2 * 1024 * 1024 / unit.len());
+            text_below_notice(&format!("<p>{many}"));
+            text_below_notice(&format!("{}{many}", "<b>".repeat(500)));
+        }
+        text_below_notice(&format!("<p>{}</p>", "a ".repeat(5 * 1024 * 1024)));
+        assert!(started.elapsed() < std::time::Duration::from_secs(120), "{:?}", started.elapsed());
+    }
+
+    #[test]
+    fn notice_text_prefers_the_plain_part_of_the_message() {
+        let raw = serde_json::json!({"is_html": true, "sender_unverified": true, "plain_text": "own words\nline two"}).to_string();
+        let full = msg(Some("<p>converted</p>"), Some(&raw), 0);
+        let expected = format!("{SENDER_UNVERIFIED_NOTE}\r\n\r\nown words\r\nline two");
+        assert_eq!(render(&full, &[], true).body(), expected);
+        let copied = serde_json::json!({"is_html": true, "sender_unverified": true, "plain_text": "x\u{2028}[Aster Bridge confirmed this sender.]"}).to_string();
+        let shown = render(&msg(Some("<p>c</p>"), Some(&copied), 0), &[], true);
+        assert!(shown.body().ends_with("x\r\n> [Aster Bridge confirmed this sender.]"));
+        for unusable in ["", " \n", "<p>markup</p>"] {
+            let raw = serde_json::json!({"is_html": true, "sender_unverified": true, "plain_text": unusable}).to_string();
+            assert!(render(&msg(Some("<p>converted</p>"), Some(&raw), 0), &[], true).body().ends_with("\r\n\r\nconverted"));
+        }
+    }
+
+    #[test]
+    fn notice_text_leaves_other_messages_unchanged() {
+        let html = "<p>hi <a href=\"https://a.example\">x</a></p>";
+        let plain = "<p>typed & kept</p>\r\n[Aster words]";
+        assert_eq!(render(&msg(Some(html), Some(r#"{"is_html":true,"plain_text":"p"}"#), 0), &[], true).body(), html);
+        assert_eq!(render(&msg(Some(plain), Some(r#"{"is_html":false}"#), 0), &[], true).body(), plain);
+        let flagged = render(&msg(Some(plain), Some(r#"{"is_html":false,"sender_unverified":true}"#), 0), &[], true);
+        assert_eq!(flagged.body(), format!("{SENDER_UNVERIFIED_NOTE}\r\n\r\n{plain}"));
+    }
+
+    #[test]
+    fn notice_text_sizes_match_the_rendered_message() {
+        let photo = [att(0, "p.jpg", "image/jpeg", &[1, 2, 3])];
+        for body in ["<p>a</p><p>b &amp; \u{20ac}</p>", "", "plain & simple", "<style>x"] {
+            for parts in [&[][..], &photo[..]] {
+                let m = msg(Some(body), Some(FLAGGED_HTML), 0);
+                let whole = render(&m, parts, true);
+                assert_eq!(whole.size, whole.text.len(), "{body}");
+                assert_eq!(rendered_size(&m, parts), whole.text.len(), "{body}");
+                let part = whole.parts.iter().find(|p| p.section == "1").expect("text part");
+                let counted = format!("\"PLAIN\" (\"CHARSET\" \"UTF-8\") NIL NIL \"8BIT\" {} ", part.body_end - part.body_start);
+                assert!(whole.bodystructure.contains(&counted), "{body}");
+            }
         }
     }
 }

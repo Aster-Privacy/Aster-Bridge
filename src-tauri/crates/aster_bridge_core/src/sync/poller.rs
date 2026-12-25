@@ -800,6 +800,10 @@ fn envelope_body(parsed: &serde_json::Value) -> (Option<String>, bool) {
     (body, is_html)
 }
 
+fn envelope_plain_text(parsed: &serde_json::Value) -> Option<String> {
+    json_str(parsed, "body_text").or_else(|| json_str(parsed, "text_body"))
+}
+
 fn sender_verdict_outdated(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
     let is_set = |key: &str| meta.get(key).and_then(serde_json::Value::as_bool).unwrap_or(false);
     is_set("sender_unverified")
@@ -1722,6 +1726,7 @@ struct PreparedMessage {
     recipients: Option<String>,
     date: Option<String>,
     body_text: Option<String>,
+    plain_text: Option<String>,
     is_html: bool,
     message_id: Option<String>,
     in_reply_to: Option<String>,
@@ -1901,6 +1906,7 @@ fn prepare_mail_item(
         body_text = Some(RATCHET_PLACEHOLDER.to_string());
         is_html = false;
     }
+    let mut plain_text = envelope_plain_text(&parsed);
     let mut decrypted_parts = Vec::new();
     let opened = body_text
         .as_deref()
@@ -1911,6 +1917,7 @@ fn prepare_mail_item(
     let sender_unverified =
         !is_ratchet_envelope && sender_needs_notice(db, origin, &sender_address, opened.as_ref());
     if let Some(opened) = opened {
+        plain_text = opened.text.clone();
         let (body, html) = opened.body().unwrap_or_default();
         body_text = Some(body);
         is_html = html;
@@ -1940,6 +1947,7 @@ fn prepare_mail_item(
         expected_attachments = decrypted_parts.len();
     }
     let attachments_unlisted = attachments_need_a_listing(origin_kind, &attachments, expected_attachments);
+    let plain_text = plain_text.filter(|text| is_html && crate::message_render::is_usable_plain_text(text));
     const MAX_CACHED_BODY_BYTES: usize = 5 * 1024 * 1024;
     if let Some(b) = body_text.as_mut() {
         if b.len() > MAX_CACHED_BODY_BYTES {
@@ -1966,6 +1974,7 @@ fn prepare_mail_item(
         recipients,
         date,
         body_text,
+        plain_text,
         is_html,
         message_id,
         in_reply_to,
@@ -2298,6 +2307,11 @@ fn commit_prepared(
             && (crate::message_render::has_listed_attachments(&raw_headers_meta) || prepared.expected_attachments > 0))
     {
         raw_headers_meta[crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG] = serde_json::json!(true);
+    }
+    if let Some(plain_text) = prepared.plain_text.as_ref() {
+        if !crate::message_render::trust_notice(&raw_headers_meta).is_empty() {
+            raw_headers_meta[crate::message_render::PLAIN_TEXT_META_KEY] = serde_json::json!(plain_text);
+        }
     }
     let raw_headers_meta = raw_headers_meta.to_string();
     let bare_message_id = prepared
@@ -3965,6 +3979,7 @@ fn store_unsealed_message(
         "is_html".to_string(),
         serde_json::json!(looks_like_html(&bundle.body)),
     );
+    meta_map.remove(crate::message_render::PLAIN_TEXT_META_KEY);
     meta_map
         .entry("message_id".to_string())
         .or_insert(serde_json::Value::Null);
@@ -7396,6 +7411,34 @@ mod tests {
         let rendered = crate::message_render::render_text(&cached, &[]);
         assert!(rendered.contains("text/html"), "{rendered}");
         assert!(crate::message_render::trust_notice(&cached_meta(&db, "html-outside")).is_empty());
+    }
+
+    #[test]
+    fn notice_text_comes_from_the_plain_part_of_a_synced_message() {
+        let (_dir, db) = temp_db();
+        hosted_scope(&db);
+        let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
+        let owner_armored = owner.to_armored().unwrap();
+        for (id, text, expected) in [
+            ("with-plain", Some("own words"), "own words"),
+            ("html-only", None, "hello (https://b.example)"),
+        ] {
+            let mut json = serde_json::json!({
+                "from": "carol@astermail.org",
+                "subject": "s",
+                "body_html": "<style>p{}</style><p><a href=\"https://b.example\">hello</a></p>",
+            });
+            if let Some(text) = text {
+                json["body_text"] = serde_json::json!(text);
+            }
+            let sealed = aster_crypto::encrypt_message(json.to_string().as_bytes(), &[&owner.public_key()]).unwrap();
+            assert!(cache_mail_item(&db, "inbox", &pgp_item(id, sealed), b"pass", Some(&owner_armored), &[], &[]).was_new);
+            let notice = crate::message_render::trust_notice(&cached_meta(&db, id));
+            assert!(!notice.is_empty(), "{id}");
+            let cached = db.get_cached_message(id).unwrap().unwrap();
+            let rendered = crate::message_render::render(&cached, &[], true);
+            assert_eq!(rendered.body(), format!("{notice}{expected}"), "{id}");
+        }
     }
 
     #[test]
@@ -13486,6 +13529,7 @@ mod tests {
             recipients: Some("hello@astermail.org".to_string()),
             date: Some("2026-06-14T00:00:00Z".to_string()),
             body_text: Some("see attached".to_string()),
+            plain_text: None,
             is_html: false,
             message_id: None,
             in_reply_to: None,
