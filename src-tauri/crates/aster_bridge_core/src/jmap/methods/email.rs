@@ -391,7 +391,7 @@ fn preview_of(body: Option<&str>, is_html: bool) -> String {
     }
     let stripped: String = b
         .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
+        .filter(|c| !c.is_control() || c.is_whitespace())
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1769,7 +1769,8 @@ mod tests {
         let p = preview_of(Some("  hello   world  foo  "), false);
         assert_eq!(p, "hello world foo");
         let stripped = preview_of(Some("a\tb\nc"), false);
-        assert_eq!(stripped, "abc");
+        assert_eq!(stripped, "a b c");
+        assert_eq!(preview_of(Some("one\r\ntwo\r\n\r\nth\u{7}ree"), false), "one two three");
         assert_eq!(preview_of(None, false), "");
         assert_eq!(preview_of(None, true), "");
     }
@@ -3793,6 +3794,10 @@ mod tests {
 
     #[test]
     fn notice_text_is_the_same_in_value_size_preview_and_download() {
+        let one_line_start = |text: &str| {
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.chars().take(256).collect::<String>()
+        };
         let mut m = cached("nt1", "inbox");
         m.raw_headers = Some(json!({"is_html": true, "sender_unverified": true}).to_string());
         m.body_text = Some("<style>p{}</style><p>Hello <a href=\"https://b.example\">there</a></p><p hidden>secret</p>".to_string());
@@ -3803,6 +3808,7 @@ mod tests {
         assert_eq!(v["textBody"][0]["type"], "text/plain");
         let preview = v["preview"].as_str().unwrap();
         assert!(preview.starts_with("[Aster Bridge") && !preview.contains('<'), "{preview}");
+        assert_eq!(preview, one_line_start(&expected));
         assert_eq!(crate::jmap::mime::text_part(&m), (expected.clone(), false));
         let download = crate::jmap::mime::build_rfc5322(&m, &[]);
         assert!(String::from_utf8_lossy(download.as_ref()).ends_with(&expected));
