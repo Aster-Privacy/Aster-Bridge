@@ -7,7 +7,7 @@
 
 Aster Bridge is a free, open-source local mail relay for Aster Mail. It lets any standard desktop email client connect to your Aster account over IMAP, SMTP, POP3, and JMAP. It also lets contacts and calendar apps sync your address book over CardDAV and your calendars over CalDAV.
 
-Your mail, contacts, and calendars are stored encrypted on Aster's servers. The bridge decrypts them locally on your machine so your client can read them, and it encrypts mail that you send to other Aster users before it leaves your device. Mail to an outside address is handed to the Aster mail server for delivery, unless the bridge can encrypt it with the recipient's OpenPGP key.
+Your mail, contacts, and calendars are stored encrypted on Aster's servers. The bridge decrypts them locally on your machine so your client can read them, and it encrypts mail that you send to other Aster users before it leaves your device. Mail to an outside address is handed to the Aster mail server over TLS for delivery. When Require encryption is on in your Aster settings, the bridge sends mail to an outside address only if your mail app already encrypted it with inline OpenPGP.
 
 You can sign up at [astermail.org](https://astermail.org). Aster Bridge requires a Star plan or higher.
 
@@ -63,6 +63,53 @@ Aster Bridge draws its window with WebKitGTK, which every package expects to fin
 | Arch Linux | `webkit2gtk-4.1` |
 | Fedora | `webkit2gtk4.1` |
 | openSUSE | `libwebkit2gtk-4_1-0` |
+
+## Use AI apps with your mail
+
+Connect Claude, ChatGPT, Cursor, or another AI app, and ask it to find an email, draft a reply, or tidy your inbox. AI apps connect through Aster Bridge on your computer with the Model Context Protocol (MCP). Aster doesn't limit how much you use them.
+
+### Connect an AI app
+
+1. Open Aster Bridge and sign in.
+2. Click **AI apps**, and then click **Connect** next to your app.
+3. Choose how much it can do on its own.
+4. Restart the AI app, and then ask it something, such as "What needs a reply today?"
+
+From the command line, start Aster Bridge, and then run this in another terminal:
+
+```
+aster-bridge mcp connect
+```
+
+Aster Bridge sets up Claude Desktop, Claude Code, ChatGPT and Codex, Cursor, VS Code, Grok Build, and Gemini CLI for you. For any other app that runs MCP servers on your computer, run `aster-bridge mcp connect "App name"` and paste the text that it shows into the app's MCP settings. AI apps that run only in a browser or on a phone can't connect.
+
+### Choose what it can do
+
+| Mode | What it means |
+|---|---|
+| Read only | The app can search and read. It can't change anything. |
+| Ask first | The app also drafts and organizes on its own. It asks before it sends mail or makes a change that's hard to undo. This is the default. |
+| Automatic | The app also emails people you know on its own. It still asks before it writes to someone new, sends your files, forwards mail outside your account, deletes or erases anything forever, or turns off an alias. |
+
+When an app needs a yes, you see exactly what it wants to do. The question appears in the AI app if the app can show it, and otherwise in Aster Bridge. In a terminal, run `aster-bridge mcp approve`. You can answer in either place, and the first answer counts.
+
+If you set an AI app to answer questions for you, it can also answer these. Leave that off for Aster Mail to keep the decision yours.
+
+### Stay in control
+
+| To do this | Run this |
+|---|---|
+| See your AI apps | `aster-bridge mcp` |
+| Check that everything is ready | `aster-bridge mcp check` |
+| Keep Aster Bridge running in the background | `aster-bridge service install` |
+| Change what an app can do | `aster-bridge mcp access claude --mode read-only` |
+| Hide mail from AI apps | `aster-bridge mcp block bank@example.com` |
+| Watch what they do | `aster-bridge mcp watch` |
+| Turn them all off | `aster-bridge mcp stop` |
+
+### Know what you share
+
+The mail that an AI app reads goes to the company behind that app, under its privacy policy. Aster doesn't receive it. An email can also contain text written to trick an AI app, so check each request before you approve it. In Automatic mode, the app can reply to people you know without asking, and a reply can include text from your mail. If that matters to you, use Ask first. To keep something private, hide its sender, folder, or label.
 
 ## Run Aster Bridge from the command line
 

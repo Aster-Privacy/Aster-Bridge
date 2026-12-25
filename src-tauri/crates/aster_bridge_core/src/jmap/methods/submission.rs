@@ -6,10 +6,12 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 //
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 
 use serde_json::{json, Value};
 
+use crate::error::BridgeError;
 use crate::jmap::dispatcher::MethodError;
 use crate::jmap::state::JmapContext;
 
@@ -427,7 +429,10 @@ async fn submission_body(
     } else if msg.attachments_state != crate::db::ATTACHMENTS_STORED {
         return Ok(body);
     }
-    let stored = ctx.db.get_message_attachments(resolved_id).unwrap_or_default();
+    let stored = ctx
+        .db
+        .get_message_attachments(resolved_id)
+        .map_err(|_| "the attachments of this message could not be read; try again later".to_string())?;
     if stored.is_empty() {
         return Ok(body);
     }
@@ -670,6 +675,14 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
         }));
     }
     Ok(Some(Envelope { mail_from, rcpt_to }))
+}
+
+fn send_error_json(error: &BridgeError) -> Value {
+    let kind = match error {
+        BridgeError::EncryptionSettingUnknown(_) => "serverFail",
+        _ => "forbiddenToSend",
+    };
+    json!({"type": kind, "description": error.to_string()})
 }
 
 fn too_many_recipients() -> Value {
@@ -941,6 +954,21 @@ pub async fn set(
     args: Value,
     created_ids_out: &mut HashMap<String, String>,
 ) -> Result<Value, MethodError> {
+    set_if(ctx, args, created_ids_out, None, &|_| true, &AtomicBool::new(false)).await
+}
+
+fn changed_before_sending() -> Value {
+    json!({"type": "forbiddenToSend", "description": "It changed before it was sent."})
+}
+
+pub(crate) async fn set_if(
+    ctx: &Arc<JmapContext>,
+    args: Value,
+    created_ids_out: &mut HashMap<String, String>,
+    send_id: Option<&str>,
+    may_send: &(dyn Fn(&crate::db::CachedMessage) -> bool + Send + Sync),
+    sealed: &AtomicBool,
+) -> Result<Value, MethodError> {
     let account_id = ctx.require_account(&args).await?;
     if let Some(error) = on_success_arguments_error(&args) {
         return Err(error);
@@ -993,6 +1021,11 @@ pub async fn set(
                 continue;
             }
         };
+
+        if !may_send(&msg) {
+            not_created.insert(creation_id.clone(), changed_before_sending());
+            continue;
+        }
 
         let expected_primary = format!("identity-{}", account_id);
         let Some(requested_identity_id) = sub
@@ -1091,6 +1124,10 @@ pub async fn set(
         )
         .await
         {
+            Ok(_) if !may_send(&msg) => {
+                not_created.insert(creation_id, changed_before_sending());
+                continue;
+            }
             Ok(mut b) => {
                 if let Some(envelope) = &envelope {
                     if let Err(error) = apply_envelope(&mut b, &envelope.rcpt_to) {
@@ -1122,6 +1159,9 @@ pub async fn set(
                     not_created.insert(creation_id, json!({"type": "serverFail"}));
                     continue;
                 }
+                if let Some(send_id) = send_id {
+                    b["client_send_id"] = json!(send_id);
+                }
                 let unsealed = b.clone();
                 if let Err(e) = crate::crypto::internal_send::seal_internal_body(
                     &mut b,
@@ -1132,10 +1172,7 @@ pub async fn set(
                 )
                 .await
                 {
-                    not_created.insert(
-                        creation_id,
-                        json!({"type": "forbiddenToSend", "description": e.to_string()}),
-                    );
+                    not_created.insert(creation_id, send_error_json(&e));
                     continue;
                 }
                 (b, unsealed, stored_envelope)
@@ -1150,6 +1187,11 @@ pub async fn set(
         };
 
         let (body, unsealed, stored_envelope) = body;
+        sealed.store(crate::smtp::server::is_sealed(&body), Ordering::Relaxed);
+        if !may_send(&msg) {
+            not_created.insert(creation_id, changed_before_sending());
+            continue;
+        }
         let mut outcome = ctx.client.send_mail(&access_token, &body).await;
         if let Err(error) = &outcome {
             if crate::crypto::internal_send::learn_self_copy_required(&ctx.session, error).await {
@@ -1163,7 +1205,14 @@ pub async fn set(
                 )
                 .await
                 {
-                    Ok(()) => ctx.client.send_mail(&access_token, &again).await,
+                    Ok(()) if !may_send(&msg) => {
+                        not_created.insert(creation_id, changed_before_sending());
+                        continue;
+                    }
+                    Ok(()) => {
+                        sealed.store(crate::smtp::server::is_sealed(&again), Ordering::Relaxed);
+                        ctx.client.send_mail(&access_token, &again).await
+                    }
                     Err(sealing_error) => Err(sealing_error),
                 };
             }
@@ -1191,10 +1240,11 @@ pub async fn set(
                 created_ids_out.insert(creation_id, sub_id);
             }
             Err(e) => {
-                not_created.insert(
-                    creation_id,
-                    json!({"type": "forbiddenToSend", "description": e.to_string()}),
-                );
+                let mut problem = send_error_json(&e);
+                if send_id.is_some() && crate::smtp::server::is_transient_send_error(&e) {
+                    problem["mayHaveBeenSent"] = json!(true);
+                }
+                not_created.insert(creation_id, problem);
             }
         }
     }
@@ -1410,6 +1460,35 @@ mod tests {
         assert_eq!(plain, b"notes");
         assert_eq!(meta["filename"], "notes.txt");
         assert_eq!(meta["content_type"], "text/plain");
+    }
+
+    #[tokio::test]
+    async fn a_message_that_changes_while_it_is_prepared_is_not_sent() {
+        let (ctx, account, _dir) = ctx_with_disabled_sender(false).await;
+        add_msg(&ctx, "e1");
+        for unchanged_checks in [1, 2] {
+            let asked = std::sync::atomic::AtomicUsize::new(0);
+            let may_send =
+                |_: &crate::db::CachedMessage| asked.fetch_add(1, Ordering::SeqCst) < unchanged_checks;
+            let args = json!({"create": {"c1": {"emailId": "e1", "identityId": format!("identity-{account}")}}});
+            let sealed = AtomicBool::new(false);
+            let res = ok(set_if(&ctx, args, &mut HashMap::new(), None, &may_send, &sealed).await);
+            assert_eq!(res["notCreated"]["c1"]["type"], "forbiddenToSend", "{res}");
+            assert_eq!(res["notCreated"]["c1"]["description"], "It changed before it was sent.");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_message_whose_attachments_cannot_be_read_is_not_sent() {
+        let (ctx, _account, _dir) = test_ctx();
+        add_msg(&ctx, "p1");
+        ctx.db.set_attachments_state("p1", crate::db::ATTACHMENTS_STORED).unwrap();
+        let msg = ctx.db.get_cached_message("p1").unwrap().unwrap();
+        ctx.db
+            .with_conn(|conn| conn.execute_batch("ALTER TABLE message_attachment RENAME TO elsewhere"))
+            .unwrap();
+        let body = submission_body(&ctx, &msg, "p1", "tester@aster.test".to_string(), None, None).await;
+        assert!(body.is_err(), "{body:?}");
     }
 
     #[tokio::test]
@@ -1792,10 +1871,15 @@ mod tests {
     async fn ctx_with_disabled_sender(primary_disabled: bool) -> (Arc<JmapContext>, String, tempfile::TempDir) {
         use crate::auth::session::{SendIdentity, SendIdentityKind};
         let (ctx, account, dir) = test_ctx();
-        let app = axum::Router::new().route(
-            "/addresses/v1/aliases/sending-blocks",
-            axum::routing::get(move || async move { axum::Json(json!({"primary": primary_disabled})) }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/addresses/v1/aliases/sending-blocks",
+                axum::routing::get(move || async move { axum::Json(json!({"primary": primary_disabled})) }),
+            )
+            .route(
+                "/settings/v1/encryption",
+                axum::routing::get(|| async { axum::Json(json!({"require_encryption": false})) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -2373,6 +2457,71 @@ mod tests {
         let patch = json!({"mailboxIds/mbx_drafts": null, "mailboxIds/mbx_sent": true});
         assert!(!files_draft_as_sent(&ctx, "e7", &patch));
         assert!(!files_draft_as_sent(&ctx, "missing", &patch));
+    }
+
+    async fn submit_with_setting(
+        setting: Option<bool>,
+        recipients: &str,
+        body: &str,
+    ) -> (Value, Vec<Value>) {
+        let (ctx, account, _d) = test_ctx();
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        ctx.db
+            .upsert_cached_message("s1", "drafts", Some("S"), Some("tester@aster.test"), Some(recipients), Some("2026-01-01T00:00:00Z"), 10, Some(body), Some("{}"))
+            .unwrap();
+        let ctx = Arc::new(JmapContext::new(
+            ctx.session.clone(),
+            ctx.db.clone(),
+            backend.client(),
+            ctx.broadcaster.clone(),
+        ));
+        let args = json!({
+            "create": {"c1": {"emailId": "s1", "identityId": format!("identity-{}", account)}}
+        });
+        let result = ok(set(&ctx, args, &mut HashMap::new()).await);
+        (result, backend.sent())
+    }
+
+    #[tokio::test]
+    async fn an_outside_submission_is_refused_while_encryption_is_required() {
+        for recipients in ["to@x.com", "Amy <amy@astermail.org>, Bob <to@x.com>"] {
+            let (result, sent) = submit_with_setting(Some(true), recipients, "body").await;
+            assert_eq!(result["notCreated"]["c1"]["type"], "forbiddenToSend");
+            assert_eq!(
+                result["notCreated"]["c1"]["description"],
+                crate::error::ENCRYPTION_REQUIRED_TEXT
+            );
+            assert!(sent.is_empty(), "{:?}", sent);
+        }
+    }
+
+    #[tokio::test]
+    async fn an_outside_submission_can_be_retried_while_the_encryption_setting_is_unknown() {
+        let (result, sent) = submit_with_setting(None, "to@x.com", "body").await;
+        assert_eq!(result["notCreated"]["c1"]["type"], "serverFail");
+        assert_eq!(
+            result["notCreated"]["c1"]["description"],
+            crate::error::ENCRYPTION_SETTING_UNKNOWN_TEXT
+        );
+        assert!(sent.is_empty(), "{:?}", sent);
+    }
+
+    #[tokio::test]
+    async fn an_outside_submission_is_sent_while_encryption_is_optional() {
+        let (result, sent) = submit_with_setting(Some(false), "to@x.com", "body").await;
+        assert!(result["created"]["c1"].is_object(), "{:?}", result);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["body"], "body");
+        assert!(sent[0].get("external_pgp_bodies").is_none());
+    }
+
+    #[tokio::test]
+    async fn an_encrypted_submission_carries_a_copy_for_each_bare_address() {
+        let armor = crate::smtp::encryption_setting::test_support::armored(0xc1);
+        let (result, sent) = submit_with_setting(Some(true), "Bob <Bob@x.com>", &armor).await;
+        assert!(result["created"]["c1"].is_object(), "{:?}", result);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0]["external_pgp_bodies"], json!({"bob@x.com": armor}));
     }
 
     #[tokio::test]

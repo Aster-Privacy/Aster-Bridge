@@ -118,6 +118,10 @@ export function requires_bridge_update(error: unknown): boolean {
   return typeof message === "string" && message.startsWith("client_upgrade_required:");
 }
 
+export function kept_previous_data(error: unknown): boolean {
+  return (error instanceof Error ? error.message : error) === "user_data_not_cleared";
+}
+
 async function tauri_invoke<T>(
   cmd: string,
   args?: Record<string, unknown>,
@@ -233,6 +237,10 @@ export async function check_setup_confirmation(): Promise<SetupConfirmation> {
     "check_setup_status",
   );
   return setup_confirmation_from(result);
+}
+
+export async function finish_work(): Promise<boolean> {
+  return tauri_invoke("finish_work");
 }
 
 export async function start_bridge(): Promise<void> {
@@ -492,8 +500,8 @@ export async function outbox_count(): Promise<number> {
   return tauri_invoke<number>("outbox_count");
 }
 
-export async function outbox_retry_now(id: number): Promise<void> {
-  return tauri_invoke("outbox_retry_now", { id });
+export async function outbox_retry_now(id: number, had_failed: boolean): Promise<void> {
+  return tauri_invoke("outbox_retry_now", { id, had_failed });
 }
 
 export async function open_tls_cert(): Promise<void> {
@@ -557,4 +565,109 @@ export async function create_builtin_tag_label(slot: number, name: string): Prom
 
 export async function set_builtin_tag_slot(slot: number, mode: BuiltinTagMode, tag_token: string | null): Promise<BuiltinTagSlots> {
   return tauri_invoke<BuiltinTagSlots>("set_builtin_tag_slot", { slot, mode, tag_token });
+}
+
+export type AiMode = "read_only" | "ask" | "automatic";
+
+export type AiAbility = "read" | "write" | "organize" | "attachments" | "people" | "rules";
+
+export interface AiApp {
+  id: string;
+  name: string;
+  mode: AiMode;
+  abilities: AiAbility[];
+  created_at: number;
+  last_used_at: number | null;
+  always_allowed: string[];
+  set_up?: boolean | null;
+}
+
+export type AiBlockKind = "sender" | "folder" | "label";
+
+export interface AiBlock {
+  id: number;
+  kind: AiBlockKind;
+  value: string;
+  name: string;
+  app_id: string | null;
+  app: string | null;
+}
+
+export interface AiAppsOverview {
+  on: boolean;
+  running: boolean;
+  door_failed?: boolean;
+  hides_codes: boolean;
+  introduced: boolean;
+  waiting?: number;
+  apps: AiApp[];
+  blocks: AiBlock[];
+}
+
+export interface AiProblem {
+  problem: { code: string; text: string };
+}
+
+export interface KnownAiApp {
+  id: string;
+  name: string;
+  also: string[];
+  found: boolean;
+}
+
+export interface AiConnected {
+  app: AiApp;
+  again: boolean;
+  added: boolean;
+  paste: string | null;
+  running: boolean;
+  door_failed?: boolean;
+}
+
+export interface AiEvent {
+  seq: number;
+  at: number;
+  app: string;
+  action: string;
+  items: number;
+  outcome: string;
+  answered_in: "ai_app" | "bridge" | null;
+}
+
+export interface AiRequest {
+  id: string;
+  app_id: string;
+  app: string;
+  title: string;
+  fields: [string, string][];
+  body: string | null;
+  people: string[];
+  seconds_left: number;
+  in_app: boolean;
+}
+
+export type AiAppsRequest =
+  | { do: "overview" | "turn_on" | "turn_off" | "waiting" | "introduced" }
+  | { do: "set_access"; app: string; mode?: AiMode; on?: AiAbility[]; off?: AiAbility[] }
+  | { do: "forget"; app: string; address: string }
+  | { do: "block"; kind: AiBlockKind; value: string; app?: string }
+  | { do: "unblock"; id: number }
+  | { do: "hide_codes"; on: boolean }
+  | { do: "activity"; since: number; after: number; limit: number }
+  | { do: "answer"; id: string; yes: boolean; always: boolean };
+
+export async function ai_apps_request<T>(request: AiAppsRequest): Promise<T | AiProblem> {
+  return tauri_invoke<T | AiProblem>("ai_apps_request", { request });
+}
+
+export async function ai_apps_known(): Promise<KnownAiApp[]> {
+  return tauri_invoke<KnownAiApp[]>("ai_apps_known");
+}
+
+export async function ai_apps_connect(name: string, mode: AiMode | null, replace: boolean): Promise<AiConnected | AiProblem> {
+  return tauri_invoke<AiConnected | AiProblem>("ai_apps_connect", { name, mode, replace });
+}
+
+export async function ai_apps_disconnect(id: string): Promise<{ removed: boolean; left: string[] } | AiProblem> {
+  return tauri_invoke<{ removed: boolean; left: string[] } | AiProblem>("ai_apps_disconnect", { id });
 }

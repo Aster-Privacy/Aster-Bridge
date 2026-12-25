@@ -28,32 +28,41 @@ mod exit;
 mod lock;
 mod output;
 mod privileges;
+mod keyboard;
+mod picker;
+mod prompt;
 mod secret_backend;
 mod signals;
 mod spinner;
 mod state;
 mod theme;
 
+use std::ffi::OsString;
 use std::time::Duration;
 
+use aster_bridge_core::mcp::documents;
 use clap::error::ErrorKind;
 use clap::Parser;
 
 fn main() {
+    if documents::asked(std::env::args_os()) {
+        documents::serve();
+    }
     let code = run();
     output::restore_console();
     std::process::exit(code);
 }
 
 fn run() -> i32 {
-    let cli = match cli::Cli::try_parse() {
+    let args: Vec<OsString> = std::env::args_os().collect();
+    let cli = match cli::Cli::try_parse_from(&args) {
         Ok(cli) => cli,
         Err(error) => {
             let code = match error.kind() {
                 ErrorKind::DisplayHelp | ErrorKind::DisplayVersion => exit::EXIT_OK,
                 _ => exit::EXIT_USAGE,
             };
-            let _ = error.print();
+            let _ = cli::explain(error, &args).print();
             return code;
         }
     };

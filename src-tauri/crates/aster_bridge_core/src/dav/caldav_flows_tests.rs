@@ -33,11 +33,11 @@ use crate::calendar::store::{CalendarStore, MATCH_CHUNK_GROUPS};
 use crate::crypto::account_key::{AccountKey, AccountKeyring};
 use crate::dav::server::build_app_with_calendar;
 
-const KEY: [u8; 32] = [7u8; 32];
+pub(crate) const KEY: [u8; 32] = [7u8; 32];
 const OTHER_KEY: [u8; 32] = [3u8; 32];
 const PASSWORD: &str = "abcd-efgh-ijkl-mnop";
 
-fn ring_with(current: [u8; 32]) -> CalendarKeyring {
+pub(crate) fn ring_with(current: [u8; 32]) -> CalendarKeyring {
     let key: AccountKey = Zeroizing::new(current);
     CalendarKeyring::from_parts(
         &AccountKeyring {
@@ -48,34 +48,35 @@ fn ring_with(current: [u8; 32]) -> CalendarKeyring {
     )
 }
 
-fn as_map(value: Value) -> BlobMap {
+pub(crate) fn as_map(value: Value) -> BlobMap {
     match value {
         Value::Object(map) => map,
         _ => panic!("object expected"),
     }
 }
 
-struct StoredEvent {
-    row: EventRow,
-    changed_at: i64,
+pub(crate) struct StoredEvent {
+    pub(crate) row: EventRow,
+    pub(crate) changed_at: i64,
 }
 
-struct Backend {
-    base: DateTime<Utc>,
-    clock: i64,
-    calendars: Vec<CalendarRow>,
-    events: HashMap<Uuid, StoredEvent>,
-    ops: Vec<(String, String)>,
-    calls: Vec<String>,
-    conflict_once: bool,
-    expire_delta: bool,
-    batch_fault: Option<(StatusCode, Option<u64>, Value)>,
+pub(crate) struct Backend {
+    pub(crate) base: DateTime<Utc>,
+    pub(crate) clock: i64,
+    pub(crate) calendars: Vec<CalendarRow>,
+    pub(crate) events: HashMap<Uuid, StoredEvent>,
+    pub(crate) ops: Vec<(String, String)>,
+    pub(crate) calls: Vec<String>,
+    pub(crate) conflict_once: bool,
+    pub(crate) expire_delta: bool,
+    pub(crate) batch_fault: Option<(StatusCode, Option<u64>, Value)>,
+    pub(crate) batch_reply_lost: bool,
 }
 
-type Shared = Arc<StdMutex<Backend>>;
+pub(crate) type Shared = Arc<StdMutex<Backend>>;
 
 impl Backend {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             base: Utc::now() - chrono::Duration::hours(1),
             clock: 0,
@@ -86,6 +87,7 @@ impl Backend {
             conflict_once: false,
             expire_delta: false,
             batch_fault: None,
+            batch_reply_lost: false,
         }
     }
 
@@ -97,7 +99,7 @@ impl Backend {
         self.time_at(self.clock)
     }
 
-    fn tick(&mut self) -> String {
+    pub(crate) fn tick(&mut self) -> String {
         self.clock += 1;
         self.now()
     }
@@ -277,6 +279,9 @@ async fn batch_events(State(shared): State<Shared>, Json(body): Json<Value>) -> 
         }
     }
     let results: Vec<Value> = ops.iter().map(|op| backend.apply(op)).collect();
+    if std::mem::take(&mut backend.batch_reply_lost) {
+        return StatusCode::BAD_GATEWAY.into_response();
+    }
     Json(json!({"results": results})).into_response()
 }
 
@@ -297,8 +302,12 @@ async fn update_calendar(State(shared): State<Shared>, Path(id): Path<Uuid>, Jso
     Json(json!({"id": id, "success": true, "updated_at": at, "version": row.version})).into_response()
 }
 
-fn sealed_calendar(ring: &CalendarKeyring, id: Uuid, at: &str) -> CalendarRow {
-    let blob = as_map(json!({"name": "Work", "color": "#3366FF"}));
+pub(crate) fn sealed_calendar(ring: &CalendarKeyring, id: Uuid, at: &str) -> CalendarRow {
+    named_calendar(ring, id, "Work", at)
+}
+
+pub(crate) fn named_calendar(ring: &CalendarKeyring, id: Uuid, name: &str, at: &str) -> CalendarRow {
+    let blob = as_map(json!({"name": name, "color": "#3366FF"}));
     let sealed = encrypt_blob(ring, &encode_payload(&blob), &Binding::calendar(id), None).unwrap();
     CalendarRow {
         id,
@@ -313,7 +322,7 @@ fn sealed_calendar(ring: &CalendarKeyring, id: Uuid, at: &str) -> CalendarRow {
     }
 }
 
-fn web_event(uid: &str, title: &str, starts_at: &str, ends_at: &str) -> BlobMap {
+pub(crate) fn web_event(uid: &str, title: &str, starts_at: &str, ends_at: &str) -> BlobMap {
     as_map(json!({
         "uid": uid,
         "title": title,
@@ -336,7 +345,7 @@ fn web_event(uid: &str, title: &str, starts_at: &str, ends_at: &str) -> BlobMap 
     }))
 }
 
-fn sealed_event(ring: &CalendarKeyring, calendar_id: Uuid, id: Uuid, blob: &BlobMap, at: &str) -> EventRow {
+pub(crate) fn sealed_event(ring: &CalendarKeyring, calendar_id: Uuid, id: Uuid, blob: &BlobMap, at: &str) -> EventRow {
     let sealed = encrypt_blob(ring, &encode_payload(blob), &Binding::event(calendar_id, id), None).unwrap();
     EventRow {
         id,
@@ -402,6 +411,15 @@ impl Reply {
     }
 }
 
+pub(crate) fn calendar_api(shared: Shared) -> Router {
+    Router::new()
+        .route("/calendar/v1/calendars", get(list_calendars))
+        .route("/calendar/v1/calendars/:id", put(update_calendar))
+        .route("/calendar/v1/events", get(list_events))
+        .route("/calendar/v1/events/batch", post(batch_events))
+        .with_state(shared)
+}
+
 struct Harness {
     base: String,
     auth: String,
@@ -445,12 +463,7 @@ impl Harness {
         }
         let backend: Shared = Arc::new(StdMutex::new(backend));
 
-        let api = Router::new()
-            .route("/calendar/v1/calendars", get(list_calendars))
-            .route("/calendar/v1/calendars/:id", put(update_calendar))
-            .route("/calendar/v1/events", get(list_events))
-            .route("/calendar/v1/events/batch", post(batch_events))
-            .with_state(backend.clone());
+        let api = calendar_api(backend.clone());
         let api_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let api_port = api_listener.local_addr().unwrap().port();
         tokio::spawn(async move {
@@ -813,7 +826,7 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     let reply = h.xml("PROPPATCH", &h.collection(), None, &body).await;
     assert_eq!(reply.status, 207);
     assert!(reply.body.contains("HTTP/1.1 200 OK"));
-    assert!(!reply.body.contains("403"));
+    assert!(!reply.body.contains("HTTP/1.1 403"));
     assert!(reply.body.contains("calendar-order"));
     assert!(reply.body.contains("calendar-timezone"));
     assert!(!h.calls()[calls_before..].iter().any(|call| call == "calendar update"));
@@ -823,7 +836,7 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     );
     let reply = h.xml("PROPPATCH", &h.collection(), None, &mixed).await;
     assert_eq!(reply.status, 207);
-    assert!(!reply.body.contains("403"));
+    assert!(!reply.body.contains("HTTP/1.1 403"));
     assert!(h.calls().iter().any(|call| call == "calendar update"));
 
     let protected = propertyupdate(
@@ -832,7 +845,7 @@ async fn client_only_calendar_properties_are_accepted_without_a_write() {
     let calls_before = h.calls().len();
     let reply = h.xml("PROPPATCH", &h.collection(), None, &protected).await;
     assert_eq!(reply.status, 207);
-    let forbidden = reply.body.split("<D:propstat>").find(|chunk| chunk.contains("403")).unwrap();
+    let forbidden = reply.body.split("<D:propstat>").find(|chunk| chunk.contains("HTTP/1.1 403")).unwrap();
     assert!(forbidden.contains("getetag"));
     assert!(!forbidden.contains("calendar-order"));
     assert!(reply.body.contains("424 Failed Dependency"));

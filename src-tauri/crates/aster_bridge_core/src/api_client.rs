@@ -209,6 +209,13 @@ fn legacy_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
                     listed
                 ));
             }
+            if parsed
+                .get("error")
+                .and_then(|v| v.as_str())
+                .is_some_and(|text| text.starts_with(crate::error::ENCRYPTION_REQUIRED_PREFIX))
+            {
+                return BridgeError::EncryptionRequired(crate::error::ENCRYPTION_REQUIRED_TEXT.to_string());
+            }
             if parsed.get("code").and_then(|v| v.as_str()) == Some("ATTACHMENTS_TOO_LARGE") {
                 let msg = parsed
                     .get("error")
@@ -796,13 +803,23 @@ pub struct CreateTagBody<'a> {
     pub encrypted_name: &'a str,
     pub name_nonce: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_token: Option<&'a str>,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug, Serialize, Default)]
 pub struct UpdateTagBody<'a> {
-    pub encrypted_name: &'a str,
-    pub name_nonce: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_name: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub name_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -817,6 +834,10 @@ pub struct CreateFolderBody<'a> {
     pub name_nonce: &'a str,
     pub folder_type: &'a str,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_token: Option<&'a str>,
 }
 
@@ -826,6 +847,10 @@ pub struct UpdateFolderBody<'a> {
     pub encrypted_name: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub name_nonce: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub encrypted_color: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub color_nonce: Option<&'a str>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parent_token: Option<&'a str>,
 }
@@ -868,6 +893,10 @@ pub struct AliasResponse {
     pub domain: String,
     pub is_enabled: bool,
     pub is_random: bool,
+    #[serde(default)]
+    pub encrypted_note: Option<String>,
+    #[serde(default)]
+    pub note_nonce: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -966,6 +995,11 @@ fn saves_sent_copies_by_default() -> bool {
 pub struct SentCopiesResponse {
     #[serde(default = "saves_sent_copies_by_default")]
     pub save_sent_copies: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EncryptionSettingResponse {
+    pub require_encryption: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -1340,6 +1374,21 @@ impl ApiClient {
 
         let body: SentCopiesResponse = resp.json().await.map_err(BridgeError::from)?;
         Ok(body.save_sent_copies)
+    }
+
+    pub async fn get_require_encryption(&self, access_token: &str) -> Result<bool> {
+        let resp = self.client
+            .get(format!("{}/settings/v1/encryption", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let body: EncryptionSettingResponse = resp.json().await.map_err(BridgeError::from)?;
+        Ok(body.require_encryption)
     }
 
     pub async fn get_sending_blocks(&self, access_token: &str) -> Result<SendingBlocks> {
@@ -2291,6 +2340,105 @@ impl ApiClient {
         Ok(())
     }
 
+    async fn settle(resp: reqwest::Response) -> Result<reqwest::Response> {
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(resp);
+        }
+        let text = resp.text().await.unwrap_or_default();
+        if is_plan_limit_error(status, &text) {
+            return Err(BridgeError::PlanLimit("plan limit reached".to_string()));
+        }
+        Err(map_error_body(status, &text))
+    }
+
+    fn mail_rule_url(&self, rule_id: &str) -> String {
+        format!("{}/mail/v1/mail-rules/{}", self.base_url, urlencoding_path(rule_id))
+    }
+
+    pub async fn list_mail_rules(&self, access_token: &str) -> Result<Vec<serde_json::Value>> {
+        #[derive(Deserialize)]
+        struct Listed {
+            rules: Vec<serde_json::Value>,
+        }
+        let url = format!("{}/mail/v1/mail-rules", self.base_url);
+        let resp = self.client.get(url).bearer_auth(access_token).send().await?;
+        Ok(Self::settle(resp).await?.json::<Listed>().await?.rules)
+    }
+
+    pub async fn create_mail_rule(&self, access_token: &str, rule: &serde_json::Value) -> Result<String> {
+        #[derive(Deserialize)]
+        struct Created {
+            id: String,
+        }
+        let url = format!("{}/mail/v1/mail-rules", self.base_url);
+        let resp = self.client.post(url).bearer_auth(access_token).json(rule).send().await?;
+        Ok(Self::settle(resp).await?.json::<Created>().await?.id)
+    }
+
+    pub async fn update_mail_rule(
+        &self,
+        access_token: &str,
+        rule_id: &str,
+        change: &serde_json::Value,
+    ) -> Result<()> {
+        let url = self.mail_rule_url(rule_id);
+        let resp = self.client.patch(url).bearer_auth(access_token).json(change).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn run_mail_rule(&self, access_token: &str, rule_id: &str) -> Result<()> {
+        let url = format!("{}/run-on-existing", self.mail_rule_url(rule_id));
+        let resp = self.client.post(url).bearer_auth(access_token).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn delete_mail_rule(&self, access_token: &str, rule_id: &str) -> Result<()> {
+        let url = self.mail_rule_url(rule_id);
+        let resp = self.client.delete(url).bearer_auth(access_token).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn vacation_reply(&self, access_token: &str) -> Result<serde_json::Value> {
+        let url = format!("{}/mail/v1/vacation_reply", self.base_url);
+        let resp = self.client.get(url).bearer_auth(access_token).send().await?;
+        Ok(Self::settle(resp).await?.json().await?)
+    }
+
+    pub async fn save_vacation_reply(&self, access_token: &str, reply: &serde_json::Value) -> Result<()> {
+        let url = format!("{}/mail/v1/vacation_reply", self.base_url);
+        let resp = self.client.post(url).bearer_auth(access_token).json(reply).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn stop_vacation_reply(&self, access_token: &str) -> Result<()> {
+        let url = format!("{}/mail/v1/vacation_reply/toggle", self.base_url);
+        let off = serde_json::json!({"is_enabled": false});
+        let resp = self.client.patch(url).bearer_auth(access_token).json(&off).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    fn alias_url(&self, alias_id: &str) -> String {
+        format!("{}/addresses/v1/aliases/{}", self.base_url, urlencoding_path(alias_id))
+    }
+
+    pub async fn update_alias(
+        &self,
+        access_token: &str,
+        alias_id: &str,
+        change: &serde_json::Value,
+    ) -> Result<()> {
+        let url = self.alias_url(alias_id);
+        let resp = self.client.patch(url).bearer_auth(access_token).json(change).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
+    pub async fn delete_alias(&self, access_token: &str, alias_id: &str) -> Result<()> {
+        let url = self.alias_url(alias_id);
+        let resp = self.client.delete(url).bearer_auth(access_token).send().await?;
+        Self::settle(resp).await.map(drop)
+    }
+
     pub async fn add_tag(&self, access_token: &str, item_ids: &[String], tag_token: &str) -> Result<()> {
         self.bulk_tag_request(access_token, "bulk/tags", item_ids, tag_token).await
     }
@@ -2673,6 +2821,89 @@ impl ApiClient {
 
         Ok(())
     }
+
+    pub async fn one_click_unsubscribe(&self, access_token: &str, url: &str) -> Result<bool> {
+        let resp = self
+            .client
+            .post(format!("{}/mail/v1/subscriptions/proxy-unsubscribe", self.base_url))
+            .bearer_auth(access_token)
+            .json(&serde_json::json!({
+                "method": "one-click",
+                "url": url,
+                "list_unsubscribe_post": "List-Unsubscribe=One-Click",
+            }))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let answer: serde_json::Value = resp.json().await?;
+        Ok(answer["success"] == true)
+    }
+
+    pub async fn list_blocked_senders(&self, access_token: &str) -> Result<Vec<BlockedSender>> {
+        let resp = self
+            .client
+            .get(format!("{}/contacts/v1/blocked_senders", self.base_url))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let list: BlockedSenders = resp.json().await?;
+        Ok(list.blocked_senders)
+    }
+
+    pub async fn block_sender(&self, access_token: &str, body: &serde_json::Value) -> Result<()> {
+        let resp = self
+            .client
+            .post(format!("{}/contacts/v1/blocked_senders", self.base_url))
+            .bearer_auth(access_token)
+            .json(body)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        Ok(())
+    }
+
+    pub async fn unblock_sender(&self, access_token: &str, sender_token: &str) -> Result<()> {
+        let resp = self
+            .client
+            .delete(format!("{}/contacts/v1/blocked_senders", self.base_url))
+            .query(&[("sender_token", sender_token)])
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct BlockedSender {
+    pub sender_token: String,
+    #[serde(default)]
+    pub sender_hash: Option<String>,
+    #[serde(default)]
+    pub is_domain: bool,
+}
+
+#[derive(serde::Deserialize)]
+struct BlockedSenders {
+    blocked_senders: Vec<BlockedSender>,
 }
 
 #[cfg(test)]
@@ -2782,6 +3013,36 @@ mod tests {
         let err = limited_send_error(serde_json::json!({"can_verify_by_upgrade": false})).await;
         assert!(matches!(err, BridgeError::SendingLimited(_)), "{:?}", err);
         assert_eq!(err.to_string(), "Sending is limited.");
+    }
+
+    #[test]
+    fn a_send_without_a_required_key_explains_the_setting() {
+        let body = serde_json::json!({
+            "error": "Require encryption is on and Aster found no public key for bob@example.com."
+        })
+        .to_string();
+        let err = map_error_body(reqwest::StatusCode::BAD_REQUEST, &body);
+        assert!(matches!(err, BridgeError::EncryptionRequired(_)), "{:?}", err);
+        assert_eq!(err.to_string(), crate::error::ENCRYPTION_REQUIRED_TEXT);
+        let other = map_error_body(reqwest::StatusCode::BAD_REQUEST, r#"{"error":"subject too long"}"#);
+        assert!(matches!(other, BridgeError::Api(_)), "{:?}", other);
+    }
+
+    #[tokio::test]
+    async fn the_encryption_setting_must_be_present_in_the_answer() {
+        for (answer, expected) in [
+            (serde_json::json!({"require_encryption": true}), Some(true)),
+            (serde_json::json!({"require_encryption": false}), Some(false)),
+            (serde_json::json!({}), None),
+        ] {
+            let app = Router::new().route(
+                "/settings/v1/encryption",
+                axum::routing::get(move || async move { Json(answer) }),
+            );
+            let base = spawn(app).await;
+            let client = ApiClient::new_with_base_url(&base);
+            assert_eq!(client.get_require_encryption("token").await.ok(), expected);
+        }
     }
 
     #[tokio::test]

@@ -739,6 +739,16 @@ impl CalendarCache {
         self.rows.get(id)
     }
 
+    pub fn has_unreadable_events(&self, calendar_id: &Uuid) -> bool {
+        self.index
+            .get(calendar_id)
+            .is_some_and(|index| !index.unrendered_uids.is_empty())
+            || self
+                .rows
+                .values()
+                .any(|row| row.calendar_id == *calendar_id && row.entry().is_none())
+    }
+
     pub fn row_count(&self) -> usize {
         self.rows.len()
     }
@@ -1250,7 +1260,8 @@ impl CalendarCache {
 
 #[derive(Default)]
 pub struct Freshness {
-    gate: tokio::sync::Mutex<Option<Instant>>,
+    gate: tokio::sync::Mutex<Option<(Instant, u64)>>,
+    revision: std::sync::atomic::AtomicU64,
 }
 
 impl Freshness {
@@ -1260,12 +1271,13 @@ impl Freshness {
         Fut: std::future::Future<Output = Result<(), E>>,
     {
         let mut last = self.gate.lock().await;
-        if last.map(|at| at.elapsed() < max_age).unwrap_or(false) {
+        let revision = self.revision.load(std::sync::atomic::Ordering::SeqCst);
+        if last.is_some_and(|(at, synced)| synced == revision && at.elapsed() < max_age) {
             return Ok(false);
         }
         match run().await {
             Ok(()) => {
-                *last = Some(Instant::now());
+                *last = Some((Instant::now(), revision));
                 Ok(true)
             }
             Err(error) => {
@@ -1276,7 +1288,7 @@ impl Freshness {
     }
 
     pub async fn invalidate(&self) {
-        *self.gate.lock().await = None;
+        self.revision.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
     }
 }
 
@@ -2755,6 +2767,31 @@ mod tests {
         assert!(fresh.ensure_fresh(Duration::ZERO, || async { Ok::<(), ()>(()) }).await.unwrap());
         assert_eq!(fresh.ensure_fresh(Duration::ZERO, || async { Err::<(), u8>(4) }).await, Err(4));
         assert!(fresh.ensure_fresh(Duration::from_secs(60), || async { Ok::<(), ()>(()) }).await.unwrap());
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn marking_the_copy_old_never_waits_for_a_running_sync() {
+        let fresh = Arc::new(Freshness::default());
+        let (started, release) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+        let running = {
+            let (fresh, started, release) = (fresh.clone(), started.clone(), release.clone());
+            tokio::spawn(async move {
+                fresh
+                    .ensure_fresh(Duration::from_secs(60), || async {
+                        started.notify_one();
+                        release.notified().await;
+                        Ok::<(), ()>(())
+                    })
+                    .await
+            })
+        };
+        started.notified().await;
+        let marked = tokio::time::timeout(Duration::from_secs(1), fresh.invalidate()).await;
+        assert!(marked.is_ok(), "marking waited for the sync");
+        release.notify_one();
+        assert_eq!(running.await.unwrap(), Ok(true));
+        assert!(fresh.ensure_fresh(Duration::from_secs(60), || async { Ok::<(), ()>(()) }).await.unwrap());
+        assert!(!fresh.ensure_fresh(Duration::from_secs(60), || async { Ok::<(), ()>(()) }).await.unwrap());
     }
 
     #[derive(Default)]

@@ -41,6 +41,7 @@ const MAX_REQUEST_BYTES: u64 = 64 * 1024;
 const MAX_RESPONSE_BYTES: u64 = 32 * 1024 * 1024;
 const REQUEST_READ_TIMEOUT: Duration = Duration::from_secs(10);
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
+const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const RESPONSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const LONG_RESPONSE_READ_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
 const LONG_RUNNING_OPS: [&str; 3] = ["sync_now", "repair_cache", "outbox_retry"];
@@ -242,7 +243,7 @@ impl ControlClient {
 
 async fn ping(data_dir: &Path) -> Option<(ControlClient, Value)> {
     let client = ControlClient::discover(data_dir)?;
-    match tokio::time::timeout(Duration::from_secs(3), client.call("ping", Value::Null)).await {
+    match tokio::time::timeout(PING_TIMEOUT, client.call("ping", Value::Null)).await {
         Ok(Ok(info)) => Some((client, info)),
         _ => None,
     }
@@ -259,6 +260,20 @@ pub async fn call_running(data_dir: &Path, op: &str, args: Value) -> Result<Opti
     finish_call(client.call(op, args).await)
 }
 
+pub async fn ask_running(data_dir: &Path, op: &str, args: Value) -> Result<Option<Value>, CliError> {
+    let Some(client) = ControlClient::discover(data_dir) else {
+        return Ok(None);
+    };
+    match tokio::time::timeout(PING_TIMEOUT, client.call("ping", Value::Null)).await {
+        Ok(Ok(_)) => finish_call(client.call(op, args).await),
+        Ok(Err(_)) => Ok(None),
+        Err(_) => Err(CliError::coded(
+            CODE_CONTROL_UNREACHABLE,
+            "Aster Bridge didn't answer in time. Try again in a moment.",
+        )),
+    }
+}
+
 fn outdated_service() -> CliError {
     CliError::coded(
         CODE_CONTROL_OUTDATED,
@@ -266,7 +281,7 @@ fn outdated_service() -> CliError {
     )
 }
 
-fn unknown_operation(err: &CliError) -> bool {
+pub(crate) fn unknown_operation(err: &CliError) -> bool {
     err.code == CODE_USAGE && err.message.starts_with("Unknown operation")
 }
 
@@ -398,6 +413,28 @@ mod tests {
             .await
             .unwrap();
         assert!(result.is_none());
+    }
+
+    #[tokio::test]
+    async fn a_service_that_answers_too_late_is_not_taken_for_a_closed_one() {
+        let handler: Handler = Arc::new(|_, _| Box::pin(std::future::pending()));
+        let dir = tempfile::tempdir().unwrap();
+        let _server = start(dir.path(), handler).await.unwrap();
+        let err = ask_running(dir.path(), "mcp", Value::Null).await.unwrap_err();
+        assert_eq!(err.code, CODE_CONTROL_UNREACHABLE);
+        assert!(err.message.contains("didn't answer in time"), "{}", err.message);
+    }
+
+    #[tokio::test]
+    async fn a_closed_service_is_still_told_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(ask_running(dir.path(), "mcp", Value::Null).await.unwrap().is_none());
+        let server = start(dir.path(), echo_handler()).await.unwrap();
+        let left = std::fs::read(control_path(dir.path())).unwrap();
+        assert!(ask_running(dir.path(), "ping", Value::Null).await.unwrap().is_some());
+        drop(server);
+        std::fs::write(control_path(dir.path()), left).unwrap();
+        assert!(ask_running(dir.path(), "mcp", Value::Null).await.unwrap().is_none());
     }
 
     #[tokio::test]

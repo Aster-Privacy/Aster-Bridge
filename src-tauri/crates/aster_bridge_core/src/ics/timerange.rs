@@ -11,7 +11,8 @@ use serde_json::{Map, Value};
 
 use super::limits::{MAX_BLOB_EXDATES, MAX_WINDOW_RESULTS};
 use super::rrule::{
-    exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts, series_zone, Budget, Series,
+    displayed_starts, exception_key, iso_to_ms, normalize_iso_list, occurrence_span_ms, occurrence_starts,
+    series_zone, Budget, Series,
 };
 use super::write::{blob_rule, extra_object, max_ms, min_ms, normalize_identifier};
 
@@ -35,7 +36,7 @@ fn span_of(blob: &Map<String, Value>) -> Option<Span> {
     })
 }
 
-fn has_period_dates(blob: &Map<String, Value>) -> bool {
+pub(crate) fn has_period_dates(blob: &Map<String, Value>) -> bool {
     extra_object(blob)
         .and_then(|o| o.get("props"))
         .and_then(Value::as_array)
@@ -117,4 +118,86 @@ pub(crate) fn overlaps(members: &[&Map<String, Value>], start_ms: Option<i64>, e
         }
     }
     false
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Occurrence {
+    pub member: usize,
+    pub starts_ms: i64,
+    pub ends_ms: i64,
+    pub all_day: bool,
+}
+
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(crate) struct Occurrences {
+    pub found: Vec<Occurrence>,
+    pub partial: bool,
+}
+
+pub(crate) fn occurrences(members: &[&Map<String, Value>], range_start: i64, range_end: i64) -> Occurrences {
+    occurrences_within(members, range_start, range_end, &mut Budget::new())
+}
+
+pub(crate) fn occurrences_within(
+    members: &[&Map<String, Value>],
+    range_start: i64,
+    range_end: i64,
+    budget: &mut Budget,
+) -> Occurrences {
+    let mut out = Occurrences::default();
+    if range_end <= range_start {
+        return out;
+    }
+    let override_ids: Vec<i64> = members
+        .iter()
+        .filter_map(|m| normalize_identifier(m.get("recurrence_id")))
+        .filter_map(|id| iso_to_ms(&id))
+        .collect();
+    for (member, blob) in members.iter().enumerate() {
+        let Some(span) = span_of(blob) else {
+            continue;
+        };
+        let length = span.ends_ms.saturating_sub(span.starts_ms).max(0);
+        let mut add = |starts_ms: i64| {
+            let ends_ms = starts_ms.saturating_add(length);
+            if instance_overlaps(starts_ms, ends_ms, span.all_day, range_start, range_end) {
+                out.found.push(Occurrence {
+                    member,
+                    starts_ms,
+                    ends_ms,
+                    all_day: span.all_day,
+                });
+            }
+        };
+        let is_override = normalize_identifier(blob.get("recurrence_id")).is_some();
+        let rule = if is_override { None } else { blob_rule(blob) };
+        let Some(rule) = rule else {
+            add(span.starts_ms);
+            continue;
+        };
+        let zone = series_zone(&rule, span.starts_ms, span.all_day);
+        let extra_keys: BTreeSet<String> = override_ids
+            .iter()
+            .map(|ms| exception_key(*ms, span.all_day, &zone))
+            .collect();
+        let exceptions = normalize_iso_list(blob.get("recurrence_exceptions"), MAX_BLOB_EXDATES);
+        let series = Series {
+            start_ms: span.starts_ms,
+            end_ms: span.ends_ms,
+            all_day: span.all_day,
+            rule: &rule,
+            exceptions: &exceptions,
+        };
+        let expansion = displayed_starts(
+            &series,
+            &extra_keys,
+            range_start,
+            range_end,
+            budget,
+            MAX_WINDOW_RESULTS,
+        );
+        expansion.starts.iter().for_each(|start| add(*start));
+        out.partial |= expansion.capped || has_period_dates(blob);
+    }
+    out
 }

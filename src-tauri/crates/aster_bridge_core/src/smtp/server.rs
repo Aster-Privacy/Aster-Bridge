@@ -87,8 +87,12 @@ fn send_failure_reply(err: &BridgeError) -> String {
             crate::protocol_text::response_text(msg)
         ),
         BridgeError::SendingDisabled(_) => sending_disabled_reply(),
-        BridgeError::SendingLimited(msg) => format!(
+        BridgeError::SendingLimited(msg) | BridgeError::EncryptionRequired(msg) => format!(
             "550 5.7.1 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
+        BridgeError::EncryptionSettingUnknown(msg) => format!(
+            "451 4.7.1 {}\r\n",
             crate::protocol_text::response_text(msg)
         ),
         _ => "550 Send rejected\r\n".to_string(),
@@ -418,9 +422,14 @@ where
             .bound_until_auth(smtp.authenticated, read_line_bytes(&mut reader, &mut line_bytes, cap))
             .await;
         let Some(read) = read else {
+            let farewell: &[u8] = if smtp.authenticated {
+                b"421 4.7.0 App password removed, closing connection\r\n"
+            } else {
+                b"421 4.4.2 Idle timeout, closing connection\r\n"
+            };
             let _ = tokio::time::timeout(
                 crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT,
-                writer.write_all(b"421 4.4.2 Idle timeout, closing connection\r\n"),
+                writer.write_all(farewell),
             )
             .await;
             break;
@@ -704,7 +713,7 @@ where
                     }
                     if let Some(pw_id) = pw_match {
                         smtp.authenticated = true;
-                        pre_auth.mark_signed_in();
+                        pre_auth.mark_signed_in_with(passwords.watch(&pw_id));
                         smtp.state = SmtpState::Authenticated;
                         passwords.record_use(&pw_id, Some("smtp"));
                         crate::sign_in_notice::record_signed_in("smtp");
@@ -937,10 +946,9 @@ pub fn build_send_payload_with_own_key(
     passphrase: &[u8],
     own_key: Option<&str>,
 ) -> std::result::Result<serde_json::Value, crate::error::BridgeError> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
-    let parsed = MessageParser::default()
-        .parse(raw_message)
+    let parsed = parse_mail(raw_message)
         .ok_or_else(|| crate::error::BridgeError::Smtp("failed to parse outbound message".to_string()))?;
 
     let envelope_from = from.unwrap_or(session_email);
@@ -1134,7 +1142,7 @@ pub async fn build_send_payload_blocking(
             &passphrase,
             own_key,
         )?;
-        let parsed = mail_parser::MessageParser::default().parse(&raw_message);
+        let parsed = crate::parsed_mail::parse_mail(&raw_message);
         let plain_text = parsed
             .as_ref()
             .and_then(|m| pgp_mime_armor(m).or_else(|| m.body_text(0).map(|s| s.to_string())));
@@ -1286,7 +1294,16 @@ pub async fn build_threaded_send_payload(
     Ok((payload, access_token))
 }
 
-async fn send_via_api(
+pub(crate) struct Delivery {
+    pub stores_copy: bool,
+    pub is_sealed: bool,
+}
+
+pub(crate) fn is_sealed(payload: &serde_json::Value) -> bool {
+    payload["is_e2e_encrypted"] == true && crate::crypto::internal_send::requires_internal_seal(payload)
+}
+
+pub(crate) async fn send_via_api(
     session: &Arc<RwLock<Session>>,
     client: &Arc<ApiClient>,
     db: &Database,
@@ -1294,6 +1311,19 @@ async fn send_via_api(
     recipients: &[String],
     raw_message: &[u8],
 ) -> std::result::Result<bool, crate::error::BridgeError> {
+    let delivery = deliver(session, client, db, from, recipients, raw_message, &|| true).await?;
+    Ok(delivery.is_some_and(|delivery| delivery.stores_copy))
+}
+
+pub(crate) async fn deliver(
+    session: &Arc<RwLock<Session>>,
+    client: &Arc<ApiClient>,
+    db: &Database,
+    from: &Option<String>,
+    recipients: &[String],
+    raw_message: &[u8],
+    may_send: &(dyn Fn() -> bool + Send + Sync),
+) -> std::result::Result<Option<Delivery>, crate::error::BridgeError> {
     let mut retried = false;
     loop {
         let (payload, access_token) = build_threaded_send_payload(
@@ -1305,9 +1335,15 @@ async fn send_via_api(
             db,
         )
         .await?;
-        let stores_sent_copy = crate::smtp::reply_thread::stores_sent_copy(&payload);
+        let delivery = Delivery {
+            stores_copy: crate::smtp::reply_thread::stores_sent_copy(&payload),
+            is_sealed: is_sealed(&payload),
+        };
+        if !may_send() {
+            return Ok(None);
+        }
         match client.send_mail(&access_token, &payload).await {
-            Ok(()) => return Ok(stores_sent_copy),
+            Ok(()) => return Ok(Some(delivery)),
             Err(error)
                 if !retried && crate::crypto::internal_send::learn_self_copy_required(session, &error).await =>
             {
@@ -1342,7 +1378,7 @@ pub(crate) fn log_send_failure(message: &str) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, log_line.as_bytes()));
 }
 
-async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> bool {
+pub(crate) async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> bool {
     let s = session.read().await;
     s.identity_key.as_deref().is_some_and(|k| !k.is_empty()) && !s.vault_passphrase.is_empty()
 }
@@ -1353,6 +1389,18 @@ mod tests {
 
     fn io_err() -> BridgeError {
         BridgeError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))
+    }
+
+    #[test]
+    fn only_mail_sealed_for_everyone_counts_as_end_to_end() {
+        let mail = |to: serde_json::Value, sealed: bool| {
+            serde_json::json!({"to": to, "is_e2e_encrypted": sealed})
+        };
+        assert!(is_sealed(&mail(serde_json::json!(["rosa@astermail.org"]), true)));
+        assert!(!is_sealed(&mail(serde_json::json!(["rosa@astermail.org"]), false)));
+        assert!(!is_sealed(&mail(serde_json::json!(["rosa@astermail.org", "lee@else.test"]), true)));
+        assert!(!is_sealed(&mail(serde_json::json!(["lee@else.test"]), true)));
+        assert!(!is_sealed(&serde_json::json!({})));
     }
 
     #[test]
@@ -1511,6 +1559,37 @@ mod tests {
         drop(dir);
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn deleting_an_app_password_ends_its_open_connections() {
+        use crate::conn_limit::test_support;
+        use tokio::io::AsyncWriteExt;
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } =
+            crate::sign_in_notice::test_support::fixture();
+        let store = passwords.clone();
+        let (mut reader, mut writer) = test_support::connect(move |stream| {
+            handle_session(stream, session, client, passwords, db, None, true)
+        });
+        let credentials = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("\0tester@aster.test\0{}", crate::sign_in_notice::test_support::APP_PASSWORD),
+        );
+        writer
+            .write_all(format!("EHLO test\r\nAUTH PLAIN {}\r\n", credentials).as_bytes())
+            .await
+            .unwrap();
+        writer.flush().await.unwrap();
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(120)).await;
+        assert!(!closed && out.contains("235 "), "{:?}", out);
+        for entry in store.list() {
+            store.delete(&entry.id).unwrap();
+        }
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(10)).await;
+        assert!(closed, "the connection outlived its app password: {:?}", out);
+        assert!(out.starts_with("421 4.7.0 "), "{:?}", out);
+        drop(dir);
+    }
+
     #[tokio::test]
     async fn an_oversized_message_with_an_overlong_line_closes_the_connection() {
         let _guard = crate::sign_in_notice::test_support::test_lock();
@@ -1536,6 +1615,94 @@ mod tests {
             out
         );
         assert!(!out.contains("\r\n500"), "{:?}", out);
+    }
+
+    async fn submit_with_setting(
+        setting: Option<bool>,
+        recipients: &[&str],
+        body: &str,
+    ) -> (String, Vec<serde_json::Value>, usize, usize) {
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        let crate::sign_in_notice::test_support::Fixture { session, db, client: _, passwords, tls, dir } =
+            crate::sign_in_notice::test_support::fixture();
+        let credentials = base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            format!("\0tester@aster.test\0{}", crate::sign_in_notice::test_support::APP_PASSWORD),
+        );
+        let envelope: String = recipients
+            .iter()
+            .map(|recipient| format!("RCPT TO:<{}>\r\n", recipient))
+            .collect();
+        let script = format!(
+            "EHLO test\r\nAUTH PLAIN {}\r\nMAIL FROM:<tester@aster.test>\r\n{}DATA\r\nFrom: tester@aster.test\r\nTo: {}\r\nSubject: hi\r\n\r\n{}\r\n.\r\nQUIT\r\n",
+            credentials,
+            envelope,
+            recipients.join(", "),
+            body.replace('\n', "\r\n")
+        );
+        let client = backend.client();
+        let outbox = db.clone();
+        let out = crate::sign_in_notice::test_support::transcript(&script, move |stream| {
+            handle_session(stream, session, client, passwords, db, None, true)
+        })
+        .await;
+        let queued = outbox.outbox_list_pending().unwrap().len();
+        drop(tls);
+        drop(dir);
+        (out, backend.sent(), backend.readings(), queued)
+    }
+
+    #[tokio::test]
+    async fn outside_mail_is_refused_while_encryption_is_required() {
+        for recipients in [
+            vec!["bob@example.com"],
+            vec!["amy@astermail.org", "bob@example.com"],
+        ] {
+            let (out, sent, _, queued) = submit_with_setting(Some(true), &recipients, "body").await;
+            assert!(
+                out.contains(&format!("\r\n550 5.7.1 {}\r\n", crate::error::ENCRYPTION_REQUIRED_TEXT)),
+                "{:?}",
+                out
+            );
+            assert!(sent.is_empty(), "{:?}", sent);
+            assert_eq!(queued, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn outside_mail_is_deferred_while_the_encryption_setting_is_unknown() {
+        let (out, sent, _, queued) = submit_with_setting(None, &["bob@example.com"], "body").await;
+        assert!(
+            out.contains(&format!("\r\n451 4.7.1 {}\r\n", crate::error::ENCRYPTION_SETTING_UNKNOWN_TEXT)),
+            "{:?}",
+            out
+        );
+        assert!(sent.is_empty(), "{:?}", sent);
+        assert_eq!(queued, 0);
+    }
+
+    #[tokio::test]
+    async fn outside_mail_is_sent_unchanged_while_encryption_is_optional() {
+        let (out, sent, readings, _) = submit_with_setting(Some(false), &["bob@example.com"], "body").await;
+        assert!(!out.contains("\r\n550") && !out.contains("\r\n451"), "{:?}", out);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(readings, 1);
+        assert!(sent[0]["body"].as_str().unwrap().contains("body"));
+        assert!(sent[0].get("external_pgp_bodies").is_none());
+        assert!(sent[0].get("obscure_subject").is_none());
+    }
+
+    #[tokio::test]
+    async fn mail_encrypted_in_the_mail_app_is_sent_as_an_encrypted_copy() {
+        let armor = crate::smtp::encryption_setting::test_support::armored(0xc1);
+        for setting in [Some(true), None] {
+            let (out, sent, _, _) = submit_with_setting(setting, &["bob@example.com"], &armor).await;
+            assert!(!out.contains("\r\n550") && !out.contains("\r\n451"), "{:?}", out);
+            assert_eq!(sent.len(), 1);
+            assert_eq!(sent[0]["external_pgp_bodies"], serde_json::json!({"bob@example.com": armor}));
+            assert_eq!(sent[0]["obscure_subject"], false);
+        }
     }
 
     async fn blocks_server(primary: bool) -> Arc<ApiClient> {

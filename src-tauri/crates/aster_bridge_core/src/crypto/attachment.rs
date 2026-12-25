@@ -18,6 +18,8 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
+use std::collections::HashSet;
+
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
 use base64::engine::general_purpose::STANDARD;
@@ -550,9 +552,33 @@ pub struct SealedAttachment {
     pub plain_meta: Zeroizing<String>,
 }
 
+fn invitation_method(kind: &mail_parser::ContentType<'_>) -> String {
+    let is_calendar = kind.ctype().eq_ignore_ascii_case("text")
+        && kind.subtype().is_some_and(|sub| sub.eq_ignore_ascii_case("calendar"));
+    let method = kind.attribute("method").unwrap_or_default().to_ascii_uppercase();
+    match is_calendar && matches!(method.as_str(), "REQUEST" | "CANCEL" | "REPLY") {
+        true => format!("; method={method}"),
+        false => String::new(),
+    }
+}
+
+fn pictures_in_the_text(parsed: &mail_parser::Message<'_>) -> HashSet<String> {
+    let ends = |c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ')' | '>' | '&' | '?' | '#');
+    let mut shown = HashSet::new();
+    for part in &parsed.parts {
+        if let mail_parser::PartType::Html(html) = &part.body {
+            let html = html.to_ascii_lowercase();
+            let links = html.split("cid:").skip(1);
+            shown.extend(links.map(|link| link.split(ends).next().unwrap_or_default().replace("%40", "@")));
+        }
+    }
+    shown
+}
+
 pub fn mime_attachments(parsed: &mail_parser::Message<'_>, max_bytes: usize) -> Vec<OutgoingAttachment> {
     use mail_parser::MimeHeaders;
 
+    let pictures = pictures_in_the_text(parsed);
     let mut out = Vec::new();
     for part in parsed.attachments() {
         let data = part.contents();
@@ -567,7 +593,7 @@ pub fn mime_attachments(parsed: &mail_parser::Message<'_>, max_bytes: usize) -> 
         let mime_type = part
             .content_type()
             .map(|ct| match ct.subtype() {
-                Some(sub) => format!("{}/{}", ct.ctype(), sub),
+                Some(sub) => format!("{}/{}{}", ct.ctype(), sub, invitation_method(ct)),
                 None => ct.ctype().to_string(),
             })
             .unwrap_or_else(|| DEFAULT_ATTACHMENT_CONTENT_TYPE.to_string());
@@ -575,8 +601,15 @@ pub fn mime_attachments(parsed: &mail_parser::Message<'_>, max_bytes: usize) -> 
             .content_id()
             .map(|s| s.trim_matches(&['<', '>'][..]).to_string())
             .filter(|s| !s.is_empty());
+        let is_marked_as_file = part
+            .content_disposition()
+            .is_some_and(|disposition| !disposition.ctype().eq_ignore_ascii_case("inline"));
+        let is_picture = mime_type.to_ascii_lowercase().starts_with("image/");
+        let is_inline = content_id.as_ref().is_some_and(|id| {
+            !is_marked_as_file || is_picture && pictures.contains(&id.to_ascii_lowercase())
+        });
         out.push(OutgoingAttachment {
-            is_inline: content_id.is_some(),
+            is_inline,
             name,
             mime_type,
             content_id,
@@ -927,6 +960,68 @@ mod tests {
         assert_eq!(pdf.mime_type, "application/pdf");
         assert!(!pdf.is_inline);
         assert_eq!(pdf.data, b"hello pdf");
+    }
+
+    #[test]
+    fn a_named_file_with_a_content_id_is_not_part_of_the_text() {
+        let is_inline = |headers: &str| {
+            let raw = format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+                 --B\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+                 --B\r\nContent-Type: application/pdf\r\nContent-ID: <f@aster>\r\n{headers}\r\n%PDF\r\n--B--\r\n"
+            );
+            let parsed = mail_parser::MessageParser::default()
+                .parse(raw.as_bytes())
+                .unwrap();
+            mime_attachments(&parsed, 1024)[0].is_inline
+        };
+        assert!(!is_inline(
+            "Content-Disposition: attachment; filename=\"report.pdf\"\r\n"
+        ));
+        assert!(!is_inline("Content-Disposition: attachment\r\n"));
+        assert!(is_inline(
+            "Content-Disposition: inline; filename=\"report.pdf\"\r\n"
+        ));
+        assert!(is_inline(""));
+    }
+
+    #[test]
+    fn a_picture_the_text_shows_is_part_of_it_however_it_is_marked() {
+        let raw = concat!(
+            "MIME-Version: 1.0\r\nContent-Type: multipart/related; boundary=\"B\"\r\n\r\n",
+            "--B\r\nContent-Type: text/html\r\n\r\n<p><img src=\"cid:pic@aster\"></p>\r\n",
+            "--B\r\nContent-Type: image/png; name=\"pic.png\"\r\nContent-ID: <pic@aster>\r\n",
+            "Content-Disposition: attachment; filename=\"pic.png\"\r\n\r\nPNG\r\n",
+            "--B\r\nContent-Type: image/png; name=\"photo.png\"\r\nContent-ID: <photo@aster>\r\n",
+            "Content-Disposition: attachment; filename=\"photo.png\"\r\n\r\nPNG\r\n--B--\r\n"
+        );
+        let parsed = mail_parser::MessageParser::default()
+            .parse(raw.as_bytes())
+            .unwrap();
+        let list = mime_attachments(&parsed, 1024);
+        let marks: Vec<_> = list
+            .iter()
+            .map(|file| (file.name.as_str(), file.is_inline))
+            .collect();
+        assert_eq!(marks, [("pic.png", true), ("photo.png", false)]);
+    }
+
+    #[test]
+    fn mime_attachments_keeps_the_method_of_an_invitation() {
+        let kind = |content_type: &str| {
+            let raw = format!(
+                "MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"B\"\r\n\r\n\
+                 --B\r\nContent-Type: text/plain\r\n\r\nhi\r\n\
+                 --B\r\nContent-Type: {content_type}\r\n\
+                 Content-Disposition: attachment; filename=\"invite.ics\"\r\n\r\nBEGIN:VCALENDAR\r\n--B--\r\n"
+            );
+            let parsed = mail_parser::MessageParser::default().parse(raw.as_bytes()).unwrap();
+            mime_attachments(&parsed, 1024)[0].mime_type.clone()
+        };
+        assert_eq!(kind("text/calendar; method=REPLY; charset=utf-8"), "text/calendar; method=REPLY");
+        assert_eq!(kind("text/calendar; method=\"request\""), "text/calendar; method=REQUEST");
+        assert_eq!(kind("text/calendar; method=OTHER"), "text/calendar");
+        assert_eq!(kind("text/plain; method=REPLY"), "text/plain");
     }
 
     #[test]

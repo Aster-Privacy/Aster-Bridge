@@ -13,7 +13,9 @@ use chrono_tz::Tz;
 use serde_json::{Map, Value};
 use zeroize::Zeroizing;
 
-use super::civil::{civil_from_days, date_wall, day_number, digits, format_iso, valid_wall, wall_to_ms, Wall};
+use super::civil::{
+    civil_from_days, date_wall, day_number, digits, format_iso, valid_wall, wall_from_ms, wall_to_ms, Wall,
+};
 use super::lexer::{parse_content_line, quote_param_value, split_text_list, unescape_text, ContentLine};
 use super::limits::{
     DAY_MS, MAX_ASTER_FIELDS_BYTES, MAX_ATTENDEES, MAX_ATTENDEE_PARAMS_JSON_BYTES, MAX_CONFERENCE_URL_UNITS,
@@ -336,7 +338,33 @@ fn stamp_list(
     Ok(())
 }
 
-pub(crate) fn parse_duration(value: &str) -> Option<i64> {
+#[derive(Clone, Copy)]
+struct Length {
+    days: i64,
+    ms: i64,
+}
+
+fn parse_duration(value: &str) -> Option<i64> {
+    parse_length(value).map(|length| length.days * DAY_MS + length.ms)
+}
+
+fn zone_of(start: &Stamp) -> Zone {
+    match start.utc {
+        true => Zone::Named(Tz::UTC),
+        false => start.zone.clone().unwrap_or_else(host_zone),
+    }
+}
+
+fn end_after(start: &Stamp, length: Length) -> i64 {
+    if length.days == 0 {
+        return start.ms.saturating_add(length.ms);
+    }
+    let zone = zone_of(start);
+    let wall = wall_to_ms(&zone.wall_of(start.ms)).saturating_add(length.days * DAY_MS);
+    zone.instant_of(&wall_from_ms(wall)).saturating_add(length.ms)
+}
+
+fn parse_length(value: &str) -> Option<Length> {
     let b = value.trim().as_bytes();
     let mut i = 0;
     let mut sign = 1;
@@ -350,7 +378,7 @@ pub(crate) fn parse_duration(value: &str) -> Option<i64> {
         return None;
     }
     i += 1;
-    let mut total: i64 = 0;
+    let (mut days, mut ms) = (0_i64, 0_i64);
     let mut in_time = false;
     let mut last_rank = 0;
     while i < b.len() {
@@ -371,8 +399,8 @@ pub(crate) fn parse_duration(value: &str) -> Option<i64> {
         }
         let n = digits(&b[start..i])?;
         let (rank, unit) = match (in_time, b[i]) {
-            (false, b'W') => (1, 7 * DAY_MS),
-            (false, b'D') => (2, DAY_MS),
+            (false, b'W') => (1, 7),
+            (false, b'D') => (2, 1),
             (true, b'H') => (3, 3_600_000),
             (true, b'M') => (4, 60_000),
             (true, b'S') => (5, 1_000),
@@ -382,13 +410,14 @@ pub(crate) fn parse_duration(value: &str) -> Option<i64> {
             return None;
         }
         last_rank = rank;
-        total = total.saturating_add(n.saturating_mul(unit));
+        let part = if in_time { &mut ms } else { &mut days };
+        *part = part.saturating_add(n.saturating_mul(unit));
         i += 1;
     }
-    if total > MAX_OCCURRENCE_SPAN_MS {
+    if days.saturating_mul(DAY_MS).saturating_add(ms) > MAX_OCCURRENCE_SPAN_MS {
         return None;
     }
-    Some(sign * total)
+    Some(Length { days: sign * days, ms: sign * ms })
 }
 
 fn single_slot<'a>(slot: &mut Option<&'a ContentLine>, line: &'a ContentLine) -> Result<(), IcsError> {
@@ -942,19 +971,13 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             end.ms
         }
         (None, Some(line)) => {
-            let span = parse_duration(&line.value).ok_or(IcsError::ValidCalendarData)?;
-            if span < 0 {
+            let length = parse_length(&line.value).ok_or(IcsError::ValidCalendarData)?;
+            if length.days < 0 || length.ms < 0 {
                 return Err(IcsError::ValidCalendarData);
             }
-            start.ms.saturating_add(span)
+            end_after(&start, length)
         }
-        (None, None) => {
-            if all_day {
-                start.ms + DAY_MS
-            } else {
-                start.ms
-            }
-        }
+        (None, None) => end_after(&start, Length { days: i64::from(all_day), ms: 0 }),
     };
     if end_exclusive < start.ms || end_exclusive - start.ms > MAX_OCCURRENCE_SPAN_MS {
         return Err(IcsError::ValidCalendarData);
@@ -965,7 +988,8 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
         let ew = host.wall_of(end_exclusive);
         let start_day = day_number(sw.year, sw.month, sw.day);
         let mut end_day = day_number(ew.year, ew.month, ew.day);
-        if ew.hour > 0 || ew.minute > 0 || ew.second > 0 || ew.millisecond > 0 {
+        let day_start = host.instant_of(&Wall { hour: 0, minute: 0, second: 0, millisecond: 0, ..ew });
+        if end_exclusive != day_start && (ew.hour > 0 || ew.minute > 0 || ew.second > 0 || ew.millisecond > 0) {
             end_day += 1;
         }
         if end_day <= start_day {
@@ -1011,11 +1035,7 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
             return Err(IcsError::ValidObjectResource);
         }
         let mut extra_dates = Vec::new();
-        let series_zone = if start.utc {
-            Zone::Named(Tz::UTC)
-        } else {
-            start.zone.clone().unwrap_or_else(host_zone)
-        };
+        let series_zone = zone_of(&start);
         let start_wall = series_zone.wall_of(start.ms);
         let anchor = if all_day { None } else { Some((&series_zone, &start_wall)) };
         if !rrules.is_empty() || !rdates.is_empty() {
@@ -1035,7 +1055,10 @@ pub(crate) fn vevent_fields(event: &Node, ctx: &Ctx) -> Result<Fields, IcsError>
         };
         if let Some(text) = rrule_text {
             let zone = series_zone;
-            let mut parsed = parse_rrule(text, &zone)?;
+            let mut parsed = match all_day {
+                true => parse_rrule(&text.replace("T000000Z", ""), &zone)?,
+                false => parse_rrule(text, &zone)?,
+            };
             unclamp_rule(&mut parsed, &zone.wall_of(start.ms));
             parsed.time_zone = if all_day {
                 None

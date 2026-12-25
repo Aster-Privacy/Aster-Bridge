@@ -23,6 +23,16 @@ fn pop3_size(m: &crate::db::CachedMessage, attachments: &[CachedAttachment]) -> 
     message_render::rendered_size(m, attachments)
 }
 
+fn list_maildrop(db: &Database) -> Vec<crate::db::CachedMessage> {
+    let mut messages = db.list_cached_message_meta("inbox").unwrap_or_default();
+    for m in messages.iter_mut().filter(|m| message_render::size_needs_body(m)) {
+        if let Ok(Some(stored)) = db.get_cached_message(&m.aster_id) {
+            m.size = message_render::shown_text_len(&stored) as i64;
+        }
+    }
+    messages
+}
+
 fn uidl_line(n: usize, aster_id: &str) -> String {
     let id: String = aster_id.chars().filter(|c| matches!(c, '\x21'..='\x7e')).collect();
     format!("{} {}\r\n", n, id)
@@ -351,7 +361,12 @@ where
             .bound_until_auth(authenticated, read_pop3_line(&mut reader, &mut line))
             .await;
         let Some(read) = read else {
-            let _ = tokio::time::timeout(crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT, writer.write_all(b"-ERR idle timeout\r\n")).await;
+            let farewell: &[u8] = if authenticated {
+                b"-ERR app password removed\r\n"
+            } else {
+                b"-ERR idle timeout\r\n"
+            };
+            let _ = tokio::time::timeout(crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT, writer.write_all(farewell)).await;
             break;
         };
         let n = match read {
@@ -451,11 +466,12 @@ where
                         _session_lock = Some(Pop3SessionLock);
                         passwords.record_use(&pw_id, Some("pop3"));
                         crate::sign_in_notice::record_signed_in("pop3");
-                        messages = db.list_cached_message_meta("inbox").unwrap_or_default();
+                        let listing = db.clone();
+                        messages = tokio::task::spawn_blocking(move || list_maildrop(&listing)).await.unwrap_or_default();
                         attachment_meta = db.list_attachment_meta_for_folder("inbox").unwrap_or_default();
                         deleted = vec![false; messages.len()];
                         authenticated = true;
-                        pre_auth.mark_signed_in();
+                        pre_auth.mark_signed_in_with(passwords.watch(&pw_id));
                         writer.write_all(b"+OK maildrop ready\r\n").await?;
                     } else {
                         failed_auth = failed_auth.saturating_add(1);
@@ -1307,6 +1323,37 @@ mod tests {
         (format!("http://127.0.0.1:{}", port), calls)
     }
 
+    #[tokio::test]
+    async fn deleting_an_app_password_ends_its_open_connections() {
+        use crate::conn_limit::test_support;
+        use tokio::io::AsyncWriteExt;
+        let _serial = AUTHENTICATED_SESSION_TESTS.lock().await;
+        wait_for_maildrop_release().await;
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } =
+            crate::sign_in_notice::test_support::fixture();
+        let store = passwords.clone();
+        let (mut reader, mut writer) = test_support::connect(move |stream| {
+            run_session(stream, session, db, client, passwords, None)
+        });
+        let sign_in = format!(
+            "USER tester@aster.test\r\nPASS {}\r\n",
+            crate::sign_in_notice::test_support::APP_PASSWORD
+        );
+        writer.write_all(sign_in.as_bytes()).await.unwrap();
+        writer.flush().await.unwrap();
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(2)).await;
+        assert!(!closed && out.contains("+OK maildrop ready"), "{:?}", out);
+        for entry in store.list() {
+            store.delete(&entry.id).unwrap();
+        }
+        let (out, closed) = test_support::read_until_closed(&mut reader, std::time::Duration::from_secs(10)).await;
+        assert!(closed, "the connection outlived its app password: {:?}", out);
+        assert_eq!(out, "-ERR app password removed\r\n");
+        wait_for_maildrop_release().await;
+        drop(dir);
+    }
+
     #[tokio::test(start_paused = true)]
     async fn an_idle_connection_is_closed_before_sign_in() {
         use crate::conn_limit::{test_support, PRE_AUTH_DEADLINE, PRE_AUTH_IDLE_TIMEOUT};
@@ -1677,5 +1724,24 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         (line, calls, db, dir)
+    }
+
+    #[test]
+    fn notice_text_sizes_match_what_is_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        for (id, body, raw) in [
+            ("flagged", "<style>p{}</style><p>Hello &amp; welcome</p>", r#"{"is_html":true,"sender_unverified":true}"#),
+            ("plain", "typed", r#"{"is_html":false,"sender_unverified":true}"#),
+            ("html", "<p>x</p>", r#"{"is_html":true}"#),
+        ] {
+            db.upsert_cached_message(id, "inbox", Some("s"), Some("a@b.example"), None, None, body.len() as i64, Some(body), Some(raw)).unwrap();
+        }
+        let listed = list_maildrop(&db);
+        assert_eq!(listed.len(), 3);
+        for m in &listed {
+            let stored = db.get_cached_message(&m.aster_id).unwrap().unwrap();
+            assert_eq!(pop3_size(m, &[]), build_rfc822(&stored).len(), "{}", m.aster_id);
+        }
     }
 }

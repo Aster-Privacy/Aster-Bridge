@@ -45,6 +45,7 @@ pub struct ContactEntry {
     pub contact_id: String,
     pub etag: String,
     pub vcard: String,
+    pub(crate) payload: Value,
 }
 
 struct CachedListing {
@@ -150,10 +151,14 @@ fn decode_record_for(
     record: &ContactRecord,
     owner: Option<uuid::Uuid>,
 ) -> std::result::Result<ContactEntry, DecodeError> {
-    let (Some(hash), Some(CONTACT_DATA_VERSION)) = (record.integrity_hash.as_deref(), record.data_version) else {
-        return Err(DecodeError::Integrity);
+    let intact = match (record.integrity_hash.as_deref(), record.data_version) {
+        (None, None) => true,
+        (Some(hash), Some(CONTACT_DATA_VERSION)) => {
+            keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, CONTACT_DATA_VERSION, hash)
+        }
+        _ => false,
     };
-    if !keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, CONTACT_DATA_VERSION, hash) {
+    if !intact {
         return Err(DecodeError::Integrity);
     }
 
@@ -179,6 +184,7 @@ fn decode_record_for(
         contact_id: record.id.clone(),
         etag: entry_etag(&vcard),
         vcard,
+        payload,
     })
 }
 
@@ -383,19 +389,59 @@ impl ContactsStore {
             return Err(BridgeError::Api("unsupported contact name".to_string()));
         }
 
+        let build = |existing: Option<&ContactEntry>| {
+            super::vcard::vcard_to_contact_update(vcard, existing.map(|entry| entry.vcard.as_str()))
+        };
+        self.store(uid, build, preconditions, None).await
+    }
+
+    pub(crate) async fn put_contact(
+        &self,
+        uid: &str,
+        payload: Map<String, Value>,
+        replaces: Option<(&str, &Value)>,
+    ) -> Result<PutOutcome> {
+        if serde_json::to_string(&payload).map_or(usize::MAX, |text| text.len()) > MAX_VCARD_BYTES {
+            return Err(BridgeError::Api("contact too large".to_string()));
+        }
+        if !is_safe_uid(uid) {
+            return Err(BridgeError::Api("unsupported contact name".to_string()));
+        }
+        let preconditions = match replaces {
+            Some((etag, _)) => Preconditions {
+                if_match: Some(vec![etag.to_string()]),
+                ..Default::default()
+            },
+            None => Preconditions {
+                if_none_match: Some(vec!["*".to_string()]),
+                ..Default::default()
+            },
+        };
+        self.store(uid, |_| payload, &preconditions, replaces.map(|(_, expected)| expected))
+            .await
+    }
+
+    async fn store(
+        &self,
+        uid: &str,
+        build: impl FnOnce(Option<&ContactEntry>) -> Map<String, Value>,
+        preconditions: &Preconditions,
+        replaces: Option<&Value>,
+    ) -> Result<PutOutcome> {
         let _guard = self.write_lock.lock().await;
 
         self.vault.ensure_fresh(&self.client, &self.session).await;
 
         let existing = self.current(uid, preconditions).await?;
-        if !preconditions.hold_for(existing.as_ref()) {
+        if !preconditions.hold_for(existing.as_ref())
+            || replaces.is_some_and(|expected| {
+                existing.as_ref().map(|entry| &entry.payload) != Some(expected)
+            })
+        {
             return Ok(PutOutcome::PreconditionFailed);
         }
 
-        let mut payload = super::vcard::vcard_to_contact_update(
-            vcard,
-            existing.as_ref().map(|entry| entry.vcard.as_str()),
-        );
+        let mut payload = build(existing.as_ref());
         payload.insert(DAV_UID_FIELD.to_string(), Value::from(uid));
 
         let keys = self.keys().await?;
@@ -547,6 +593,7 @@ mod tests {
             contact_id: uid.to_string(),
             etag: entry_etag(vcard),
             vcard: vcard.to_string(),
+            payload: Value::Null,
         }
     }
 
@@ -637,6 +684,29 @@ mod tests {
         record.data_version = Some(CONTACT_DATA_VERSION);
         record.integrity_hash = None;
         assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
+    }
+
+    #[test]
+    fn contacts_open_when_the_server_sends_no_hash_or_version() {
+        let keys = ContactsKeys::from_raw(&[8u8; 32]);
+        let sealed = record_sealed_with(&keys, &serde_json::json!({"first_name": "Ada"}));
+        let mut reply = serde_json::json!({
+            "id": sealed.id,
+            "contact_token": sealed.contact_token,
+            "encrypted_data": sealed.encrypted_data,
+            "data_nonce": sealed.data_nonce,
+            "created_at": sealed.created_at,
+            "updated_at": sealed.updated_at,
+            "revision": 1,
+        });
+        let record: ContactRecord = serde_json::from_value(reply.clone()).unwrap();
+        let entry = decode_record(&keys, &record).ok().expect("opens without a hash");
+        assert!(entry.vcard.contains("Ada"));
+
+        let first = if sealed.encrypted_data.starts_with('A') { "B" } else { "A" };
+        reply["encrypted_data"] = format!("{first}{}", &sealed.encrypted_data[1..]).into();
+        let changed: ContactRecord = serde_json::from_value(reply).unwrap();
+        assert!(matches!(decode_record(&keys, &changed), Err(DecodeError::Decrypt(_))));
     }
 
     #[test]

@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use crate::api_client::{ApiClient, CreateTagBody};
+use crate::api_client::{ApiClient, CreateTagBody, UpdateTagBody};
 use crate::db::{CustomTag, Database};
 use crate::error::BridgeError;
 
@@ -136,6 +136,12 @@ fn nested_target(tags: &[CustomTag], path: &str) -> Option<(String, String, Stri
     Some((parent.tag_token.clone(), leaf.to_string(), stored_path))
 }
 
+fn sealed(text: Option<&str>, identity_key: &str) -> Result<Option<(String, String)>, TagOpError> {
+    text.map(|text| crate::crypto::tag::encrypt_tag_name(text, identity_key))
+        .transpose()
+        .map_err(|e| server_error("encrypt the label", &e))
+}
+
 async fn create(
     db: &Database,
     client: &ApiClient,
@@ -143,15 +149,19 @@ async fn create(
     identity_key: &str,
     name: &str,
     parent: Option<(&str, &str)>,
+    color: Option<&str>,
 ) -> Result<CustomTag, TagOpError> {
     let name = clean_name(name)?;
     let (encrypted_name, name_nonce) = crate::crypto::tag::encrypt_tag_name(&name, identity_key)
         .map_err(|e| server_error("encrypt the label name", &e))?;
+    let color = sealed(color, identity_key)?;
     let tag_token = crate::crypto::tag::generate_tag_token();
     let body = CreateTagBody {
         tag_token: &tag_token,
         encrypted_name: &encrypted_name,
         name_nonce: &name_nonce,
+        encrypted_color: color.as_ref().map(|(sealed, _)| sealed.as_str()),
+        color_nonce: color.as_ref().map(|(_, nonce)| nonce.as_str()),
         parent_token: parent.map(|(token, _)| token),
     };
     let server_id = client
@@ -206,7 +216,80 @@ pub async fn create_label(
         return Ok(tag);
     }
     let identity_key = identity_key.ok_or(TagOpError::Locked)?;
-    create(db, client, access_token, identity_key, &name, None).await
+    create(db, client, access_token, identity_key, &name, None, None).await
+}
+
+fn renamed_path(tag: &CustomTag, name: &str) -> String {
+    let path = tag.keyword.as_deref().and_then(crate::tags::keyword_text).unwrap_or_default();
+    match path.rsplit_once(crate::tags::PATH_SEPARATOR) {
+        Some((parent, _)) => format!("{}{}{}", parent, crate::tags::PATH_SEPARATOR, name),
+        None => name.to_string(),
+    }
+}
+
+pub(crate) fn name_is_taken(tags: &[CustomTag], name: &str, renaming: Option<&CustomTag>) -> bool {
+    let path = renaming.map_or_else(|| name.to_string(), |tag| renamed_path(tag, name));
+    let others: Vec<CustomTag> = tags
+        .iter()
+        .filter(|tag| renaming.is_none_or(|renaming| renaming.tag_token != tag.tag_token))
+        .cloned()
+        .collect();
+    find_by_name(&others, &path).is_some()
+}
+
+pub async fn add_label(
+    db: &Database,
+    client: &ApiClient,
+    access_token: &str,
+    identity_key: &str,
+    name: &str,
+    color: Option<&str>,
+) -> Result<CustomTag, TagOpError> {
+    let name = clean_name(name)?;
+    let _guard = db.tag_lock.lock().await;
+    db.tag_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tags = db.list_custom_tags().map_err(TagOpError::Server)?;
+    if name_is_taken(&tags, &name, None) {
+        return Err(TagOpError::AlreadyExists);
+    }
+    create(db, client, access_token, identity_key, &name, None, color).await
+}
+
+pub async fn change_label(
+    db: &Database,
+    client: &ApiClient,
+    access_token: &str,
+    identity_key: &str,
+    tag_token: &str,
+    new_name: Option<&str>,
+    color: Option<&str>,
+) -> Result<(), TagOpError> {
+    let new_name = new_name.map(clean_name).transpose()?;
+    let _guard = db.tag_lock.lock().await;
+    db.tag_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    let tags = db.list_custom_tags().map_err(TagOpError::Server)?;
+    let tag = tags.iter().find(|tag| tag.tag_token == tag_token).ok_or(TagOpError::NotFound)?;
+    if new_name.as_deref().is_some_and(|name| name_is_taken(&tags, name, Some(tag))) {
+        return Err(TagOpError::AlreadyExists);
+    }
+    let sealed_name = sealed(new_name.as_deref(), identity_key)?;
+    let sealed_color = sealed(color, identity_key)?;
+    let body = UpdateTagBody {
+        encrypted_name: sealed_name.as_ref().map(|(sealed, _)| sealed.as_str()),
+        name_nonce: sealed_name.as_ref().map(|(_, nonce)| nonce.as_str()),
+        encrypted_color: sealed_color.as_ref().map(|(sealed, _)| sealed.as_str()),
+        color_nonce: sealed_color.as_ref().map(|(_, nonce)| nonce.as_str()),
+    };
+    client
+        .update_tag(access_token, &tag.server_id, &body)
+        .await
+        .map_err(|e| server_error("update the label", &e))?;
+    let Some(name) = new_name else {
+        return Ok(());
+    };
+    let path = renamed_path(tag, &name);
+    store(db, CustomTag { name, ..tag.clone() }, Some(&path))?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -240,14 +323,14 @@ async fn resolve(
     let nested = nested_target(tags.as_slice(), &name);
     let tag = match nested {
         Some((parent_token, leaf, path)) => {
-            match create(db, client, access_token, identity_key, &leaf, Some((&parent_token, &path))).await {
+            match create(db, client, access_token, identity_key, &leaf, Some((&parent_token, &path)), None).await {
                 Err(TagOpError::ParentRejected) => {
-                    create(db, client, access_token, identity_key, &name, None).await?
+                    create(db, client, access_token, identity_key, &name, None, None).await?
                 }
                 other => other?,
             }
         }
-        None => create(db, client, access_token, identity_key, &name, None).await?,
+        None => create(db, client, access_token, identity_key, &name, None, None).await?,
     };
     let token = tag.tag_token.clone();
     tags.push(tag);

@@ -25,11 +25,14 @@ use tauri::{
     AppHandle, Emitter, Manager, Wry,
 };
 
+use aster_bridge_core::runtime::StopReason;
+
 use crate::{AppState, SharedBridgeState};
 
 pub const HELP_URL: &str = "https://astermail.org/help";
 pub const ISSUE_URL: &str = "https://astermail.org/issue";
 const QUIT_DRAIN_TIMEOUT_SECS: u64 = 8;
+const QUIT_STOP_TIMEOUT_SECS: u64 = 12;
 
 pub struct TrayItems {
     status: MenuItem<Wry>,
@@ -62,7 +65,7 @@ pub fn hide_main_window(app: &AppHandle) {
 }
 
 fn emit_action(app: &AppHandle, action: &str) {
-    if matches!(action, "settings" | "status" | "passwords" | "check_updates") {
+    if matches!(action, "settings" | "status" | "passwords" | "ai_apps" | "check_updates") {
         show_main_window(app);
     }
     let _ = app.emit("menu_action", action);
@@ -127,7 +130,8 @@ pub fn install_app_menu(app: &tauri::App) -> tauri::Result<()> {
         &[
             &MenuItem::with_id(app, "status", "Status", true, Some("CmdOrCtrl+1"))?,
             &MenuItem::with_id(app, "passwords", "App Passwords", true, Some("CmdOrCtrl+2"))?,
-            &MenuItem::with_id(app, "settings", "Settings", true, Some("CmdOrCtrl+3"))?,
+            &MenuItem::with_id(app, "ai_apps", "AI Apps", true, Some("CmdOrCtrl+3"))?,
+            &MenuItem::with_id(app, "settings", "Settings", true, Some("CmdOrCtrl+4"))?,
             &PredefinedMenuItem::separator(app)?,
             &MenuItem::with_id(app, "sync_now", "Sync Now", true, Some("CmdOrCtrl+R"))?,
             &MenuItem::with_id(app, "toggle_bridge", "Start or Stop Bridge", true, None::<&str>)?,
@@ -181,7 +185,8 @@ pub fn handle_menu_action(app: &AppHandle, id: &str) {
                 let _ = open::that(dir);
             });
         }
-        "settings" | "status" | "passwords" | "check_updates" | "sync_now" | "toggle_bridge" => {
+        "settings" | "status" | "passwords" | "ai_apps" | "check_updates" | "sync_now"
+        | "toggle_bridge" => {
             emit_action(app, id)
         }
         _ => {}
@@ -335,6 +340,30 @@ async fn outbox_pending(state: &SharedBridgeState) -> usize {
     db.outbox_pending_count().unwrap_or(0)
 }
 
+pub async fn finish_work(shared: &SharedBridgeState, on_wait: impl Fn()) -> bool {
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(QUIT_DRAIN_TIMEOUT_SECS);
+    let mut waited = false;
+    while outbox_pending(shared).await > 0 && tokio::time::Instant::now() < deadline {
+        if !waited {
+            tracing::info!("quit: waiting for queued messages to send");
+            waited = true;
+            on_wait();
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+    }
+    let mut was_running = false;
+    let stop = async {
+        let mut guard = shared.lock().await;
+        was_running = guard.running();
+        guard.stop_runtime_and_wait(StopReason::UserRequested).await;
+    };
+    let limit = std::time::Duration::from_secs(QUIT_STOP_TIMEOUT_SECS);
+    if tokio::time::timeout(limit, stop).await.is_err() {
+        tracing::warn!("quit: some work was still running");
+    }
+    was_running
+}
+
 pub fn handle_close_request(app: &AppHandle) {
     use std::sync::atomic::Ordering;
     let keep_running = app.state::<CloseToTrayState>().0.load(Ordering::SeqCst);
@@ -354,17 +383,7 @@ pub fn request_quit(app: &AppHandle) {
     tauri::async_runtime::spawn(async move {
         let state: tauri::State<AppState> = handle.state();
         let shared = state.0.clone();
-        let deadline =
-            tokio::time::Instant::now() + std::time::Duration::from_secs(QUIT_DRAIN_TIMEOUT_SECS);
-        let mut waited = false;
-        while outbox_pending(&shared).await > 0 && tokio::time::Instant::now() < deadline {
-            if !waited {
-                tracing::info!("quit: waiting for queued messages to send");
-                waited = true;
-                refresh_tray(&handle);
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
+        finish_work(&shared, || refresh_tray(&handle)).await;
         {
             use tauri_plugin_window_state::{AppHandleExt, StateFlags};
             let _ = handle.save_window_state(StateFlags::all());

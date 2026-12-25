@@ -28,16 +28,18 @@ use aster_bridge_core::auth::device_identity;
 use aster_bridge_core::auth::session::{self, Session};
 use aster_bridge_core::config::{self, BridgeConfig};
 use aster_bridge_core::crypto::recipient_trust;
+use aster_bridge_core::data_owner;
 use aster_bridge_core::db::Database;
 use aster_bridge_core::error::BridgeError;
 use aster_bridge_core::runtime;
 use serde_json::{json, Value};
+use uuid::Uuid;
 use zeroize::Zeroizing;
 
 use super::guard_text;
 use crate::context::{self, Context};
 use crate::exit::{
-    CliError, CliResult, CODE_APP_PASSWORD_REVOKE, CODE_APP_PASSWORD_SAVE, CODE_INTERNAL,
+    CliError, CliResult, CODE_APP_PASSWORD_REVOKE, CODE_APP_PASSWORD_SAVE, CODE_CACHE_REBUILD, CODE_INTERNAL,
     CODE_NETWORK, CODE_OUTBOX_READ, CODE_PLAN_CHECK, CODE_RECIPIENT_KEY, CODE_RECIPIENT_KEY_LOOKUP,
     CODE_RECIPIENT_KEY_MISMATCH, CODE_RECIPIENT_KEY_RETIRED, CODE_SETTINGS_READ,
     CODE_CODE_EXPIRED, CODE_SIGN_IN, CODE_SIGN_IN_DECLINED,
@@ -73,6 +75,35 @@ pub fn save_state(data_dir: &Path, f: impl FnOnce(&mut CliState)) {
     if let Err(e) = state::update(data_dir, f) {
         tracing::warn!("couldn't save state: {}", e);
     }
+}
+
+pub fn take_over_data(
+    db: &Database,
+    data_dir: &Path,
+    session: &Session,
+    device_id: Option<Uuid>,
+    last_known: Option<&str>,
+) -> CliResult<()> {
+    let user_id = session.user_id.to_string();
+    let device_id = device_id.map(|id| id.to_string()).unwrap_or_default();
+    let addresses = session.addresses();
+    let arrival = data_owner::Arrival { user_id: &user_id, device_id: &device_id, addresses: &addresses };
+    data_owner::take_over(db, data_dir, &arrival, last_known).map_err(|e| {
+        CliError::coded(
+            CODE_CACHE_REBUILD,
+            format!("Couldn't clear the previous account's cache: {}", e),
+        )
+    })?;
+    Ok(())
+}
+
+pub fn note_new_link(data_dir: &Path, device_id: Option<Uuid>) -> CliResult<()> {
+    let noted = Database::open(data_dir)
+        .and_then(|db| db.note_pairing(&device_id.map(|id| id.to_string()).unwrap_or_default()));
+    noted.map_err(|e| {
+        forget_device(data_dir);
+        map_store_error("Couldn't create the mail cache", e)
+    })
 }
 
 pub fn forget_device(data_dir: &Path) {
@@ -383,8 +414,7 @@ pub fn app_password_revoke(passwords: &AppPasswords, id: &str) -> CliResult<Valu
 }
 
 fn parse_subject(raw_mime: &[u8]) -> Option<String> {
-    mail_parser::MessageParser::default()
-        .parse(raw_mime)
+    aster_bridge_core::parsed_mail::parse_mail(raw_mime)
         .and_then(|message| message.subject().map(str::to_string))
 }
 

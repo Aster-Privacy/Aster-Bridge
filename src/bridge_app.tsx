@@ -23,14 +23,22 @@ import { useState, useEffect, useCallback, useMemo, useRef } from "react";
 import type { ReactNode } from "react";
 import { useTranslation } from "react-i18next";
 import { motion, AnimatePresence, useReducedMotion } from "framer-motion";
-import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, UserGroupIcon, TagIcon } from "@heroicons/react/24/outline";
+import { CheckIcon, XMarkIcon, InformationCircleIcon, ExclamationTriangleIcon, ExclamationCircleIcon, ArrowDownTrayIcon, SignalIcon, SignalSlashIcon, InboxArrowDownIcon, PaperAirplaneIcon, GlobeAltIcon, LockClosedIcon, Cog6ToothIcon, EnvelopeIcon, LifebuoyIcon, ServerStackIcon, WrenchScrewdriverIcon, AdjustmentsHorizontalIcon, ChatBubbleLeftRightIcon, UserGroupIcon, TagIcon, KeyIcon } from "@heroicons/react/24/outline";
 import {
+  AdjustmentsHorizontalIcon as AdjustmentsHorizontalSolidIcon,
+  ChatBubbleLeftRightIcon as ChatBubbleLeftRightSolidIcon,
+  Cog6ToothIcon as Cog6ToothSolidIcon,
+  KeyIcon as KeySolidIcon,
   ArrowRightStartOnRectangleIcon as SolidArrowRightStartOnRectangleIcon,
   ExclamationTriangleIcon as SolidExclamationTriangleIcon,
   QuestionMarkCircleIcon as SolidQuestionMarkCircleIcon,
 } from "@heroicons/react/24/solid";
 import i18next from "./i18n";
 import * as api from "@/api";
+import { AiAppsPanel, type AiAppsTools, type AiAppsView } from "@/ai_apps_panel";
+import { ai_apps_page } from "@/lib/ai_apps";
+import { startup_problem } from "@/lib/autostart";
+import { AiRequestDialog, use_ai_requests } from "@/ai_request_dialog";
 import type { BridgeServices, ConnectionInfo, GuardPending, HistoryProgress, ImportProgress, InsecureSignIn, PortConflict, ProvisionBundle } from "@/api";
 import {
   apply_preferences,
@@ -64,7 +72,7 @@ import { listen_tauri } from "@/lib/tauri_events";
 import { parse_provision_link, request_provision_bundle } from "@/lib/provision_flow";
 import { HEX_COLOR, get_avatar_color, get_contrast_text, get_initials } from "@/lib/profile_palette";
 import { HeaderSearch } from "./header_search";
-import { SETTINGS_SEARCH_CLIENTS, app_password_entries, type SettingsSearchGroup } from "@/lib/settings_search";
+import { SETTINGS_SEARCH_CLIENTS, app_password_entries, type SettingsSearchGroup, type SettingsSearchTab } from "@/lib/settings_search";
 import { connection_card_state, latest_client_activity, service_lines, uptime_parts } from "@/lib/connection_status";
 import { tls_trust_message, tls_trust_visible } from "@/lib/tls_trust";
 import {
@@ -208,6 +216,7 @@ type SetupState =
   | "requesting_code"
   | "showing_code"
   | "update_required"
+  | "data_kept"
   | "expired"
   | "denied"
   | "error";
@@ -217,7 +226,7 @@ const UPGRADE_URL = "https://app.astermail.org/settings/billing";
 
 type View = "loading" | "setup" | "guard_pending" | "reconnecting" | "dashboard";
 type SignInEnding = "denied" | "expired";
-type Tab = "status" | "passwords" | "settings";
+type Tab = "status" | "passwords" | "ai_apps" | "settings";
 type ToastType = "success" | "error" | "info" | "warning";
 
 const LINK_DEVICE_URL = "https://app.astermail.org/link-device";
@@ -881,6 +890,12 @@ function SetupView({
               set_state("update_required");
               return;
             }
+            if (api.kept_previous_data(error)) {
+              stop_polling();
+              set_code(null);
+              set_state("data_kept");
+              return;
+            }
             /* keep polling on transient errors */
           }
           schedule_poll();
@@ -1004,13 +1019,15 @@ function SetupView({
             </>
           )}
 
-          {(state === "error" || state === "update_required") && (
+          {(state === "error" || state === "data_kept" || state === "update_required") && (
             <>
               <h1 className="text-xl font-semibold mt-6 text-txt-primary text-center">
                 {state === "update_required" ? t("notif_update_title") : t("setup_error_title")}
               </h1>
               <p role="alert" className="text-sm mt-2 leading-relaxed text-txt-tertiary text-center">
-                {state === "update_required" ? t("toast_bridge_update_required") : t("setup_error_subtitle")}
+                {state === "update_required" && t("toast_bridge_update_required")}
+                {state === "data_kept" && t("setup_data_kept_subtitle")}
+                {state === "error" && t("setup_error_subtitle")}
               </p>
               <Button className="w-full mt-6" size="xl" variant="depth" onClick={start_code_flow}>{t("setup_try_again")}</Button>
               {can_go_back && <button className="mt-3 text-sm text-txt-muted hover:text-txt-tertiary active:opacity-70 transition-colors" onClick={handle_back}>{t("setup_back_to_dashboard")}</button>}
@@ -1022,15 +1039,26 @@ function SetupView({
   );
 }
 
+type SidebarIcon = typeof Cog6ToothIcon;
+
+const SIDEBAR_TABS: { tab: Tab; label_key: string; idle_icon: SidebarIcon; active_icon: SidebarIcon }[] = [
+  { tab: "status", label_key: "nav_configuration", idle_icon: Cog6ToothIcon, active_icon: Cog6ToothSolidIcon },
+  { tab: "passwords", label_key: "nav_app_passwords", idle_icon: KeyIcon, active_icon: KeySolidIcon },
+  { tab: "ai_apps", label_key: "nav_ai_apps", idle_icon: ChatBubbleLeftRightIcon, active_icon: ChatBubbleLeftRightSolidIcon },
+  { tab: "settings", label_key: "nav_settings", idle_icon: AdjustmentsHorizontalIcon, active_icon: AdjustmentsHorizontalSolidIcon },
+];
+
 function SidebarNavButton({
   label,
-  icon,
+  idle_icon: IdleIcon,
+  active_icon: ActiveIcon,
   active,
   on_click,
   badge,
 }: {
   label: string;
-  icon: React.ReactNode;
+  idle_icon: SidebarIcon;
+  active_icon: SidebarIcon;
   active: boolean;
   on_click: () => void;
   badge?: number;
@@ -1053,7 +1081,7 @@ function SidebarNavButton({
         className="w-4 h-4 flex-shrink-0 flex items-center justify-center"
         style={{ color: active ? "var(--text-primary)" : "var(--text-secondary)" }}
       >
-        {icon}
+        {active ? <ActiveIcon className="w-4 h-4" /> : <IdleIcon className="w-4 h-4" />}
       </span>
       <span className="flex-1 text-start">{label}</span>
       {badge != null && badge > 0 && (
@@ -1364,42 +1392,21 @@ function Sidebar({
           style={{
             height: 32,
             backgroundColor: "var(--indicator-bg)",
-            transform: `translateY(${active_tab === "status" ? 0 : active_tab === "passwords" ? 34 : 68}px)`,
+            transform: `translateY(${SIDEBAR_TABS.findIndex(({ tab }) => tab === active_tab) * 34}px)`,
             zIndex: 0,
           }}
         />
-        <SidebarNavButton
-          label={t("nav_configuration")}
-          active={active_tab === "status"}
-          on_click={() => on_tab_change("status")}
-          icon={
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
-              <path d="M9.594 3.94c.09-.542.56-.94 1.11-.94h2.593c.55 0 1.02.398 1.11.94l.213 1.281c.063.374.313.686.645.87.074.04.147.083.22.127.325.196.72.257 1.075.124l1.217-.456a1.125 1.125 0 0 1 1.37.49l1.296 2.247a1.125 1.125 0 0 1-.26 1.431l-1.003.827c-.293.241-.438.613-.43.992a7.723 7.723 0 0 1 0 .255c-.008.378.137.75.43.991l1.004.827c.424.35.534.955.26 1.43l-1.298 2.247a1.125 1.125 0 0 1-1.369.491l-1.217-.456c-.355-.133-.75-.072-1.076.124a6.47 6.47 0 0 1-.22.128c-.331.183-.581.495-.644.869l-.213 1.281c-.09.543-.56.94-1.11.94h-2.594c-.55 0-1.019-.398-1.11-.94l-.213-1.281c-.062-.374-.312-.686-.644-.87a6.52 6.52 0 0 1-.22-.127c-.325-.196-.72-.257-1.076-.124l-1.217.456a1.125 1.125 0 0 1-1.369-.49l-1.297-2.247a1.125 1.125 0 0 1 .26-1.431l1.004-.827c.292-.24.437-.613.43-.991a6.932 6.932 0 0 1 0-.255c.007-.38-.138-.751-.43-.992l-1.004-.827a1.125 1.125 0 0 1-.26-1.43l1.297-2.247a1.125 1.125 0 0 1 1.37-.491l1.216.456c.356.133.751.072 1.076-.124.072-.044.146-.086.22-.128.332-.183.582-.495.644-.869l.214-1.28Z" strokeLinecap="round" strokeLinejoin="round" />
-              <path d="M15 12a3 3 0 1 1-6 0 3 3 0 0 1 6 0Z" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          }
-        />
-        <SidebarNavButton
-          label={t("nav_app_passwords")}
-          active={active_tab === "passwords"}
-          on_click={() => on_tab_change("passwords")}
-          icon={
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
-              <path d="M15.75 5.25a3 3 0 0 1 3 3m3 0a6 6 0 0 1-7.029 5.912c-.563-.097-1.159.026-1.563.43L10.5 17.25H8.25v2.25H6v2.25H2.25v-2.818c0-.597.237-1.17.659-1.591l6.499-6.499c.404-.404.527-1 .43-1.563A6 6 0 1 1 21.75 8.25Z" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          }
-        />
-        <SidebarNavButton
-          label={t("nav_settings")}
-          active={active_tab === "settings"}
-          on_click={() => on_tab_change("settings")}
-          badge={outbox_count}
-          icon={
-            <svg className="w-4 h-4" fill="none" stroke="currentColor" strokeWidth={1.5} viewBox="0 0 24 24">
-              <path d="M10.5 6h9.75M10.5 6a1.5 1.5 0 1 1-3 0m3 0a1.5 1.5 0 1 0-3 0M3.75 6H7.5m3 12h9.75m-9.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-3.75 0H7.5m9-6h3.75m-3.75 0a1.5 1.5 0 0 1-3 0m3 0a1.5 1.5 0 0 0-3 0m-9.75 0h9.75" strokeLinecap="round" strokeLinejoin="round" />
-            </svg>
-          }
-        />
+        {SIDEBAR_TABS.map(({ tab, label_key, idle_icon, active_icon }) => (
+          <SidebarNavButton
+            key={tab}
+            label={t(label_key)}
+            active={active_tab === tab}
+            on_click={() => on_tab_change(tab)}
+            badge={tab === "settings" ? outbox_count : undefined}
+            idle_icon={idle_icon}
+            active_icon={active_icon}
+          />
+        ))}
       </nav>
 
     </aside>
@@ -2320,10 +2327,10 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
     return () => window.clearInterval(timer);
   }, [load_outbox]);
 
-  const handle_outbox_retry = async (id: number) => {
+  const handle_outbox_retry = async (id: number, had_failed: boolean) => {
     set_outbox_retrying_id(id);
     try {
-      await api.outbox_retry_now(id);
+      await api.outbox_retry_now(id, had_failed);
       show_toast(t("toast_retry_queued"), "success");
       setTimeout(load_outbox, 1500);
     } catch {
@@ -2530,18 +2537,8 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
       show_toast(enabled ? t("toast_autolaunch_enabled") : t("toast_autolaunch_disabled"), "success");
     } catch (autostart_error) {
       set_autostart(!new_value);
-      const is_windows = navigator.userAgent.includes("Windows");
-      if (autostart_error === "autostart_machine_wide" && is_windows) {
-        show_toast(t("toast_autolaunch_failed_machine_wide"), "info", 8000);
-      } else {
-        show_toast(
-          autostart_error === "autostart_access_denied"
-            ? t("toast_autolaunch_failed_access_denied")
-            : t("toast_autolaunch_failed"),
-          "error",
-          5000,
-        );
-      }
+      const failure = startup_problem(autostart_error, navigator.userAgent.includes("Windows"));
+      show_toast(t(failure.key), failure.type, failure.duration);
       await sync_service_settings();
     }
     set_autostart_loading(false);
@@ -2753,7 +2750,7 @@ function SettingsPanel({ on_reset, conn_info, email, bridge_running }: { on_rese
                 disabled={!bridge_running || item.status === "sending"}
                 is_loading={outbox_retrying_id === item.id}
                 title={!bridge_running ? t("start_bridge_to_retry") : undefined}
-                onClick={() => handle_outbox_retry(item.id)}
+                onClick={() => handle_outbox_retry(item.id, item.status === "failed")}
               >
                 {t("retry_now")}
               </Button>
@@ -3113,6 +3110,8 @@ function PlanGateFull({ on_retry }: { on_retry: () => void }) {
   );
 }
 
+const AI_APPS_TOOLS: AiAppsTools = { toast: show_toast, copy: copy_text, relative_time: format_relative_time };
+
 function DashboardView({
   email, display_address, display_name, profile_picture, profile_color, plan_code, services, bridge_running, conn_info, passwords,
   on_toggle_bridge, on_generate_password, on_delete_password, on_sign_out, on_reset, on_retry_plan,
@@ -3148,12 +3147,18 @@ function DashboardView({
   const { t } = useTranslation();
   const show_upgrade_banner = plan_info_loaded && !has_bridge_access;
   const [active_tab, set_active_tab] = useState<Tab>("status");
+  const [ai_apps_view, set_ai_apps_view] = useState<AiAppsView>({ page: "apps", app: null });
+  const open_search_result = useCallback((tab: SettingsSearchTab, group: SettingsSearchGroup) => {
+    if (tab === "ai_apps") set_ai_apps_view({ page: ai_apps_page(group), app: null });
+    set_active_tab(tab);
+  }, []);
   const tls_enabled = conn_info?.tls_enabled ?? false;
   const has_outbox = outbox_count > 0;
   const search_available = useMemo(
     () => ({ outbox: has_outbox, data_dir: true, tls: tls_enabled, bridge_access: !show_upgrade_banner }),
     [has_outbox, tls_enabled, show_upgrade_banner],
   );
+  const ai_requests = use_ai_requests();
   const password_search_entries = useMemo(() => app_password_entries(passwords), [passwords]);
 
   useEffect(() => {
@@ -3161,11 +3166,12 @@ function DashboardView({
       if (!(e.ctrlKey || e.metaKey)) return;
       if (e.key === "1") { e.preventDefault(); set_active_tab("status"); }
       else if (e.key === "2") { e.preventDefault(); set_active_tab("passwords"); }
-      else if (e.key === "3") { e.preventDefault(); set_active_tab("settings"); }
+      else if (e.key === "3") { e.preventDefault(); set_active_tab("ai_apps"); }
+      else if (e.key === "4") { e.preventDefault(); set_active_tab("settings"); }
     };
     const menu_handler = (e: Event) => {
       const action = (e as CustomEvent<string>).detail;
-      if (action === "status" || action === "passwords" || action === "settings") set_active_tab(action);
+      if (action === "status" || action === "passwords" || action === "ai_apps" || action === "settings") set_active_tab(action);
       else if (action === "check_updates") set_active_tab("settings");
     };
     window.addEventListener("keydown", handler);
@@ -3186,7 +3192,7 @@ function DashboardView({
         profile_color={profile_color}
         plan_code={plan_code}
         on_sign_out={on_sign_out}
-        search={<HeaderSearch available={search_available} extra_entries={password_search_entries} on_navigate={set_active_tab} />}
+        search={<HeaderSearch available={search_available} extra_entries={password_search_entries} on_navigate={open_search_result} />}
       />
       <div className="flex flex-1 min-h-0 overflow-hidden">
       <Sidebar
@@ -3223,6 +3229,12 @@ function DashboardView({
                 {active_tab === "passwords" && plan_info_loaded && (
                   <PasswordsPanel passwords={passwords} on_generate_password={on_generate_password} on_delete_password={on_delete_password} />
                 )}
+                {active_tab === "ai_apps" && !plan_info_loaded && (
+                  <div className="p-5 text-sm text-txt-muted text-center">{t("loading")}</div>
+                )}
+                {active_tab === "ai_apps" && plan_info_loaded && (
+                  <AiAppsPanel on_view={set_ai_apps_view} requests={ai_requests} tools={AI_APPS_TOOLS} view={ai_apps_view} />
+                )}
                 {active_tab === "settings" && (
                   <SettingsPanel on_reset={on_reset} conn_info={conn_info} email={email} bridge_running={bridge_running} />
                 )}
@@ -3233,6 +3245,7 @@ function DashboardView({
         </div>
       </div>
       </div>
+      <AiRequestDialog on_error={(message) => show_toast(message, "error", 5000)} on_later={(message) => show_toast(message, "info", 5000)} requests={ai_requests} />
     </div>
   );
 }

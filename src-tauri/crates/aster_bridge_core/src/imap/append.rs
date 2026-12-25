@@ -337,7 +337,7 @@ pub fn build_imported_message(
     now: DateTime<Utc>,
     identity_key: &str,
 ) -> Option<ImportedMessage> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
 
     fn header_text(parsed: &mail_parser::Message<'_>, name: &str) -> Option<String> {
@@ -357,7 +357,7 @@ pub fn build_imported_message(
         }
     }
 
-    let parsed = MessageParser::default().parse(raw_message)?;
+    let parsed = parse_mail(raw_message)?;
 
     let from = parsed
         .from()
@@ -488,9 +488,9 @@ fn recent_sends() -> &'static std::sync::Mutex<Vec<RecentSend>> {
 }
 
 fn outgoing_identity(raw_message: &[u8]) -> Option<(Option<String>, Option<String>)> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
-    let parsed = MessageParser::default().parse(raw_message)?;
+    let parsed = parse_mail(raw_message)?;
     let message_id = parsed
         .message_id()
         .map(|s| s.trim().trim_matches(&['<', '>'][..]).trim().to_ascii_lowercase())

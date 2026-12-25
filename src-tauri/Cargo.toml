@@ -22,7 +22,7 @@ members = [".", "crates/aster_bridge_core", "crates/aster_bridge_cli"]
 resolver = "2"
 
 [workspace.package]
-version = "1.0.22"
+version = "1.0.25"
 edition = "2021"
 license = "AGPL-3.0-or-later"
 
@@ -101,6 +101,48 @@ winreg = "0.52"
 [patch.crates-io]
 glib = { path = "patches/glib-0.18.5" }
 pgp = { path = "patches/pgp-0.14.2" }
+
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.block-buffer]
+opt-level = 3
+
+[profile.dev.package.digest]
+opt-level = 3
+
+[profile.dev.package.generic-array]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.hmac]
+opt-level = 3
+
+[profile.dev.package.num-bigint-dig]
+opt-level = 3
+
+[profile.dev.package.pbkdf2]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.rsa]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
 
 [profile.release]
 panic = "abort"

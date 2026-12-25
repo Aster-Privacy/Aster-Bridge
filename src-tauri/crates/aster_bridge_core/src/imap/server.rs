@@ -28,7 +28,7 @@ use crate::api_client::ApiClient;
 use crate::auth::app_passwords::{AppPasswords, VerifyOutcome};
 use crate::auth::session::Session;
 use crate::db::{CachedMessage, Database};
-use crate::error::Result;
+use crate::error::{BridgeError, Result};
 use crate::folder_ops::FolderOpError;
 use crate::jmap::state::StateChange;
 use crate::protocol_text::response_text;
@@ -1226,6 +1226,7 @@ struct ImapConnection {
     uids: Vec<u32>,
     read_only: bool,
     copied_out: std::collections::HashSet<String>,
+    password: Option<crate::auth::app_passwords::PasswordWatch>,
 }
 
 impl ImapConnection {
@@ -1543,6 +1544,7 @@ where
         uids: Vec::new(),
         read_only: false,
         copied_out: std::collections::HashSet::new(),
+        password: None,
     };
 
     let mut line = String::new();
@@ -1550,7 +1552,10 @@ where
 
     loop {
         if conn.state != ImapState::NotAuthenticated {
-            pre_auth.mark_signed_in();
+            match conn.password.take() {
+                Some(password) => pre_auth.mark_signed_in_with(password),
+                None => pre_auth.mark_signed_in(),
+            }
         }
         writer.disarm();
         writer.flush().await?;
@@ -1562,6 +1567,14 @@ where
             )
             .await;
         let Some(read) = read else {
+            if conn.state != ImapState::NotAuthenticated {
+                let _ = tokio::time::timeout(
+                    crate::conn_limit::PRE_AUTH_FAREWELL_TIMEOUT,
+                    writer.write_all(b"* BYE App password removed\r\n"),
+                )
+                .await;
+                break;
+            }
             writer.write_all(b"* BYE Autologout; idle for too long\r\n").await?;
             break;
         };
@@ -1830,6 +1843,7 @@ where
                                             continue;
                                         }
                                         conn.state = ImapState::Authenticated;
+                                        conn.password = Some(passwords.watch(&pw_id));
                                         passwords.record_use(&pw_id, Some("imap"));
                                         crate::sign_in_notice::record_signed_in("imap");
                                         crate::sync::poller::try_kick_sync();
@@ -2325,11 +2339,16 @@ where
                 let mut buf: Vec<u8> = Vec::with_capacity(64);
                 let mut terminated = false;
                 let mut disconnected = false;
+                let mut password_removed = false;
 
                 loop {
                     let mut limited = tokio::io::AsyncReadExt::take(&mut reader, IDLE_LINE_LIMIT);
                     tokio::select! {
                         biased;
+                        _ = pre_auth.password_removed() => {
+                            password_removed = true;
+                            break;
+                        }
                         read_res = limited.read_until(b'\n', &mut buf) => {
                             match read_res {
                                 Ok(0) => {
@@ -2419,6 +2438,9 @@ where
                     }
                 }
 
+                if password_removed {
+                    continue;
+                }
                 if disconnected {
                     break;
                 }
@@ -3221,11 +3243,11 @@ fn format_attachment_size(bytes: usize) -> String {
 }
 
 fn draft_content_from_mime(raw_message: &[u8]) -> Option<crate::crypto::draft::DraftContent> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
     use crate::imap::append::header_address_list;
 
-    let parsed = MessageParser::default().parse(raw_message)?;
+    let parsed = parse_mail(raw_message)?;
     let to_recipients = header_address_list(&parsed, mail_parser::HeaderName::To);
     let cc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Cc);
     let bcc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Bcc);
@@ -3275,12 +3297,50 @@ fn draft_reply_parent(db: &Database, raw_message: &[u8]) -> Option<String> {
         .filter(|id| matches!(db.get_cached_message(id), Ok(Some(_))))
 }
 
+pub(crate) enum SaveDraftError {
+    NotSaved(String),
+    Unconfirmed(String),
+}
+
+impl From<BridgeError> for SaveDraftError {
+    fn from(error: BridgeError) -> Self {
+        let is_refusal = match &error {
+            BridgeError::Api(reason) => reason.starts_with('4') && !reason.starts_with("408"),
+            BridgeError::PlanLimit(_)
+            | BridgeError::PlanUpgradeRequired(_)
+            | BridgeError::ClientUpgradeRequired(_)
+            | BridgeError::GuardRequired(_)
+            | BridgeError::GuardPending { .. }
+            | BridgeError::MessageTooLarge(_)
+            | BridgeError::SendingDisabled(_) => true,
+            _ => false,
+        };
+        match is_refusal {
+            true => Self::NotSaved(error.to_string()),
+            false => Self::Unconfirmed(error.to_string()),
+        }
+    }
+}
+
 pub(crate) async fn append_draft(
     db: &Arc<Database>,
     client: &Arc<ApiClient>,
     session: &Arc<RwLock<Session>>,
     raw_message: &[u8],
 ) -> std::result::Result<(u32, String), String> {
+    save_new_draft(db, client, session, raw_message)
+        .await
+        .map_err(|error| match error {
+            SaveDraftError::NotSaved(reason) | SaveDraftError::Unconfirmed(reason) => reason,
+        })
+}
+
+pub(crate) async fn save_new_draft(
+    db: &Arc<Database>,
+    client: &Arc<ApiClient>,
+    session: &Arc<RwLock<Session>>,
+    raw_message: &[u8],
+) -> std::result::Result<(u32, String), SaveDraftError> {
     let (token, identity_key, our_email) = {
         let s = session.read().await;
         (
@@ -3289,15 +3349,16 @@ pub(crate) async fn append_draft(
             s.email.clone(),
         )
     };
+    let not_saved = |reason: &str| SaveDraftError::NotSaved(reason.to_string());
     let identity_key =
-        identity_key.ok_or_else(|| "session has no identity key for draft encryption".to_string())?;
+        identity_key.ok_or_else(|| not_saved("session has no identity key for draft encryption"))?;
 
     let content = draft_content_from_mime(raw_message)
-        .ok_or_else(|| "failed to parse draft message".to_string())?;
+        .ok_or_else(|| not_saved("failed to parse draft message"))?;
 
     let (encrypted_content, content_nonce) =
         crate::crypto::draft::encrypt_draft_content(&content, &identity_key)
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| not_saved(&e.to_string()))?;
     let content_hash = crate::crypto::draft::draft_content_hash(&encrypted_content);
     let attachment_count = content
         .attachments
@@ -3315,21 +3376,20 @@ pub(crate) async fn append_draft(
         has_attachments: attachment_count > 0,
         attachment_count,
     };
-    let created = client
-        .create_draft(&token, &body)
-        .await
-        .map_err(|e| e.to_string())?;
+    let created = client.create_draft(&token, &body).await?;
 
     db.pin_appended(&created.id, "drafts");
     let now = chrono::Utc::now().to_rfc3339();
     crate::sync::poller::cache_web_draft(db, &created.id, &content, &our_email, &now, created.version, reply_to_id.as_deref());
-    let uid = db.assign_uid_if_missing("drafts", &created.id)?;
+    let uid = db
+        .assign_uid_if_missing("drafts", &created.id)
+        .map_err(SaveDraftError::Unconfirmed)?;
     Ok((uid, created.id))
 }
 
 fn find_appended_sent_copy(db: &Database, raw_message: &[u8]) -> Option<u32> {
-    use mail_parser::MessageParser;
-    let parsed = MessageParser::default().parse(raw_message)?;
+    use crate::parsed_mail::parse_mail;
+    let parsed = parse_mail(raw_message)?;
     let mid = parsed
         .message_id()
         .map(normalize_message_id)
@@ -3482,6 +3542,7 @@ async fn handle_login(
                 return Ok(true);
             }
             conn.state = ImapState::Authenticated;
+            conn.password = Some(passwords.watch(&pw_id));
             passwords.record_use(&pw_id, Some("imap"));
             crate::sign_in_notice::record_signed_in("imap");
             crate::sync::poller::try_kick_sync();
@@ -4926,9 +4987,11 @@ async fn handle_fetch(
             continue;
         };
         let size_needs_body = wants_size
-            && folder_attachment_meta
-                .get(&meta.aster_id)
-                .is_some_and(|parts| crate::message_render::has_inline_candidate(parts));
+            && !needs_body
+            && (crate::message_render::size_needs_body(meta)
+                || folder_attachment_meta
+                    .get(&meta.aster_id)
+                    .is_some_and(|parts| crate::message_render::has_inline_candidate(parts)));
         let with_body = if needs_body || size_needs_body {
             let Ok(Some(stored)) = db.get_cached_message(&meta.aster_id) else {
                 continue;
@@ -5367,6 +5430,40 @@ pub(crate) mod tests {
         assert!(!closed);
         assert!(out.contains("a2 OK"), "{:?}", out);
         drop(dir);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn deleting_an_app_password_ends_its_open_connections() {
+        use crate::conn_limit::test_support;
+        let _guard = crate::sign_in_notice::test_support::test_lock();
+        for idle in [false, true] {
+            let crate::sign_in_notice::test_support::Fixture { session, db, client, passwords, dir, .. } =
+                crate::sign_in_notice::test_support::fixture();
+            let (tx, _rx) = broadcast::channel(16);
+            let store = passwords.clone();
+            let (mut reader, mut writer) = test_support::connect(move |stream| {
+                run_session(stream, session, db, client, passwords, tx, None)
+            });
+            writer
+                .write_all(b"a1 LOGIN tester@aster.test abcd-efgh-ijkl-mnop\r\n")
+                .await
+                .unwrap();
+            if idle {
+                writer.write_all(b"a2 IDLE\r\n").await.unwrap();
+            }
+            writer.flush().await.unwrap();
+            let (out, closed) = test_support::read_until_closed(&mut reader, Duration::from_secs(120)).await;
+            assert!(!closed, "{:?}", out);
+            assert!(out.contains("a1 OK"), "{:?}", out);
+            assert_eq!(out.contains("+ idling"), idle, "{:?}", out);
+            for entry in store.list() {
+                store.delete(&entry.id).unwrap();
+            }
+            let (out, closed) = test_support::read_until_closed(&mut reader, Duration::from_secs(10)).await;
+            assert!(closed, "the connection outlived its app password: {:?}", out);
+            assert!(out.contains("* BYE App password removed"), "{:?}", out);
+            drop(dir);
+        }
     }
 
     #[tokio::test]
@@ -10897,6 +10994,7 @@ pub(crate) mod tests {
             uids: session_uids,
             read_only: false,
             copied_out: std::collections::HashSet::new(),
+            password: None,
         };
         let mut out: Vec<u8> = Vec::new();
         report_mailbox_changes(&mut out, &mut conn, &current, true).await.unwrap();
@@ -11777,5 +11875,29 @@ pub(crate) mod tests {
         for folder in ["trash", "inbox", "archive"] {
             assert!(db.unless_listing_predates_append("msg-purged", folder, listed_at, || ()).is_none());
         }
+    }
+
+    #[tokio::test]
+    async fn notice_text_sizes_and_partial_fetches_agree() {
+        let (addr, db, _tx, _dir) = start_test_server().await;
+        seed(&db, "flagged", "inbox", "flagged");
+        db.update_cached_body(
+            "flagged",
+            "<style>p{}</style><p>Hello &amp; <a href=\"https://b.example\">welcome</a></p>",
+            Some(r#"{"is_html":true,"sender_unverified":true}"#),
+        )
+        .unwrap();
+        let message = db.get_cached_message("flagged").unwrap().unwrap();
+        let rendered = crate::message_render::render(&message, &[], true);
+        assert!(rendered.text.ends_with("\r\n\r\nHello & welcome (https://b.example)"), "{}", rendered.text);
+        let (mut reader, mut writer) = login_and_select(addr).await;
+        let size = imap_cmd_lines(&mut reader, &mut writer, "n1", "FETCH 1 (RFC822.SIZE)").await;
+        assert!(size.contains(&format!("RFC822.SIZE {})", rendered.text.len())), "{size}");
+        let structure = imap_cmd_lines(&mut reader, &mut writer, "n2", "FETCH 1 (RFC822.SIZE BODYSTRUCTURE)").await;
+        assert!(structure.contains(&format!("RFC822.SIZE {} BODYSTRUCTURE {})", rendered.text.len(), rendered.bodystructure)), "{structure}");
+        let from = rendered.text.len() - 20;
+        let partial = imap_cmd_bytes(&mut reader, &mut writer, "n3", &format!("FETCH 1 (BODY.PEEK[]<{from}.100>)")).await;
+        let expected = format!("BODY[]<{from}> {{20}}\r\n{})", &rendered.text[from..]);
+        assert!(String::from_utf8_lossy(&partial).contains(&expected), "{}", String::from_utf8_lossy(&partial));
     }
 }

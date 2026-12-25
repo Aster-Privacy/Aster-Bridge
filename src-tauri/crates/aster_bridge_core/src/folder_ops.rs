@@ -127,7 +127,7 @@ fn clean_name(name: &str) -> Result<String, FolderOpError> {
     Ok(trimmed.to_string())
 }
 
-fn sibling_conflict(
+pub(crate) fn sibling_conflict(
     folders: &[CustomFolder],
     parent: Option<&str>,
     name: &str,
@@ -176,6 +176,25 @@ pub async fn create(
     name: &str,
     parent: Option<&str>,
 ) -> Result<String, FolderOpError> {
+    create_colored(db, client, access_token, identity_key, name, parent, None).await
+}
+
+fn sealed_color(color: Option<&str>, identity_key: &str) -> Result<Option<(String, String)>, FolderOpError> {
+    color
+        .map(|color| crate::crypto::folder::encrypt_folder_name(color, identity_key))
+        .transpose()
+        .map_err(|e| server_error("encrypt the folder color", &e))
+}
+
+pub async fn create_colored(
+    db: &Database,
+    client: &ApiClient,
+    access_token: &str,
+    identity_key: &str,
+    name: &str,
+    parent: Option<&str>,
+    color: Option<&str>,
+) -> Result<String, FolderOpError> {
     let name = clean_name(name)?;
     let folders = db.list_custom_folders().map_err(FolderOpError::Server)?;
     if let Some(p) = parent {
@@ -189,12 +208,15 @@ pub async fn create(
     let (encrypted_name, name_nonce) =
         crate::crypto::folder::encrypt_folder_name(&name, identity_key)
             .map_err(|e| server_error("encrypt the folder name", &e))?;
+    let color = sealed_color(color, identity_key)?;
     let label_token = crate::crypto::folder::generate_folder_token();
     let body = CreateFolderBody {
         label_token: &label_token,
         encrypted_name: &encrypted_name,
         name_nonce: &name_nonce,
         folder_type: "custom",
+        encrypted_color: color.as_ref().map(|(sealed, _)| sealed.as_str()),
+        color_nonce: color.as_ref().map(|(_, nonce)| nonce.as_str()),
         parent_token: parent,
     };
     let server_id = client
@@ -222,6 +244,20 @@ pub async fn update(
     new_name: Option<&str>,
     new_parent: Option<Option<&str>>,
 ) -> Result<(), FolderOpError> {
+    update_colored(db, client, access_token, identity_key, token, new_name, new_parent, None).await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn update_colored(
+    db: &Database,
+    client: &ApiClient,
+    access_token: &str,
+    identity_key: &str,
+    token: &str,
+    new_name: Option<&str>,
+    new_parent: Option<Option<&str>>,
+    color: Option<&str>,
+) -> Result<(), FolderOpError> {
     let folders = db.list_custom_folders().map_err(FolderOpError::Server)?;
     let Some(stored) = folders.iter().find(|f| f.label_token == token).cloned() else {
         return Err(FolderOpError::NotFound);
@@ -243,19 +279,23 @@ pub async fn update(
             return Err(FolderOpError::Cycle);
         }
     }
-    if name == stored.name && parent == current_parent {
+    let same_place = name == stored.name && parent == current_parent;
+    if same_place && color.is_none() {
         return Ok(());
     }
-    if sibling_conflict(&folders, parent.as_deref(), &name, Some(token)) {
+    if !same_place && sibling_conflict(&folders, parent.as_deref(), &name, Some(token)) {
         return Err(FolderOpError::AlreadyExists);
     }
     let (encrypted_name, name_nonce) =
         crate::crypto::folder::encrypt_folder_name(&name, identity_key)
             .map_err(|e| server_error("encrypt the folder name", &e))?;
+    let color = sealed_color(color, identity_key)?;
     let body = UpdateFolderBody {
-        encrypted_name: Some(&encrypted_name),
-        name_nonce: Some(&name_nonce),
-        parent_token: Some(parent.as_deref().unwrap_or("")),
+        encrypted_name: (!same_place).then_some(encrypted_name.as_str()),
+        name_nonce: (!same_place).then_some(name_nonce.as_str()),
+        encrypted_color: color.as_ref().map(|(sealed, _)| sealed.as_str()),
+        color_nonce: color.as_ref().map(|(_, nonce)| nonce.as_str()),
+        parent_token: (!same_place).then_some(parent.as_deref().unwrap_or("")),
     };
     client
         .update_folder(access_token, &stored.server_id, &body)

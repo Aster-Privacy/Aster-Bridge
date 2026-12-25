@@ -2,6 +2,42 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.25 - 2026-12-25
+
+### What's new
+- When **Require encryption** is on in your Aster Mail settings, Aster Bridge applies it to every message you send. A message to someone outside Aster is sent only if it's already encrypted.
+
+### Fixed
+- When a message carries a notice, the text below it is readable in your mail app, and links show their full address.
+- Previews and search results keep the spaces between words where a line break or tab was.
+- Messages to Aster recipients are also end-to-end encrypted when the address includes a display name.
+
+## 1.0.24 - 2026-12-24
+
+### What's new
+- The post-quantum setting now applies to attachments as well as message text.
+
+### Fixed
+- Local data stays tied to the account it belongs to when you use more than one account.
+- Aster Bridge no longer picks a reserved port when it chooses a free one.
+- When you delete an app password, mail apps that were using it disconnect right away.
+- A new link to your account is kept only after the server records it.
+- Messages with many inline images or attachments load faster.
+
+## 1.0.23 - 2026-12-23
+
+### What's new
+- Mail apps that connect through JMAP find, sort, and send messages more reliably.
+- Pronouns that you add to a contact stay with the contact in your mail and contacts apps.
+- When sending is limited on your account, your mail app shows the reason.
+
+### Fixed
+- Mail that you copy or import into a folder stays in the list after a sync.
+- Files that you imported with an earlier version open again.
+- Photos that a message doesn't display inline stay in its attachments.
+- Replies stay in the same conversation as the messages you sent.
+- When you sign out and sign in again, the earlier sign-out finishes first.
+
 ## 1.0.22 - 2026-12-17
 
 ### What's new

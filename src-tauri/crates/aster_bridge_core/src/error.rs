@@ -86,6 +86,12 @@ pub enum BridgeError {
     #[error("{0}")]
     SendingLimited(String),
 
+    #[error("{0}")]
+    EncryptionRequired(String),
+
+    #[error("{0}")]
+    EncryptionSettingUnknown(String),
+
     #[error("keystore_unavailable: {0}")]
     KeystoreUnavailable(String),
 }
@@ -99,6 +105,12 @@ pub const SENDING_DISABLED_CODE: &str = "ALIAS_SENDING_DISABLED";
 pub const SENDING_LIMITED_TEXT: &str = "Sending is limited.";
 
 pub const SENDING_LIMITED_VERIFY_TEXT: &str = "Sending is limited. Upgrade to a paid plan to verify your account.";
+
+pub const ENCRYPTION_REQUIRED_TEXT: &str = "Require encryption is on in your Aster settings, so this message wasn't sent. To send it to an outside address, encrypt it with inline OpenPGP in your mail app or turn off Require encryption.";
+
+pub const ENCRYPTION_SETTING_UNKNOWN_TEXT: &str = "Aster Bridge couldn't check your Require encryption setting, so this message wasn't sent. Try again in a few minutes.";
+
+pub const ENCRYPTION_REQUIRED_PREFIX: &str = "Require encryption is on and Aster found no public key for";
 
 pub const SENDING_LIMITED_CODE: &str = "SENDING_LIMITED";
 

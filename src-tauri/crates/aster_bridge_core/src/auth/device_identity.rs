@@ -31,6 +31,7 @@ use rand_core::{OsRng, RngCore};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 use std::path::Path;
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use subtle::ConstantTimeEq;
 use uuid::Uuid;
 use x25519_dalek::{PublicKey as XPublicKey, StaticSecret};
@@ -156,7 +157,15 @@ fn holds_other_sealed_file(data_dir: &Path, rewriting: &Path) -> bool {
         })
 }
 
+static WRAP_KEY_TURN: Mutex<()> = Mutex::new(());
+static IDENTITY_TURN: Mutex<()> = Mutex::new(());
+
+fn take_turn(turn: &'static Mutex<()>) -> MutexGuard<'static, ()> {
+    turn.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
 fn wrap_key_load_or_create(data_dir: &Path, rewriting: &Path) -> Result<[u8; 32], String> {
+    let _turn = take_turn(&WRAP_KEY_TURN);
     if let Some(key) = wrap_key_load().map_err(|e| keystore_unavailable(&e))? {
         return Ok(key);
     }
@@ -524,6 +533,7 @@ fn random_key_bytes() -> zeroize::Zeroizing<[u8; 32]> {
 }
 
 pub fn get_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, String> {
+    let _turn = take_turn(&IDENTITY_TURN);
     if let Some(stored) = load_stored(data_dir)? {
         return identity_from_stored(stored);
     }
@@ -565,12 +575,14 @@ pub fn get_or_create_identity(data_dir: &Path) -> Result<DeviceIdentity, String>
 }
 
 pub fn set_device_id(data_dir: &Path, device_id: Uuid) -> Result<(), String> {
+    let _turn = take_turn(&IDENTITY_TURN);
     let mut stored = load_stored(data_dir)?.ok_or_else(|| "no device identity".to_string())?;
     stored.device_id = Some(device_id);
     save_stored(data_dir, &stored)
 }
 
 pub fn clear_device_id(data_dir: &Path) -> Result<(), String> {
+    let _turn = take_turn(&IDENTITY_TURN);
     if let Some(mut stored) = load_stored(data_dir)? {
         stored.device_id = None;
         save_stored(data_dir, &stored)?;
@@ -969,6 +981,7 @@ pub fn clear_passphrase(data_dir: &Path) {
 }
 
 pub fn clear_identity(data_dir: &Path) {
+    let _turn = take_turn(&IDENTITY_TURN);
     let path = identity_file_path(data_dir);
     wipe_or_warn(&legacy_side_path(&path));
     if path.exists() {
@@ -1223,6 +1236,49 @@ pub(crate) mod tests {
         reseal_with_keys(&path, MAGIC_PP, passphrase, &key, Some(key)).unwrap();
         assert!(!side.exists());
         assert_eq!(aead_open(&key, MAGIC_PP, &std::fs::read(&path).unwrap()).unwrap(), passphrase);
+    }
+
+    fn identities_made_together(dirs: &[std::path::PathBuf]) -> Vec<[u8; 32]> {
+        let start = std::sync::Barrier::new(dirs.len());
+        std::thread::scope(|scope| {
+            let running: Vec<_> = dirs
+                .iter()
+                .map(|dir| {
+                    scope.spawn(|| {
+                        start.wait();
+                        get_or_create_identity(dir).unwrap().x25519_public_bytes
+                    })
+                })
+                .collect();
+            running.into_iter().map(|one| one.join().unwrap()).collect()
+        })
+    }
+
+    #[tokio::test]
+    async fn identities_first_made_at_the_same_time_can_all_be_opened() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let root = tempfile::tempdir().unwrap();
+        let dirs: Vec<_> = (0..8).map(|n| root.path().join(n.to_string())).collect();
+        for dir in &dirs {
+            std::fs::create_dir(dir).unwrap();
+        }
+
+        let made = identities_made_together(&dirs);
+
+        for (dir, public) in dirs.iter().zip(made) {
+            assert_eq!(get_or_create_identity(dir).unwrap().x25519_public_bytes, public);
+        }
+    }
+
+    #[tokio::test]
+    async fn callers_that_start_together_get_the_same_identity() {
+        let _secrets = crate::secrets::test_backend_lock().await;
+        let dir = tempfile::tempdir().unwrap();
+
+        let made = identities_made_together(&vec![dir.path().to_path_buf(); 8]);
+
+        let kept = get_or_create_identity(dir.path()).unwrap().x25519_public_bytes;
+        assert!(made.iter().all(|public| *public == kept));
     }
 
     #[tokio::test]

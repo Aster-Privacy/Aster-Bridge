@@ -34,12 +34,13 @@ use aster_bridge_core::runtime::{self, ClientProfile, StartError};
 use serde_json::json;
 use tokio::sync::RwLock;
 use tokio::time::MissedTickBehavior;
+use uuid::Uuid;
 
 use super::common;
 use super::guard_text;
 use crate::context::{self, Context};
 use crate::exit::{
-    CliError, CliResult, CODE_CACHE_REBUILD, CODE_SIGN_IN, CODE_SIGN_IN_CANCELED, EXIT_ERROR,
+    CliError, CliResult, CODE_SIGN_IN, CODE_SIGN_IN_CANCELED, EXIT_ERROR,
     EXIT_OK, EXIT_PENDING, LINK_DEVICE_URL,
 };
 use crate::lock::InstanceLock;
@@ -110,10 +111,13 @@ pub async fn run(ctx: &Context, no_wait: bool) -> CliResult<i32> {
         return Ok(EXIT_OK);
     }
 
-    match wait_for_confirmation(&out, &client, &mut identity, &dir, &pending).await? {
+    let confirmation = wait_for_confirmation(&out, &client, &mut identity, &dir, &pending).await?;
+    let device_id = identity.device_id;
+    common::note_new_link(&dir, device_id)?;
+    match confirmation {
         Confirmation::Signed(session) => {
             drop(identity);
-            finish(ctx, &client, *session).await
+            finish(ctx, &client, *session, device_id).await
         }
         Confirmation::Held(activates_at) => Ok(hold(ctx, activates_at)),
     }
@@ -127,7 +131,7 @@ enum Confirmation {
 async fn resume_held(ctx: &Context, client: &ApiClient, identity: &DeviceIdentity) -> CliResult<i32> {
     let config = common::load_config()?;
     match session::restore_or_login(&config, identity, client).await {
-        Ok(session) => finish(ctx, client, session).await,
+        Ok(session) => finish(ctx, client, session, identity.device_id).await,
         Err(BridgeError::GuardPending { activates_at, .. }) => Ok(hold(ctx, activates_at)),
         Err(error) => Err(common::map_login_error(&ctx.data_dir, error)),
     }
@@ -184,16 +188,16 @@ fn show_code(out: &Output, pending: &PendingLogin, fingerprint: &str, no_wait: b
     out.banner(Tone::Accent, "Link this device");
     out.blank();
     out.line(format!(
-        "  {} Open {} in a browser where you're signed in to Aster Mail.",
+        "{} Open {} in a browser where you're signed in to Aster Mail.",
         out.accent("1."),
         out.bold(LINK_DEVICE_URL)
     ));
-    out.line(format!("  {} Enter this code:", out.accent("2.")));
+    out.line(format!("{} Enter this code:", out.accent("2.")));
     out.blank();
-    out.line(format!("      {}", out.heading(&pending.code)));
+    out.line(format!("    {}", out.heading(&pending.code)));
     out.blank();
-    out.line(format!("  Device fingerprint: {}", out.bold(fingerprint)));
-    out.line("  If Aster Mail shows a device fingerprint when you enter the code, make sure that it matches this one before you approve the device.");
+    out.line(format!("Device fingerprint: {}", out.bold(fingerprint)));
+    out.line("If Aster Mail asks for the device fingerprint, enter this one.");
     out.blank();
     if no_wait {
         out.line(format!(
@@ -302,7 +306,7 @@ fn waiting_detail(expires_at: i64) -> String {
     )
 }
 
-async fn finish(ctx: &Context, client: &ApiClient, session: Session) -> CliResult<i32> {
+async fn finish(ctx: &Context, client: &ApiClient, session: Session, device_id: Option<Uuid>) -> CliResult<i32> {
     let dir = &ctx.data_dir;
     let out = &ctx.out;
     state::clear_pending(dir);
@@ -330,14 +334,7 @@ async fn finish(ctx: &Context, client: &ApiClient, session: Session) -> CliResul
 
     let db = Database::open(dir).map_err(|e| map_store_error("Couldn't create the mail cache", e))?;
     let previous_owner = state::load(dir).cache_user_id;
-    if previous_owner.as_deref().is_some_and(|owner| owner != user_id) {
-        db.clear_all_user_data().map_err(|e| {
-            CliError::coded(
-                CODE_CACHE_REBUILD,
-                format!("Couldn't clear the previous account's cache: {}", e),
-            )
-        })?;
-    }
+    common::take_over_data(&db, dir, &session, device_id, previous_owner.as_deref())?;
     drop(db);
 
     let config = common::load_config()?;

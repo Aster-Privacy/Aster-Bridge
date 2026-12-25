@@ -28,7 +28,7 @@ use crate::db::Database;
 
 const MAX_IN_REPLY_TO_LEN: usize = 512;
 const MAX_MESSAGE_ID_LEN: usize = 250;
-const BRIDGE_MESSAGE_ID_DOMAIN: &str = "aster-bridge";
+pub(crate) const BRIDGE_MESSAGE_ID_DOMAIN: &str = "aster-bridge";
 const THREAD_TOKEN_PREFIX: &str = "astermail-thread:";
 const SENT_FOLDER_SUFFIX: &str = "folder:sent";
 
@@ -46,7 +46,7 @@ pub struct ResolvedReply {
 
 impl ReplyHeaders {
     pub fn from_mime(raw_message: &[u8]) -> Self {
-        let Some(parsed) = mail_parser::MessageParser::default().parse(raw_message) else {
+        let Some(parsed) = crate::parsed_mail::parse_mail(raw_message) else {
             return Self::default();
         };
         Self {

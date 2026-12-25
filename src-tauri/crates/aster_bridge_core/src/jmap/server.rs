@@ -1723,6 +1723,33 @@ mod e2e_tests {
     }
 
     #[tokio::test]
+    async fn deleting_an_app_password_ends_its_live_connections() {
+        use futures_util::StreamExt;
+        let (base, auth, _dir, passwords, pw_id) = start_server_with_passwords().await;
+        let other = passwords.store("other", "bcde-fghj-kmnp-qrst").unwrap();
+        let mut ws = ws_connect(&base, &auth).await;
+        let mut events = reqwest::Client::new()
+            .get(format!("{}/jmap/eventsource?types=*&closeafter=no&ping=0", base))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+
+        passwords.delete(&other).unwrap();
+        assert!(tokio::time::timeout(Duration::from_millis(300), ws.next()).await.is_err());
+
+        passwords.delete(&pw_id).unwrap();
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Some(Ok(_)) = ws.next().await {}
+        });
+        assert!(ended.await.is_ok(), "the socket outlived its app password");
+        let ended = tokio::time::timeout(Duration::from_secs(5), async {
+            while let Ok(Some(_)) = events.chunk().await {}
+        });
+        assert!(ended.await.is_ok(), "the event stream outlived its app password");
+    }
+
+    #[tokio::test]
     async fn eventsource_answers_with_an_event_stream() {
         let (base, auth, _dir) = start_server().await;
         let resp = reqwest::Client::new()
@@ -2169,6 +2196,10 @@ mod e2e_tests {
         let removals = calls.clone();
         let sends = calls.clone();
         let app = Router::new()
+            .route(
+                "/settings/v1/encryption",
+                axum::routing::get(|| async { Json(json!({"require_encryption": false})) }),
+            )
             .route(
                 "/mail/v1/drafts/:id",
                 delete(move |Path(id): Path<String>| {

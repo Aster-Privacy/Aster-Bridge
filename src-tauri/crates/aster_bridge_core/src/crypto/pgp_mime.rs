@@ -121,7 +121,7 @@ pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
             ..DecryptedMime::default()
         };
     }
-    let Some(parsed) = MessageParser::default().parse(plain) else {
+    let Some(parsed) = crate::parsed_mail::parse_mail(plain) else {
         return DecryptedMime {
             text: Some(String::from_utf8_lossy(plain).into_owned()),
             ..DecryptedMime::default()
@@ -394,6 +394,13 @@ mod tests {
             .iter()
             .find(|p| p.name == name)
             .unwrap_or_else(|| panic!("missing {name}: {:?}", parts.iter().map(|p| &p.name).collect::<Vec<_>>()))
+    }
+
+    #[test]
+    fn emails_deep_inside_emails_are_put_away_safely() {
+        let mail = format!("{}Subject: Last\r\n\r\nDeep", "Content-Type: message/rfc822\r\n\r\n".repeat(100_000));
+        assert!(looks_like_mime(mail.as_bytes()));
+        parse_decrypted(mail.as_bytes());
     }
 
     #[test]

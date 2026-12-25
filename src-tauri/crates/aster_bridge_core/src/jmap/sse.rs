@@ -59,7 +59,7 @@ struct StreamConfig {
 }
 
 pub async fn eventsource(
-    _auth: AuthedAccount,
+    auth: AuthedAccount,
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<SseParams>,
@@ -81,6 +81,7 @@ pub async fn eventsource(
         state.ctx.db.clone(),
         rx,
         state.shutdown.clone(),
+        async move { auth.password.removed().await },
         config,
     ))
 }
@@ -103,6 +104,7 @@ fn state_stream(
     db: Arc<Database>,
     mut rx: broadcast::Receiver<StateChange>,
     shutdown: ConnectionShutdown,
+    signed_out: impl std::future::Future<Output = ()>,
     config: StreamConfig,
 ) -> impl Stream<Item = Result<Event, Infallible>> {
     enum Step {
@@ -129,11 +131,13 @@ fn state_stream(
 
         let closed = shutdown.closed();
         tokio::pin!(closed);
+        tokio::pin!(signed_out);
         let mut next_ping = config.ping.map(|d| tokio::time::Instant::now() + d);
         loop {
             let step = tokio::select! {
                 biased;
                 _ = &mut closed => Step::Stop,
+                _ = &mut signed_out => Step::Stop,
                 msg = rx.recv() => match msg {
                     Ok(change) => Step::Changed(tracker.observe(change.changed)),
                     Err(RecvError::Lagged(_)) => Step::Changed(tracker.resync(&mut rx, &db)),
@@ -205,6 +209,7 @@ mod tests {
             db.clone(),
             tx.subscribe(),
             ConnectionShutdown::never(),
+            std::future::pending(),
             config,
         ))
     }

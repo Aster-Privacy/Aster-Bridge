@@ -22,6 +22,7 @@ use std::time::Duration;
 
 use aster_bridge_core::auth::device_identity;
 use aster_bridge_core::db;
+use aster_bridge_core::mcp::keys;
 use serde_json::{json, Value};
 
 use super::service;
@@ -92,6 +93,9 @@ pub async fn run(ctx: &Context, keep_cache: bool) -> CliResult<i32> {
     } else {
         if let Err(e) = db::destroy_cache_files(dir) {
             out.warn(format!("Couldn't delete every mail cache file: {}", e));
+        }
+        if let Err(e) = keys::remove_all(dir) {
+            out.warn(format!("Couldn't delete the keys of your AI apps: {}", e));
         }
         if backend_ready {
             let _ = db::forget_db_key();

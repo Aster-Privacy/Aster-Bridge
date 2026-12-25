@@ -1368,6 +1368,16 @@ fn all_day_series_expand_in_the_local_zone() {
 }
 
 #[test]
+fn a_one_day_event_stays_one_day_when_the_next_midnight_is_skipped() {
+    set_test_host(Some(chrono_tz::America::Santiago));
+    let text = "BEGIN:VCALENDAR\r\nVERSION:2.0\r\nPRODID:-//test//EN\r\nBEGIN:VEVENT\r\nUID:day@test\r\nDTSTAMP:20260901T000000Z\r\nDTSTART;VALUE=DATE:20260905\r\nDTEND;VALUE=DATE:20260906\r\nSUMMARY:Day\r\nEND:VEVENT\r\nEND:VCALENDAR\r\n";
+    let back = reimport(text);
+    set_test_host(None);
+    assert_eq!(back[0]["starts_at"], json!("2026-09-05T04:00:00.000Z"));
+    assert_eq!(back[0]["ends_at"], json!("2026-09-06T03:59:59.999Z"));
+}
+
+#[test]
 fn all_day_instances_cover_a_long_day() {
     set_test_host(Some(chrono_tz::America::New_York));
     let mut master = recurring_blob();
@@ -1865,4 +1875,89 @@ fn oversized_unknown_properties_are_dropped_not_rejected() {
     let flat = unfold(&render_one(&back[0]));
     assert!(flat.contains("X-SMALL:1\r\n"), "{flat}");
     assert!(flat.matches("X-NOTE-").count() < 40, "{flat}");
+}
+
+fn all_day_text(inner: &str) -> String {
+    wrap(&format!("BEGIN:VEVENT\r\nUID:u1\r\nDTSTAMP:20260101T000000Z\r\n{inner}SUMMARY:x\r\nEND:VEVENT\r\n"))
+}
+
+#[test]
+fn an_all_day_event_without_an_end_lasts_one_day_when_the_clocks_change() {
+    let mut wrong = Vec::new();
+    for (host, day, next) in [
+        (chrono_tz::Europe::Berlin, "20260329", "20260330"),
+        (chrono_tz::Europe::Berlin, "20261025", "20261026"),
+        (chrono_tz::America::New_York, "20260308", "20260309"),
+        (chrono_tz::America::New_York, "20261101", "20261102"),
+        (chrono_tz::Europe::Berlin, "20260610", "20260611"),
+    ] {
+        for length in ["", "DURATION:P1D\r\n"] {
+            set_test_host(Some(host));
+            let events = reimport(&all_day_text(&format!("DTSTART;VALUE=DATE:{day}\r\n{length}")));
+            let text = render_one(&events[0]);
+            set_test_host(None);
+            if !text.contains(&format!("DTEND;VALUE=DATE:{next}")) {
+                wrong.push(format!("{host} {day} {length}: {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn days_in_a_duration_follow_the_calendar_and_hours_are_exact() {
+    let mut wrong = Vec::new();
+    for (start, length, end) in [
+        ("TZID=Europe/Berlin:20260328T120000", "P1D", "2026-03-29T10:00:00.000Z"),
+        ("TZID=Europe/Berlin:20260328T120000", "PT24H", "2026-03-29T11:00:00.000Z"),
+        ("TZID=Europe/Berlin:20260328T120000", "P1DT2H", "2026-03-29T12:00:00.000Z"),
+        ("TZID=Europe/Berlin:20261024T120000", "P1D", "2026-10-25T11:00:00.000Z"),
+        ("TZID=Europe/Berlin:20261024T120000", "P1W", "2026-10-31T11:00:00.000Z"),
+        ("TZID=Europe/Berlin:20260328T013000", "P1DT1H", "2026-03-29T01:30:00.000Z"),
+        ("VALUE=DATE-TIME:20260328T120000Z", "P1D", "2026-03-29T12:00:00.000Z"),
+    ] {
+        let events = reimport(&all_day_text(&format!("DTSTART;{start}\r\nDURATION:{length}\r\n")));
+        if events[0]["ends_at"] != end {
+            wrong.push(format!("{start} {length} {end}: {}", events[0]["ends_at"]));
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn an_all_day_series_keeps_its_last_day_when_it_ends_at_midnight_utc() {
+    let mut wrong = Vec::new();
+    for host in [chrono_tz::America::New_York, chrono_tz::Europe::Berlin, chrono_tz::UTC] {
+        for until in ["20260108T000000Z", "20260108"] {
+            set_test_host(Some(host));
+            let file = format!("DTSTART;VALUE=DATE:20260105\r\nDTEND;VALUE=DATE:20260106\r\nRRULE:FREQ=DAILY;UNTIL={until}\r\n");
+            let events = reimport(&all_day_text(&file));
+            let text = render_one(&events[0]);
+            let shown = occurrences(&[&events[0]], 1_767_225_600_000, 1_769_904_000_000).found.len();
+            set_test_host(None);
+            if shown != 4 || !text.contains("UNTIL=20260108") {
+                wrong.push(format!("{host} {until}: {shown} {text}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+#[test]
+fn a_long_formatted_copy_of_the_description_is_accepted() {
+    let copy = "%3Cp%3EBring soup%3C/p%3E".repeat(400);
+    let text = event(&format!("DESCRIPTION;ALTREP=\"data:text/html,{copy}\":Bring soup\r\n"));
+    let merged = reimport(&text);
+    assert_eq!(merged[0]["description"], json!("Bring soup"));
+}
+
+#[test]
+fn a_guest_with_a_long_extra_detail_keeps_every_detail() {
+    let long = "a".repeat(10_000);
+    let text = event(&format!("ATTENDEE;CN=Pat;CUTYPE=ROOM;RSVP=TRUE;X-NOTE={long}:mailto:pat@example.com\r\n"));
+    let flat = unfold(&render_one(&reimport(&text)[0]));
+    let guest = flat.lines().find(|line| line.starts_with("ATTENDEE")).expect("guest");
+    for part in ["CUTYPE=ROOM", "RSVP=TRUE", &format!("X-NOTE={long}")] {
+        assert!(guest.contains(part), "{}", &part[..part.len().min(20)]);
+    }
 }

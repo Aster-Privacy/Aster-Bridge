@@ -19,13 +19,17 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 use rand_core::{OsRng, RngCore};
+use rusqlite::functions::FunctionFlags;
 use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use zeroize::Zeroize;
 
+use crate::message_render::shows_every_picture;
+
 mod history;
+pub(crate) mod owner;
 #[cfg(test)]
 pub(crate) use history::page_size_bytes;
 
@@ -613,7 +617,10 @@ const OUTBOX_TABLE_SQL: &str = "CREATE TABLE IF NOT EXISTS outbox (
     attempts INTEGER NOT NULL DEFAULT 0,
     last_attempt_at INTEGER,
     last_error TEXT,
-    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed'))
+    status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed')),
+    app_id TEXT,
+    needs_automatic INTEGER NOT NULL DEFAULT 0,
+    retried_at INTEGER
 );";
 
 const REQUIRED_COLUMNS: &[(&str, &[&str])] = &[
@@ -727,6 +734,9 @@ fn repair_outbox_table(conn: &Connection) -> Result<(), String> {
             "status",
             "TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','sending','sent','failed'))",
         ),
+        ("app_id", "TEXT"),
+        ("needs_automatic", "INTEGER NOT NULL DEFAULT 0"),
+        ("retried_at", "INTEGER"),
     ];
     for (name, decl) in additions {
         if !has(name) {
@@ -814,7 +824,17 @@ fn open_keyed(db_path: &Path, key: &[u8; 32]) -> Result<Connection, String> {
         return Err("failed to open encrypted database".to_string());
     }
     discard_copied_plaintext_backup(&conn, db_path);
+    add_functions(&conn).map_err(|e| e.to_string())?;
     Ok(conn)
+}
+
+fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
+    let flags = FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_DETERMINISTIC | FunctionFlags::SQLITE_INNOCUOUS;
+    conn.create_scalar_function("shows_every_picture", 2, flags, |call| {
+        let body = String::from_utf8_lossy(call.get_raw(0).as_bytes().unwrap_or_default());
+        let ids = call.get_raw(1).as_str().ok().and_then(|ids| serde_json::from_str::<Vec<String>>(ids).ok());
+        Ok(ids.is_some_and(|ids| shows_every_picture(&body, &ids)))
+    })
 }
 
 fn strip_c0_controls(s: &str) -> String {
@@ -889,6 +909,12 @@ const USER_DATA_TABLES: &[&str] = &[
     "account_unbound_opening",
     "outbox",
     "pending_flag_push",
+    "mcp_app",
+    "mcp_block",
+    "mcp_allowed",
+    "mcp_activity",
+    "mcp_setting",
+    "mcp_scheduled",
     "sqlite_sequence",
 ];
 
@@ -1131,7 +1157,9 @@ pub struct Database {
     path: PathBuf,
     pub(crate) app_password_cache: crate::auth::app_passwords::VerifyCache,
     pub(crate) tag_lock: tokio::sync::Mutex<()>,
+    pub(crate) sending_lock: tokio::sync::Mutex<()>,
     pub(crate) tag_writes: std::sync::atomic::AtomicU64,
+    clears: std::sync::atomic::AtomicU64,
     append_pins: Mutex<HashMap<String, AppendPin>>,
     append_pin_sweep_len: std::sync::atomic::AtomicUsize,
     sync_passes: Mutex<Vec<std::time::Instant>>,
@@ -1220,7 +1248,9 @@ impl Database {
             path: db_path,
             app_password_cache: Default::default(),
             tag_lock: tokio::sync::Mutex::new(()),
+            sending_lock: tokio::sync::Mutex::new(()),
             tag_writes: std::sync::atomic::AtomicU64::new(0),
+            clears: std::sync::atomic::AtomicU64::new(0),
             append_pins: Mutex::new(HashMap::new()),
             append_pin_sweep_len: std::sync::atomic::AtomicUsize::new(APPEND_PIN_SWEEP_LEN),
             sync_passes: Mutex::new(Vec::new()),
@@ -1636,6 +1666,11 @@ impl Database {
                 PRIMARY KEY (aster_id, bit)
              );",
         ).map_err(|e| e.to_string())?;
+        conn.execute_batch(crate::mcp::SCHEMA_SQL).map_err(|e| e.to_string())?;
+        let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN answered_in TEXT", []);
+        let _ = conn.execute("ALTER TABLE mcp_activity ADD COLUMN covers_burst INTEGER NOT NULL DEFAULT 0", []);
+        let _ = conn.execute("ALTER TABLE mcp_scheduled ADD COLUMN accepted_blocks TEXT", []);
+        let _ = conn.execute("ALTER TABLE mcp_scheduled ADD COLUMN covers_next INTEGER NOT NULL DEFAULT 0", []);
 
         conn.execute_batch(
             "CREATE VIRTUAL TABLE IF NOT EXISTS message_fts USING fts5(
@@ -2298,11 +2333,12 @@ fn matching_thread_on(
     let mut stmt = conn.prepare(
         "SELECT COALESCE(m.thread_id, m.aster_id), m.subject
          FROM message_thread_key k JOIN message_cache m ON m.aster_id = k.aster_id
-         WHERE k.msg_key = ?1 AND k.aster_id != ?2
+         WHERE k.msg_key = ?1 AND k.aster_id != ?2 AND COALESCE(m.thread_id, m.aster_id) != ?4
          LIMIT ?3",
     )?;
+    let own_thread = effective_thread_on(conn, aster_id)?.unwrap_or_else(|| aster_id.to_string());
     for key in keys {
-        let mut rows = stmt.query(rusqlite::params![key, aster_id, THREAD_CANDIDATE_LIMIT])?;
+        let mut rows = stmt.query(rusqlite::params![key, aster_id, THREAD_CANDIDATE_LIMIT, own_thread])?;
         while let Some(row) = rows.next()? {
             let candidate_subject: Option<String> = row.get(1)?;
             if crate::threading::base_subject(candidate_subject.as_deref().unwrap_or("")) == own_subject {
@@ -2331,6 +2367,37 @@ fn place_in_thread_on(
             record_jmap_changes_on(conn, "Thread", &[aster_id], "created")?;
         }
     }
+    Ok(())
+}
+
+fn rejoin_thread_on(conn: &Connection, aster_id: &str, keys: &[String]) -> rusqlite::Result<()> {
+    if keys.is_empty() {
+        return Ok(());
+    }
+    let row: Option<(Option<String>, String)> = conn
+        .query_row(
+            "SELECT subject, COALESCE(thread_id, aster_id) FROM message_cache WHERE aster_id = ?1",
+            [aster_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()?;
+    let Some((subject, own_thread)) = row else {
+        return Ok(());
+    };
+    let Some(target) = matching_thread_on(conn, aster_id, subject.as_deref(), keys)? else {
+        return Ok(());
+    };
+    let moved = conn
+        .prepare(
+            "UPDATE message_cache SET thread_id = ?2 WHERE thread_id = ?1 OR (aster_id = ?1 AND thread_id IS NULL)
+             RETURNING aster_id",
+        )?
+        .query_map(rusqlite::params![own_thread, target], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let moved: Vec<&str> = moved.iter().map(String::as_str).collect();
+    record_jmap_changes_on(conn, "Email", &moved, "updated")?;
+    record_jmap_changes_on(conn, "Thread", &[own_thread.as_str()], "destroyed")?;
+    record_jmap_changes_on(conn, "Thread", &[target.as_str()], "updated")?;
     Ok(())
 }
 
@@ -2739,6 +2806,10 @@ fn sanitize_fts_query(input: &str) -> String {
 
 impl Database {
 
+    pub(crate) fn clears(&self) -> u64 {
+        self.clears.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
     pub fn with_conn<F, R>(&self, f: F) -> Result<R, String>
     where
         F: FnOnce(&Connection) -> Result<R, rusqlite::Error>,
@@ -2853,7 +2924,28 @@ impl Database {
                 "UPDATE message_cache SET subject=?2 WHERE aster_id=?1",
                 rusqlite::params![aster_id, subject],
             )?;
-            Ok(())
+            let keys = refresh_thread_keys_on(conn, aster_id)?;
+            rejoin_thread_on(conn, aster_id, &keys)
+        })
+    }
+
+    pub fn note_server_thread(&self, aster_id: &str, token: &str) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT raw_headers FROM message_cache WHERE aster_id=?1", [aster_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let Some(serde_json::Value::Object(mut meta)) = raw.and_then(|raw| serde_json::from_str(&raw).ok()) else {
+                return Ok(false);
+            };
+            meta.insert(crate::threading::SERVER_THREAD_META_KEY.to_string(), token.into());
+            conn.execute(
+                "UPDATE message_cache SET raw_headers=?2 WHERE aster_id=?1",
+                rusqlite::params![aster_id, serde_json::Value::Object(meta).to_string()],
+            )?;
+            let keys = refresh_thread_keys_on(conn, aster_id)?;
+            rejoin_thread_on(conn, aster_id, &keys)?;
+            Ok(true)
         })
     }
 
@@ -4759,6 +4851,14 @@ impl Database {
         })
     }
 
+    pub fn message_ids_in_folder(&self, folder: &str) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT aster_id FROM message_cache WHERE folder = ?1")?;
+            let ids = stmt.query_map([folder], |r| r.get(0))?.collect();
+            ids
+        })
+    }
+
     pub fn relocate_folder_messages(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
         let ids = self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;
@@ -4895,7 +4995,7 @@ impl Database {
                  DELETE FROM account_unbound_opening;
                  DELETE FROM system_message;
                  DELETE FROM server_echo;
-                 DELETE FROM sync_state;",
+                 DELETE FROM sync_state WHERE key NOT IN ('cache_owner', 'cache_pairing');",
             )?;
             tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
             for ty in JMAP_STATE_TYPES {
@@ -4934,7 +5034,12 @@ impl Database {
                  DELETE FROM envelope_nonces;
                  DELETE FROM envelope_nonce_superseded;
                  DELETE FROM outbox;
-                 DELETE FROM pending_flag_push;",
+                 DELETE FROM pending_flag_push;
+                 DELETE FROM mcp_app;
+                 DELETE FROM mcp_block;
+                 DELETE FROM mcp_allowed;
+                 DELETE FROM mcp_activity;
+                 DELETE FROM mcp_setting; DELETE FROM mcp_scheduled;",
             )?;
             conn.execute_batch(history::HISTORY_CLEAR_SQL)?;
             Ok(())
@@ -5098,6 +5203,9 @@ pub struct OutboxRow {
     pub last_attempt_at: Option<i64>,
     pub last_error: Option<String>,
     pub status: String,
+    pub app_id: Option<String>,
+    pub needs_automatic: bool,
+    pub retried_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -5114,6 +5222,17 @@ impl Database {
         envelope_from: &str,
         envelope_to: &str,
     ) -> Result<i64, String> {
+        self.outbox_insert_for(raw_mime, envelope_from, envelope_to, None, false)
+    }
+
+    pub fn outbox_insert_for(
+        &self,
+        raw_mime: &[u8],
+        envelope_from: &str,
+        envelope_to: &str,
+        app_id: Option<&str>,
+        needs_automatic: bool,
+    ) -> Result<i64, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5121,9 +5240,9 @@ impl Database {
             .unwrap_or(0);
         self.with_conn(|conn| {
             conn.execute(
-                "INSERT INTO outbox (raw_mime, envelope_from, envelope_to, queued_at, attempts, status)
-                 VALUES (?1, ?2, ?3, ?4, 0, 'pending')",
-                rusqlite::params![raw_mime, envelope_from, envelope_to, now],
+                "INSERT INTO outbox (raw_mime, envelope_from, envelope_to, queued_at, attempts, status, app_id, needs_automatic)
+                 VALUES (?1, ?2, ?3, ?4, 0, 'pending', ?5, ?6)",
+                rusqlite::params![raw_mime, envelope_from, envelope_to, now, app_id, needs_automatic],
             )?;
             Ok(conn.last_insert_rowid())
         })
@@ -5143,7 +5262,7 @@ impl Database {
     pub fn outbox_list_pending(&self) -> Result<Vec<OutboxRow>, String> {
         self.with_conn(|conn| {
             let mut stmt = conn.prepare(
-                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status
+                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic, retried_at
                  FROM outbox
                  WHERE status IN ('pending','failed','sending')
                  ORDER BY queued_at ASC",
@@ -5159,6 +5278,9 @@ impl Database {
                     last_attempt_at: r.get(6)?,
                     last_error: r.get(7)?,
                     status: r.get(8)?,
+                    app_id: r.get(9)?,
+                    needs_automatic: r.get(10)?,
+                    retried_at: r.get(11)?,
                 })
             })?;
             let mut out = Vec::new();
@@ -5172,7 +5294,7 @@ impl Database {
     pub fn outbox_get(&self, id: i64) -> Result<Option<OutboxRow>, String> {
         self.with_conn(|conn| {
             conn.query_row(
-                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status
+                "SELECT id, raw_mime, envelope_from, envelope_to, queued_at, attempts, last_attempt_at, last_error, status, app_id, needs_automatic, retried_at
                  FROM outbox WHERE id = ?1",
                 [id],
                 |r| Ok(OutboxRow {
@@ -5185,6 +5307,9 @@ impl Database {
                     last_attempt_at: r.get(6)?,
                     last_error: r.get(7)?,
                     status: r.get(8)?,
+                    app_id: r.get(9)?,
+                    needs_automatic: r.get(10)?,
+                    retried_at: r.get(11)?,
                 }),
             )
             .map(Some)
@@ -5192,7 +5317,7 @@ impl Database {
         })
     }
 
-    pub fn outbox_mark_sending(&self, id: i64) -> Result<usize, String> {
+    pub fn outbox_mark_sending(&self, id: i64, retried_at: Option<i64>) -> Result<usize, String> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5200,8 +5325,9 @@ impl Database {
             .unwrap_or(0);
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE outbox SET status = 'sending', last_attempt_at = ?2 WHERE id = ?1 AND status IN ('pending', 'failed')",
-                rusqlite::params![id, now],
+                "UPDATE outbox SET retried_at = COALESCE(?3, retried_at), status = 'sending', last_attempt_at = ?2
+                 WHERE id = ?1 AND (status = 'pending' OR (status = 'failed' AND (?3 IS NOT NULL OR app_id IS NULL)))",
+                rusqlite::params![id, now, retried_at],
             )?;
             Ok(n)
         })
@@ -5216,8 +5342,8 @@ impl Database {
         let cutoff = now - older_than_secs;
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE outbox SET status = 'pending' WHERE status = 'sending' AND COALESCE(last_attempt_at, queued_at) <= ?1",
-                [cutoff],
+                "UPDATE outbox SET status = 'pending' WHERE status = 'sending' AND (COALESCE(last_attempt_at, queued_at) <= ?1 OR COALESCE(last_attempt_at, queued_at) > ?2)",
+                [cutoff, now],
             )?;
             Ok(n)
         })
@@ -5254,7 +5380,7 @@ impl Database {
         })
     }
 
-    pub fn outbox_bump_attempt(&self, id: i64, err: &str) -> Result<(), String> {
+    pub fn outbox_try_later(&self, id: i64, attempts: i64, err: &str) -> Result<(), String> {
         use std::time::{SystemTime, UNIX_EPOCH};
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -5263,8 +5389,8 @@ impl Database {
         let truncated: String = err.chars().take(512).collect();
         self.with_conn(|conn| {
             conn.execute(
-                "UPDATE outbox SET attempts = attempts + 1, last_attempt_at = ?2, last_error = ?3, status = 'pending' WHERE id = ?1",
-                rusqlite::params![id, now, truncated],
+                "UPDATE outbox SET attempts = ?4, last_attempt_at = ?2, last_error = ?3, status = 'pending' WHERE id = ?1",
+                rusqlite::params![id, now, truncated, attempts],
             )?;
             Ok(())
         })
@@ -5742,21 +5868,24 @@ impl Database {
         data_dir.join(PENDING_CLEAR_MARKER).exists()
     }
 
+    pub fn end_pending_clear(data_dir: &Path) -> Result<(), String> {
+        match std::fs::remove_file(data_dir.join(PENDING_CLEAR_MARKER)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e.to_string()),
+            _ => Ok(()),
+        }
+    }
+
     pub async fn clear_user_data_or_defer(&self, data_dir: &Path) -> Result<(), String> {
-        let marker = data_dir.join(PENDING_CLEAR_MARKER);
-        let marked = std::fs::write(&marker, b"").is_ok();
+        if let Err(e) = std::fs::write(data_dir.join(PENDING_CLEAR_MARKER), b"") {
+            tracing::warn!("the note about clearing user data was not saved: {}", e);
+        }
         let mut last_error = String::new();
         for attempt in 0..CLEAR_ATTEMPTS {
             if attempt > 0 {
                 tokio::time::sleep(CLEAR_RETRY_DELAY).await;
             }
             match self.clear_all_user_data() {
-                Ok(()) => {
-                    if marked {
-                        std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
-                    }
-                    return Ok(());
-                }
+                Ok(()) => return Self::end_pending_clear(data_dir),
                 Err(e) => last_error = e,
             }
         }
@@ -5764,18 +5893,17 @@ impl Database {
     }
 
     pub fn finish_pending_clear(&self, data_dir: &Path, device_linked: bool) -> Result<bool, String> {
-        let marker = data_dir.join(PENDING_CLEAR_MARKER);
-        if !marker.exists() {
+        if !Self::clear_pending(data_dir) {
             return Ok(false);
         }
         if device_linked {
-            if let Err(e) = std::fs::remove_file(&marker) {
+            if let Err(e) = Self::end_pending_clear(data_dir) {
                 tracing::warn!("could not remove the note of an earlier sign-out: {}", e);
             }
             return Ok(false);
         }
         self.clear_all_user_data()?;
-        std::fs::remove_file(&marker).map_err(|e| e.to_string())?;
+        Self::end_pending_clear(data_dir)?;
         Ok(true)
     }
 
@@ -5787,7 +5915,9 @@ impl Database {
             }
             tx.execute_batch(history::HISTORY_CLEAR_SQL)?;
             tx.execute_batch("INSERT INTO message_fts(message_fts) VALUES('optimize');")?;
-            tx.commit()
+            tx.commit()?;
+            self.clears.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            Ok(())
         });
         self.app_password_cache.clear();
         {
@@ -5964,6 +6094,31 @@ mod encryption_tests {
         let id = db.outbox_insert(b"raw", "from@x", "to@y").unwrap();
         assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "pending");
         assert_eq!(db.db_stats().unwrap().1, 1, "app passwords survive the repair");
+        assert!(quarantined_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn an_outbox_from_before_apps_keeps_its_mail() {
+        let dir = tempfile::tempdir().unwrap();
+        let key = [5u8; 32];
+        let older = OUTBOX_TABLE_SQL
+            .replace(",\n    app_id TEXT", "")
+            .replace(",\n    needs_automatic INTEGER NOT NULL DEFAULT 0", "")
+            .replace(",\n    retried_at INTEGER", "");
+        assert!(["app_id", "needs_automatic", "retried_at"].iter().all(|name| !older.contains(name)));
+        seed_foreign_schema(
+            dir.path(),
+            &key,
+            &format!("{older} INSERT INTO outbox (raw_mime, envelope_from, envelope_to, queued_at) VALUES (x'41', 'f', 't', 1);"),
+        );
+
+        let db = Database::open_with_key(dir.path(), &key).unwrap();
+        let rows = db.outbox_list_pending().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!((&rows[0].app_id, rows[0].needs_automatic), (&None, false));
+        let id = db.outbox_insert_for(b"raw", "from@x", "to@y", Some("app"), true).unwrap();
+        let row = db.outbox_get(id).unwrap().unwrap();
+        assert_eq!((row.app_id.as_deref(), row.needs_automatic), (Some("app"), true));
         assert!(quarantined_files(dir.path()).is_empty());
     }
 
@@ -7537,6 +7692,34 @@ mod db_tests {
         put_mail(&db, "reply", "Re: Lunch", Some(r#"{"message_id":"<r@x.test>","references":"<o@x.test> <b@x.test>"}"#));
         assert_eq!(thread_of(&db, "other"), "other");
         assert_eq!(thread_of(&db, "reply"), "orig");
+    }
+
+    #[test]
+    fn mail_apps_hear_about_messages_that_change_conversation() {
+        let (_d, db) = open_db();
+        let token = Some(r#"{"server_thread":"t1"}"#);
+        put_mail(&db, "sent", "Lunch", token);
+        put_mail(&db, "one", "", token);
+        put_mail(&db, "two", "", token);
+        assert_eq!(thread_of(&db, "two"), "one");
+        let emails = db.jmap_state_get("Email").unwrap();
+        let threads = db.jmap_state_get("Thread").unwrap();
+        db.update_cached_subject("one", "Re: Lunch").unwrap();
+        assert_eq!(thread_of(&db, "one"), "sent");
+        assert_eq!(thread_of(&db, "two"), "sent");
+        let changed = |ty: &str, since: i64| {
+            let mut entries: Vec<String> =
+                db.jmap_changes_since(ty, since).unwrap().0.iter().map(|entry| format!("{entry:?}")).collect();
+            entries.sort();
+            entries.join(" ")
+        };
+        let moved = changed("Email", emails);
+        assert!(moved.contains("one") && moved.contains("two") && !moved.contains("sent"), "{moved}");
+        let conversations = changed("Thread", threads);
+        assert!(conversations.contains("destroyed") && conversations.contains("sent"), "{conversations}");
+        let settled = (db.jmap_state_get("Email").unwrap(), db.jmap_state_get("Thread").unwrap());
+        db.update_cached_subject("one", "Re: Lunch").unwrap();
+        assert_eq!((db.jmap_state_get("Email").unwrap(), db.jmap_state_get("Thread").unwrap()), settled);
     }
 
     #[test]
@@ -9151,7 +9334,7 @@ mod db_tests {
         let failed = db.outbox_insert(b"c", "f", "t").unwrap();
         db.outbox_insert(b"d", "f", "t").unwrap();
         db.outbox_mark_sent(sent).unwrap();
-        db.outbox_mark_sending(sending).unwrap();
+        db.outbox_mark_sending(sending, None).unwrap();
         db.outbox_mark_failed(failed, "refused").unwrap();
         assert_eq!(db.outbox_pending_count().unwrap(), 3);
         assert_eq!(db.outbox_pending_count().unwrap(), db.outbox_list_pending().unwrap().len());
@@ -9161,9 +9344,9 @@ mod db_tests {
     fn outbox_mark_sending_transitions() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 1);
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 1);
         assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "sending");
-        assert_eq!(db.outbox_mark_sending(id).unwrap(), 0, "already sending cannot re-mark");
+        assert_eq!(db.outbox_mark_sending(id, None).unwrap(), 0, "already sending cannot re-mark");
     }
 
     #[test]
@@ -9183,11 +9366,11 @@ mod db_tests {
     }
 
     #[test]
-    fn outbox_bump_attempt_increments_and_requeues() {
+    fn outbox_try_later_records_the_attempt_and_requeues() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        db.outbox_mark_sending(id).unwrap();
-        db.outbox_bump_attempt(id, "retry").unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
+        db.outbox_try_later(id, 1, "retry").unwrap();
         let row = db.outbox_get(id).unwrap().unwrap();
         assert_eq!(row.attempts, 1);
         assert_eq!(row.status, "pending");
@@ -9198,9 +9381,25 @@ mod db_tests {
     fn outbox_reset_stale_sending_reclaims_row() {
         let (_d, db) = open_db();
         let id = db.outbox_insert(b"a", "f", "t").unwrap();
-        db.outbox_mark_sending(id).unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
         let n = db.outbox_reset_stale_sending(0).unwrap();
         assert_eq!(n, 1);
+        assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "pending");
+    }
+
+    #[test]
+    fn a_send_claimed_before_the_clock_moved_back_is_reclaimed() {
+        let (_d, db) = open_db();
+        let id = db.outbox_insert(b"a", "f", "t").unwrap();
+        db.outbox_mark_sending(id, None).unwrap();
+        db.with_conn(|conn| {
+            conn.execute(
+                "UPDATE outbox SET last_attempt_at = last_attempt_at + 86400, queued_at = queued_at + 86400",
+                [],
+            )
+        })
+        .unwrap();
+        assert_eq!(db.outbox_reset_stale_sending(600).unwrap(), 1);
         assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "pending");
     }
 

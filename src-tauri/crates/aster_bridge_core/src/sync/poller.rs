@@ -18,7 +18,7 @@
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, OnceLock};
 use std::sync::Mutex as StdMutex;
 use tokio::sync::{broadcast, mpsc, oneshot, RwLock};
@@ -39,6 +39,7 @@ use crate::db::{
 };
 use crate::error::BridgeError;
 use crate::jmap::state::StateChange;
+use crate::list_unsubscribe::UnsubscribeHeaders;
 
 mod history;
 pub mod on_demand;
@@ -306,15 +307,14 @@ fn manifest_entry_key(entry: &serde_json::Value) -> Option<String> {
 }
 
 fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Option<Vec<EnvelopeAttachment>> {
-    let mut listed: Vec<EnvelopeAttachment> = Vec::new();
+    let mut listed: BTreeMap<i64, EnvelopeAttachment> = BTreeMap::new();
     for entry in entries {
         if !entry.is_object() {
             return None;
         }
         let seq = manifest_entry_seq(entry)?;
         let key = manifest_entry_key(entry)?;
-        listed.retain(|a| a.seq != Some(seq));
-        listed.push(EnvelopeAttachment {
+        let parsed = EnvelopeAttachment {
             seq: Some(seq),
             filename: json_trimmed_string(entry, "filename"),
             content_type: normalize_content_type(json_trimmed_string(entry, "content_type")),
@@ -324,10 +324,10 @@ fn parse_attachment_manifest(entries: &[serde_json::Value]) -> Option<Vec<Envelo
             sha256: json_trimmed_string(entry, "sha256").map(|h| h.to_ascii_lowercase()),
             is_inline: Some(entry.get("is_inline").and_then(|x| x.as_bool()).unwrap_or(false)),
             from_manifest: true,
-        });
+        };
+        listed.insert(seq, parsed);
     }
-    listed.sort_by_key(|a| a.seq.unwrap_or(0));
-    Some(listed)
+    Some(listed.into_values().collect())
 }
 
 fn envelope_attachment_manifest(v: &serde_json::Value) -> Option<Vec<EnvelopeAttachment>> {
@@ -499,7 +499,7 @@ fn parse_envelope_attachments(v: &serde_json::Value) -> Vec<EnvelopeAttachment> 
     let Some(entries) = v.get("attachment_keys").and_then(|x| x.as_array()) else {
         return Vec::new();
     };
-    let mut seen_seq: Vec<i64> = Vec::new();
+    let mut seen_seq: HashSet<i64> = HashSet::new();
     let mut keyed: Vec<EnvelopeAttachment> = Vec::new();
     let mut unkeyed: Vec<EnvelopeAttachment> = Vec::new();
     for entry in entries {
@@ -518,10 +518,9 @@ fn parse_envelope_attachments(v: &serde_json::Value) -> Vec<EnvelopeAttachment> 
         };
         match seq {
             Some(s) => {
-                if seen_seq.contains(&s) {
+                if !seen_seq.insert(s) {
                     continue;
                 }
-                seen_seq.push(s);
                 keyed.push(parsed);
             }
             None => unkeyed.push(parsed),
@@ -799,6 +798,10 @@ fn envelope_body(parsed: &serde_json::Value) -> (Option<String>, bool) {
         .or_else(|| json_str(parsed, "body"))
         .or_else(|| json_str(parsed, "text"));
     (body, is_html)
+}
+
+fn envelope_plain_text(parsed: &serde_json::Value) -> Option<String> {
+    json_str(parsed, "body_text").or_else(|| json_str(parsed, "text_body"))
 }
 
 fn sender_verdict_outdated(meta: &serde_json::Map<String, serde_json::Value>) -> bool {
@@ -1697,17 +1700,39 @@ fn cached_shortcut(
     }
 }
 
+fn learn_server_thread(db: &Database, state: Option<&CachedSyncState>, item: &MailItem) -> bool {
+    let Some(token) = item.thread_token.as_deref().and_then(crate::threading::usable_server_thread) else {
+        return false;
+    };
+    let Some(raw) = state.and_then(|state| state.raw_headers.as_deref()) else {
+        return false;
+    };
+    let Ok(serde_json::Value::Object(meta)) = serde_json::from_str(raw) else {
+        return false;
+    };
+    let known = meta.get(crate::threading::SERVER_THREAD_META_KEY).and_then(|v| v.as_str());
+    if known.map(str::trim) == Some(token) {
+        return false;
+    }
+    db.note_server_thread(&item.id, token).unwrap_or_else(|error| {
+        tracing::warn!("a conversation could not be updated: {error}");
+        false
+    })
+}
+
 struct PreparedMessage {
     subject: Option<String>,
     sender: Option<String>,
     recipients: Option<String>,
     date: Option<String>,
     body_text: Option<String>,
+    plain_text: Option<String>,
     is_html: bool,
     message_id: Option<String>,
     in_reply_to: Option<String>,
     references: Option<String>,
     addresses: EnvelopeAddresses,
+    unsubscribe: UnsubscribeHeaders,
     attachments: Vec<EnvelopeAttachment>,
     expected_attachments: usize,
     unencrypted: bool,
@@ -1881,6 +1906,7 @@ fn prepare_mail_item(
         body_text = Some(RATCHET_PLACEHOLDER.to_string());
         is_html = false;
     }
+    let mut plain_text = envelope_plain_text(&parsed);
     let mut decrypted_parts = Vec::new();
     let opened = body_text
         .as_deref()
@@ -1891,6 +1917,7 @@ fn prepare_mail_item(
     let sender_unverified =
         !is_ratchet_envelope && sender_needs_notice(db, origin, &sender_address, opened.as_ref());
     if let Some(opened) = opened {
+        plain_text = opened.text.clone();
         let (body, html) = opened.body().unwrap_or_default();
         body_text = Some(body);
         is_html = html;
@@ -1920,6 +1947,7 @@ fn prepare_mail_item(
         expected_attachments = decrypted_parts.len();
     }
     let attachments_unlisted = attachments_need_a_listing(origin_kind, &attachments, expected_attachments);
+    let plain_text = plain_text.filter(|text| is_html && crate::message_render::is_usable_plain_text(text));
     const MAX_CACHED_BODY_BYTES: usize = 5 * 1024 * 1024;
     if let Some(b) = body_text.as_mut() {
         if b.len() > MAX_CACHED_BODY_BYTES {
@@ -1939,17 +1967,20 @@ fn prepare_mail_item(
     let references = json_str(&parsed, "references")
         .or_else(|| envelope_header(&parsed, "references"));
     let addresses = EnvelopeAddresses::from_envelope(&parsed);
+    let unsubscribe = UnsubscribeHeaders::from_envelope(&parsed);
     Prepared::Ready(PreparedMessage {
         subject,
         sender,
         recipients,
         date,
         body_text,
+        plain_text,
         is_html,
         message_id,
         in_reply_to,
         references,
         addresses,
+        unsubscribe,
         attachments,
         expected_attachments,
         unencrypted,
@@ -2238,7 +2269,14 @@ fn commit_prepared(
     if let Some(ref value) = prepared.references {
         raw_headers_map.insert("references".to_string(), serde_json::json!(value));
     }
+    if let Some(token) = item.thread_token.as_deref().filter(|token| !token.is_empty()) {
+        raw_headers_map.insert(
+            crate::threading::SERVER_THREAD_META_KEY.to_string(),
+            serde_json::json!(token),
+        );
+    }
     prepared.addresses.write_to(&mut raw_headers_map);
+    prepared.unsubscribe.write_to(&mut raw_headers_map);
     if prepared.unencrypted {
         raw_headers_map.insert(
             crate::message_render::NOT_END_TO_END_ENCRYPTED_FLAG.to_string(),
@@ -2269,6 +2307,11 @@ fn commit_prepared(
             && (crate::message_render::has_listed_attachments(&raw_headers_meta) || prepared.expected_attachments > 0))
     {
         raw_headers_meta[crate::message_render::ATTACHMENTS_UNVERIFIED_FLAG] = serde_json::json!(true);
+    }
+    if let Some(plain_text) = prepared.plain_text.as_ref() {
+        if !crate::message_render::trust_notice(&raw_headers_meta).is_empty() {
+            raw_headers_meta[crate::message_render::PLAIN_TEXT_META_KEY] = serde_json::json!(plain_text);
+        }
     }
     let raw_headers_meta = raw_headers_meta.to_string();
     let bare_message_id = prepared
@@ -3793,6 +3836,42 @@ fn clear_sealed_retry(aster_id: &str) {
     }
 }
 
+const IDENTITY_REFRESH_GAP: std::time::Duration = std::time::Duration::from_secs(600);
+const IDENTITY_REFRESH_GAP_FOR_NEW_MAIL: std::time::Duration = std::time::Duration::from_secs(60);
+
+static SEEN_ADDRESSES: OnceLock<StdMutex<HashMap<uuid::Uuid, HashSet<String>>>> = OnceLock::new();
+
+fn is_newly_sealed(aster_id: &str) -> bool {
+    let Ok(state) = sealed_retry_state().lock() else {
+        return false;
+    };
+    state.get(aster_id).is_none_or(|(attempts, _)| *attempts <= 1)
+}
+
+fn sealed_ids(db: &Database) -> Vec<String> {
+    db.list_ids_with_body(RATCHET_PLACEHOLDER, SEALED_RETRY_SCAN_LIMIT).unwrap_or_default()
+}
+
+async fn refresh_addresses_if_due(session: &Arc<RwLock<Session>>, client: &Arc<ApiClient>, db: &Database) {
+    let has_new_sealed_mail = sealed_ids(db).iter().any(|id| is_valid_item_id(id) && is_newly_sealed(id));
+    let gap = match has_new_sealed_mail {
+        true => IDENTITY_REFRESH_GAP_FOR_NEW_MAIL,
+        false => IDENTITY_REFRESH_GAP,
+    };
+    crate::auth::session::refresh_send_identities_if_older_than(session, client, gap).await;
+}
+
+fn has_new_address(user_id: uuid::Uuid, addresses: &[&str]) -> bool {
+    let now: HashSet<String> = addresses.iter().map(|address| address.to_lowercase()).collect();
+    let state = SEEN_ADDRESSES.get_or_init(|| StdMutex::new(HashMap::new()));
+    let Ok(mut seen) = state.lock() else {
+        return false;
+    };
+    let is_new = seen.get(&user_id).is_some_and(|before| !now.is_subset(before));
+    seen.insert(user_id, now);
+    is_new
+}
+
 fn db_body_is_placeholder(db: &Database, aster_id: &str) -> bool {
     matches!(
         db.get_cached_message(aster_id),
@@ -3900,6 +3979,7 @@ fn store_unsealed_message(
         "is_html".to_string(),
         serde_json::json!(looks_like_html(&bundle.body)),
     );
+    meta_map.remove(crate::message_render::PLAIN_TEXT_META_KEY);
     meta_map
         .entry("message_id".to_string())
         .or_insert(serde_json::Value::Null);
@@ -4368,12 +4448,27 @@ pub(crate) fn record_mailbox_diff(
     !(created.is_empty() && updated.is_empty() && destroyed.is_empty())
 }
 
+fn remove_mail_in_locked_folders(
+    db: &Database,
+    defs: &[crate::api_client::FolderDefinition],
+) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    for def in defs.iter().filter(|def| def.is_password_protected && !def.label_token.is_empty()) {
+        for id in db.message_ids_in_folder(&crate::folders::folder_label(&def.label_token))? {
+            db.delete_message_by_aster_id(&id)?;
+            removed.push(id);
+        }
+    }
+    Ok(removed)
+}
+
 async fn sync_custom_folders(
     db: &Database,
     client: &ApiClient,
     access_token: &str,
     identity_key: Option<&str>,
     previous_keys: &[String],
+    removed: &mut Vec<String>,
 ) -> Result<bool, String> {
     let Some(identity_key) = identity_key else {
         return Ok(false);
@@ -4382,6 +4477,7 @@ async fn sync_custom_folders(
         .list_folders(access_token)
         .await
         .map_err(|e| format!("failed to sync folders: {}", e))?;
+    removed.extend(remove_mail_in_locked_folders(db, &defs)?);
     let folders = folders_from_definitions(&defs, identity_key, previous_keys);
     let before = db.list_custom_folders()?;
     if !db.replace_custom_folders(&folders)? {
@@ -4449,6 +4545,29 @@ fn server_tags_differ(
     wanted.dedup();
     let current = cached.get(&item.id).map(|tokens| tokens.as_slice()).unwrap_or(&[]);
     (current != wanted.as_slice()).then_some(wanted)
+}
+
+struct LabelSync<'a> {
+    writes_at_start: u64,
+    known: &'a HashSet<String>,
+    cached: &'a HashMap<String, Vec<String>>,
+}
+
+impl LabelSync<'_> {
+    fn store(&self, db: &Database, item: &MailItem, is_new: bool) -> Result<bool, String> {
+        let is_settled = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst) == self.writes_at_start;
+        if !is_new && !is_settled {
+            return Ok(false);
+        }
+        let Some(wanted) = server_tags_differ(item, self.known, self.cached) else {
+            return Ok(false);
+        };
+        let stored = db.set_message_tags(&item.id, &wanted);
+        if is_new {
+            return stored;
+        }
+        Ok(stored.unwrap_or(false))
+    }
 }
 
 fn custom_folder_of(item: &MailItem, known: &HashSet<String>) -> Option<String> {
@@ -4617,12 +4736,13 @@ async fn run_sync_pass(
     let indexing_history = history::is_enabled(db);
     let mut listing_totals: Vec<(String, usize)> = Vec::new();
 
-    let (access_token, account_id, passphrase, identity_key, previous_keys, our_email, ratchet_keys, inbound_keys, recovery, identities) = {
+    refresh_addresses_if_due(session, client, db).await;
+    let (access_token, user_id, passphrase, identity_key, previous_keys, our_email, ratchet_keys, inbound_keys, recovery, identities) = {
         let s = session.read().await;
         crate::crypto::internal_send::note_aster_sender_scope(db, &s);
         (
             s.access_token.clone(),
-            s.user_id.to_string(),
+            s.user_id,
             Zeroizing::new(s.vault_passphrase.clone()),
             s.identity_key.clone(),
             s.previous_keys.clone(),
@@ -4633,6 +4753,7 @@ async fn run_sync_pass(
             s.send_identities.clone(),
         )
     };
+    let account_id = user_id.to_string();
     refresh_external_key_if_due(session, client).await;
     let external_key = session.read().await.external_pgp_key.clone();
     let sync_keys = recovery.sync_keys();
@@ -4658,10 +4779,23 @@ async fn run_sync_pass(
 
     backfill_missing_message_ids(db);
     sweep_account_unbound_openings(db);
+    if has_new_address(user_id, &aliases) {
+        sealed_ids(db).iter().for_each(|id| clear_sealed_retry(id));
+    }
 
     updated_ids.extend(retry_sealed_messages(db, &ratchet_ctx).await);
 
-    match sync_custom_folders(db, client, &access_token, identity_key.as_deref(), &previous_keys).await {
+    let mut destroyed_ids: Vec<String> = Vec::new();
+    match sync_custom_folders(
+        db,
+        client,
+        &access_token,
+        identity_key.as_deref(),
+        &previous_keys,
+        &mut destroyed_ids,
+    )
+    .await
+    {
         Ok(changed) => mailboxes_changed = changed,
         Err(msg) => {
             rate_limited = is_rate_limit_message(&msg);
@@ -4675,7 +4809,6 @@ async fn run_sync_pass(
     let custom_folders = db.list_custom_folders().unwrap_or_default();
     let known_tokens: HashSet<String> = custom_folders.iter().map(|f| f.label_token.clone()).collect();
 
-    let tag_writes_at_start = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst);
     if !rate_limited {
         match sync_custom_tags(db, client, &access_token, identity_key.as_deref(), &previous_keys).await {
             Ok(affected) => {
@@ -4689,6 +4822,7 @@ async fn run_sync_pass(
             Err(msg) => tracing::warn!("{}", msg),
         }
     }
+    let tag_writes_at_start = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst);
     let known_tags: HashSet<String> = db
         .list_custom_tags()
         .unwrap_or_default()
@@ -4775,22 +4909,29 @@ async fn run_sync_pass(
                     for id in &page_ids {
                         *id_counts.entry(id).or_default() += 1;
                     }
-                    let snapshot = db.cached_sync_states(&page_ids).unwrap_or_default();
+                    let snapshot = db.cached_sync_states(&page_ids);
+                    let knows_cached = snapshot.is_ok();
+                    let snapshot = snapshot.unwrap_or_default();
                     let owned_ids: Vec<String> = page_ids.iter().map(|id| id.to_string()).collect();
                     let tag_snapshot = db.message_tags(&owned_ids).unwrap_or_default();
+                    let labels = LabelSync {
+                        writes_at_start: tag_writes_at_start,
+                        known: &known_tags,
+                        cached: &tag_snapshot,
+                    };
                     let mut flag_updates: Vec<(&MailItem, i64, i64)> = Vec::new();
                     note_system_messages(db, &resp.items);
                     for item in &resp.items {
                         seen_ids.insert(item.id.clone());
                         listed_ids.push(item.id.clone());
-                        if is_valid_item_id(&item.id)
-                            && db.tag_writes.load(std::sync::atomic::Ordering::SeqCst) == tag_writes_at_start
-                        {
-                            if let Some(wanted) = server_tags_differ(item, &known_tags, &tag_snapshot) {
-                                if db.set_message_tags(&item.id, &wanted).unwrap_or(false)
-                                    && snapshot.contains_key(&item.id)
-                                {
-                                    updated_ids.push(item.id.clone());
+                        if is_valid_item_id(&item.id) {
+                            let is_cached = snapshot.contains_key(&item.id);
+                            match labels.store(db, item, knows_cached && !is_cached) {
+                                Ok(changed) if changed && is_cached => updated_ids.push(item.id.clone()),
+                                Ok(_) => {}
+                                Err(error) => {
+                                    tracing::warn!("labels of a new message could not be stored: {error}");
+                                    continue;
                                 }
                             }
                         }
@@ -4806,6 +4947,7 @@ async fn run_sync_pass(
                         }
                         if id_counts.get(item.id.as_str()) == Some(&1) {
                             let state = snapshot.get(&item.id);
+                            learn_server_thread(db, state, item);
                             match cached_shortcut(state, &item_folder, item) {
                                 Some(CachedShortcut::Unchanged) => continue,
                                 Some(CachedShortcut::FlagsOnly(flags)) => {
@@ -5171,7 +5313,6 @@ async fn run_sync_pass(
     };
     let unlisted_web_drafts: HashSet<String> = unlisted_web_drafts.into_iter().collect();
 
-    let mut destroyed_ids: Vec<String> = Vec::new();
     if deep && all_folders_complete && last_err.is_none() {
         if let Ok(local) = db.list_all_cached_id_folder_dates() {
             for (id, folder, _) in local {
@@ -5499,6 +5640,44 @@ mod tests {
         item.encrypted_envelope = STANDARD.encode(envelope.to_string());
         item.envelope_nonce = String::new();
         item
+    }
+
+    fn labeled_item(id: &str) -> MailItem {
+        let mut item = unencrypted_item(id, &serde_json::json!({"subject": "s"}));
+        item.tag_tokens = Some(vec!["private".to_string()]);
+        item
+    }
+
+    fn labels_after_a_change_elsewhere(db: &Database, is_new: bool) -> Result<bool, String> {
+        let known = HashSet::from(["private".to_string()]);
+        let labels = LabelSync {
+            writes_at_start: db.tag_writes.load(std::sync::atomic::Ordering::SeqCst),
+            known: &known,
+            cached: &HashMap::new(),
+        };
+        db.tag_writes.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        labels.store(db, &labeled_item("m1"), is_new)
+    }
+
+    #[test]
+    fn a_new_message_gets_its_labels_while_other_labels_change() {
+        let (_dir, db) = temp_db();
+        assert_eq!(labels_after_a_change_elsewhere(&db, true), Ok(true));
+        assert_eq!(db.message_tags(&["m1".to_string()]).unwrap()["m1"], ["private"]);
+    }
+
+    #[test]
+    fn a_known_message_keeps_its_labels_while_labels_change() {
+        let (_dir, db) = temp_db();
+        assert_eq!(labels_after_a_change_elsewhere(&db, false), Ok(false));
+        assert!(db.message_tags(&["m1".to_string()]).unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_new_message_whose_labels_cannot_be_kept_is_reported() {
+        let (_dir, db) = temp_db();
+        db.with_conn(|conn| conn.execute("DROP TABLE message_tag", [])).unwrap();
+        assert!(labels_after_a_change_elsewhere(&db, true).is_err());
     }
 
     #[test]
@@ -5982,6 +6161,152 @@ mod tests {
         let raw = cached.raw_headers.unwrap();
         assert!(raw.contains("\"is_html\":true"));
         assert!(raw.contains("mid-1@test"));
+    }
+
+    #[test]
+    fn mail_between_aster_accounts_is_threaded_by_the_servers_conversation() {
+        for original_first in [true, false] {
+            let (_dir, db) = temp_db();
+            let item = |id: &str, subject: &str, token: Option<&str>| {
+                let mut item = item_with_envelope(
+                    id,
+                    &serde_json::json!({
+                        "subject": subject,
+                        "from": {"name": "A", "email": "a@aster.me"},
+                        "to": ["b@astermail.org"],
+                        "date": "Wed, 21 May 2026 10:00:00 +0000",
+                        "body_text": "hi",
+                    }),
+                );
+                item.thread_token = token.map(str::to_string);
+                item
+            };
+            let original = item("orig", "Lunch on Friday", Some("Tok+A=="));
+            let reply = item("reply", "Re: Lunch on Friday", Some("Tok+A=="));
+            let others = [
+                item("other_subject", "Budget", Some("Tok+A==")),
+                item("other_case", "Lunch on Friday", Some("tok+a==")),
+                item("empty", "Lunch on Friday", Some("")),
+                item("none", "Lunch on Friday", None),
+            ];
+            let first = if original_first { [&original, &reply] } else { [&reply, &original] };
+            for item in first.into_iter().chain(&others) {
+                assert!(cache_mail_item(&db, "inbox", item, b"pass", IK, &[], &[]).was_new);
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            assert_eq!(thread("orig"), thread("reply"), "original first: {}", original_first);
+            for other in &others {
+                assert_eq!(thread(&other.id), other.id);
+            }
+        }
+    }
+
+    #[test]
+    fn a_reply_joins_the_sent_mail_it_answers_by_the_servers_conversation() {
+        let mut wrong = Vec::new();
+        for (name, reply_first, token_later) in
+            [("sent first", false, false), ("reply first", true, false), ("token later", false, true), ("both", true, true)]
+        {
+            let (_dir, db) = temp_db();
+            let item = |id: &str, kind: &str, subject: &str, from: &str, to: &str| {
+                let mut item = item_with_envelope(
+                    id,
+                    &serde_json::json!({
+                        "subject": subject,
+                        "from": {"name": "", "email": from},
+                        "to": [to],
+                        "date": "Wed, 21 May 2026 10:00:00 +0000",
+                        "body_text": "hi",
+                    }),
+                );
+                item.item_type = kind.to_string();
+                item.thread_token = Some("Tok+A==".to_string());
+                item
+            };
+            let sent = item("sent", "sent", "Lunch", "a@aster.me", "b@astermail.org");
+            let reply = item("reply", "received", "Re: Lunch", "b@astermail.org", "a@aster.me");
+            let store = |folder: &str, item: &MailItem| {
+                cache_mail_item(&db, folder, item, b"pass", IK, &[], &[]);
+                db.assign_uid_if_missing(folder, &item.id).unwrap();
+            };
+            if reply_first {
+                store("inbox", &reply);
+            }
+            if token_later {
+                store("sent", &MailItem { thread_token: None, ..sent.clone() });
+            } else {
+                store("sent", &sent);
+            }
+            if !reply_first {
+                store("inbox", &reply);
+            }
+            if token_later {
+                let state = |db: &Database| db.cached_sync_states(&["sent"]).unwrap().remove("sent");
+                if !learn_server_thread(&db, state(&db).as_ref(), &sent) {
+                    wrong.push(format!("{name}: skipped"));
+                }
+                if learn_server_thread(&db, state(&db).as_ref(), &sent) {
+                    wrong.push(format!("{name}: repeated"));
+                }
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            if thread("sent") != thread("reply") {
+                wrong.push(format!("{name}: apart"));
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
+    }
+
+    #[test]
+    fn an_opened_reply_joins_the_conversation_it_belongs_to() {
+        let mut wrong = Vec::new();
+        for (name, order, opened, subject, together) in [
+            ("sent first", vec!["sent", "one"], vec!["one"], "Re: Lunch", true),
+            ("reply first", vec!["one", "sent"], vec!["one"], "Re: Lunch", true),
+            ("two replies", vec!["sent", "one", "two"], vec!["one"], "Re: Lunch", true),
+            ("second opened", vec!["sent", "one", "two"], vec!["two"], "Re: Lunch", true),
+            ("opened twice", vec!["sent", "one"], vec!["one", "one"], "Re: Lunch", true),
+            ("another subject", vec!["sent", "one"], vec!["one"], "Budget", false),
+        ] {
+            let (_dir, db) = temp_db();
+            for id in &order {
+                let (folder, envelope) = if *id == "sent" {
+                    ("sent", serde_json::json!({"subject": "Lunch", "body_text": "hi"}))
+                } else {
+                    ("inbox", serde_json::json!({"type": "double_ratchet_v2", "body_text": "sealed"}))
+                };
+                let mut item = item_with_envelope(id, &envelope);
+                item.thread_token = Some("Tok+A==".to_string());
+                assert!(cache_mail_item(&db, folder, &item, b"pass", IK, &[], &[]).was_new);
+            }
+            for id in opened {
+                let bundle = crate::crypto::ratchet_recovery::SubjectBundle {
+                    subject: Some(subject.to_string()),
+                    body: "opened".to_string(),
+                    sender_unverified: false,
+                    sender_held: false,
+                    attachment_manifest: None,
+                    details: None,
+                };
+                assert!(store_unsealed_message(&db, id, &bundle));
+            }
+            let thread = |id: &str| {
+                let msg = db.get_cached_message(id).unwrap().unwrap();
+                msg.thread_id.unwrap_or(msg.aster_id)
+            };
+            for id in &order {
+                if (thread(id) == thread("sent")) != (together || *id == "sent") {
+                    wrong.push(format!("{name}: {id}"));
+                }
+            }
+        }
+        assert_eq!(wrong, Vec::<String>::new());
     }
 
     #[test]
@@ -7086,6 +7411,34 @@ mod tests {
         let rendered = crate::message_render::render_text(&cached, &[]);
         assert!(rendered.contains("text/html"), "{rendered}");
         assert!(crate::message_render::trust_notice(&cached_meta(&db, "html-outside")).is_empty());
+    }
+
+    #[test]
+    fn notice_text_comes_from_the_plain_part_of_a_synced_message() {
+        let (_dir, db) = temp_db();
+        hosted_scope(&db);
+        let owner = aster_crypto::generate_keypair("Me", "me@astermail.org").unwrap();
+        let owner_armored = owner.to_armored().unwrap();
+        for (id, text, expected) in [
+            ("with-plain", Some("own words"), "own words"),
+            ("html-only", None, "hello (https://b.example)"),
+        ] {
+            let mut json = serde_json::json!({
+                "from": "carol@astermail.org",
+                "subject": "s",
+                "body_html": "<style>p{}</style><p><a href=\"https://b.example\">hello</a></p>",
+            });
+            if let Some(text) = text {
+                json["body_text"] = serde_json::json!(text);
+            }
+            let sealed = aster_crypto::encrypt_message(json.to_string().as_bytes(), &[&owner.public_key()]).unwrap();
+            assert!(cache_mail_item(&db, "inbox", &pgp_item(id, sealed), b"pass", Some(&owner_armored), &[], &[]).was_new);
+            let notice = crate::message_render::trust_notice(&cached_meta(&db, id));
+            assert!(!notice.is_empty(), "{id}");
+            let cached = db.get_cached_message(id).unwrap().unwrap();
+            let rendered = crate::message_render::render(&cached, &[], true);
+            assert_eq!(rendered.body(), format!("{notice}{expected}"), "{id}");
+        }
     }
 
     #[test]
@@ -11178,6 +11531,60 @@ mod tests {
         assert_eq!(db.get_cached_message("msg-legacy-cc").unwrap().unwrap().imap_uid, cached.imap_uid);
     }
 
+    fn cached_unsubscribe(id: &str, headers: &[(&str, &str)]) -> serde_json::Value {
+        let (_dir, db) = temp_db();
+        let headers: Vec<_> =
+            headers.iter().map(|(name, value)| serde_json::json!({"name": name, "value": value})).collect();
+        let json = serde_json::json!({"subject": "s", "body_text": "b", "raw_headers": headers});
+        cache_mail_item(&db, "inbox", &item_with_envelope(id, &json), b"pass", IK, &[], &[]);
+        let raw = db.get_cached_message(id).unwrap().unwrap().raw_headers.unwrap();
+        serde_json::from_str::<serde_json::Value>(&raw).unwrap()["unsubscribe"].clone()
+    }
+
+    #[test]
+    fn the_unsubscribe_headers_are_kept() {
+        let one_click = [
+            ("list-unsubscribe", " <https://news.shop.test/u?t=1> "),
+            ("List-Unsubscribe-Post", "List-Unsubscribe=One-Click"),
+            ("Authentication-Results", "mx.astermail.org; dkim=pass; spf=fail; dmarc=pass"),
+        ];
+        assert_eq!(
+            cached_unsubscribe("msg-list-1", &one_click),
+            serde_json::json!({"list": "<https://news.shop.test/u?t=1>", "post": "List-Unsubscribe=One-Click"})
+        );
+        assert_eq!(cached_unsubscribe("msg-list-2", &[]), serde_json::json!({}));
+    }
+
+    #[test]
+    fn repeated_or_oversized_unsubscribe_headers_are_not_kept() {
+        let link = ("List-Unsubscribe", "<https://news.shop.test/u>");
+        let long = format!("<https://news.shop.test/{}>", "a".repeat(5000));
+        for headers in [
+            vec![link, link],
+            vec![("List-Unsubscribe", long.as_str())],
+            vec![("List-Unsubscribe", "<mailto:a@shop.test>\r\nBcc: b@shop.test")],
+        ] {
+            assert_eq!(cached_unsubscribe("msg-list-3", &headers), serde_json::json!({"is_unclear": true}));
+        }
+    }
+
+    #[test]
+    fn only_our_own_server_can_report_failed_checks() {
+        let failed = serde_json::json!({"failed_checks": true});
+        for (results, expected) in [
+            ("mx.astermail.org; dkim=pass; spf=pass; dmarc=fail", failed.clone()),
+            ("mx.astermail.org 1; dkim=none, spf=softfail", failed),
+            ("mx.shop.test; dmarc=fail", serde_json::json!({})),
+        ] {
+            assert_eq!(cached_unsubscribe("msg-list-4", &[("Authentication-Results", results)]), expected, "{results}");
+        }
+        let first_wins = [
+            ("Authentication-Results", "mx.astermail.org; dmarc=pass"),
+            ("Authentication-Results", "mx.astermail.org; dmarc=fail"),
+        ];
+        assert_eq!(cached_unsubscribe("msg-list-5", &first_wins), serde_json::json!({}));
+    }
+
     #[test]
     fn a_cached_message_with_no_addresses_keeps_its_uid() {
         let (_dir, db) = temp_db();
@@ -11260,6 +11667,117 @@ mod tests {
             let _ = axum::serve(listener, with_empty_drafts(app)).await;
         });
         format!("http://127.0.0.1:{}", port)
+    }
+
+    const ALIAS_KEY: [u8; 32] = [5u8; 32];
+
+    #[derive(Default)]
+    struct AddressBook {
+        aliases: StdMutex<Vec<serde_json::Value>>,
+        opened: std::sync::atomic::AtomicUsize,
+    }
+
+    impl AddressBook {
+        fn add(&self, local_part: &str) {
+            let (sealed, nonce) = crate::crypto::alias::encrypt_alias_note(&ALIAS_KEY, local_part).unwrap();
+            self.aliases.lock().unwrap().push(serde_json::json!({
+                "id": local_part,
+                "encrypted_local_part": sealed,
+                "local_part_nonce": nonce,
+                "alias_address_hash": local_part,
+                "domain": "aster.test",
+                "is_enabled": true,
+                "is_random": false,
+            }));
+        }
+
+        fn opened(&self) -> usize {
+            self.opened.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    async fn serve_address_book(book: Arc<AddressBook>) -> Arc<ApiClient> {
+        use axum::{http::StatusCode, routing::get, Json, Router};
+        let (list, opened) = (book.clone(), book);
+        let app = Router::new()
+            .route(
+                "/addresses/v1/aliases",
+                get(move || {
+                    let aliases = list.aliases.lock().unwrap().clone();
+                    async move { Json(serde_json::json!({"aliases": aliases, "has_more": false})) }
+                }),
+            )
+            .route(
+                "/bridge/v1/messages/:id",
+                get(move || {
+                    opened.opened.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    async { StatusCode::NOT_FOUND }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, with_empty_drafts(app)).await;
+        });
+        Arc::new(ApiClient::new_with_base_url(&base))
+    }
+
+    async fn session_with_alias_key() -> Arc<RwLock<crate::auth::session::Session>> {
+        let session = mock_session();
+        session.write().await.ratchet_recovery.storage_keys = vec![Zeroizing::new(ALIAS_KEY)];
+        session
+    }
+
+    fn cache_unopened(db: &Database, id: &str) {
+        db.upsert_cached_message(
+            id,
+            "INBOX",
+            Some(""),
+            Some("alice@astermail.org"),
+            Some("fresh@aster.test"),
+            None,
+            1,
+            Some(RATCHET_PLACEHOLDER),
+            Some("{\"is_html\":false,\"message_id\":\"<m@x>\"}"),
+        )
+        .unwrap();
+    }
+
+    #[tokio::test]
+    async fn sync_notices_an_alias_created_while_bridge_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        let book = Arc::new(AddressBook::default());
+        book.add("fresh");
+        let client = serve_address_book(book).await;
+        let session = session_with_alias_key().await;
+
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+
+        let known: Vec<String> =
+            session.read().await.send_identities.iter().map(|one| one.address.clone()).collect();
+        assert_eq!(known, ["tester@aster.test", "fresh@aster.test"]);
+    }
+
+    #[tokio::test]
+    async fn a_new_address_gives_unopened_mail_another_try() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        let book = Arc::new(AddressBook::default());
+        let client = serve_address_book(book.clone()).await;
+        let session = session_with_alias_key().await;
+        cache_unopened(&db, &uuid::Uuid::new_v4().to_string());
+
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+        let first = book.opened();
+        assert_eq!(first, 1);
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+        assert_eq!(book.opened(), first, "nothing changed, so the wait stays");
+
+        book.add("fresh");
+        crate::auth::session::refresh_send_identities(&session, &client).await;
+        let _ = run_sync_pass(&session, &client, &db, None, false).await;
+        assert_eq!(book.opened(), first + 1);
     }
 
     fn server_item_json(id: &str, subject: &str) -> serde_json::Value {
@@ -11462,6 +11980,51 @@ mod tests {
             .expect("Reports mailbox");
         let work = mailboxes.iter().find(|m| m.name == "Work").expect("Work mailbox");
         assert_eq!(reports.parent_id.as_deref(), Some(work.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn saved_mail_leaves_with_a_folder_that_gets_a_password() {
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        let session = mock_session_with_identity_key("test-ik");
+        let labels = vec![
+            label_json("srv-w", "tok_w", "Work", None),
+            label_json("srv-r", "tok_r", "Reports", None),
+        ];
+        let base = spawn_mock_server_with_folders(
+            labels.clone(),
+            vec![
+                ("tok_w", server_item_json("in-work", "work mail")),
+                ("tok_r", server_item_json("in-reports", "quarterly report")),
+            ],
+        )
+        .await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        run_sync_pass(&session, &client, &db, None, true).await.unwrap();
+        assert!(db.get_cached_message("in-work").unwrap().is_some());
+
+        let mut locked = labels;
+        locked[0]["is_password_protected"] = serde_json::json!(true);
+        let base = spawn_mock_server_with_folders(
+            locked,
+            vec![("tok_r", server_item_json("in-reports", "quarterly report"))],
+        )
+        .await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        run_sync_pass(&session, &client, &db, None, false).await.unwrap();
+
+        assert!(db.get_cached_message("in-work").unwrap().is_none());
+        assert!(db.get_cached_message("in-reports").unwrap().is_some());
+        let destroyed: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM jmap_change_log WHERE type = 'Email' AND op = 'destroyed' AND object_id = 'in-work'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(destroyed, 1);
     }
 
     #[tokio::test]
@@ -12858,6 +13421,42 @@ mod tests {
         );
     }
 
+    #[test]
+    fn long_attachment_lists_are_indexed_promptly() {
+        const ENTRIES: i64 = 60_000;
+        let entries: Vec<serde_json::Value> = (0..ENTRIES)
+            .rev()
+            .map(|seq| serde_json::json!({"seq": seq, "key": "k"}))
+            .collect();
+        for field in [crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD, "attachment_keys"] {
+            let mut envelope = serde_json::Map::new();
+            envelope.insert(field.to_string(), serde_json::Value::Array(entries.clone()));
+            let envelope = serde_json::Value::Object(envelope);
+            let started = std::time::Instant::now();
+            let parsed = parse_envelope_attachments(&envelope);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5));
+            assert_eq!(parsed.len(), ENTRIES as usize);
+            assert_eq!(parsed.first().and_then(|a| a.seq), Some(0));
+            assert_eq!(parsed.last().and_then(|a| a.seq), Some(ENTRIES - 1));
+        }
+    }
+
+    #[test]
+    fn a_repeated_manifest_seq_keeps_the_last_entry() {
+        let mut envelope = serde_json::Map::new();
+        envelope.insert(
+            crate::crypto::attachment::ATTACHMENT_MANIFEST_FIELD.to_string(),
+            serde_json::json!([
+                {"seq": 1, "key": "old", "filename": "a.txt"},
+                {"seq": 0, "key": "k0", "filename": "b.txt"},
+                {"seq": 1, "key": "new", "filename": "c.txt"}
+            ]),
+        );
+        let parsed = parse_envelope_attachments(&serde_json::Value::Object(envelope));
+        assert_eq!(parsed.iter().map(|a| a.seq).collect::<Vec<_>>(), vec![Some(0), Some(1)]);
+        assert_eq!(parsed[1].key.as_deref(), Some("new"));
+    }
+
     fn sealed_row(seq: i16, key: &[u8; 32], plain: &[u8]) -> crate::api_client::AttachmentResponse {
         use aes_gcm::aead::Aead;
         use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
@@ -12930,11 +13529,13 @@ mod tests {
             recipients: Some("hello@astermail.org".to_string()),
             date: Some("2026-06-14T00:00:00Z".to_string()),
             body_text: Some("see attached".to_string()),
+            plain_text: None,
             is_html: false,
             message_id: None,
             in_reply_to: None,
             references: None,
             addresses: EnvelopeAddresses::default(),
+            unsubscribe: UnsubscribeHeaders::default(),
             attachments,
             expected_attachments,
             unencrypted: false,
