@@ -10,7 +10,7 @@ All notable changes to Aster Bridge are recorded here. Earlier history lives in 
 ### Fixed
 - When a message carries a notice, the text below it is readable in your mail app, and links show their full address.
 - Previews and search results keep the spaces between words where a line break or tab was.
-- Messages to Aster recipients are end-to-end encrypted when the address includes a display name.
+- Messages to Aster recipients are also end-to-end encrypted when the address includes a display name.
 
 ## 1.0.24 - 2026-12-24
 
