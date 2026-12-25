@@ -129,9 +129,10 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
+    let max_changes = crate::jmap::methods::max_changes_arg(&args)?;
     let (entries, partial_state, too_old, has_more) = ctx
         .db
-        .jmap_changes_since("Identity", since)
+        .jmap_changes_since_limited("Identity", since, max_changes)
         .map_err(|e| MethodError::new("serverError", e))?;
     let current = ctx.db.jmap_state_get("Identity").unwrap_or(0);
     if too_old || (since != current && entries.is_empty()) {
@@ -406,6 +407,17 @@ mod tests {
             "cannotCalculateChanges"
         );
         assert_eq!(err_kind(changes(&ctx, json!({})).await), "invalidArguments");
+    }
+
+    #[tokio::test]
+    async fn changes_reject_a_max_changes_that_is_not_positive() {
+        let (ctx, _a, _d) = test_ctx("user@example.test");
+        for bad in [json!(0), json!(-1), json!("5"), json!(1.5)] {
+            assert_eq!(
+                err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": bad})).await),
+                "invalidArguments"
+            );
+        }
     }
 
     #[tokio::test]

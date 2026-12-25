@@ -2563,35 +2563,50 @@ fn jmap_submission_from_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<JmapSubmi
     })
 }
 
+/// Most ids one change state may carry. A client asks for the objects of a
+/// state with `/get`, which takes at most `maxObjectsInGet` ids, and a
+/// `/changes` answer never splits a state, so a state must stay far below
+/// that. Larger batches are spread over consecutive states.
+const CHANGE_STATE_MAX_IDS: usize = 100;
+
+/// Records `ids` as `op` changes of `ty` and returns the last state used.
+/// Never puts more than `CHANGE_STATE_MAX_IDS` ids in one state.
 fn record_jmap_changes_on(conn: &Connection, ty: &str, ids: &[&str], op: &str) -> rusqlite::Result<i64> {
-    conn.execute(
-        "INSERT INTO jmap_state (type, counter) VALUES (?1, 1)
-         ON CONFLICT(type) DO UPDATE SET counter = counter + 1",
-        [ty],
-    )?;
-    let new_state: i64 = conn.query_row(
-        "SELECT counter FROM jmap_state WHERE type = ?1",
-        [ty],
-        |r| r.get(0),
-    )?;
     use std::time::{SystemTime, UNIX_EPOCH};
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0) as i64;
-    for id in ids {
-        let _ = conn.execute(
-            "INSERT INTO jmap_change_log (type, state, object_id, op, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
-            rusqlite::params![ty, new_state, id, op, now],
-        );
+    let mut chunks: Vec<&[&str]> = ids.chunks(CHANGE_STATE_MAX_IDS).collect();
+    if chunks.is_empty() {
+        chunks.push(&[]);
     }
-    if new_state % CHANGE_LOG_PRUNE_EVERY == 0 {
-        let _ = conn.execute(
-            "DELETE FROM jmap_change_log WHERE type = ?1 AND seq <= (
-                SELECT seq FROM jmap_change_log WHERE type = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2
-             )",
-            rusqlite::params![ty, CHANGE_LOG_CAP],
-        );
+    let mut new_state = 0;
+    for chunk in chunks {
+        conn.execute(
+            "INSERT INTO jmap_state (type, counter) VALUES (?1, 1)
+             ON CONFLICT(type) DO UPDATE SET counter = counter + 1",
+            [ty],
+        )?;
+        new_state = conn.query_row(
+            "SELECT counter FROM jmap_state WHERE type = ?1",
+            [ty],
+            |r| r.get::<_, i64>(0),
+        )?;
+        for id in chunk {
+            let _ = conn.execute(
+                "INSERT INTO jmap_change_log (type, state, object_id, op, ts) VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![ty, new_state, id, op, now],
+            );
+        }
+        if new_state % CHANGE_LOG_PRUNE_EVERY == 0 {
+            let _ = conn.execute(
+                "DELETE FROM jmap_change_log WHERE type = ?1 AND seq <= (
+                    SELECT seq FROM jmap_change_log WHERE type = ?1 ORDER BY seq DESC LIMIT 1 OFFSET ?2
+                 )",
+                rusqlite::params![ty, CHANGE_LOG_CAP],
+            );
+        }
     }
     Ok(new_state)
 }
@@ -4382,7 +4397,7 @@ impl Database {
         since: i64,
         max_changes: usize,
     ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
-        let max_changes = max_changes.max(1);
+        let max_changes = max_changes.clamp(1, 500);
         self.with_conn(|conn| {
             let oldest: Option<i64> = conn
                 .query_row(
@@ -4420,7 +4435,10 @@ impl Database {
                     keep -= 1;
                 }
                 if keep == 0 {
-                    keep = rows.iter().take_while(|r| r.2 == rows[0].2).count();
+                    // The first state alone is bigger than the client asked
+                    // for, and a response may never exceed `maxChanges`
+                    // (RFC 8620 5.2). Say so; the client resyncs.
+                    return Ok((Vec::new(), since, true, false));
                 }
             }
             let has_more = rows.len() > keep;
@@ -4499,55 +4517,6 @@ impl Database {
 
     pub fn jmap_submission_delete(&self, id: &str) -> Result<bool, String> {
         self.with_conn(|conn| Ok(conn.execute("DELETE FROM jmap_submission WHERE id = ?1", [id])? > 0))
-    }
-
-    pub fn jmap_changes_since_whole_states(
-        &self,
-        ty: &str,
-        since: i64,
-        limit: usize,
-    ) -> Result<(Vec<(String, String)>, i64, bool, bool), String> {
-        let limit = limit.clamp(1, 500);
-        let (_, _, too_old, _) = self.jmap_changes_since(ty, since)?;
-        if too_old {
-            return Ok((Vec::new(), since, true, false));
-        }
-        self.with_conn(|conn| {
-            let mut stmt = conn.prepare(
-                "SELECT object_id, op, state FROM jmap_change_log
-                 WHERE type = ?1 AND state > ?2
-                 ORDER BY seq ASC LIMIT ?3",
-            )?;
-            let mut rows = stmt
-                .query_map(rusqlite::params![ty, since, limit as i64 + 1], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-                })?
-                .collect::<std::result::Result<Vec<_>, _>>()?;
-            let has_more = rows.len() > limit;
-            if has_more {
-                let first_dropped = rows[limit].2;
-                rows.truncate(limit);
-                if rows.last().is_some_and(|r| r.2 == first_dropped) {
-                    let keep = rows.iter().take_while(|r| r.2 != first_dropped).count();
-                    if keep > 0 {
-                        rows.truncate(keep);
-                    } else {
-                        let mut all = conn.prepare(
-                            "SELECT object_id, op, state FROM jmap_change_log
-                             WHERE type = ?1 AND state = ?2 ORDER BY seq ASC",
-                        )?;
-                        rows = all
-                            .query_map(rusqlite::params![ty, first_dropped], |r| {
-                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?))
-                            })?
-                            .collect::<std::result::Result<Vec<_>, _>>()?;
-                    }
-                }
-            }
-            let new_state = rows.last().map(|(_, _, s)| *s).unwrap_or(since);
-            let entries = rows.into_iter().map(|(id, op, _)| (id, op)).collect();
-            Ok((entries, new_state, false, has_more))
-        })
     }
 
     pub fn jmap_blob_put(
@@ -8033,6 +8002,65 @@ mod db_tests {
     }
 
     #[test]
+    fn a_large_batch_is_spread_over_states_a_client_can_page_through() {
+        let (_d, db) = open_db();
+        let ids: Vec<String> = (0..250).map(|i| format!("m{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        let last = db.jmap_record_updated_batch("Email", &refs).unwrap();
+        assert_eq!(last, 3, "250 ids need three states of at most 100");
+        assert_eq!(db.jmap_state_get("Email").unwrap(), 3);
+
+        let mut since = 0;
+        let mut seen = Vec::new();
+        loop {
+            let (entries, new_state, too_old, has_more) =
+                db.jmap_changes_since_limited("Email", since, 100).unwrap();
+            assert!(!too_old);
+            assert!(entries.len() <= 100, "a page may not exceed maxChanges");
+            seen.extend(entries.into_iter().map(|(id, _)| id));
+            since = new_state;
+            if !has_more {
+                break;
+            }
+        }
+        assert_eq!(since, 3);
+        assert_eq!(seen, ids);
+    }
+
+    #[test]
+    fn an_empty_batch_still_moves_the_state() {
+        let (_d, db) = open_db();
+        assert_eq!(db.jmap_record_updated_batch("Email", &[]).unwrap(), 1);
+        assert_eq!(db.jmap_state_get("Email").unwrap(), 1);
+    }
+
+    #[test]
+    fn a_state_larger_than_max_changes_cannot_be_calculated() {
+        let (_d, db) = open_db();
+        let s1 = db.jmap_state_bump("Email").unwrap();
+        for id in ["a", "b", "c"] {
+            db.jmap_change_log_append("Email", s1, id, "created").unwrap();
+        }
+        let s2 = db.jmap_state_bump("Email").unwrap();
+        db.jmap_change_log_append("Email", s2, "d", "created").unwrap();
+
+        let (entries, _, too_old, has_more) = db.jmap_changes_since_limited("Email", 0, 2).unwrap();
+        assert!(too_old, "the first state alone has three changes");
+        assert!(entries.is_empty());
+        assert!(!has_more);
+
+        let (entries, new_state, too_old, has_more) = db.jmap_changes_since_limited("Email", 0, 3).unwrap();
+        assert!(!too_old);
+        assert_eq!(entries.len(), 3);
+        assert_eq!(new_state, s1);
+        assert!(has_more);
+
+        let (entries, _, too_old, _) = db.jmap_changes_since_limited("Email", s1, 1).unwrap();
+        assert!(!too_old);
+        assert_eq!(entries, vec![("d".to_string(), "created".to_string())]);
+    }
+
+    #[test]
     fn jmap_blob_put_get_and_gc() {
         let (_d, db) = open_db();
         db.jmap_blob_put("blob1", b"hello", Some("text/plain")).unwrap();
@@ -8550,7 +8578,7 @@ mod db_tests {
                 let now = db.jmap_state_get(ty).unwrap();
                 assert!(now > old, "{ty}");
                 assert!(db.jmap_changes_since(ty, old).unwrap().2, "{ty}");
-                assert!(db.jmap_changes_since_whole_states(ty, old, 10).unwrap().2, "{ty}");
+                assert!(db.jmap_changes_since_limited(ty, old, 10).unwrap().2, "{ty}");
                 assert_eq!(db.jmap_changes_since(ty, now).unwrap(), (Vec::new(), now, false, false));
             }
         }
