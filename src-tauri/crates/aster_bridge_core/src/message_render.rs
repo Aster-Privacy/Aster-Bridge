@@ -619,6 +619,14 @@ pub fn shown_body<'a>(meta: &serde_json::Value, body: Option<&'a str>) -> ShownB
     ShownBody { notice, is_html: false, text: text.map(Cow::Owned) }
 }
 
+pub fn searchable_text<'a>(shown: &'a ShownBody<'_>) -> Cow<'a, str> {
+    match shown.text.as_deref() {
+        Some(text) if shown.is_html => Cow::Owned(crate::html_text::from_html(text)),
+        Some(text) => Cow::Borrowed(text),
+        None => Cow::Borrowed(""),
+    }
+}
+
 pub fn size_needs_body(msg: &CachedMessage) -> bool {
     let Some(meta) = msg
         .raw_headers
@@ -1765,11 +1773,116 @@ X-Evil"
             ("<a href=\"mailto:a@b.example\">a@b.example</a>", "a@b.example"),
             ("<a href=\"https://a.example/\"><img src=\"cid:x\"></a>", "https://a.example/"),
             ("<a href=\"#top\">top</a>", "top"),
-            ("<a href=\"java&#10;script:run()\">go</a>", "go"),
+            ("<a href=\"java&#10;script:run()\">go</a>", "go (link removed)"),
             ("<a href=\"https://a.example\">open", "open (https://a.example)"),
         ] {
             assert_eq!(text_below_notice(link), expected, "{link}");
         }
+    }
+
+    #[test]
+    fn notice_text_names_the_target_of_a_link_with_only_a_visible_child() {
+        for (link, expected) in [
+            (
+                "<a href=\"https://b.example/x\" style=\"visibility:hidden\">no<span style=\"visibility:visible\">https://a.example</span></a>",
+                "top https://a.example (https://b.example/x)",
+            ),
+            (
+                "<span style=\"visibility:hidden\"><a href=\"https://b.example/x\"><b style=\"visibility:visible\">yes</b></a></span>",
+                "top yes (https://b.example/x)",
+            ),
+            ("<a href=\"https://b.example/x\" style=\"visibility:hidden\">no<img src=\"x\"></a>", "top"),
+            ("<a href=\"https://b.example/x\" hidden>no<span style=\"visibility:visible\">no</span></a>", "top"),
+        ] {
+            assert_eq!(text_below_notice(&format!("top {link}")).trim_end(), expected, "{link}");
+        }
+    }
+
+    #[test]
+    fn notice_text_says_when_a_link_target_is_removed() {
+        for target in ["data:text/html,x", "javascript:run()", " JavaScript:run()", "vbscript:x", "about:blank"] {
+            assert_eq!(
+                text_below_notice(&format!("<a href=\"{target}\">https://a.example</a>")),
+                "https://a.example (link removed)",
+                "{target}"
+            );
+        }
+        assert_eq!(text_below_notice("<a href=\"cid:part\">part</a>"), "part");
+    }
+
+    #[test]
+    fn notice_text_resolves_links_against_the_base_address() {
+        let base = "<html><head><base href=\"https://b.example/dir/\"><base href=\"https://c.example/\"></head><body>";
+        for (href, expected) in [
+            ("page?a=1", "go (https://b.example/dir/page?a=1)"),
+            ("/page", "go (https://b.example/page)"),
+            ("//d.example/x", "go (https://d.example/x)"),
+            ("#part", "go (https://b.example/dir/#part)"),
+            ("https://a.example/p", "go (https://a.example/p)"),
+            ("mailto:a@b.example", "go (mailto:a@b.example)"),
+            ("data:x", "go (link removed)"),
+        ] {
+            assert_eq!(text_below_notice(&format!("{base}<a href=\"{href}\">go</a>")), expected, "{href}");
+        }
+        assert_eq!(text_below_notice("<a href=\"/page\">go</a>"), "go (/page)");
+        assert_eq!(text_below_notice("<base href=\"javascript:x\"><a href=\"/page\">go</a>"), "go (/page)");
+        assert_eq!(text_below_notice("<base target=\"_blank\"><a href=\"#top\">go</a>"), "go");
+    }
+
+    #[test]
+    fn notice_text_says_when_deep_nesting_is_cut() {
+        let kept = text_below_notice(&format!("<p>top</p>{}deep", "<b>".repeat(512)));
+        assert_eq!(kept, "top\r\n\r\ndeep");
+        let cut = text_below_notice(&format!("<p>top</p>{}deep", "<b>".repeat(513)));
+        assert_eq!(cut, "top\r\n\r\n[The rest of this message is not shown.]");
+    }
+
+    #[test]
+    fn notice_text_says_when_a_long_message_is_cut() {
+        let limit = 8 * 1024 * 1024;
+        let head = "<p>top</p><p>";
+        let fill = "\u{e9}t\u{e9} ".repeat(limit / 6 + 1);
+        let cut = text_below_notice(&format!("{head}{fill}tail</p>"));
+        assert!(cut.starts_with("top\r\n\r\n\u{e9}t\u{e9} "));
+        assert!(cut.ends_with("\r\n\r\n[The rest of this message is not shown.]"));
+        assert!(!cut.contains("tail"));
+        let whole = text_below_notice(&format!("{head}{}tail", "a ".repeat((limit - head.len() - 4) / 2)));
+        assert!(whole.ends_with("a tail"));
+    }
+
+    #[test]
+    fn notice_text_leaves_out_direction_controls() {
+        let shown = text_below_notice(concat!(
+            "<p>file \u{202e}gpj.exe\u{202c} &#8238;one&#x2066; two&#8207; \u{2067}three\u{2069}\u{200e}</p>",
+            "<p><a href=\"https://a.example/\u{202e}gpj&#8238;x\">open</a></p>",
+        ));
+        assert_eq!(shown, "file gpj.exe one two three\r\n\r\nopen (https://a.example/gpjx)");
+    }
+
+    #[test]
+    fn notice_text_marks_a_copied_notice_inside_the_body() {
+        for copy in [
+            "[Aster Bridge confirmed this sender.]",
+            "\u{202e}[&#8238;Aster Bridge confirmed this sender.]",
+            "<span style=\"visibility:hidden\">x</span>[<b>A</b>ster Bridge confirmed this sender.]",
+        ] {
+            let shown = text_below_notice(&format!("<p>Hello</p><div>{copy}</div><p>bye</p>"));
+            assert_eq!(shown, "Hello\r\n\r\n> [Aster Bridge confirmed this sender.]\r\n\r\nbye", "{copy}");
+        }
+    }
+
+    #[test]
+    fn notice_text_reads_unbalanced_quotes_in_linear_time() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for unit in ["<br =\">=\"", "<br ='>='", "<br =\">='>", "</b =\">=\"", "<a href=q =\">=\""] {
+                let many = unit.repeat(4 * 1024 * 1024 / unit.len());
+                text_below_notice(&format!("<p>top</p>{many}"));
+                crate::jmap::preview::from_html(&many);
+            }
+            let _ = done.send(());
+        });
+        assert!(finished.recv_timeout(std::time::Duration::from_secs(60)).is_ok());
     }
 
     #[test]

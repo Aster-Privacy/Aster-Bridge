@@ -19,14 +19,18 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 use mail_parser::decoders::html::add_html_token;
+use reqwest::Url;
 
-use crate::jmap::preview::{entity_len, find_closing_tag, in_list, is_invisible, tag_end, tag_name};
+use crate::jmap::preview::{entity_len, find_closing_tag, in_list, is_invisible, tag_name, TagEnds};
 
 const MAX_INPUT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_OPEN_ELEMENTS: usize = 512;
 const MAX_TARGET_CHARS: usize = 2048;
+const MAX_BASE_BYTES: usize = 512;
+const MAX_OUTPUT_BYTES: usize = 2 * MAX_INPUT_BYTES;
 
 const REST_NOT_SHOWN: &str = "[The rest of this message is not shown.]";
+const LINK_REMOVED: &str = "link removed";
 
 const SKIPPED_ELEMENTS: &[&str] = &["script", "style", "title", "template", "xml", "iframe", "noframes"];
 const HEAD_ELEMENTS: &[&str] = &["html", "head", "meta", "link", "base", "basefont", "bgsound", "noscript", "object"];
@@ -43,7 +47,8 @@ const PARAGRAPH_ELEMENTS: &[&str] = &[
     "blockquote", "dl", "h1", "h2", "h3", "h4", "h5", "h6", "hr", "ol", "p", "pre", "table", "ul",
 ];
 const SIBLING_GROUPS: &[&[&str]] = &[&["td", "th"], &["tr"], &["li"], &["dt", "dd"], &["option"]];
-const SILENT_SCHEMES: &[&str] = &["cid:", "mid:", "data:", "javascript:", "vbscript:", "about:"];
+const SILENT_SCHEMES: &[&str] = &["cid:", "mid:"];
+const REMOVED_SCHEMES: &[&str] = &["data:", "javascript:", "vbscript:", "about:"];
 
 const WINDOWS_1252: [char; 32] = [
     '\u{20AC}', '\u{FFFD}', '\u{201A}', '\u{0192}', '\u{201E}', '\u{2026}', '\u{2020}', '\u{2021}',
@@ -290,13 +295,11 @@ fn apply_style(look: &mut Look, style: &str) {
     look.removed |= !displayed || !opaque;
 }
 
-fn link_target(href: &str) -> Option<String> {
+fn clean_target(href: &str) -> (String, bool) {
     let mut target = String::new();
-    let mut shortened = false;
     for (count, c) in decode(href).trim().chars().enumerate() {
         if count >= MAX_TARGET_CHARS {
-            shortened = true;
-            break;
+            return (target, true);
         }
         match c {
             ' ' => target.push_str("%20"),
@@ -305,13 +308,46 @@ fn link_target(href: &str) -> Option<String> {
             c => target.push(c),
         }
     }
-    let silent = target.is_empty()
-        || target.starts_with('#')
-        || SILENT_SCHEMES
-            .iter()
-            .any(|scheme| target.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)));
-    if silent {
+    (target, false)
+}
+
+fn has_scheme(target: &str) -> bool {
+    target.starts_with(|c: char| c.is_ascii_alphabetic())
+        && target
+            .find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+            .is_some_and(|at| target[at..].starts_with(':'))
+}
+
+fn starts_with_any(target: &str, schemes: &[&str]) -> bool {
+    schemes
+        .iter()
+        .any(|scheme| target.get(..scheme.len()).is_some_and(|start| start.eq_ignore_ascii_case(scheme)))
+}
+
+fn base_address(href: &str) -> Option<Url> {
+    let (target, shortened) = clean_target(href);
+    if shortened || target.len() > MAX_BASE_BYTES {
         return None;
+    }
+    Url::parse(&target)
+        .ok()
+        .filter(|url| matches!(url.scheme(), "http" | "https"))
+}
+
+fn link_target(href: &str, base: Option<&Url>) -> Option<String> {
+    let (mut target, shortened) = clean_target(href);
+    if starts_with_any(&target, REMOVED_SCHEMES) {
+        return Some(LINK_REMOVED.to_string());
+    }
+    if starts_with_any(&target, SILENT_SCHEMES) {
+        return None;
+    }
+    if !has_scheme(&target) {
+        match base.and_then(|base| base.join(&target).ok()) {
+            Some(full) => target = full.into(),
+            None if target.is_empty() || target.starts_with('#') => return None,
+            None => {}
+        }
     }
     if shortened {
         target.push_str("...");
@@ -327,16 +363,29 @@ fn names_target(text: &str, target: &str) -> bool {
     text == target || text == address || target.strip_suffix('/') == Some(text)
 }
 
-#[derive(Default)]
 struct Converter<'a> {
     writer: Writer,
+    ends: TagEnds,
     open: Vec<Element<'a>>,
     link: Option<Link>,
+    base: Option<Url>,
     in_head: bool,
     cut: bool,
 }
 
 impl<'a> Converter<'a> {
+    fn new(html: &str) -> Self {
+        Converter {
+            writer: Writer::default(),
+            ends: TagEnds::new(html),
+            open: Vec::new(),
+            link: None,
+            base: None,
+            in_head: false,
+            cut: false,
+        }
+    }
+
     fn look(&self) -> Look {
         self.open.last().map(|e| e.look).unwrap_or_default()
     }
@@ -411,6 +460,9 @@ impl<'a> Converter<'a> {
             self.in_head = true;
             return;
         }
+        if name.eq_ignore_ascii_case("base") && self.base.is_none() {
+            self.base = attribute(&attributes(tag), "href").and_then(base_address);
+        }
         if self.in_head {
             if in_list(name, HEAD_ELEMENTS) {
                 return;
@@ -431,7 +483,7 @@ impl<'a> Converter<'a> {
         }
         if !look.removed {
             self.breaks_for(name);
-            if !look.invisible {
+            if !look.invisible || name.eq_ignore_ascii_case("a") {
                 self.mark(name, &found);
             }
         }
@@ -460,7 +512,8 @@ impl<'a> Converter<'a> {
             }
             "a" => {
                 self.close_link();
-                self.link = attribute(found, "href").and_then(link_target).map(|target| Link {
+                let target = attribute(found, "href").and_then(|href| link_target(href, self.base.as_ref()));
+                self.link = target.map(|target| Link {
                     target,
                     start: self.writer.out.len(),
                     depth: self.open.len(),
@@ -494,7 +547,7 @@ impl<'a> Converter<'a> {
             return Some(after);
         }
         let name = tag_name(named);
-        let end = tag_end(named)?;
+        let end = self.ends.find(named)?;
         let tail = &named[end + 1..];
         if closing {
             self.end(name);
@@ -521,6 +574,7 @@ impl<'a> Converter<'a> {
                 Some(tail) => rest = tail,
                 None => self.cut = true,
             }
+            self.cut |= self.writer.out.len() > MAX_OUTPUT_BYTES;
         }
         self.close_link();
         if (self.cut || shortened || self.look().removed) && !self.writer.out.is_empty() {
@@ -537,5 +591,6 @@ pub(crate) fn from_html(html: &str) -> String {
     while !html.is_char_boundary(end) {
         end -= 1;
     }
-    Converter::default().run(&html[..end], end < html.len())
+    let kept = &html[..end];
+    Converter::new(kept).run(kept, end < html.len())
 }

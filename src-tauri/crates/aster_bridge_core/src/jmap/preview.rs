@@ -125,28 +125,41 @@ pub(crate) fn entity_len(s: &str) -> Option<usize> {
         .then_some(end + 1)
 }
 
-pub(crate) fn tag_end(s: &str) -> Option<usize> {
-    let mut quote = 0u8;
-    let mut value_next = false;
-    for (i, &b) in s.as_bytes().iter().enumerate() {
-        if quote != 0 {
-            if b == quote {
-                quote = 0;
-            }
-            continue;
-        }
-        match b {
-            b'>' => return Some(i),
-            b'=' => value_next = true,
-            b'"' | b'\'' if value_next => {
-                quote = b;
-                value_next = false;
-            }
-            b' ' | b'\t' | b'\n' | b'\r' | 0x0c => {}
-            _ => value_next = false,
-        }
+const PLAIN: u8 = 1;
+const VALUE_NEXT: u8 = 2;
+const DOUBLE_QUOTED: u8 = 4;
+const SINGLE_QUOTED: u8 = 8;
+
+pub(crate) struct TagEnds {
+    seen: Vec<u8>,
+}
+
+impl TagEnds {
+    pub(crate) fn new(html: &str) -> Self {
+        TagEnds { seen: vec![0; html.len()] }
     }
-    s.find('>')
+
+    pub(crate) fn find(&mut self, rest: &str) -> Option<usize> {
+        let from = self.seen.len().checked_sub(rest.len())?;
+        let mut state = PLAIN;
+        for (i, (&b, seen)) in rest.as_bytes().iter().zip(&mut self.seen[from..]).enumerate() {
+            if *seen & state != 0 {
+                break;
+            }
+            *seen |= state;
+            state = match (state, b) {
+                (DOUBLE_QUOTED, b'"') | (SINGLE_QUOTED, b'\'') => PLAIN,
+                (DOUBLE_QUOTED | SINGLE_QUOTED, _) => state,
+                (_, b'>') => return Some(i),
+                (_, b'=') => VALUE_NEXT,
+                (VALUE_NEXT, b'"') => DOUBLE_QUOTED,
+                (VALUE_NEXT, b'\'') => SINGLE_QUOTED,
+                (_, b' ' | b'\t' | b'\n' | b'\r' | 0x0c) => state,
+                _ => PLAIN,
+            };
+        }
+        rest.find('>')
+    }
 }
 
 pub(crate) fn find_closing_tag(s: &str, name: &str) -> Option<usize> {
@@ -178,7 +191,7 @@ pub(crate) fn in_list(name: &str, list: &[&str]) -> bool {
     list.iter().any(|e| name.eq_ignore_ascii_case(e))
 }
 
-fn markup<'a>(rest: &'a str, out: &mut Collector) -> &'a str {
+fn markup<'a>(rest: &'a str, out: &mut Collector, ends: &mut TagEnds) -> &'a str {
     if let Some(body) = rest.strip_prefix("<!--") {
         return match body.find("-->") {
             Some(at) => &body[at + 3..],
@@ -205,7 +218,7 @@ fn markup<'a>(rest: &'a str, out: &mut Collector) -> &'a str {
         return after;
     }
     let name = tag_name(named);
-    let Some(end) = tag_end(named) else {
+    let Some(end) = ends.find(named) else {
         return "";
     };
     let tail = &named[end + 1..];
@@ -232,6 +245,7 @@ fn markup<'a>(rest: &'a str, out: &mut Collector) -> &'a str {
 
 pub fn from_html(html: &str) -> String {
     let mut out = Collector::new();
+    let mut ends = TagEnds::new(html);
     let mut rest = html;
     while !out.done {
         let Some(at) = rest.find('<') else {
@@ -239,7 +253,7 @@ pub fn from_html(html: &str) -> String {
             break;
         };
         out.text(&rest[..at]);
-        rest = markup(&rest[at..], &mut out);
+        rest = markup(&rest[at..], &mut out, &mut ends);
     }
     out.out
 }
