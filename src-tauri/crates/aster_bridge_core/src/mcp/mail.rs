@@ -615,8 +615,11 @@ pub(super) fn meta_of(message: &CachedMessage) -> serde_json::Value {
 
 pub(super) fn is_suspicious(message: &CachedMessage) -> bool {
     let meta = meta_of(message);
-    let failed_checks = UnsubscribeHeaders::from_meta(&meta).is_some_and(|headers| headers.failed_checks);
-    message.folder == "spam" || failed_checks || sender_unverified(&meta)
+    message.folder == "spam" || failed_checks(&meta) || sender_unverified(&meta)
+}
+
+fn failed_checks(meta: &serde_json::Value) -> bool {
+    UnsubscribeHeaders::from_meta(meta).is_some_and(|headers| headers.failed_checks)
 }
 
 pub(super) fn seen(message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
@@ -721,7 +724,13 @@ fn opened(
     head.extend(attachment_line(mailbox.db, &message.aster_id, body)?);
     let head = head.join("\n");
     let mut lines = Vec::new();
-    if sender_unverified(&meta_of(message)) {
+    let meta = meta_of(message);
+    if failed_checks(&meta) {
+        lines.push(
+            "Warning: this message didn't pass the checks that confirm who sent it, so the sender's address could be fake. If it asks for something important, check with the sender another way."
+                .to_string(),
+        );
+    } else if sender_unverified(&meta) {
         lines.push(
             "Note: Bridge couldn't confirm the sender. This is normal for the first message from an address. If you've had mail from this address before, or the message asks for something important, check with the sender another way."
                 .to_string(),

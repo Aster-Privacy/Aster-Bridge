@@ -192,6 +192,24 @@ async fn idle_connections_do_not_block_an_app() {
     assert!(tools(dir.path(), &pass(&desk)).await.unwrap().is_ok());
 }
 
+#[tokio::test]
+async fn programs_that_connect_and_say_nothing_do_not_hold_up_an_app() {
+    let hello = json!({"nonce": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA"}).to_string() + "\n";
+    for opening in ["", hello.as_str()] {
+        let desk = desk();
+        let dir = tempfile::tempdir().unwrap();
+        let _door = Door::open(dir.path(), desk.gateway.clone()).await.unwrap();
+        let mut silent = Vec::new();
+        for _ in 0..80 {
+            let mut stream = dial(dir.path()).await;
+            let _ = stream.write_all(opening.as_bytes()).await;
+            silent.push(stream);
+        }
+        let listed = timeout(Duration::from_secs(3), tools(dir.path(), &pass(&desk))).await;
+        assert!(matches!(listed, Ok(Ok(Ok(_)))), "{opening:?}: {}", listed.is_ok());
+    }
+}
+
 #[tokio::test(start_paused = true)]
 async fn an_app_that_never_reads_its_answer_gives_up_its_place() {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
