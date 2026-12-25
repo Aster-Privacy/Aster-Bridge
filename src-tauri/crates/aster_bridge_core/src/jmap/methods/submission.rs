@@ -1871,10 +1871,15 @@ mod tests {
     async fn ctx_with_disabled_sender(primary_disabled: bool) -> (Arc<JmapContext>, String, tempfile::TempDir) {
         use crate::auth::session::{SendIdentity, SendIdentityKind};
         let (ctx, account, dir) = test_ctx();
-        let app = axum::Router::new().route(
-            "/addresses/v1/aliases/sending-blocks",
-            axum::routing::get(move || async move { axum::Json(json!({"primary": primary_disabled})) }),
-        );
+        let app = axum::Router::new()
+            .route(
+                "/addresses/v1/aliases/sending-blocks",
+                axum::routing::get(move || async move { axum::Json(json!({"primary": primary_disabled})) }),
+            )
+            .route(
+                "/settings/v1/encryption",
+                axum::routing::get(|| async { axum::Json(json!({"require_encryption": false})) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
