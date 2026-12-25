@@ -158,12 +158,12 @@ fn serialize_email(
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
         .unwrap_or(json!({}));
-    let notice = crate::message_render::trust_notice(&meta);
-    let is_html = notice.is_empty() && crate::message_render::detect_html(&meta, m.body_text.as_deref().unwrap_or_default());
-    let body_size = if notice.is_empty() {
+    let shown = crate::message_render::shown_body(&meta, m.body_text.as_deref());
+    let is_html = shown.is_html;
+    let body_size = if shown.notice.is_empty() {
         m.size
     } else {
-        m.body_text.as_ref().map_or(m.size, |body| body.len() as i64) + notice.len() as i64
+        shown.text.as_ref().map_or(m.size, |text| text.len() as i64) + shown.notice.len() as i64
     };
     let message_id = meta.get("message_id").and_then(|v| v.as_str()).map(message_id_values);
     let attachment_count = meta
@@ -268,7 +268,7 @@ fn serialize_email(
             }
             let blob_id = part.blob_id.as_deref().unwrap_or_default();
             let content = if blob_id == body_blob_id {
-                m.body_text.as_ref().map(|body| (format!("{notice}{body}"), false))
+                shown.text.is_some().then(|| (shown.with_notice(), false))
             } else {
                 attachments
                     .iter()
@@ -322,10 +322,10 @@ fn serialize_email(
     full.insert("subject".to_string(), json!(subject));
     full.insert("sentAt".to_string(), json!(stored_date));
     full.insert("hasAttachment".to_string(), json!(attachment_count > 0 || !attachments.is_empty()));
-    let preview = if notice.is_empty() {
-        preview_of(m.body_text.as_deref(), is_html)
+    let preview = if shown.notice.is_empty() {
+        preview_of(shown.text.as_deref(), is_html)
     } else {
-        preview_of(Some(&notice), false)
+        preview_of(Some(&shown.with_notice()), false)
     };
     full.insert("preview".to_string(), json!(preview));
     full.insert("bodyValues".to_string(), Value::Object(body_values));
@@ -391,7 +391,7 @@ fn preview_of(body: Option<&str>, is_html: bool) -> String {
     }
     let stripped: String = b
         .chars()
-        .filter(|c| !c.is_control() || *c == ' ')
+        .filter(|c| !c.is_control() || c.is_whitespace())
         .collect::<String>()
         .split_whitespace()
         .collect::<Vec<_>>()
@@ -1769,7 +1769,8 @@ mod tests {
         let p = preview_of(Some("  hello   world  foo  "), false);
         assert_eq!(p, "hello world foo");
         let stripped = preview_of(Some("a\tb\nc"), false);
-        assert_eq!(stripped, "abc");
+        assert_eq!(stripped, "a b c");
+        assert_eq!(preview_of(Some("one\r\ntwo\r\n\r\nth\u{7}ree"), false), "one two three");
         assert_eq!(preview_of(None, false), "");
         assert_eq!(preview_of(None, true), "");
     }
@@ -2104,7 +2105,7 @@ mod tests {
         assert_eq!(v["htmlBody"][0]["type"], "text/plain");
         assert_eq!(
             v["textBody"][0]["size"],
-            crate::message_render::SENDER_UNVERIFIED_NOTE.len() + 4 + "<p>hello</p>".len()
+            crate::message_render::SENDER_UNVERIFIED_NOTE.len() + 4 + "hello".len()
         );
         assert!(v["preview"].as_str().unwrap().starts_with("[Aster Bridge"));
         let field = "header:X-Aster-Sender-Verified:asText";
@@ -3789,5 +3790,28 @@ mod tests {
         let res = ok(changes(&ctx, json!({"sinceState": old_state.to_string()})).await);
         assert!(res["updated"].as_array().unwrap().contains(&json!("bc1")));
         assert!(res["destroyed"].as_array().unwrap().contains(&json!("bc2")));
+    }
+
+    #[test]
+    fn notice_text_is_the_same_in_value_size_preview_and_download() {
+        let one_line_start = |text: &str| {
+            let line = text.split_whitespace().collect::<Vec<_>>().join(" ");
+            line.chars().take(256).collect::<String>()
+        };
+        let mut m = cached("nt1", "inbox");
+        m.raw_headers = Some(json!({"is_html": true, "sender_unverified": true}).to_string());
+        m.body_text = Some("<style>p{}</style><p>Hello <a href=\"https://b.example\">there</a></p><p hidden>secret</p>".to_string());
+        let v = serialize_email(&m, &HashMap::new(), &text_values(), &[], &[]);
+        let expected = format!("{}\r\n\r\nHello there (https://b.example)", crate::message_render::SENDER_UNVERIFIED_NOTE);
+        assert_eq!(v.pointer("/bodyValues/1/value").unwrap(), &json!(expected.replace("\r\n", "\n")));
+        assert_eq!(v["textBody"][0]["size"], expected.len());
+        assert_eq!(v["textBody"][0]["type"], "text/plain");
+        let preview = v["preview"].as_str().unwrap();
+        assert!(preview.starts_with("[Aster Bridge") && !preview.contains('<'), "{preview}");
+        assert_eq!(preview, one_line_start(&expected));
+        assert_eq!(crate::jmap::mime::text_part(&m), (expected.clone(), false));
+        let download = crate::jmap::mime::build_rfc5322(&m, &[]);
+        assert!(String::from_utf8_lossy(download.as_ref()).ends_with(&expected));
+        assert_eq!(crate::jmap::mime::message_size(&m, &[]), download.len());
     }
 }

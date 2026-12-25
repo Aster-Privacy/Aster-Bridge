@@ -67,17 +67,10 @@ fn reply_header(meta: &serde_json::Value, key: &str, label: &str, out: &mut Stri
     }
 }
 
-fn text_notice(m: &CachedMessage) -> (String, bool) {
-    let meta = meta_of(m);
-    let notice = crate::message_render::trust_notice(&meta);
-    let is_html = notice.is_empty() && parse_is_html(&m.raw_headers);
-    (notice, is_html)
-}
-
 fn synthesized_header(m: &CachedMessage) -> String {
     let mut out = String::new();
-    let (_, is_html) = text_notice(m);
     let meta = meta_of(m);
+    let is_html = crate::message_render::trust_notice(&meta).is_empty() && parse_is_html(&m.raw_headers);
     let mid = parse_message_id(&m.raw_headers);
 
     if let Some(s) = &m.date {
@@ -134,8 +127,9 @@ pub fn header_block(m: &CachedMessage, attachments: &[CachedAttachment]) -> Stri
 }
 
 pub fn text_part(m: &CachedMessage) -> (String, bool) {
-    let (notice, is_html) = text_notice(m);
-    (format!("{}{}", notice, m.body_text.as_deref().unwrap_or_default()), is_html)
+    let shown = crate::message_render::shown_body(&meta_of(m), m.body_text.as_deref());
+    let is_html = shown.notice.is_empty() && parse_is_html(&m.raw_headers);
+    (shown.with_notice(), is_html)
 }
 
 pub fn message_size(m: &CachedMessage, attachments: &[CachedAttachment]) -> usize {

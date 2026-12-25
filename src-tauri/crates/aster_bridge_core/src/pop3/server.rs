@@ -23,6 +23,16 @@ fn pop3_size(m: &crate::db::CachedMessage, attachments: &[CachedAttachment]) -> 
     message_render::rendered_size(m, attachments)
 }
 
+fn list_maildrop(db: &Database) -> Vec<crate::db::CachedMessage> {
+    let mut messages = db.list_cached_message_meta("inbox").unwrap_or_default();
+    for m in messages.iter_mut().filter(|m| message_render::size_needs_body(m)) {
+        if let Ok(Some(stored)) = db.get_cached_message(&m.aster_id) {
+            m.size = message_render::shown_text_len(&stored) as i64;
+        }
+    }
+    messages
+}
+
 fn uidl_line(n: usize, aster_id: &str) -> String {
     let id: String = aster_id.chars().filter(|c| matches!(c, '\x21'..='\x7e')).collect();
     format!("{} {}\r\n", n, id)
@@ -456,7 +466,8 @@ where
                         _session_lock = Some(Pop3SessionLock);
                         passwords.record_use(&pw_id, Some("pop3"));
                         crate::sign_in_notice::record_signed_in("pop3");
-                        messages = db.list_cached_message_meta("inbox").unwrap_or_default();
+                        let listing = db.clone();
+                        messages = tokio::task::spawn_blocking(move || list_maildrop(&listing)).await.unwrap_or_default();
                         attachment_meta = db.list_attachment_meta_for_folder("inbox").unwrap_or_default();
                         deleted = vec![false; messages.len()];
                         authenticated = true;
@@ -1713,5 +1724,24 @@ mod tests {
         line.clear();
         reader.read_line(&mut line).await.unwrap();
         (line, calls, db, dir)
+    }
+
+    #[test]
+    fn notice_text_sizes_match_what_is_downloaded() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        for (id, body, raw) in [
+            ("flagged", "<style>p{}</style><p>Hello &amp; welcome</p>", r#"{"is_html":true,"sender_unverified":true}"#),
+            ("plain", "typed", r#"{"is_html":false,"sender_unverified":true}"#),
+            ("html", "<p>x</p>", r#"{"is_html":true}"#),
+        ] {
+            db.upsert_cached_message(id, "inbox", Some("s"), Some("a@b.example"), None, None, body.len() as i64, Some(body), Some(raw)).unwrap();
+        }
+        let listed = list_maildrop(&db);
+        assert_eq!(listed.len(), 3);
+        for m in &listed {
+            let stored = db.get_cached_message(&m.aster_id).unwrap().unwrap();
+            assert_eq!(pop3_size(m, &[]), build_rfc822(&stored).len(), "{}", m.aster_id);
+        }
     }
 }
