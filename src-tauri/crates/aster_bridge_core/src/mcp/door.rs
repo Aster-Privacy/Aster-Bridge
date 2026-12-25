@@ -17,6 +17,7 @@
 //
 // You should have received a copy of the GNU Affero General Public License
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -31,7 +32,7 @@ use serde_json::Value;
 use sha2::Sha256;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{oneshot, Semaphore};
 use tokio::task::JoinHandle;
 use tokio::time::timeout;
 use zeroize::Zeroizing;
@@ -44,6 +45,7 @@ use crate::runtime::LOOPBACK_HOST;
 const FILE: &str = "ai_apps.json";
 const PROOF_LABEL: &[u8] = b"aster bridge ai apps v1:";
 const MAX_CONNECTIONS: usize = 64;
+const MAX_WAITING: usize = 64;
 const MAX_GREETING: u64 = 1024;
 const MAX_REQUEST: u64 = 2 * 1024 * 1024;
 const MAX_ANSWER: u64 = 32 * 1024 * 1024;
@@ -268,21 +270,36 @@ async fn greet(address: &Address) -> Option<BufReader<TcpStream>> {
 
 async fn accept(listener: TcpListener, key: Arc<Zeroizing<String>>, gateway: Arc<Gateway>) {
     let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
-    while let Ok(place) = places.clone().acquire_owned().await {
+    let mut waiting = VecDeque::<oneshot::Sender<()>>::new();
+    loop {
         let Ok((stream, _)) = listener.accept().await else {
             tokio::time::sleep(Duration::from_millis(100)).await;
             continue;
         };
-        let (key, gateway) = (key.clone(), gateway.clone());
+        waiting.retain(|connection| !connection.is_closed());
+        if waiting.len() >= MAX_WAITING {
+            waiting.pop_front();
+        }
+        let (stays, dropped) = oneshot::channel();
+        waiting.push_back(stays);
+        let (key, gateway, places) = (key.clone(), gateway.clone(), places.clone());
         tokio::spawn(async move {
-            let _place = place;
-            serve(BufReader::new(stream), &key, &gateway).await;
+            let mut stream = BufReader::new(stream);
+            let ready = async {
+                let request = hear(&mut stream, &key).await?;
+                Some((request, places.acquire_owned().await.ok()?))
+            };
+            let (request, _place) = tokio::select! {
+                ready = ready => ready?,
+                _ = dropped => return None,
+            };
+            serve(stream, request, &gateway).await
         });
     }
 }
 
-async fn serve(mut stream: BufReader<TcpStream>, key: &str, gateway: &Arc<Gateway>) -> Option<()> {
-    let Hello { nonce } = timeout(GREETING_TIME, receive(&mut stream, MAX_GREETING))
+async fn hear(stream: &mut BufReader<TcpStream>, key: &str) -> Option<Value> {
+    let Hello { nonce } = timeout(GREETING_TIME, receive(stream, MAX_GREETING))
         .await
         .ok()??;
     if URL_SAFE_NO_PAD.decode(&nonce).ok()?.len() != 32 {
@@ -290,10 +307,11 @@ async fn serve(mut stream: BufReader<TcpStream>, key: &str, gateway: &Arc<Gatewa
     }
     let proof = prover(key, &nonce).finalize().into_bytes();
     let proof = URL_SAFE_NO_PAD.encode(proof);
-    send(&mut stream, &Proof { proof }).await?;
-    let request = timeout(REQUEST_TIME, receive::<Value>(&mut stream, MAX_REQUEST))
-        .await
-        .ok()??;
+    send(stream, &Proof { proof }).await?;
+    timeout(REQUEST_TIME, receive(stream, MAX_REQUEST)).await.ok()?
+}
+
+async fn serve(mut stream: BufReader<TcpStream>, request: Value, gateway: &Arc<Gateway>) -> Option<()> {
     let answer = match serde_json::from_value(request) {
         Ok(request) => respond(gateway, request).await,
         Err(_) => Answer::Reply(Reply::failure(

@@ -799,6 +799,28 @@ async fn an_unverified_sender_is_pointed_out() {
 }
 
 #[tokio::test]
+async fn a_message_that_failed_the_sender_checks_is_pointed_out() {
+    for (failed, unverified, expected) in [
+        (true, false, true),
+        (true, true, true),
+        (false, false, false),
+    ] {
+        let desk = desk();
+        desk.put_with(
+            LETTER,
+            json!({"is_html": false, "sender_unverified": unverified, "unsubscribe": {"failed_checks": failed}}),
+        );
+        for tool in ["read_message", "read_conversation"] {
+            let text = desk.ok(tool, json!({"message_id": "m1"})).await;
+            let (before, inside, _) = marked(&text, "message");
+            assert_eq!(before.contains("sender's address could be fake"), expected, "{tool}: {text}");
+            assert!(!before.contains("This is normal") || !expected, "{tool}: {text}");
+            assert!(!inside.contains("could be fake"), "{tool}: {text}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn a_long_message_comes_in_parts() {
     let desk = desk();
     let body = format!("{}LAST", "word ".repeat(9_000));
