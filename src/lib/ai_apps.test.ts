@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: AGPL-3.0-or-later
 // Copyright (C) 2026 Aster Communications Inc.
 
-/// <reference types="vite/client" />
 import { describe, expect, it } from "vitest";
 import en from "@/i18n/en";
 import type { AiAppsOverview, AiEvent, AiRequest } from "@/api";
