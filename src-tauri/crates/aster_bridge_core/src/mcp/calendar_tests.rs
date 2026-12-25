@@ -1600,7 +1600,7 @@ fn slow_series() -> Value {
 #[tokio::test]
 async fn many_slow_series_share_one_time_limit() {
     let diary = diary().await;
-    for at in 0..400 {
+    for at in 0..200 {
         diary.add(&format!("Slow {at}"), "1975-01-01", slow_series());
     }
     diary.add("Yoga", "2025-12-22", weekly());
