@@ -2,6 +2,16 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.25 - 2026-12-25
+
+### What's new
+- When **Require encryption** is on in your Aster Mail settings, Aster Bridge applies it to every message you send. A message to someone outside Aster is sent only if it's already encrypted.
+
+### Fixed
+- When a message carries a notice, the text below it is readable in your mail app, and links show their full address.
+- Previews and search results keep the spaces between words where a line break or tab was.
+- Messages to Aster recipients are also end-to-end encrypted when the address includes a display name.
+
 ## 1.0.24 - 2026-12-24
 
 ### What's new
