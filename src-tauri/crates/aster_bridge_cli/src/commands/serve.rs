@@ -32,7 +32,10 @@ use aster_bridge_core::auth::session::{self, Session};
 use aster_bridge_core::config::{self, BridgeConfig};
 use aster_bridge_core::crypto::recipient_trust::RECIPIENT_TRUST_PROTOCOL;
 use aster_bridge_core::db::Database;
+use aster_bridge_core::mcp::door::Door;
+use aster_bridge_core::mcp::gateway::Gateway;
 use aster_bridge_core::network::{self, NetworkPolicy};
+use aster_bridge_core::outbox::SendRequest;
 use aster_bridge_core::runtime::{
     self, BridgeRuntime, ClientProfile, RunningBridge, RuntimeDeps, Service, StartError,
     StartOptions, StopReason, LOOPBACK_HOST,
@@ -479,18 +482,9 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
     .await
     .map_err(|e| common::map_login_error(&dir, e))?;
     account_state::clear_guard_state();
-    if held.is_some() {
-        let user_id = session.user_id.to_string();
-        if cached.cache_user_id.as_deref().is_some_and(|owner| owner != user_id) {
-            db.clear_all_user_data().map_err(|e| {
-                CliError::coded(
-                    CODE_CACHE_REBUILD,
-                    format!("Couldn't clear the previous account's cache: {}", e),
-                )
-            })?;
-        }
-        common::save_state(&dir, |s| s.cache_user_id = Some(user_id));
-    }
+    let user_id = session.user_id.to_string();
+    common::take_over_data(&db, &dir, &session, identity.device_id, cached.cache_user_id.as_deref())?;
+    common::save_state(&dir, |s| s.cache_user_id = Some(user_id));
     let email = session.default_sender_address();
     let account = AccountInfo {
         user_id: session.user_id.to_string(),
@@ -600,7 +594,9 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
     common::save_state(&dir, |s| s.ports = Some(ports.into()));
 
     let stop = Arc::new(Notify::new());
+    let ai_apps = running.ai_apps(session.clone(), db.clone(), client.clone());
     let shared = Arc::new(Shared {
+        ai_apps: ai_apps.clone(),
         data_dir: dir.clone(),
         running: running.clone(),
         db: db.clone(),
@@ -625,6 +621,10 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
                 "Another copy might be using this data folder. Stop it, then run: aster-bridge serve",
             )
         })?;
+    let ai_door = Door::open(&dir, ai_apps)
+        .await
+        .inspect_err(|e| tracing::warn!("AI apps can't connect: {}", e))
+        .ok();
 
     let services = shared.services();
     if ndjson {
@@ -645,6 +645,7 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
 
     let reason = wait_for_stop(ctx, &running, &db, &stop, ndjson).await;
     running.stop_and_wait(reason.clone()).await;
+    drop(ai_door);
     drop(control_server);
 
     common::save_state(&dir, |s| {
@@ -841,7 +842,7 @@ async fn shutdown(ctx: &Context, running: &RunningBridge, db: &Database, ndjson:
         tracing::info!("draining {} queued messages before stopping", initial.len());
         if let Some(trigger) = running.outbox_trigger() {
             for id in initial.keys() {
-                let _ = trigger.try_send(*id);
+                let _ = trigger.try_send(SendRequest::if_waiting(*id));
             }
         }
         let deadline = tokio::time::Instant::now() + context::drain_timeout();
@@ -870,6 +871,7 @@ async fn shutdown(ctx: &Context, running: &RunningBridge, db: &Database, ndjson:
 }
 
 struct Shared {
+    ai_apps: Arc<Gateway>,
     data_dir: PathBuf,
     running: RunningBridge,
     db: Arc<Database>,
@@ -906,6 +908,11 @@ impl Shared {
                     .map_err(|e| CliError::coded(CODE_SYNC, format!("Sync didn't finish: {}", e)))?;
                 Ok(json!({ "synced": true }))
             }
+            "mcp" => self
+                .ai_apps
+                .owner(&self.data_dir, args, state::now())
+                .await
+                .map_err(super::mcp::broken),
             "outbox_list" => common::outbox_list(&self.db),
             "outbox_retry" => self.outbox_retry(args.get("id").and_then(Value::as_i64)).await,
             "refresh_plan" => self.refresh_plan().await,
@@ -1042,7 +1049,7 @@ impl Shared {
             .running
             .outbox_trigger()
             .ok_or_else(CliError::not_running)?;
-        let ids: Vec<i64> = match id {
+        let requests: Vec<SendRequest> = match id {
             Some(id) => {
                 let row = self
                     .db
@@ -1063,7 +1070,7 @@ impl Shared {
                         format!("Message {} was already sent.", id),
                     ));
                 }
-                vec![id]
+                vec![SendRequest::from_user(id, row.status == "failed")]
             }
             None => self
                 .db
@@ -1071,11 +1078,11 @@ impl Shared {
                 .map_err(|e| CliError::coded(CODE_OUTBOX_READ, format!("Couldn't read the outbox: {}", e)))?
                 .into_iter()
                 .filter(|row| row.status != "sending")
-                .map(|row| row.id)
+                .map(|row| SendRequest::from_user(row.id, row.status == "failed"))
                 .collect(),
         };
-        for id in &ids {
-            match tokio::time::timeout(Duration::from_secs(5), trigger.send(*id)).await {
+        for request in &requests {
+            match tokio::time::timeout(Duration::from_secs(5), trigger.send(*request)).await {
                 Ok(Ok(())) => {}
                 _ => {
                     return Err(CliError::coded(
@@ -1085,7 +1092,8 @@ impl Shared {
                 }
             }
         }
-        Ok(json!({ "queued": ids }))
+        let queued: Vec<i64> = requests.iter().map(|request| request.id).collect();
+        Ok(json!({ "queued": queued }))
     }
 
     async fn access_token(&self) -> Zeroizing<String> {

@@ -22,6 +22,7 @@
 
 #[cfg(all(unix, not(target_os = "macos")))]
 mod a11y_bus;
+mod ai_apps;
 mod autostart;
 #[cfg(target_os = "macos")]
 mod dock_icon;
@@ -30,13 +31,20 @@ mod package_managed;
 mod shell;
 mod webkit_sandbox;
 
-use aster_bridge_core::{api_client, auth, cert_trust, config, crypto, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
+use aster_bridge_core::{api_client, auth, cert_trust, config, crypto, data_owner, db, diagnostics, imap, ops, port_picker, runtime, sign_in_notice, sync, tls};
+
+use aster_bridge_core::mcp::documents;
+use aster_bridge_core::mcp::relay::note_plan;
+use aster_bridge_core::mcp::requests::Waiting;
+use aster_bridge_core::mcp::setup::{known_apps, KnownApp, Places};
 
 use std::sync::Arc;
 use tauri::{Emitter, Manager, State, WindowEvent};
 use tauri_plugin_autostart::MacosLauncher;
 use tokio::sync::{Mutex as AsyncMutex, RwLock};
 use tracing_subscriber::EnvFilter;
+
+const DATA_NOT_CLEARED: &str = "user_data_not_cleared";
 
 struct BridgeState {
     config: config::BridgeConfig,
@@ -46,6 +54,7 @@ struct BridgeState {
     passwords: Option<Arc<auth::app_passwords::AppPasswords>>,
     runtime: Option<runtime::RunningBridge>,
     stopped_runtimes: Vec<runtime::RunningBridge>,
+    ai_apps: Option<ai_apps::Session>,
     tls_server_config: Option<Arc<rustls::ServerConfig>>,
     identity: auth::device_identity::DeviceIdentity,
     pending_code: Option<String>,
@@ -87,6 +96,7 @@ impl BridgeState {
     }
 
     fn stop_runtime(&mut self, reason: runtime::StopReason) {
+        self.ai_apps = None;
         self.stopped_runtimes.retain(|r| !r.is_drained());
         if let Some(running) = self.runtime.take() {
             running.stop(reason);
@@ -95,10 +105,64 @@ impl BridgeState {
     }
 
     async fn stop_runtime_and_wait(&mut self, reason: runtime::StopReason) {
+        self.ai_apps = None;
         let stopped = std::mem::take(&mut self.stopped_runtimes);
         for running in self.runtime.take().into_iter().chain(stopped) {
             running.stop_and_wait(reason.clone()).await;
         }
+    }
+}
+
+impl BridgeState {
+    async fn make_room_for(&mut self, session: &auth::session::Session) -> Result<(), String> {
+        self.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
+        self.session = None;
+        self.passwords = None;
+        let user_id = session.user_id.to_string();
+        let device_id = self.identity.device_id.map(|id| id.to_string()).unwrap_or_default();
+        let addresses = session.addresses();
+        let arrival = data_owner::Arrival { user_id: &user_id, device_id: &device_id, addresses: &addresses };
+        let was_cleared = match data_owner::take_over(&self.db, &self.config.data_dir, &arrival, None) {
+            Ok(was_cleared) => was_cleared,
+            Err(e) => {
+                tracing::error!("the previous account's data was not cleared: {}", e);
+                self.forget_account();
+                if matches!(e, data_owner::TakeOverError::NotCleared(_)) {
+                    unlink_device(self);
+                }
+                return Err(DATA_NOT_CLEARED.to_string());
+            }
+        };
+        if was_cleared {
+            tracing::info!("cleared the data of the account that was linked before");
+            self.forget_account();
+        }
+        session.use_only_its_storage_keys();
+        Ok(())
+    }
+
+    async fn forget_discarded_sign_in(&self) {
+        match &self.session {
+            Some(session) => session.read().await.use_only_its_storage_keys(),
+            None => crypto::envelope::forget_storage_envelope_keys(),
+        }
+    }
+
+    fn forget_account(&mut self) {
+        aster_bridge_core::crypto::own_address::clear_all_learned();
+        aster_bridge_core::crypto::sender_key_directory::invalidate_all();
+        crypto::envelope::forget_storage_envelope_keys();
+        self.session = None;
+        self.passwords = None;
+        self.display_name = None;
+        self.profile_picture = None;
+        self.profile_color = None;
+        self.plan_code = None;
+        self.has_bridge_access = false;
+        self.plan_info_loaded = false;
+        self.pending_code = None;
+        self.pending_code_normalized = None;
+        self.pending_expires_in = None;
     }
 }
 
@@ -304,6 +368,92 @@ async fn retry_restore(app_handle: tauri::AppHandle, state: State<'_, AppState>)
     Ok(true)
 }
 
+fn is_current<T>(current: &Option<Arc<T>>, used: &Arc<T>) -> bool {
+    current.as_ref().is_some_and(|current| Arc::ptr_eq(current, used))
+}
+
+static APP: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
+
+fn show_requests() -> impl Fn(Vec<Waiting>) + Send + 'static {
+    let shown = std::sync::Mutex::new(std::collections::HashSet::new());
+    move |waiting| {
+        let Some(app) = APP.get() else {
+            return;
+        };
+        let _ = app.emit("ai_requests", &waiting);
+        let mut shown = shown.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let asks_here = waiting.iter().filter(|request| !request.in_app);
+        let newest = asks_here.clone().rev().find(|request| !shown.contains(&request.id));
+        if let Some(request) = newest {
+            use tauri_plugin_notification::NotificationExt;
+            let _ = app
+                .notification()
+                .builder()
+                .title(format!("{} is asking first", request.app))
+                .body(ai_apps::notice(&request.preview.title, cfg!(target_os = "linux")))
+                .show();
+            shell::show_main_window(app);
+        }
+        *shown = asks_here.map(|request| request.id.clone()).collect();
+    }
+}
+
+async fn ai_apps_owner(state: &State<'_, AppState>) -> ai_apps::Owner {
+    let guard = state.0.lock().await;
+    ai_apps::Owner {
+        gateway: guard.ai_apps.as_ref().map(|session| session.gateway.clone()),
+        reachable: guard.ai_apps.as_ref().is_some_and(ai_apps::Session::is_reachable),
+        db: guard.db.clone(),
+        data_dir: guard.config.data_dir.clone(),
+    }
+}
+
+fn unix_now() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs() as i64)
+}
+
+fn known_ai_apps() -> Vec<KnownApp> {
+    Places::here().map(|places| known_apps(&places)).unwrap_or_default()
+}
+
+#[tauri::command]
+async fn ai_apps_request(state: State<'_, AppState>, request: serde_json::Value) -> Result<serde_json::Value, String> {
+    ai_apps_owner(&state)
+        .await
+        .request(known_ai_apps(), ai_apps::this_program(), request, unix_now())
+        .await
+}
+
+#[tauri::command]
+fn ai_apps_known() -> Vec<serde_json::Value> {
+    known_ai_apps()
+        .iter()
+        .map(|app| serde_json::json!({ "id": app.id, "name": app.name, "also": app.also(), "found": app.found }))
+        .collect()
+}
+
+#[tauri::command]
+async fn ai_apps_connect(state: State<'_, AppState>, name: String, mode: Option<String>, replace: bool) -> Result<serde_json::Value, String> {
+    if !state.0.lock().await.has_bridge_access {
+        return Err("bridge_access_required".to_string());
+    }
+    let program = match ai_apps::this_program() {
+        Ok(program) => program,
+        Err(problem) => return Ok(serde_json::json!({ "problem": { "code": "setup", "text": problem } })),
+    };
+    ai_apps_owner(&state)
+        .await
+        .connect(known_ai_apps(), &name, mode, program, replace, unix_now())
+        .await
+}
+
+#[tauri::command]
+async fn ai_apps_disconnect(state: State<'_, AppState>, id: String) -> Result<serde_json::Value, String> {
+    ai_apps_owner(&state).await.disconnect(known_ai_apps(), &id, unix_now()).await
+}
+
 fn notify_link_problem(app_handle: &tauri::AppHandle, keystore_problem: bool) {
     use tauri_plugin_notification::NotificationExt;
     let body = if keystore_problem {
@@ -337,6 +487,13 @@ fn notify_link_removed(app_handle: &tauri::AppHandle) {
         .title("Link Aster Bridge again")
         .body("This device was removed from your account. Open Aster Bridge to link it again.")
         .show();
+}
+
+#[tauri::command]
+async fn finish_work(app: tauri::AppHandle, state: State<'_, AppState>) -> Result<bool, String> {
+    let was_running = shell::finish_work(&state.0, || shell::refresh_tray(&app)).await;
+    shell::refresh_tray(&app);
+    Ok(was_running)
 }
 
 #[tauri::command]
@@ -435,11 +592,15 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
     if guard.running() {
         return Ok(());
     }
+    if !is_current(&guard.session, &session) {
+        return Err(runtime::StartError::NotSignedIn);
+    }
     let grant = match plan_result {
         Ok(grant) => {
             guard.has_bridge_access = true;
             guard.plan_code = Some(grant.plan_code().to_string());
             guard.plan_info_loaded = true;
+            note_plan(&guard.config.data_dir, true);
             grant
         }
         Err(e) => {
@@ -449,17 +610,11 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
                     guard.plan_code = plan_code.clone();
                 }
                 guard.plan_info_loaded = true;
+                note_plan(&guard.config.data_dir, false);
             }
             return Err(e);
         }
     };
-    if !guard
-        .session
-        .as_ref()
-        .is_some_and(|current| Arc::ptr_eq(current, &session))
-    {
-        return Err(runtime::StartError::NotSignedIn);
-    }
     let device_id = guard
         .identity
         .device_id
@@ -475,9 +630,9 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
     };
 
     let deps = runtime::RuntimeDeps {
-        session,
+        session: session.clone(),
         db: guard.db.clone(),
-        client,
+        client: client.clone(),
         passwords,
     };
     let opts = runtime::StartOptions {
@@ -493,7 +648,9 @@ async fn start_runtime_inner(shared: &SharedBridgeState) -> Result<(), runtime::
     if running.bound_ports().apply_to_config(&mut guard.config) {
         let _ = config::save_config(&guard.config);
     }
+    let gateway = running.ai_apps(session, guard.db.clone(), client);
     guard.runtime = Some(running);
+    guard.ai_apps = Some(ai_apps::Session::open(&guard.config.data_dir, gateway, show_requests()).await);
     Ok(())
 }
 
@@ -514,9 +671,16 @@ async fn stop_bridge_inner(state: &State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
+fn forget_ai_app_keys(data_dir: &std::path::Path) {
+    if let Err(e) = aster_bridge_core::mcp::keys::remove_all(data_dir) {
+        tracing::warn!("the keys of AI apps were not removed: {}", e);
+    }
+}
+
 async fn clear_signed_out_storage(db: &db::Database, data_dir: &std::path::Path) -> Result<(), String> {
     let cleared = db.clear_user_data_or_defer(data_dir).await;
     aster_bridge_core::guard::pending::clear(data_dir);
+    forget_ai_app_keys(data_dir);
     cleared
 }
 
@@ -540,6 +704,7 @@ fn finish_earlier_sign_out(
 
 fn unlink_device(guard: &mut BridgeState) {
     let data_dir = guard.config.data_dir.clone();
+    note_plan(&data_dir, true);
     let _ = auth::device_identity::clear_device_id(&data_dir);
     auth::device_identity::clear_passphrase(&data_dir);
     aster_bridge_core::guard::pending::clear(&data_dir);
@@ -565,43 +730,6 @@ fn note_new_link(guard: &mut BridgeState) -> Result<(), String> {
         tracing::error!("could not note the new link: {}", e);
         unlink_device(guard);
         return Err("user_data_not_cleared".to_string());
-    }
-    Ok(())
-}
-
-async fn prepare_storage_for(
-    guard: &mut BridgeState,
-    session: &auth::session::Session,
-) -> Result<(), String> {
-    let user_id = session.user_id.to_string();
-    let device_id = guard.identity.device_id.map(|id| id.to_string()).unwrap_or_default();
-    let addresses: Vec<String> = std::iter::once(session.email.clone())
-        .chain(session.send_identities.iter().map(|identity| identity.address.clone()))
-        .collect();
-    let db = guard.db.clone();
-    let kept = db.cache_belongs_to(&user_id, &device_id, &addresses).map_err(|e| {
-        tracing::error!("could not check whose data is stored: {}", e);
-        "user_data_not_cleared".to_string()
-    })?;
-    if !kept {
-        guard.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
-        aster_bridge_core::crypto::own_address::clear_all_learned();
-        aster_bridge_core::crypto::sender_key_directory::invalidate_all();
-        guard.session = None;
-        guard.passwords = None;
-        guard.display_name = None;
-        guard.profile_picture = None;
-        guard.profile_color = None;
-        let data_dir = guard.config.data_dir.clone();
-        if let Err(e) = db.clear_user_data_or_defer(&data_dir).await {
-            tracing::error!("stored user data was not cleared, so the sign-in was not kept: {}", e);
-            unlink_device(guard);
-            return Err("user_data_not_cleared".to_string());
-        }
-        tracing::info!("cleared stored user data for a new account");
-    }
-    if let Err(e) = db.record_cache_owner(&user_id) {
-        tracing::warn!("could not record whose data is stored: {}", e);
     }
     Ok(())
 }
@@ -637,10 +765,7 @@ fn a_new_sign_in_starts_only_after_an_earlier_sign_out_is_finished() {
 #[test]
 fn a_new_link_is_not_kept_when_it_cannot_be_noted() {
     let dir = tempfile::tempdir().unwrap();
-    aster_bridge_core::secrets::install_backend(aster_bridge_core::secrets::SecretBackend::File {
-        dir: dir.path().to_path_buf(),
-        key: zeroize::Zeroizing::new([7u8; 32]),
-    });
+    use_test_secrets();
     let db = Arc::new(db::Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
     let mut identity = auth::device_identity::get_or_create_identity(dir.path()).unwrap();
     let device_id = "11111111-1111-4111-8111-111111111111".parse().unwrap();
@@ -669,6 +794,7 @@ fn a_new_link_is_not_kept_when_it_cannot_be_noted() {
         has_bridge_access: false,
         plan_info_loaded: false,
         port_conflict: None,
+        ai_apps: None,
     };
 
     assert_eq!(note_new_link(&mut guard), Ok(()));
@@ -700,13 +826,223 @@ async fn desktop_sign_out_preserves_account_history_and_clears_session_data() {
     std::fs::create_dir_all(&floors).unwrap();
     let record = floors.join("one");
     std::fs::write(&record, b"saved").unwrap();
+    let app = "6f1c2c5e-8f0a-4a55-9a51-0d6d0f5b7a11";
+    aster_bridge_core::mcp::keys::save(dir.path(), app, "one").unwrap();
 
     clear_signed_out_storage(&db, dir.path()).await.unwrap();
 
     assert!(!pending.exists());
+    assert!(aster_bridge_core::mcp::keys::load(dir.path(), app).unwrap().is_none());
     assert!(db.get_sync_state("cursor").unwrap().is_none());
     assert_eq!(std::fs::read(record).unwrap(), b"saved");
     assert_eq!(db.claim_opening("one", "record", "other", true).unwrap(), first);
+}
+
+#[cfg(test)]
+fn use_test_secrets() {
+    static KEY_FILE: std::sync::OnceLock<tempfile::TempDir> = std::sync::OnceLock::new();
+    KEY_FILE.get_or_init(|| {
+        let dir = tempfile::tempdir().unwrap();
+        aster_bridge_core::secrets::install_backend(aster_bridge_core::secrets::SecretBackend::File {
+            dir: dir.path().to_path_buf(),
+            key: zeroize::Zeroizing::new([7u8; 32]),
+        });
+        dir
+    });
+}
+
+#[cfg(test)]
+fn state_in(data_dir: &std::path::Path) -> BridgeState {
+    use_test_secrets();
+    BridgeState {
+        config: config::BridgeConfig { data_dir: data_dir.to_path_buf(), ..Default::default() },
+        session: None,
+        db: Arc::new(db::Database::open_with_key(data_dir, &[7u8; 32]).unwrap()),
+        client: Arc::new(api_client::ApiClient::new()),
+        passwords: None,
+        runtime: None,
+        stopped_runtimes: Vec::new(),
+        ai_apps: None,
+        tls_server_config: None,
+        identity: auth::device_identity::get_or_create_identity(data_dir).unwrap(),
+        pending_code: None,
+        pending_code_normalized: None,
+        pending_expires_in: None,
+        display_name: Some("Maya".to_string()),
+        profile_picture: None,
+        profile_color: None,
+        plan_code: Some("nova".to_string()),
+        has_bridge_access: true,
+        plan_info_loaded: true,
+        port_conflict: None,
+    }
+}
+
+#[cfg(test)]
+static STORAGE_KEYS_IN_USE: AsyncMutex<()> = AsyncMutex::const_new(());
+
+#[cfg(test)]
+struct Account {
+    user_id: &'static str,
+    key: [u8; 32],
+    encoded_key: &'static str,
+    older_key: [u8; 32],
+}
+
+#[cfg(test)]
+const ONE: Account = Account {
+    user_id: "8d4f2b1e-3c6a-4e5f-9a7b-1c2d3e4f5a6b",
+    key: [1u8; 32],
+    encoded_key: "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=",
+    older_key: [3u8; 32],
+};
+
+#[cfg(test)]
+const TWO: Account = Account {
+    user_id: "1b9d6bcd-bbfd-4b2d-9b5d-ab8dfbbd4bed",
+    key: [2u8; 32],
+    encoded_key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=",
+    older_key: [4u8; 32],
+};
+
+#[cfg(test)]
+impl Account {
+    fn sign_in(&self) -> auth::session::Session {
+        let mut ratchet_recovery = crypto::ratchet_recovery::RecoveryMaterial::default();
+        ratchet_recovery.storage_keys = vec![zeroize::Zeroizing::new(self.older_key)];
+        crypto::envelope::remember_storage_envelope_keys(Some(self.encoded_key), &ratchet_recovery.storage_keys);
+        crypto::envelope_v2::begin_envelope_v2_unlock(Some(self.encoded_key));
+        auth::session::Session {
+            user_id: self.user_id.parse().unwrap(),
+            username: "maya".to_string(),
+            email: "maya@astermail.org".to_string(),
+            access_token: zeroize::Zeroizing::new("token".to_string()),
+            refresh_token: None,
+            vault_passphrase: Vec::new(),
+            identity_key: None,
+            data_kek: Some(zeroize::Zeroizing::new(self.encoded_key.to_string())),
+            ratchet_identity_public: None,
+            ratchet_keys: Vec::new(),
+            inbound_keys: Vec::new(),
+            send_identities: Vec::new(),
+            default_sender_id: None,
+            account_keys: Vec::new(),
+            previous_keys: Default::default(),
+            ratchet_recovery,
+            external_pgp_key: None,
+        }
+    }
+
+    fn can_open_its_mail(&self) -> bool {
+        let opens = |key: &[u8; 32]| {
+            let sealed = crypto::envelope::encrypt_storage_key_envelope("mail", key).unwrap();
+            let nonce = crypto::envelope::storage_key_envelope_nonce_marker();
+            crypto::envelope::decrypt_envelope(&sealed, Some(&nonce), b"", None, &[]).is_ok()
+        };
+        let (current, older) = (opens(&self.key), opens(&self.older_key));
+        assert_eq!(current, older);
+        current
+    }
+}
+
+#[tokio::test]
+async fn another_account_opens_its_own_mail_and_not_the_mail_of_the_one_before() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    crypto::envelope::forget_storage_envelope_keys();
+
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
+    assert!(ONE.can_open_its_mail());
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
+    assert!(!ONE.can_open_its_mail());
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
+}
+
+#[tokio::test]
+async fn keys_of_an_earlier_account_go_even_when_no_data_was_left() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    crypto::envelope::forget_storage_envelope_keys();
+    ONE.sign_in();
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
+    assert!(!ONE.can_open_its_mail());
+}
+
+#[tokio::test]
+async fn a_discarded_sign_in_leaves_only_the_keys_of_the_current_account() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    crypto::envelope::forget_storage_envelope_keys();
+    state.session = Some(Arc::new(RwLock::new(ONE.sign_in())));
+
+    TWO.sign_in();
+    state.forget_discarded_sign_in().await;
+    assert!(ONE.can_open_its_mail());
+    assert!(!TWO.can_open_its_mail());
+
+    state.session = None;
+    state.forget_discarded_sign_in().await;
+    assert!(!ONE.can_open_its_mail());
+}
+
+#[tokio::test]
+async fn another_account_starts_without_the_data_of_the_one_before() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let app = "6f1c2c5e-8f0a-4a55-9a51-0d6d0f5b7a11";
+    let mut state = state_in(dir.path());
+    state.db.set_sync_state("cursor", "last").unwrap();
+    aster_bridge_core::mcp::keys::save(dir.path(), app, "one").unwrap();
+
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
+    assert!(state.db.get_sync_state("cursor").unwrap().is_some());
+    assert!(aster_bridge_core::mcp::keys::load(dir.path(), app).unwrap().is_some());
+    assert_eq!(state.display_name.as_deref(), Some("Maya"));
+
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(state.db.get_sync_state("cursor").unwrap().is_none());
+    assert!(aster_bridge_core::mcp::keys::load(dir.path(), app).unwrap().is_none());
+    assert_eq!(state.display_name, None);
+    assert_eq!(state.plan_code, None);
+    assert!(!state.has_bridge_access);
+}
+
+#[tokio::test]
+async fn another_account_does_not_start_when_the_old_data_stays() {
+    let _keys = STORAGE_KEYS_IN_USE.lock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let mut state = state_in(dir.path());
+    state.pending_code = Some("code".to_string());
+    state.make_room_for(&ONE.sign_in()).await.unwrap();
+    state.identity.device_id = "00000000-0000-0000-0000-000000000007".parse().ok();
+    state
+        .db
+        .with_conn(|conn| conn.execute_batch("ALTER TABLE outbox RENAME TO outbox_aside;"))
+        .unwrap();
+
+    assert_eq!(state.make_room_for(&TWO.sign_in()).await, Err(DATA_NOT_CLEARED.to_string()));
+    assert!(state.session.is_none());
+    assert_eq!(state.identity.device_id, None);
+    assert!(!ONE.can_open_its_mail());
+    assert!(!TWO.can_open_its_mail());
+    assert_eq!(state.pending_code, None);
+
+    state
+        .db
+        .with_conn(|conn| conn.execute_batch("ALTER TABLE outbox_aside RENAME TO outbox;"))
+        .unwrap();
+    state.make_room_for(&TWO.sign_in()).await.unwrap();
+    assert!(TWO.can_open_its_mail());
 }
 
 #[tauri::command]
@@ -732,6 +1068,7 @@ async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> R
 
     let data_dir = guard.config.data_dir.clone();
     let cleared = clear_signed_out_storage(&guard.db, &data_dir).await;
+    note_plan(&data_dir, true);
     aster_bridge_core::account_state::clear_guard_state();
     auth::device_identity::clear_identity(&data_dir);
     auth::device_identity::clear_passphrase(&data_dir);
@@ -743,7 +1080,7 @@ async fn sign_out(state: State<'_, AppState>, app_handle: tauri::AppHandle) -> R
 
     if let Err(e) = cleared {
         tracing::error!("signed out, but stored user data was not cleared: {}", e);
-        return Err("user_data_not_cleared".to_string());
+        return Err(DATA_NOT_CLEARED.to_string());
     }
 
     tracing::info!("signed out");
@@ -758,6 +1095,7 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
     aster_bridge_core::crypto::own_address::clear_all_learned();
     aster_bridge_core::crypto::sender_key_directory::invalidate_all();
     guard.db.clear_all_user_data().map_err(|e| e.to_string())?;
+    forget_ai_app_keys(&guard.config.data_dir);
     guard.db.forget_openings().map_err(|e| e.to_string())?;
     if let Err(e) = auth::vault_floor::forget_all(&guard.config.data_dir) {
         tracing::warn!("the saved record of account keys was not removed: {}", e);
@@ -800,9 +1138,13 @@ async fn refresh_plan_info(state: State<'_, AppState>) -> Result<(), String> {
     let plan_info = plan_result.map_err(|e| e.to_string())?;
 
     let mut guard = state.0.lock().await;
+    if !is_current(&guard.session, &session_arc) {
+        return Err("not authenticated".to_string());
+    }
     guard.has_bridge_access = plan_info.has_bridge_access;
     guard.plan_code = Some(plan_info.plan_code);
     guard.plan_info_loaded = true;
+    note_plan(&guard.config.data_dir, guard.has_bridge_access);
 
     Ok(())
 }
@@ -909,6 +1251,7 @@ async fn check_setup_status(
         .clone();
     let client = guard.client.clone();
     let data_dir = guard.config.data_dir.clone();
+    data_owner::settle(&guard.db, &data_dir)?;
 
     let poll = ops::poll_device_sign_in(&client, &mut guard.identity, &data_dir, &code_normalized)
         .await
@@ -917,7 +1260,7 @@ async fn check_setup_status(
     match poll {
         ops::SignInPoll::Confirmed(session) => {
             let prepared = match note_new_link(&mut guard) {
-                Ok(()) => prepare_storage_for(&mut guard, &session).await,
+                Ok(()) => guard.make_room_for(&session).await,
                 Err(e) => Err(e),
             };
             if let Err(e) = prepared {
@@ -925,6 +1268,10 @@ async fn check_setup_status(
                 guard.pending_code = None;
                 guard.pending_code_normalized = None;
                 guard.pending_expires_in = None;
+                guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
+                drop(guard);
+                let _ = app_handle.emit("state_updated", ());
+                shell::refresh_tray(&app_handle);
                 return Err(e);
             }
             aster_bridge_core::account_state::clear_guard_state();
@@ -1018,7 +1365,7 @@ async fn adopt_session(
     app_handle: &tauri::AppHandle,
     session: auth::session::Session,
     generation: u64,
-) {
+) -> Result<(), String> {
     let app_state: State<AppState> = app_handle.state();
     let client = app_state.0.lock().await.client.clone();
     let profile = client.get_user_profile(&session.access_token).await.ok();
@@ -1030,20 +1377,21 @@ async fn adopt_session(
         guard.session.is_some(),
     ) {
         tracing::info!("a sign-in finished after it was canceled; discarding it");
+        guard.forget_discarded_sign_in().await;
         let data_dir = guard.config.data_dir.clone();
         let signed_out = guard.identity.device_id.is_none();
         drop(guard);
         if signed_out {
             aster_bridge_core::guard::pending::clear(&data_dir);
         }
-        return;
+        return Ok(());
     }
-    if prepare_storage_for(&mut guard, &session).await.is_err() {
+    if let Err(e) = guard.make_room_for(&session).await {
         let unlinked = guard.identity.device_id.is_none();
         drop(guard);
         let _ = app_handle.emit(if unlinked { "session_expired" } else { "state_updated" }, ());
         shell::refresh_tray(app_handle);
-        return;
+        return Err(e);
     }
     aster_bridge_core::account_state::clear_guard_state();
     guard.session = Some(Arc::new(RwLock::new(session)));
@@ -1070,11 +1418,29 @@ async fn adopt_session(
     }
     let _ = app_handle.emit("state_updated", ());
     shell::refresh_tray(app_handle);
+    Ok(())
+}
+
+async fn adopt_restored_session(
+    app_handle: &tauri::AppHandle,
+    session: auth::session::Session,
+    generation: u64,
+) {
+    let state = match adopt_session(app_handle, session, generation).await {
+        Ok(()) => guard_status::RestoreState::Idle,
+        Err(_) => guard_status::RestoreState::NeedsAttention,
+    };
+    if guard_status::SIGN_IN_GENERATION.is_current(generation) {
+        guard_status::set_restore_state(state, false);
+    }
+    let _ = app_handle.emit("state_updated", ());
+    shell::refresh_tray(app_handle);
 }
 
 async fn discard_stale_sign_in(app_handle: &tauri::AppHandle) {
     let app_state: State<AppState> = app_handle.state();
     let guard = app_state.0.lock().await;
+    guard.forget_discarded_sign_in().await;
     if guard.identity.device_id.is_none() {
         aster_bridge_core::guard::pending::clear(&guard.config.data_dir);
     }
@@ -1148,12 +1514,7 @@ async fn restore_linked_device(app_handle: &tauri::AppHandle, generation: u64) {
 
         let e = match restore_result {
             Ok(session) => {
-                adopt_session(app_handle, session, generation).await;
-                if guard_status::SIGN_IN_GENERATION.is_current(generation) {
-                    guard_status::set_restore_state(guard_status::RestoreState::Idle, false);
-                }
-                let _ = app_handle.emit("state_updated", ());
-                shell::refresh_tray(app_handle);
+                adopt_restored_session(app_handle, session, generation).await;
                 return;
             }
             Err(e) => e,
@@ -1314,7 +1675,7 @@ fn watch_activation(app_handle: tauri::AppHandle) {
             }
             match result {
                 Ok(session) => {
-                    adopt_session(&app_handle, session, generation).await;
+                    adopt_restored_session(&app_handle, session, generation).await;
                     break;
                 }
                 Err(e @ aster_bridge_core::error::BridgeError::GuardPending { .. }) => {
@@ -2378,9 +2739,7 @@ struct OutboxItem {
 }
 
 fn parse_subject(raw_mime: &[u8]) -> Option<String> {
-    use mail_parser::MessageParser;
-    MessageParser::default()
-        .parse(raw_mime)
+    aster_bridge_core::parsed_mail::parse_mail(raw_mime)
         .and_then(|p| p.subject().map(|s| s.to_string()))
 }
 
@@ -2423,15 +2782,16 @@ async fn outbox_count(state: State<'_, AppState>) -> Result<usize, String> {
     db.outbox_pending_count()
 }
 
-#[tauri::command]
-async fn outbox_retry_now(state: State<'_, AppState>, id: i64) -> Result<(), String> {
+#[tauri::command(rename_all = "snake_case")]
+async fn outbox_retry_now(state: State<'_, AppState>, id: i64, had_failed: bool) -> Result<(), String> {
+    let request = aster_bridge_core::outbox::SendRequest::from_user(id, had_failed);
     let trigger = {
         let guard = state.0.lock().await;
         guard.runtime.as_ref().and_then(|r| r.outbox_trigger()).ok_or_else(|| "bridge is not running".to_string())?
             .clone()
     };
     trigger
-        .send(id)
+        .send(request)
         .await
         .map_err(|_| "outbox worker not available".to_string())
 }
@@ -2507,8 +2867,11 @@ impl aster_bridge_core::events::BridgeEvents for TauriEvents {
             let state: State<AppState> = handle.state();
             {
                 let mut guard = state.0.lock().await;
-                guard.has_bridge_access = false;
-                guard.plan_info_loaded = true;
+                if guard.session.is_some() {
+                    guard.has_bridge_access = false;
+                    guard.plan_info_loaded = true;
+                    note_plan(&guard.config.data_dir, false);
+                }
                 guard.stop_runtime(runtime::StopReason::AccessRevoked);
             }
             shell::refresh_tray(&handle);
@@ -2530,6 +2893,24 @@ impl aster_bridge_core::events::BridgeEvents for TauriEvents {
 }
 
 fn main() {
+    if documents::asked(std::env::args_os()) {
+        documents::serve();
+    }
+    match ai_apps::relay_from(std::env::args_os().skip(1).map(|arg| arg.to_string_lossy().into_owned())) {
+        ai_apps::Relayed::No => {}
+        ai_apps::Relayed::Yes(connection) => {
+            let ended = ai_apps::relay(connection);
+            if let Err(problem) = &ended {
+                eprintln!("{}", problem);
+            }
+            std::process::exit(i32::from(ended.is_err()));
+        }
+        ai_apps::Relayed::Broken => {
+            eprintln!("This command connects an AI app. Copy it again from AI apps in Aster Bridge.");
+            std::process::exit(2);
+        }
+    }
+
     #[cfg(all(unix, not(target_os = "macos")))]
     {
         std::env::set_var("WEBKIT_DISABLE_DMABUF_RENDERER", "1");
@@ -2549,7 +2930,9 @@ fn main() {
             let (file_writer, file_guard) = tracing_appender::non_blocking(file_appender);
             let filter = EnvFilter::from_default_env()
                 .add_directive("aster_bridge=info".parse().unwrap())
-                .add_directive("pgp=error".parse().unwrap());
+                .add_directive("pgp=error".parse().unwrap())
+                .add_directive("html5ever=error".parse().unwrap())
+                .add_directive("markup5ever=error".parse().unwrap());
             use tracing_subscriber::layer::SubscriberExt;
             use tracing_subscriber::util::SubscriberInitExt;
             let stdout_layer = tracing_subscriber::fmt::layer();
@@ -2568,7 +2951,9 @@ fn main() {
                 .with_env_filter(
                     EnvFilter::from_default_env()
                         .add_directive("aster_bridge=info".parse().unwrap())
-                        .add_directive("pgp=error".parse().unwrap()),
+                        .add_directive("pgp=error".parse().unwrap())
+                        .add_directive("html5ever=error".parse().unwrap())
+                        .add_directive("markup5ever=error".parse().unwrap()),
                 )
                 .init();
             None
@@ -2625,6 +3010,7 @@ fn main() {
         .manage(ServiceLaunch(std::sync::atomic::AtomicBool::new(false)))
         .invoke_handler(tauri::generate_handler![
             get_bridge_status,
+            finish_work,
             start_bridge,
             restart_bridge,
             use_alternate_ports,
@@ -2676,6 +3062,10 @@ fn main() {
             set_tls_enabled,
             get_tls_trust_status,
             trust_tls_cert,
+            ai_apps_request,
+            ai_apps_known,
+            ai_apps_connect,
+            ai_apps_disconnect,
         ])
         .setup(move |app| {
         let cfg = match preliminary_cfg {
@@ -2734,6 +3124,11 @@ fn main() {
         };
 
         let _ = finish_earlier_sign_out(&db, &cfg.data_dir, identity.device_id.is_some());
+        if aster_bridge_core::guard::pending::load(&cfg.data_dir).is_some() {
+            if let Err(e) = data_owner::settle(&db, &cfg.data_dir) {
+                tracing::warn!("the owner of the stored data could not be read: {}", e);
+            }
+        }
 
         let client = Arc::new(api_client::ApiClient::new());
         let shared_db = Arc::new(db);
@@ -2766,6 +3161,7 @@ fn main() {
             client,
             passwords: None,
             runtime: None,
+            ai_apps: None,
             stopped_runtimes: Vec::new(),
             tls_server_config,
             identity,
@@ -2780,7 +3176,8 @@ fn main() {
             plan_info_loaded: false,
             port_conflict: None,
         }));
-            app.manage(AppState(bridge_state));
+            let _ = APP.set(app.handle().clone());
+        app.manage(AppState(bridge_state));
 
             aster_bridge_core::events::set_event_sink(Some(Arc::new(TauriEvents(app.handle().clone()))));
 

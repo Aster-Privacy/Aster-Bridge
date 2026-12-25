@@ -324,7 +324,7 @@ pub struct LogGuard {
     _file: Option<WorkerGuard>,
 }
 
-const NOISY_DEPENDENCY_TARGETS: [&str; 1] = ["pgp"];
+const NOISY_DEPENDENCY_TARGETS: [&str; 3] = ["pgp", "html5ever", "markup5ever"];
 
 fn dependency_noise_filter(level: LevelFilter) -> Targets {
     let mut targets = Targets::new().with_default(level);
@@ -386,6 +386,15 @@ mod noise_filter_tests {
         let filter = dependency_noise_filter(LevelFilter::INFO);
         assert!(!filter.would_enable("pgp::composed::message::types", &Level::WARN));
         assert!(filter.would_enable("pgp::composed::message::types", &Level::ERROR));
+    }
+
+    #[test]
+    fn the_page_reader_never_logs_the_mail_it_reads() {
+        let filter = dependency_noise_filter(LevelFilter::TRACE);
+        for target in ["html5ever::tree_builder", "markup5ever::interface"] {
+            assert!(!filter.would_enable(target, &Level::DEBUG), "{target}");
+            assert!(!filter.would_enable(target, &Level::WARN), "{target}");
+        }
     }
 
     #[test]

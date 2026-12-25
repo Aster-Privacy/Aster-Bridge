@@ -21,7 +21,7 @@ use super::lexer::{
 };
 use super::limits::{
     DAY_MS, MAX_ATTENDEES, MAX_BLOB_EXDATES, MAX_COMPONENTS, MAX_COUNT, MAX_DESCRIPTION_UNITS, MAX_DISPLAY_NAME_UNITS,
-    MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES,
+    MAX_ATTENDEE_PARAMS_JSON_BYTES, MAX_EMAIL_UNITS, MAX_EXTRA_LINE_BYTES,
     MAX_LOCATION_UNITS, MAX_NAME_BYTES, MAX_OCCURRENCE_SPAN_MS, MAX_PROPS_PER_COMPONENT, MAX_REMINDER_MINUTES, MAX_TAGS,
     MAX_TAG_UNITS, MAX_TEXT_FIELD_UNITS, MAX_TITLE_UNITS, MAX_UID_BYTES, MAX_VALARMS, MAX_VEVENTS, MAX_YEAR, MIN_YEAR, PRODID,
 };
@@ -402,7 +402,11 @@ fn extra_strings<'a>(extra: Option<&'a Map<String, Value>>, key: &str) -> Vec<&'
 }
 
 fn checked_line(raw: &str) -> Option<ContentLine> {
-    if raw.is_empty() || raw.len() > MAX_EXTRA_LINE_BYTES || has_bad_control(raw) {
+    checked_line_within(raw, MAX_EXTRA_LINE_BYTES)
+}
+
+fn checked_line_within(raw: &str, most_bytes: usize) -> Option<ContentLine> {
+    if raw.is_empty() || raw.len() > most_bytes || has_bad_control(raw) {
         return None;
     }
     let line = parse_content_line(raw).ok()?;
@@ -416,7 +420,8 @@ fn clean_params(stored: Option<&str>, drop: &[&str]) -> String {
     let Some(stored) = stored.filter(|s| s.starts_with(';')) else {
         return String::new();
     };
-    let Some(line) = checked_line(&format!("X-P{stored}:x")) else {
+    let raw = format!("X-P{stored}:x");
+    let Some(line) = checked_line_within(&raw, MAX_ATTENDEE_PARAMS_JSON_BYTES) else {
         return String::new();
     };
     let kept: Vec<_> = line
@@ -440,7 +445,7 @@ fn valid_email(email: &str) -> bool {
     cleaned.contains('@') && utf16_len(&cleaned) <= MAX_EMAIL_UNITS
 }
 
-fn partstat(response: &str) -> &'static str {
+pub(crate) fn partstat(response: &str) -> &'static str {
     match response {
         "accepted" => "ACCEPTED",
         "declined" => "DECLINED",

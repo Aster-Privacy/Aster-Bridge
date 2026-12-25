@@ -19,7 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
 use std::borrow::Cow;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
@@ -233,6 +233,8 @@ fn header_name_params(name: &str) -> (String, String) {
     }
 }
 
+const MAX_CONTENT_ID_BYTES: usize = 1_000;
+
 pub(crate) fn clean_content_id(cid: &str) -> String {
     sanitize_header(cid)
         .trim()
@@ -279,7 +281,7 @@ pub(crate) fn inline_parts(
     if !is_html || !has_inline_candidate(attachments) {
         return inline;
     }
-    let mut candidates = std::collections::HashMap::new();
+    let mut candidates = HashMap::new();
     for part in attachments.iter().filter(|a| a.is_inline) {
         let Some(id) = part.content_id.as_deref().map(clean_content_id).filter(|s| !s.is_empty()) else {
             continue;
@@ -293,9 +295,39 @@ pub(crate) fn inline_parts(
     if candidates.is_empty() {
         return inline;
     }
-    let longest_id = candidates.keys().map(String::len).max().unwrap_or(0);
-    let value_limit = longest_id.saturating_mul(3).min(MAX_CONTENT_LINK_BYTES);
-    let html = body.unwrap_or_default().to_ascii_lowercase();
+    inline.extend(shown_in(body.unwrap_or_default(), candidates));
+    inline
+}
+
+pub(crate) fn shown_pictures(files: &[CachedAttachment], body: &str) -> HashSet<i64> {
+    let mut pictures = HashMap::new();
+    for file in files.iter().filter(|file| file.is_inline && is_picture(&file.content_type)) {
+        let id = clean_content_id(file.content_id.as_deref().unwrap_or_default());
+        pictures.entry(id.to_ascii_lowercase()).or_insert(file.seq);
+    }
+    shown_in(body, pictures)
+}
+
+pub(crate) fn shows_every_picture(body: &str, content_ids: &[String]) -> bool {
+    let mut pictures = HashMap::new();
+    for (seq, id) in (0..).zip(content_ids) {
+        pictures.entry(clean_content_id(id).to_ascii_lowercase()).or_insert(seq);
+    }
+    shown_in(body, pictures).len() == content_ids.len()
+}
+
+fn is_picture(content_type: &str) -> bool {
+    content_type.get(..6).is_some_and(|start| start.eq_ignore_ascii_case("image/"))
+}
+
+fn shown_in(html: &str, mut candidates: HashMap<String, i64>) -> HashSet<i64> {
+    let mut inline = HashSet::new();
+    candidates.retain(|id, _| (1..=MAX_CONTENT_ID_BYTES).contains(&id.len()));
+    let Some(longest) = candidates.keys().map(String::len).max() else {
+        return inline;
+    };
+    let value_limit = longest.saturating_mul(3).min(MAX_CONTENT_LINK_BYTES);
+    let html = html.to_ascii_lowercase();
     let mut rest = html.as_str();
     while !rest.is_empty() {
         let (visible, tail) = rest.split_once("<!--").unwrap_or((rest, ""));
@@ -1718,6 +1750,16 @@ X-Evil"
         let parts = [photo(0, "p.jpeg", "<pic@x>")];
         assert!(render(&absent, &parts, true).text.contains("Content-Disposition: inline"));
         assert!(render(&html_msg(""), &parts, true).text.contains("Content-Disposition: attachment"));
+    }
+
+    #[test]
+    fn a_body_full_of_broken_references_is_quick_to_read() {
+        for piece in ["=cid:", "url(cid:", "<img src=cid:", " src=\"cid:", "<!--"] {
+            let body = html_msg(&piece.repeat(1_000_000 / piece.len()));
+            let started = std::time::Instant::now();
+            render(&body, &[photo(0, "p.jpeg", "<pic@x>")], true);
+            assert!(started.elapsed() < std::time::Duration::from_secs(5), "{piece}");
+        }
     }
 
     const FLAGGED_HTML: &str = r#"{"is_html":true,"sender_unverified":true}"#;

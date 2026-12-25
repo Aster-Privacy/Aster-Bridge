@@ -639,10 +639,16 @@ fn index_page(
         .into_iter()
         .map(|t| t.tag_token)
         .collect();
-    let snapshot = db.cached_sync_states(&ids).unwrap_or_default();
+    let snapshot = db.cached_sync_states(&ids);
+    let knows_cached = snapshot.is_ok();
+    let snapshot = snapshot.unwrap_or_default();
     let owned: Vec<String> = ids.iter().map(|s| s.to_string()).collect();
     let tag_snapshot = db.message_tags(&owned).unwrap_or_default();
-    let tag_writes_at_start = db.tag_writes.load(std::sync::atomic::Ordering::SeqCst);
+    let labels = LabelSync {
+        writes_at_start: db.tag_writes.load(std::sync::atomic::Ordering::SeqCst),
+        known: &known_tags,
+        cached: &tag_snapshot,
+    };
     let mut flag_updates: Vec<(&MailItem, i64, i64)> = Vec::new();
 
     for item in page {
@@ -657,13 +663,16 @@ fn index_page(
         if let Some(moved_from) = state.map(|s| &s.folder).filter(|f| **f != folder) {
             let _ = db.forget_listing_member(moved_from, &item.id);
         }
-        if db.tag_writes.load(std::sync::atomic::Ordering::SeqCst) == tag_writes_at_start {
-            if let Some(wanted) = server_tags_differ(item, &known_tags, &tag_snapshot) {
-                if db.set_message_tags(&item.id, &wanted).unwrap_or(false) && state.is_some() {
-                    updated.push(item.id.clone());
-                }
+        match labels.store(db, item, knows_cached && state.is_none()) {
+            Ok(changed) if changed && state.is_some() => updated.push(item.id.clone()),
+            Ok(_) => {}
+            Err(error) => {
+                tracing::warn!("labels of a new message could not be stored: {error}");
+                missing += 1;
+                continue;
             }
         }
+        learn_server_thread(db, state, item);
         match cached_shortcut(state, &folder, item) {
             Some(CachedShortcut::Unchanged) => continue,
             Some(CachedShortcut::FlagsOnly(flags)) => {

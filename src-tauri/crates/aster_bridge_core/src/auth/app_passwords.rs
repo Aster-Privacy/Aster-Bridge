@@ -248,7 +248,7 @@ fn rejection_sample(rng: &mut impl rand_core::RngCore, range: u32) -> u32 {
 
 pub const MAX_LABEL_CHARS: usize = 64;
 
-fn is_hidden_format_char(ch: char) -> bool {
+pub(crate) fn is_hidden_format_char(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'

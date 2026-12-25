@@ -21,10 +21,75 @@
 
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { check_for_update, is_desktop_runtime, updates_managed_externally, updates_supported } from "./updater";
+import { check_for_update, download_and_install, is_desktop_runtime, updates_managed_externally, updates_supported } from "./updater";
+
+const steps: string[] = [];
+let install_fails = false;
+let relaunch_fails = false;
+let was_running = true;
+
+vi.mock("@tauri-apps/plugin-updater", () => ({
+  check: async () => ({
+    version: "2.0.0",
+    currentVersion: "1.0.0",
+    download: async () => void steps.push("download"),
+    install: async () => {
+      steps.push("install");
+      if (install_fails) throw new Error("install_failed");
+    },
+    downloadAndInstall: async () => void steps.push("download and install"),
+  }),
+}));
+vi.mock("@tauri-apps/plugin-process", () => ({
+  relaunch: async () => {
+    steps.push("relaunch");
+    if (relaunch_fails) throw new Error("relaunch_failed");
+  },
+}));
+vi.mock("@/api", () => ({
+  finish_work: async () => {
+    steps.push("finish work");
+    return was_running;
+  },
+  start_bridge: async () => void steps.push("start again"),
+}));
 
 afterEach(() => {
   vi.unstubAllGlobals();
+  steps.length = 0;
+  install_fails = false;
+  relaunch_fails = false;
+  was_running = true;
+});
+
+describe("download_and_install", () => {
+  it("finishes running work before the app is replaced", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    await download_and_install();
+    expect(steps).toEqual(["download", "finish work", "install", "relaunch"]);
+  });
+
+  it("starts Bridge again when the update can't be installed", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    install_fails = true;
+    await expect(download_and_install()).rejects.toThrow("install_failed");
+    expect(steps).toEqual(["download", "finish work", "install", "start again"]);
+  });
+
+  it("starts Bridge again when the app can't restart itself", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    relaunch_fails = true;
+    await expect(download_and_install()).rejects.toThrow("relaunch_failed");
+    expect(steps).toEqual(["download", "finish work", "install", "relaunch", "start again"]);
+  });
+
+  it("leaves a stopped Bridge stopped when the update can't be installed", async () => {
+    vi.stubGlobal("window", { __TAURI_INTERNALS__: {} });
+    install_fails = true;
+    was_running = false;
+    await expect(download_and_install()).rejects.toThrow("install_failed");
+    expect(steps).toEqual(["download", "finish work", "install"]);
+  });
 });
 
 describe("updates_supported", () => {

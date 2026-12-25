@@ -27,10 +27,8 @@ use crate::output::{terminal_width, truncate_visible, visible_len, Output, Tone}
 pub const FRAME_INTERVAL: Duration = Duration::from_millis(100);
 
 const GUTTER: &str = "  ";
-const GLYPH_HOLD: usize = 5;
-const UNICODE_FRAMES: [&str; 4] = ["\u{2726}", "\u{2727}", "\u{00b7}", "\u{2727}"];
-const SIMPLE_FRAMES: [&str; 4] = ["\u{25cf}", "\u{2022}", "\u{b7}", "\u{2022}"];
-const ASCII_FRAMES: [&str; 4] = ["O", "o", ".", "o"];
+const DOTS_HOLD: usize = 4;
+const DOTS: [&str; 4] = ["   ", ".  ", ".. ", "..."];
 
 pub struct Spinner {
     out: Output,
@@ -38,6 +36,7 @@ pub struct Spinner {
     detail: String,
     frame: usize,
     drawn: usize,
+    apart: bool,
     painted: String,
     cursor_hidden: bool,
 }
@@ -50,6 +49,7 @@ impl Spinner {
             detail: String::new(),
             frame: 0,
             drawn: 0,
+            apart: false,
             painted: String::new(),
             cursor_hidden: false,
         };
@@ -59,6 +59,10 @@ impl Spinner {
             spinner.out.line(&spinner.label);
         }
         spinner
+    }
+
+    pub fn keep_apart(&mut self) {
+        self.apart = self.out.ansi();
     }
 
     pub fn set_detail(&mut self, detail: impl Into<String>) {
@@ -79,17 +83,20 @@ impl Spinner {
             self.show_cursor();
             return;
         }
-        let mut frame = String::with_capacity(self.drawn + 8);
-        if self.out.ansi() {
-            frame.push_str("\r\x1b[2K");
-        } else {
-            frame.push('\r');
-            frame.push_str(&" ".repeat(self.drawn));
-            frame.push('\r');
-        }
+        let frame = self.erase();
         self.drawn = 0;
         self.write(&frame);
         self.show_cursor();
+    }
+
+    fn erase(&self) -> String {
+        if self.apart {
+            "\r\x1b[2K\x1b[1A".to_string()
+        } else if self.out.ansi() {
+            "\r\x1b[2K".to_string()
+        } else {
+            format!("\r{}\r", " ".repeat(self.drawn))
+        }
     }
 
     fn write(&self, frame: &str) {
@@ -134,13 +141,12 @@ impl Spinner {
     }
 
     fn compose(&mut self, width: Option<usize>) -> Option<String> {
-        let frames = self.frames();
-        let glyph = frames[(self.frame / GLYPH_HOLD) % frames.len()];
-        let mut rendered = format!(
-            "{} {}",
-            self.out.tone(glyph, Tone::Accent),
+        let mut rendered = if self.out.sweeps() {
             self.out.sweep(&self.label, self.frame)
-        );
+        } else {
+            let dots = DOTS[(self.frame / DOTS_HOLD) % DOTS.len()];
+            self.out.accent(&format!("{}{}", self.label, dots))
+        };
         if !self.detail.is_empty() {
             rendered.push_str(&format!("  {}", self.out.dim(&self.detail)));
         }
@@ -156,6 +162,9 @@ impl Spinner {
         }
         let visible = GUTTER.len() + visible_len(&rendered);
         let mut frame = String::with_capacity(rendered.len() + 16);
+        if self.apart && self.drawn == 0 {
+            frame.push('\n');
+        }
         frame.push('\r');
         frame.push_str(GUTTER);
         frame.push_str(&rendered);
@@ -167,16 +176,6 @@ impl Spinner {
         self.drawn = visible;
         self.painted = rendered;
         Some(frame)
-    }
-
-    fn frames(&self) -> &'static [&'static str] {
-        if self.out.rich_unicode() {
-            &UNICODE_FRAMES
-        } else if self.out.unicode() {
-            &SIMPLE_FRAMES
-        } else {
-            &ASCII_FRAMES
-        }
     }
 }
 
@@ -256,6 +255,44 @@ mod tests {
         assert_eq!(frame.matches('\r').count(), 1);
         assert_eq!(frame.matches("\x1b[2K").count(), 0);
         assert!(frame.ends_with("\x1b[0m"));
+    }
+
+    #[test]
+    fn a_label_set_apart_keeps_one_empty_line_above_it() {
+        let mut spinner = Spinner::start(&animating(), "Watching");
+        spinner.keep_apart();
+        spinner.painted.clear();
+        spinner.drawn = 0;
+        let first = spinner.compose(Some(120)).expect("first frame");
+        assert!(first.starts_with("\n\r  "), "{first:?}");
+        spinner.painted.clear();
+        let next = spinner.compose(Some(120)).expect("next frame");
+        assert!(next.starts_with("\r  "), "{next:?}");
+        assert_eq!(spinner.erase(), "\r\x1b[2K\x1b[1A");
+    }
+
+    #[test]
+    fn a_colored_label_moves_without_a_symbol_beside_it() {
+        let mut spinner = Spinner::start(&animating(), "Working");
+        spinner.painted.clear();
+        let frame = spinner.compose(Some(120)).expect("frame");
+        assert_eq!(visible_len(frame.trim_start_matches('\r')), "  Working".len());
+    }
+
+    #[test]
+    fn a_plain_label_moves_with_trailing_dots() {
+        let mut spinner = Spinner::start(&Output::ascii(), "Working");
+        spinner.set_detail("up 3s");
+        let mut seen = std::collections::BTreeSet::new();
+        for frame in 0..40 {
+            spinner.frame = frame;
+            spinner.painted.clear();
+            let frame = spinner.compose(Some(120)).expect("frame");
+            assert!(frame.is_ascii());
+            assert_eq!(frame.trim_start_matches('\r').find("up 3s"), Some(14), "{frame}");
+            seen.insert(frame.trim_start_matches('\r').trim().replace("up 3s", "").trim_end().to_string());
+        }
+        assert_eq!(seen.into_iter().collect::<Vec<_>>(), ["Working", "Working.", "Working..", "Working..."]);
     }
 
     #[test]

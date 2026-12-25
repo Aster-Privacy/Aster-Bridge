@@ -393,6 +393,14 @@ mod tests {
     }
 
     #[test]
+    fn many_unfinished_quotes_are_read_quickly() {
+        let started = std::time::Instant::now();
+        let shown = from_html(&"<a =\">\"".repeat(20_000));
+        assert!(!shown.is_empty() && shown.chars().all(|c| c == '"'), "{shown}");
+        assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    }
+
+    #[test]
     fn malformed_html_is_handled() {
         assert_eq!(from_html("<p><b>Hi <i>there"), "Hi there");
         assert_eq!(from_html("a < b and c > d"), "a < b and c > d");

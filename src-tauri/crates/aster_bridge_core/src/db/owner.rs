@@ -24,7 +24,7 @@ use super::{Database, USER_DATA_TABLES};
 use crate::address::parse_mailbox;
 use crate::crypto::recipient_trust::canonical_pin_address;
 
-const OWNER_KEY: &str = "cache_owner";
+pub(crate) const OWNER_KEY: &str = "cache_owner";
 const PAIRING_KEY: &str = "cache_pairing";
 const TABLES_FILLED_WITHOUT_AN_ACCOUNT: &[&str] =
     &["message_fts", "sync_state", "jmap_mailbox", "jmap_state", "sqlite_sequence"];
@@ -54,7 +54,13 @@ impl Database {
         addresses: &[String],
     ) -> Result<bool, String> {
         if let Some(owner) = self.get_sync_state(OWNER_KEY)? {
-            return Ok(owner == user_id);
+            let owners: Vec<&str> = owner.split(',').collect();
+            if !owners.contains(&user_id) {
+                return Ok(false);
+            }
+            if owners.len() == 1 {
+                return Ok(true);
+            }
         }
         let newly_paired = self.get_sync_state(PAIRING_KEY)?.as_deref() == Some(device_id);
         if !newly_paired || self.holds_no_user_data()? {

@@ -43,6 +43,7 @@ pub const CODE_RECIPIENT_KEY: &str = "recipient_key_update_failed";
 pub const CODE_RECIPIENT_KEY_LOOKUP: &str = "recipient_key_lookup_failed";
 pub const CODE_RECIPIENT_KEY_MISMATCH: &str = "recipient_key_mismatch";
 pub const CODE_RECIPIENT_KEY_RETIRED: &str = "recipient_key_retired";
+pub const CODE_AI_APP_SETUP: &str = "ai_app_setup_failed";
 pub const CODE_OUTBOX_READ: &str = "outbox_read_failed";
 pub const CODE_OUTBOX_NOT_FOUND: &str = "outbox_message_not_found";
 pub const CODE_OUTBOX_RETRY: &str = "outbox_retry_failed";
@@ -64,6 +65,7 @@ pub const CODE_CONTROL_OUTDATED: &str = "control_outdated";
 pub const CODE_TLS_TRUST: &str = "tls_trust_failed";
 pub const CODE_PLAN_CHECK: &str = "plan_check_failed";
 pub const CODE_USAGE: &str = "usage";
+pub const CODE_TERMINAL_REQUIRED: &str = "terminal_required";
 pub const CODE_NOT_SIGNED_IN: &str = "not_signed_in";
 pub const CODE_NOT_RUNNING: &str = "not_running";
 pub const CODE_ACCESS_REQUIRED: &str = "bridge_access_required";
@@ -270,7 +272,7 @@ pub const CATALOG: &[ErrorDoc] = &[
         code: CODE_NOT_FOUND,
         exit_code: EXIT_ERROR,
         summary: "Aster Bridge couldn't find the item you asked for.",
-        resolution: "Check the ID, then run the command again. To list app passwords, run: aster-bridge app-password list",
+        resolution: "Check the name or ID, then run the command again. To list app passwords, run: aster-bridge app-password list. To list AI apps, run: aster-bridge mcp",
     },
     ErrorDoc {
         reference: "ASTER-1026",
@@ -322,11 +324,25 @@ pub const CATALOG: &[ErrorDoc] = &[
         resolution: "If the recipient told you another way that they went back to this key, run aster-bridge recipient-key show, check that the fingerprint matches, and accept it with the fingerprint shown. Otherwise, ask the recipient to publish a new key.",
     },
     ErrorDoc {
+        reference: "ASTER-1033",
+        code: CODE_AI_APP_SETUP,
+        exit_code: EXIT_ERROR,
+        summary: "Aster Bridge couldn't change the settings of the AI app.",
+        resolution: "Read the message to see which settings file has a problem. Fix the file or close the app that's using it, then run aster-bridge mcp connect again.",
+    },
+    ErrorDoc {
         reference: "ASTER-2000",
         code: CODE_USAGE,
         exit_code: EXIT_USAGE,
         summary: "The command or its options aren't valid.",
         resolution: "To see the commands and their options, run: aster-bridge --help",
+    },
+    ErrorDoc {
+        reference: "ASTER-2001",
+        code: CODE_TERMINAL_REQUIRED,
+        exit_code: EXIT_USAGE,
+        summary: "The command needs an answer from you, and it isn't running in a terminal window.",
+        resolution: "Open a terminal window, run the command there, and answer the question.",
     },
     ErrorDoc {
         reference: "ASTER-3001",

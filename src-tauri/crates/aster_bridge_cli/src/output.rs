@@ -173,16 +173,17 @@ impl Output {
         self.palette.depth != ColorDepth::None
     }
 
+    #[cfg(test)]
+    pub(crate) fn ascii() -> Self {
+        Self { unicode: false, rich_unicode: false, ..Self::build(false, ColorChoice::Never, ThemeChoice::Dark, false, false) }
+    }
+
     pub fn animates(&self) -> bool {
         self.animate
     }
 
     pub fn unicode(&self) -> bool {
         self.unicode
-    }
-
-    pub fn rich_unicode(&self) -> bool {
-        self.rich_unicode
     }
 
     pub fn stdout_is_terminal(&self) -> bool {
@@ -201,6 +202,11 @@ impl Output {
         } else {
             out_line!("  {}", text);
         }
+    }
+
+    pub fn line_as_written(&self, text: &str) {
+        let indent = if text.is_empty() { "" } else { "  " };
+        write_stdout_raw(&format!("{indent}{text}\n"));
     }
 
     pub fn blank(&self) {
@@ -268,6 +274,10 @@ impl Output {
         painted
     }
 
+    pub fn sweeps(&self) -> bool {
+        self.ansi() && self.palette.depth != ColorDepth::Ansi16
+    }
+
     pub fn sweep(&self, text: &str, frame: usize) -> String {
         if !self.ansi() {
             return text.to_string();
@@ -306,22 +316,13 @@ impl Output {
         format!("\x1b[1m{}", self.gradient(text))
     }
 
-    pub fn dot(&self, tone: Tone) -> String {
-        let glyph = if self.rich_unicode {
-            "\u{2726}"
-        } else if self.unicode {
-            "\u{25CF}"
-        } else {
-            "*"
-        };
-        self.tone(glyph, tone)
-    }
-
     pub fn mark(&self, tone: Tone) -> String {
         let glyph = match (tone, self.unicode) {
-            (Tone::Good, true) => "\u{2713}",
+            (Tone::Good, true) if self.rich_unicode => "\u{2713}",
+            (Tone::Good, true) => "\u{221a}",
             (Tone::Good, false) => "+",
-            (Tone::Bad, true) => "\u{2717}",
+            (Tone::Bad, true) if self.rich_unicode => "\u{2717}",
+            (Tone::Bad, true) => "\u{d7}",
             (Tone::Bad, false) => "x",
             (Tone::Warn, _) => "!",
             (Tone::Muted, true) | (Tone::Accent, true) => "\u{2022}",
@@ -339,29 +340,31 @@ impl Output {
     }
 
     pub fn banner(&self, tone: Tone, title: &str) {
-        let lively = tone == Tone::Good || tone == Tone::Accent;
-        let glyph = if lively {
-            self.dot(tone)
-        } else {
-            self.mark(tone)
-        };
-        let title = if lively {
-            self.heading(title)
-        } else {
-            self.bold(title)
-        };
-        out_line!("  {} {}", glyph, title);
+        self.line(self.titled(tone, title));
+    }
+
+    pub fn titled(&self, tone: Tone, title: &str) -> String {
+        match tone {
+            Tone::Good | Tone::Accent => self.heading(title),
+            Tone::Warn | Tone::Bad | Tone::Muted => self.bold(title),
+        }
     }
 
     pub fn fields(&self, rows: &[(&str, String)]) {
+        for line in self.field_lines(rows) {
+            out_line!("{}", line);
+        }
+    }
+
+    pub fn field_lines(&self, rows: &[(&str, String)]) -> Vec<String> {
         let width = rows
             .iter()
             .map(|(label, _)| visible_len(label))
             .max()
             .unwrap_or(0);
-        for (label, value) in rows {
-            out_line!("  {}  {}", self.dim(&pad(label, width)), value);
-        }
+        rows.iter()
+            .map(|(label, value)| format!("  {}  {}", self.dim(&pad(label, width)), value))
+            .collect()
     }
 
     pub fn steps(&self, rows: &[(String, String)]) {
@@ -491,11 +494,19 @@ pub fn terminal_width() -> Option<usize> {
             return Some(columns);
         }
     }
-    console_width()
+    console_size().map(|(width, _)| width)
+}
+
+pub fn terminal_height() -> Option<usize> {
+    console_size().and_then(|(_, height)| height)
+}
+
+fn at_least_one(cells: i32) -> Option<usize> {
+    usize::try_from(cells).ok().filter(|cells| *cells > 0)
 }
 
 #[cfg(windows)]
-fn console_width() -> Option<usize> {
+fn console_size() -> Option<(usize, Option<usize>)> {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
     use windows_sys::Win32::System::Console::{
         GetConsoleScreenBufferInfo, GetStdHandle, CONSOLE_SCREEN_BUFFER_INFO, STD_OUTPUT_HANDLE,
@@ -509,13 +520,15 @@ fn console_width() -> Option<usize> {
         if GetConsoleScreenBufferInfo(handle, &mut info) == 0 {
             return None;
         }
-        let width = i32::from(info.srWindow.Right) - i32::from(info.srWindow.Left) + 1;
-        usize::try_from(width).ok().filter(|width| *width > 0)
+        let window = info.srWindow;
+        let width = i32::from(window.Right) - i32::from(window.Left) + 1;
+        let height = i32::from(window.Bottom) - i32::from(window.Top) + 1;
+        Some((at_least_one(width)?, at_least_one(height)))
     }
 }
 
 #[cfg(unix)]
-fn console_width() -> Option<usize> {
+fn console_size() -> Option<(usize, Option<usize>)> {
     let mut size = libc::winsize {
         ws_row: 0,
         ws_col: 0,
@@ -525,14 +538,14 @@ fn console_width() -> Option<usize> {
     for descriptor in [libc::STDOUT_FILENO, libc::STDERR_FILENO, libc::STDIN_FILENO] {
         let ok = unsafe { libc::ioctl(descriptor, libc::TIOCGWINSZ, &mut size) } == 0;
         if ok && size.ws_col > 0 {
-            return Some(usize::from(size.ws_col));
+            return Some((usize::from(size.ws_col), at_least_one(i32::from(size.ws_row))));
         }
     }
     None
 }
 
 #[cfg(not(any(windows, unix)))]
-fn console_width() -> Option<usize> {
+fn console_size() -> Option<(usize, Option<usize>)> {
     None
 }
 
@@ -560,6 +573,10 @@ fn fit_columns(widths: &mut [usize], terminal: Option<usize>) {
     }
 }
 
+const JOINER: char = '\u{200d}';
+const EMOJI_STYLE: char = '\u{fe0f}';
+const DRAWN_NARROW: [char; 3] = ['\u{2713}', '\u{2717}', '\u{2726}'];
+
 pub fn truncate_visible(text: &str, width: usize) -> String {
     if visible_len(text) <= width {
         return text.to_string();
@@ -568,6 +585,7 @@ pub fn truncate_visible(text: &str, width: usize) -> String {
     let mut visible = 0usize;
     let mut inside = false;
     let mut colored = false;
+    let mut before = None;
     for character in text.chars() {
         if character == '\x1b' {
             inside = true;
@@ -582,13 +600,15 @@ pub fn truncate_visible(text: &str, width: usize) -> String {
             }
             continue;
         }
-        let columns = char_columns(character);
+        let columns = columns_after(before, character);
         if visible + columns + 1 > width {
+            kept.truncate(kept.trim_end_matches(JOINER).len());
             kept.push('\u{2026}');
             break;
         }
         kept.push(character);
         visible += columns;
+        before = Some(character);
     }
     if colored {
         kept.push_str("\x1b[0m");
@@ -650,6 +670,10 @@ fn unicode_ready() -> bool {
     true
 }
 
+pub fn error_colors_ready() -> bool {
+    vt_ready(false, std::io::stdout().is_terminal()) && vt_ready(true, std::io::stderr().is_terminal())
+}
+
 fn vt_ready(stderr: bool, is_terminal: bool) -> bool {
     if !is_terminal {
         return true;
@@ -707,6 +731,7 @@ pub fn envelope(value: Value) -> String {
 pub fn visible_len(text: &str) -> usize {
     let mut count = 0;
     let mut in_escape = false;
+    let mut before = None;
     for c in text.chars() {
         if in_escape {
             if c == 'm' {
@@ -715,20 +740,45 @@ pub fn visible_len(text: &str) -> usize {
         } else if c == '\x1b' {
             in_escape = true;
         } else {
-            count += char_columns(c);
+            count += columns_after(before, c);
+            before = Some(c);
         }
     }
     count
 }
 
-pub fn char_columns(character: char) -> usize {
+fn columns_after(before: Option<char>, character: char) -> usize {
+    match before {
+        Some(before) if character == EMOJI_STYLE && char_columns(before) == 1 => 1,
+        _ => char_columns(character),
+    }
+}
+
+fn char_columns(character: char) -> usize {
     let point = u32::from(character);
-    if character == '\u{200d}' || (0x0300..=0x036f).contains(&point) {
+    if character == JOINER || matches!(point, 0x0300..=0x036f | 0x20d0..=0x20ff | 0xfe00..=0xfe0f) {
         return 0;
+    }
+    if DRAWN_NARROW.contains(&character) {
+        return 1;
     }
     let wide = matches!(
         point,
         0x1100..=0x115f
+            | 0x231a..=0x231b
+            | 0x2328..=0x232a
+            | 0x23cf
+            | 0x23e9..=0x23fa
+            | 0x25aa..=0x25ab
+            | 0x25b6
+            | 0x25c0
+            | 0x25fb..=0x25fe
+            | 0x2600..=0x27bf
+            | 0x2934..=0x2935
+            | 0x2b05..=0x2b07
+            | 0x2b1b..=0x2b1c
+            | 0x2b50
+            | 0x2b55
             | 0x2e80..=0x303e
             | 0x3041..=0x33ff
             | 0x3400..=0x4dbf
@@ -739,8 +789,7 @@ pub fn char_columns(character: char) -> usize {
             | 0xfe30..=0xfe6f
             | 0xff00..=0xff60
             | 0xffe0..=0xffe6
-            | 0x1f300..=0x1f64f
-            | 0x1f680..=0x1f9ff
+            | 0x1f000..=0x1faff
             | 0x20000..=0x3fffd
     );
     if wide {
@@ -750,7 +799,58 @@ pub fn char_columns(character: char) -> usize {
     }
 }
 
-fn pad(text: &str, width: usize) -> String {
+fn belongs_with(before: char, character: char, keeps_emoji_whole: bool) -> bool {
+    let is_skin_tone = ('\u{1f3fb}'..='\u{1f3ff}').contains(&character);
+    char_columns(character) == 0
+        || (keeps_emoji_whole && (before == JOINER || (is_skin_tone && char_columns(before) == 2)))
+}
+
+fn pieces(text: &str, keeps_emoji_whole: bool) -> Vec<&str> {
+    let mut found = Vec::new();
+    let mut start = 0;
+    let mut before = None;
+    for (at, character) in text.char_indices() {
+        if before.is_some_and(|before| !belongs_with(before, character, keeps_emoji_whole)) {
+            found.push(&text[start..at]);
+            start = at;
+        }
+        before = Some(character);
+    }
+    if start < text.len() {
+        found.push(&text[start..]);
+    }
+    found
+}
+
+pub fn wrapped(line: &str, room: usize) -> Vec<String> {
+    let mut rows = Vec::new();
+    let mut row = String::new();
+    let mut used = 0;
+    let fitting = pieces(line, true).into_iter().flat_map(|piece| {
+        if visible_len(piece) > room {
+            pieces(piece, false)
+        } else {
+            vec![piece]
+        }
+    });
+    for piece in fitting {
+        let columns = visible_len(piece);
+        while used > 0 && used + columns > room {
+            let rest = match row.rfind(' ') {
+                Some(space) if space > 0 => row.split_off(space + 1),
+                _ => String::new(),
+            };
+            rows.push(std::mem::replace(&mut row, rest).trim_end().to_string());
+            used = visible_len(&row);
+        }
+        row.push_str(piece);
+        used += columns;
+    }
+    rows.push(row);
+    rows
+}
+
+pub fn pad(text: &str, width: usize) -> String {
     let len = visible_len(text);
     if len >= width {
         text.to_string()
@@ -864,7 +964,7 @@ mod tests {
         assert_eq!(out.tone("hi", Tone::Good), "hi");
         assert_eq!(out.heading("hi"), "hi");
         assert!(!out.animates());
-        assert!(!out.dot(Tone::Good).contains('\x1b'));
+        assert!(!out.mark(Tone::Good).contains('\x1b'));
     }
 
     #[test]
@@ -874,6 +974,22 @@ mod tests {
         assert!(!out.animates());
         assert_eq!(out.accent("hi"), "hi");
         assert_eq!(out.bold("hi"), "hi");
+    }
+
+    #[test]
+    fn titles_have_no_symbol_in_front() {
+        for tone in [Tone::Good, Tone::Accent, Tone::Warn, Tone::Bad, Tone::Muted] {
+            assert_eq!(Output::ascii().titled(tone, "AI apps"), "AI apps");
+            assert!(!Output::true_color().titled(tone, "AI apps").contains(['\u{2726}', '\u{25cf}', '\u{2022}', '\u{2713}']));
+        }
+    }
+
+    #[test]
+    fn the_classic_console_gets_marks_that_its_font_has() {
+        let classic = Output { rich_unicode: false, ..Output::true_color() };
+        assert_eq!(strip_ansi(&classic.mark(Tone::Good)), "\u{221a}");
+        assert_eq!(strip_ansi(&classic.mark(Tone::Bad)), "\u{d7}");
+        assert_eq!(strip_ansi(&Output::true_color().mark(Tone::Good)), "\u{2713}");
     }
 
     #[test]
@@ -941,6 +1057,45 @@ mod tests {
         assert_eq!(truncate_visible("hello", 4), "hel\u{2026}");
         assert_eq!(visible_len(&truncate_visible("hello world", 6)), 6);
         assert_eq!(truncate_visible("hello", 0), "\u{2026}");
+    }
+
+    #[test]
+    fn emoji_take_the_room_a_terminal_may_give_them() {
+        for wide in ["\u{2705}", "\u{1fa77}", "\u{26a0}\u{fe0f}", "\u{a9}\u{fe0f}", "1\u{fe0f}\u{20e3}", "\u{4f60}", "\u{1f7e2}", "\u{2b50}", "\u{231a}"] {
+            assert!(visible_len(wide) >= 2, "{wide}");
+        }
+        assert_eq!(visible_len("\u{2705} \u{4f60}\u{597d}"), 7);
+        assert_eq!(visible_len("\u{2764}\u{fe0f}"), 2);
+        assert_eq!(visible_len("e\u{301}"), 1);
+        for drawn in ["\u{2713}", "\u{2717}", "\u{2726}", "\u{25cf}", "\u{203a}", "\u{2191}", "\u{2502}"] {
+            assert_eq!(visible_len(drawn), 1, "{drawn}");
+        }
+    }
+
+    #[test]
+    fn wrapped_text_stays_inside_its_room() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        let endless = "\u{1f468}\u{200d}".repeat(20);
+        for piece in ["\u{2705}", "\u{1fa77}", "\u{26a0}\u{fe0f}", "\u{a9}\u{fe0f}", "\u{4f60}", "\u{1f44d}\u{1f3fd}", family, &endless] {
+            for text in [piece.repeat(15), format!("To {}", format!("{piece} ").repeat(15))] {
+                let rows = wrapped(&text, 11);
+                assert!(rows.len() > 1);
+                let without_spaces = |text: &str| text.replace(' ', "");
+                assert_eq!(without_spaces(&rows.concat()), without_spaces(&text));
+                for row in rows {
+                    assert!(visible_len(&row) <= 11, "{row}");
+                    assert!(!row.starts_with(['\u{fe0f}', '\u{200d}', '\u{1f3fd}']), "{row:?}");
+                }
+            }
+        }
+        assert_eq!(wrapped(&"\u{2705}".repeat(4), 4), ["\u{2705}\u{2705}", "\u{2705}\u{2705}"]);
+    }
+
+    #[test]
+    fn a_joined_emoji_moves_to_the_next_line_in_one_piece() {
+        let family = "\u{1f468}\u{200d}\u{1f469}\u{200d}\u{1f467}";
+        assert_eq!(wrapped(&format!("abcdefgh{family}"), 10), ["abcdefgh", family]);
+        assert_eq!(truncate_visible(&format!("ab{family}cd"), 6), "ab\u{1f468}\u{2026}");
     }
 
     #[test]

@@ -946,10 +946,9 @@ pub fn build_send_payload_with_own_key(
     passphrase: &[u8],
     own_key: Option<&str>,
 ) -> std::result::Result<serde_json::Value, crate::error::BridgeError> {
-    use mail_parser::MessageParser;
+    use crate::parsed_mail::parse_mail;
 
-    let parsed = MessageParser::default()
-        .parse(raw_message)
+    let parsed = parse_mail(raw_message)
         .ok_or_else(|| crate::error::BridgeError::Smtp("failed to parse outbound message".to_string()))?;
 
     let envelope_from = from.unwrap_or(session_email);
@@ -1143,7 +1142,7 @@ pub async fn build_send_payload_blocking(
             &passphrase,
             own_key,
         )?;
-        let parsed = mail_parser::MessageParser::default().parse(&raw_message);
+        let parsed = crate::parsed_mail::parse_mail(&raw_message);
         let plain_text = parsed
             .as_ref()
             .and_then(|m| pgp_mime_armor(m).or_else(|| m.body_text(0).map(|s| s.to_string())));
@@ -1295,7 +1294,16 @@ pub async fn build_threaded_send_payload(
     Ok((payload, access_token))
 }
 
-async fn send_via_api(
+pub(crate) struct Delivery {
+    pub stores_copy: bool,
+    pub is_sealed: bool,
+}
+
+pub(crate) fn is_sealed(payload: &serde_json::Value) -> bool {
+    payload["is_e2e_encrypted"] == true && crate::crypto::internal_send::requires_internal_seal(payload)
+}
+
+pub(crate) async fn send_via_api(
     session: &Arc<RwLock<Session>>,
     client: &Arc<ApiClient>,
     db: &Database,
@@ -1303,6 +1311,19 @@ async fn send_via_api(
     recipients: &[String],
     raw_message: &[u8],
 ) -> std::result::Result<bool, crate::error::BridgeError> {
+    let delivery = deliver(session, client, db, from, recipients, raw_message, &|| true).await?;
+    Ok(delivery.is_some_and(|delivery| delivery.stores_copy))
+}
+
+pub(crate) async fn deliver(
+    session: &Arc<RwLock<Session>>,
+    client: &Arc<ApiClient>,
+    db: &Database,
+    from: &Option<String>,
+    recipients: &[String],
+    raw_message: &[u8],
+    may_send: &(dyn Fn() -> bool + Send + Sync),
+) -> std::result::Result<Option<Delivery>, crate::error::BridgeError> {
     let mut retried = false;
     loop {
         let (payload, access_token) = build_threaded_send_payload(
@@ -1314,9 +1335,15 @@ async fn send_via_api(
             db,
         )
         .await?;
-        let stores_sent_copy = crate::smtp::reply_thread::stores_sent_copy(&payload);
+        let delivery = Delivery {
+            stores_copy: crate::smtp::reply_thread::stores_sent_copy(&payload),
+            is_sealed: is_sealed(&payload),
+        };
+        if !may_send() {
+            return Ok(None);
+        }
         match client.send_mail(&access_token, &payload).await {
-            Ok(()) => return Ok(stores_sent_copy),
+            Ok(()) => return Ok(Some(delivery)),
             Err(error)
                 if !retried && crate::crypto::internal_send::learn_self_copy_required(session, &error).await =>
             {
@@ -1351,7 +1378,7 @@ pub(crate) fn log_send_failure(message: &str) {
         .and_then(|mut f| std::io::Write::write_all(&mut f, log_line.as_bytes()));
 }
 
-async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> bool {
+pub(crate) async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> bool {
     let s = session.read().await;
     s.identity_key.as_deref().is_some_and(|k| !k.is_empty()) && !s.vault_passphrase.is_empty()
 }
@@ -1362,6 +1389,18 @@ mod tests {
 
     fn io_err() -> BridgeError {
         BridgeError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))
+    }
+
+    #[test]
+    fn only_mail_sealed_for_everyone_counts_as_end_to_end() {
+        let mail = |to: serde_json::Value, sealed: bool| {
+            serde_json::json!({"to": to, "is_e2e_encrypted": sealed})
+        };
+        assert!(is_sealed(&mail(serde_json::json!(["rosa@astermail.org"]), true)));
+        assert!(!is_sealed(&mail(serde_json::json!(["rosa@astermail.org"]), false)));
+        assert!(!is_sealed(&mail(serde_json::json!(["rosa@astermail.org", "lee@else.test"]), true)));
+        assert!(!is_sealed(&mail(serde_json::json!(["lee@else.test"]), true)));
+        assert!(!is_sealed(&serde_json::json!({})));
     }
 
     #[test]

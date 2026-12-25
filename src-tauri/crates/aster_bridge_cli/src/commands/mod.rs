@@ -23,6 +23,7 @@ pub mod common;
 pub mod guard_text;
 pub mod login;
 pub mod logout;
+pub mod mcp;
 pub mod misc;
 pub mod outbox;
 pub mod recipient_key;
@@ -78,6 +79,7 @@ pub async fn dispatch(cli: Cli, out: Output) -> CliResult<i32> {
         Command::Healthcheck => status::healthcheck(&ctx).await,
         Command::Stop => stop::run(&ctx).await,
         Command::AppPassword(command) => app_password::run(&ctx, command).await,
+        Command::Mcp(args) => mcp::run(&ctx, args).await,
         Command::Outbox(command) => outbox::run(&ctx, command).await,
         Command::Sync(SyncCommand::Now) => misc::sync_now(&ctx).await,
         Command::Tls(TlsCommand::Fingerprint) => misc::tls_fingerprint(&ctx),

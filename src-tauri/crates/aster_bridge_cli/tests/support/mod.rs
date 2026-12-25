@@ -98,6 +98,7 @@ impl Env {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&key_file, std::fs::Permissions::from_mode(0o600)).unwrap();
         }
+        std::fs::create_dir_all(root.path().join("home")).unwrap();
         write_config(&data);
         Self {
             mock: Mock::start(),
@@ -122,6 +123,7 @@ impl Env {
             .env("ASTER_BRIDGE_DATA_DIR", &self.data)
             .env("ASTER_BRIDGE_SECRET_BACKEND", "file")
             .env("ASTER_BRIDGE_SECRET_KEY_FILE", &self.key_file)
+            .env("ASTER_BRIDGE_TEST_HOME", self.home())
             .env("ASTER_BRIDGE_TEST_API_BASE", &self.mock.base)
             .env("ASTER_BRIDGE_TEST_LOGIN_POLL_MS", "50")
             .env("ASTER_BRIDGE_TEST_PLAN_RETRY_MS", "10")
@@ -135,9 +137,30 @@ impl Env {
         command
     }
 
+    pub fn home(&self) -> PathBuf {
+        self._root.path().join("home")
+    }
+
     pub fn run(&self, args: &[&str]) -> Run {
-        let mut child = self
-            .command(args)
+        self.finish(self.command(args), args)
+    }
+
+    pub fn at_terminal(&self, args: &[&str], answer: &str) -> Run {
+        let mut full = vec!["--json"];
+        full.extend_from_slice(args);
+        let mut command = self.command(&full);
+        command.env("ASTER_BRIDGE_TEST_ANSWER", answer);
+        self.finish(command, &full)
+    }
+
+    pub fn on_screen(&self, args: &[&str], keys: &str) -> Run {
+        let mut command = self.command(args);
+        command.env("ASTER_BRIDGE_TEST_ANSWER", keys);
+        self.finish(command, args)
+    }
+
+    pub fn finish(&self, mut command: Command, args: &[&str]) -> Run {
+        let mut child = command
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()

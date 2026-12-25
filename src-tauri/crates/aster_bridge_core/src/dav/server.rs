@@ -1003,6 +1003,7 @@ mod tests {
             contact_id: "server-id".to_string(),
             etag: "\"deadbeef\"".to_string(),
             vcard: "BEGIN:VCARD\r\nFN:A & B\r\nEND:VCARD\r\n".to_string(),
+            payload: serde_json::Value::Null,
         }
     }
 
