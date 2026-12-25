@@ -216,6 +216,12 @@ fn legacy_error_body(status: reqwest::StatusCode, body: &str) -> BridgeError {
             {
                 return BridgeError::EncryptionRequired(crate::error::ENCRYPTION_REQUIRED_TEXT.to_string());
             }
+            let refused = parsed.get("code").and_then(|v| v.as_str()).and_then(|code| {
+                crate::error::recipient_key_error(code, parsed.get("error").and_then(|v| v.as_str()))
+            });
+            if let Some(refused) = refused {
+                return refused;
+            }
             if parsed.get("code").and_then(|v| v.as_str()) == Some("ATTACHMENTS_TOO_LARGE") {
                 let msg = parsed
                     .get("error")
@@ -3026,6 +3032,56 @@ mod tests {
         assert_eq!(err.to_string(), crate::error::ENCRYPTION_REQUIRED_TEXT);
         let other = map_error_body(reqwest::StatusCode::BAD_REQUEST, r#"{"error":"subject too long"}"#);
         assert!(matches!(other, BridgeError::Api(_)), "{:?}", other);
+    }
+
+    fn refused_with(code: &str, reason: serde_json::Value) -> BridgeError {
+        let body = serde_json::json!({"error": reason, "code": code}).to_string();
+        map_error_body(reqwest::StatusCode::BAD_REQUEST, &body)
+    }
+
+    #[test]
+    fn each_recipient_key_code_has_its_own_error_and_text() {
+        for (code, own_text, can_retry) in [
+            (
+                "ENCRYPTED_RECIPIENT_UNAVAILABLE",
+                crate::error::RECIPIENT_LOOKUP_UNAVAILABLE_TEXT,
+                true,
+            ),
+            ("RECIPIENT_KEY_WITHDRAWN", crate::error::RECIPIENT_KEY_WITHDRAWN_TEXT, false),
+            ("RECIPIENT_KEY_UNUSABLE", crate::error::RECIPIENT_KEY_UNUSABLE_TEXT, false),
+            ("RECIPIENT_KEY_TOO_WEAK", crate::error::RECIPIENT_KEY_TOO_WEAK_TEXT, false),
+        ] {
+            let named = "Nothing was sent to bob@example.com.";
+            for (reason, shown) in [
+                (serde_json::json!(named), named),
+                (serde_json::json!(format!("  {named}\r\n")), named),
+                (serde_json::Value::Null, own_text),
+                (serde_json::json!(" "), own_text),
+                (serde_json::json!("a".repeat(301)), own_text),
+            ] {
+                let error = refused_with(code, reason);
+                assert_eq!(
+                    matches!(error, BridgeError::RecipientLookupUnavailable(_)),
+                    can_retry,
+                    "{code}: {error:?}"
+                );
+                assert_eq!(
+                    matches!(error, BridgeError::RecipientKeyRefused(_)),
+                    !can_retry,
+                    "{code}: {error:?}"
+                );
+                assert_eq!(error.to_string(), shown, "{code}");
+                assert!(crate::account_state::classify_error(&error).is_none(), "{code}");
+            }
+        }
+        let other = refused_with("SOMETHING_ELSE", serde_json::json!("no"));
+        assert!(matches!(other, BridgeError::Api(_)), "{other:?}");
+    }
+
+    #[test]
+    fn a_line_break_in_a_recipient_key_reason_becomes_a_space() {
+        let error = refused_with("RECIPIENT_KEY_WITHDRAWN", serde_json::json!("one\r\n250 OK"));
+        assert_eq!(error.to_string(), "one  250 OK");
     }
 
     #[tokio::test]

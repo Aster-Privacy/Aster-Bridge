@@ -82,7 +82,11 @@ fn send_failure_reply(err: &BridgeError) -> String {
             "451 4.7.5 {}\r\n",
             crate::protocol_text::response_text(msg)
         ),
-        BridgeError::RecipientKey(msg) => format!(
+        BridgeError::RecipientLookupUnavailable(msg) => format!(
+            "451 4.7.5 {}\r\n",
+            crate::protocol_text::response_text(msg)
+        ),
+        BridgeError::RecipientKey(msg) | BridgeError::RecipientKeyRefused(msg) => format!(
             "550 5.7.5 {}\r\n",
             crate::protocol_text::response_text(msg)
         ),
@@ -1622,8 +1626,17 @@ mod tests {
         recipients: &[&str],
         body: &str,
     ) -> (String, Vec<serde_json::Value>, usize, usize) {
-        let _guard = crate::sign_in_notice::test_support::test_lock();
         let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        let (out, queued) = submit_to(&backend, recipients, body).await;
+        (out, backend.sent(), backend.readings(), queued)
+    }
+
+    async fn submit_to(
+        backend: &crate::smtp::encryption_setting::test_support::SendBackend,
+        recipients: &[&str],
+        body: &str,
+    ) -> (String, usize) {
+        let _guard = crate::sign_in_notice::test_support::test_lock();
         let crate::sign_in_notice::test_support::Fixture { session, db, client: _, passwords, tls, dir } =
             crate::sign_in_notice::test_support::fixture();
         let credentials = base64::Engine::encode(
@@ -1635,7 +1648,7 @@ mod tests {
             .map(|recipient| format!("RCPT TO:<{}>\r\n", recipient))
             .collect();
         let script = format!(
-            "EHLO test\r\nAUTH PLAIN {}\r\nMAIL FROM:<tester@aster.test>\r\n{}DATA\r\nFrom: tester@aster.test\r\nTo: {}\r\nSubject: hi\r\n\r\n{}\r\n.\r\nQUIT\r\n",
+            "EHLO test\r\nAUTH PLAIN {}\r\nMAIL FROM:<tester@aster.test>\r\n{}DATA\r\nMessage-ID: <first@client.example>\r\nFrom: tester@aster.test\r\nTo: {}\r\nSubject: hi\r\n\r\n{}\r\n.\r\nQUIT\r\n",
             credentials,
             envelope,
             recipients.join(", "),
@@ -1650,7 +1663,43 @@ mod tests {
         let queued = outbox.outbox_list_pending().unwrap().len();
         drop(tls);
         drop(dir);
-        (out, backend.sent(), backend.readings(), queued)
+        (out, queued)
+    }
+
+    #[tokio::test]
+    async fn a_refused_recipient_key_reaches_the_mail_app_with_its_reason() {
+        for code in ["RECIPIENT_KEY_WITHDRAWN", "RECIPIENT_KEY_UNUSABLE", "RECIPIENT_KEY_TOO_WEAK"] {
+            let backend = crate::smtp::encryption_setting::test_support::send_backend(Some(false)).await;
+            let reason = format!("Nothing was sent to bob@example.com: {code}.");
+            backend.refuse_next(code, &reason);
+            let (out, queued) = submit_to(&backend, &["bob@example.com"], "body").await;
+            assert!(out.contains(&format!("\r\n550 5.7.5 {reason}\r\n")), "{out:?}");
+            assert_eq!(backend.sent().len(), 1);
+            assert_eq!(queued, 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_recipient_lookup_asks_the_mail_app_to_retry_and_the_retry_sends_once() {
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(Some(false)).await;
+        let reason = "Aster couldn't look up the public key for bob@example.com, so nothing was sent.";
+        backend.refuse_next("ENCRYPTED_RECIPIENT_UNAVAILABLE", reason);
+        let recipients = ["amy@example.com", "bob@example.com"];
+        let (out, queued) = submit_to(&backend, &recipients, "body").await;
+        assert!(out.contains(&format!("\r\n451 4.7.5 {reason}\r\n")), "{out:?}");
+        assert!(!out.contains("250 OK queued"), "{out:?}");
+        assert_eq!(queued, 0);
+        assert_eq!(backend.accepted(), 0);
+
+        let (out, queued) = submit_to(&backend, &recipients, "body").await;
+        assert!(out.contains("\r\n250 OK Message accepted\r\n"), "{out:?}");
+        assert_eq!(queued, 0);
+        assert_eq!(backend.accepted(), 1);
+        let posts = backend.sent();
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0]["client_send_id"].is_string(), "{:?}", posts[0]);
+        assert_eq!(posts[0]["client_send_id"], posts[1]["client_send_id"]);
+        assert_eq!(posts[0]["to"], posts[1]["to"]);
     }
 
     #[tokio::test]

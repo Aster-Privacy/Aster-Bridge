@@ -92,6 +92,12 @@ pub enum BridgeError {
     #[error("{0}")]
     EncryptionSettingUnknown(String),
 
+    #[error("{0}")]
+    RecipientKeyRefused(String),
+
+    #[error("{0}")]
+    RecipientLookupUnavailable(String),
+
     #[error("keystore_unavailable: {0}")]
     KeystoreUnavailable(String),
 }
@@ -113,6 +119,40 @@ pub const ENCRYPTION_SETTING_UNKNOWN_TEXT: &str = "Aster Bridge couldn't check y
 pub const ENCRYPTION_REQUIRED_PREFIX: &str = "Require encryption is on and Aster found no public key for";
 
 pub const SENDING_LIMITED_CODE: &str = "SENDING_LIMITED";
+
+pub const RECIPIENT_LOOKUP_UNAVAILABLE_CODE: &str = "ENCRYPTED_RECIPIENT_UNAVAILABLE";
+
+pub const RECIPIENT_LOOKUP_UNAVAILABLE_TEXT: &str = "Aster couldn't look up a recipient's public key, so this message wasn't sent. Try again in a few minutes.";
+
+pub const RECIPIENT_KEY_WITHDRAWN_CODE: &str = "RECIPIENT_KEY_WITHDRAWN";
+
+pub const RECIPIENT_KEY_WITHDRAWN_TEXT: &str = "A recipient's mail provider no longer publishes a public key that works, so this message wasn't sent. Ask the recipient for a current key.";
+
+pub const RECIPIENT_KEY_UNUSABLE_CODE: &str = "RECIPIENT_KEY_UNUSABLE";
+
+pub const RECIPIENT_KEY_UNUSABLE_TEXT: &str = "Aster can't encrypt to a recipient's public key, so this message wasn't sent. Ask the recipient for a new key.";
+
+pub const RECIPIENT_KEY_TOO_WEAK_CODE: &str = "RECIPIENT_KEY_TOO_WEAK";
+
+pub const RECIPIENT_KEY_TOO_WEAK_TEXT: &str = "A recipient's public key is too old or too short to protect this message, so it wasn't sent. Ask the recipient for a newer key.";
+
+const SERVER_REASON_MAX_BYTES: usize = 300;
+
+pub fn recipient_key_error(code: &str, server_reason: Option<&str>) -> Option<BridgeError> {
+    let (own_text, kind): (&str, fn(String) -> BridgeError) = match code {
+        RECIPIENT_LOOKUP_UNAVAILABLE_CODE => {
+            (RECIPIENT_LOOKUP_UNAVAILABLE_TEXT, BridgeError::RecipientLookupUnavailable)
+        }
+        RECIPIENT_KEY_WITHDRAWN_CODE => (RECIPIENT_KEY_WITHDRAWN_TEXT, BridgeError::RecipientKeyRefused),
+        RECIPIENT_KEY_UNUSABLE_CODE => (RECIPIENT_KEY_UNUSABLE_TEXT, BridgeError::RecipientKeyRefused),
+        RECIPIENT_KEY_TOO_WEAK_CODE => (RECIPIENT_KEY_TOO_WEAK_TEXT, BridgeError::RecipientKeyRefused),
+        _ => return None,
+    };
+    let reason = crate::protocol_text::response_text(server_reason.unwrap_or_default());
+    let reason = reason.trim();
+    let is_shown = !reason.is_empty() && reason.len() <= SERVER_REASON_MAX_BYTES;
+    Some(kind(if is_shown { reason } else { own_text }.to_string()))
+}
 
 pub type Result<T> = std::result::Result<T, BridgeError>;
 

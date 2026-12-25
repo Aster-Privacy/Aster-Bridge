@@ -134,8 +134,11 @@ fn why_stopped(
 
 fn may_retry(error: &BridgeError) -> bool {
     let is_signed_out = matches!(error, BridgeError::Api(reason) if reason.starts_with("401"));
-    let is_setting_unknown = matches!(error, BridgeError::EncryptionSettingUnknown(_));
-    is_signed_out || is_setting_unknown || is_transient_send_error(error)
+    let is_check_unfinished = matches!(
+        error,
+        BridgeError::EncryptionSettingUnknown(_) | BridgeError::RecipientLookupUnavailable(_)
+    );
+    is_signed_out || is_check_unfinished || is_transient_send_error(error)
 }
 
 fn attempts_after(row: &OutboxRow, error: &BridgeError) -> Option<i64> {
@@ -208,7 +211,9 @@ fn failure_reason(err: &BridgeError) -> String {
         | BridgeError::SendingDisabled(msg)
         | BridgeError::SendingLimited(msg)
         | BridgeError::EncryptionRequired(msg)
-        | BridgeError::EncryptionSettingUnknown(msg) => msg.clone(),
+        | BridgeError::EncryptionSettingUnknown(msg)
+        | BridgeError::RecipientKeyRefused(msg)
+        | BridgeError::RecipientLookupUnavailable(msg) => msg.clone(),
         BridgeError::Network(_) | BridgeError::Io(_) => {
             "Aster Bridge couldn't reach the Aster server.".to_string()
         }
@@ -1120,6 +1125,59 @@ mod tests {
         let (row, sent) = queued_send_with_setting(Some(false)).await;
         assert_eq!(sent, 1);
         assert_eq!(row.status, "sent");
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_waits_for_the_recipient_lookup_and_then_goes_out_once() {
+        let (_dir, db) = test_db();
+        let raw = b"Message-ID: <queued@client.example>\r\nFrom: me@aster.test\r\nTo: bob@example.com\r\nSubject: invoice\r\n\r\nbody";
+        let id = db.outbox_insert(raw, "me@aster.test", "bob@example.com").unwrap();
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(Some(false)).await;
+        let reason = "The public key for bob@example.com couldn't be looked up.";
+        backend.refuse_next("ENCRYPTED_RECIPIENT_UNAVAILABLE", reason);
+        let row = db.outbox_get(id).unwrap().unwrap();
+        process_one(&row, None, &stub_session(), &backend.client(), &db).await;
+        let waiting = db.outbox_get(id).unwrap().unwrap();
+        assert_eq!(waiting.status, "pending");
+        assert_eq!(waiting.attempts, 1);
+        assert_eq!(waiting.last_error.as_deref(), Some(reason));
+        assert_eq!(backend.accepted(), 0);
+
+        process_one(&waiting, None, &stub_session(), &backend.client(), &db).await;
+        assert_eq!(db.outbox_get(id).unwrap().unwrap().status, "sent");
+        assert_eq!(backend.accepted(), 1);
+        let posts = backend.sent();
+        assert_eq!(posts.len(), 2);
+        assert!(posts[0]["client_send_id"].is_string(), "{:?}", posts[0]);
+        assert_eq!(posts[0]["client_send_id"], posts[1]["client_send_id"]);
+    }
+
+    #[tokio::test]
+    async fn a_queued_message_stops_when_a_recipient_key_is_refused() {
+        for code in ["RECIPIENT_KEY_WITHDRAWN", "RECIPIENT_KEY_UNUSABLE", "RECIPIENT_KEY_TOO_WEAK"] {
+            let (_dir, db) = test_db();
+            let raw = b"Message-ID: <queued@client.example>\r\nFrom: me@aster.test\r\nTo: bob@example.com\r\nSubject: invoice\r\n\r\nbody";
+            let id = db.outbox_insert(raw, "me@aster.test", "bob@example.com").unwrap();
+            let backend = crate::smtp::encryption_setting::test_support::send_backend(Some(false)).await;
+            backend.refuse_next(code, "Ask bob@example.com for a new key.");
+            let row = db.outbox_get(id).unwrap().unwrap();
+            process_one(&row, None, &stub_session(), &backend.client(), &db).await;
+            let kept = db.outbox_get(id).unwrap().unwrap();
+            assert_eq!(kept.status, "failed", "{code}");
+            assert_eq!(kept.last_error.as_deref(), Some("Ask bob@example.com for a new key."));
+            assert!(!due_for_automatic_send(&kept), "{code}");
+            assert_eq!(backend.accepted(), 0);
+        }
+    }
+
+    #[test]
+    fn failure_reasons_for_recipient_keys_use_the_text_alone() {
+        for error in [
+            BridgeError::RecipientKeyRefused("Ask bob@example.com for a new key.".to_string()),
+            BridgeError::RecipientLookupUnavailable("Ask bob@example.com for a new key.".to_string()),
+        ] {
+            assert_eq!(failure_reason(&error), "Ask bob@example.com for a new key.");
+        }
     }
 
     fn notice_envelope(row: &OutboxRow, reason: &str) -> serde_json::Value {

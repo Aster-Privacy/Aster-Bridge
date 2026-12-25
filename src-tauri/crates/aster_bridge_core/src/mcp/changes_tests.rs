@@ -54,6 +54,7 @@ use crate::runtime::StopReason;
 pub(super) struct Backend {
     calls: Mutex<Vec<(String, Value)>>,
     send_status: AtomicU16,
+    send_refusal: Mutex<Option<Value>>,
     draft_status: AtomicU16,
     encryption_setting: Mutex<Option<Value>>,
     after_change: Mutex<Option<Box<dyn FnOnce() + Send>>>,
@@ -253,6 +254,9 @@ async fn answer(
         if status != 0 {
             let status = StatusCode::from_u16(status).unwrap();
             return (status, Json(json!({"error": "no"})));
+        }
+        if let Some(refusal) = backend.send_refusal.lock().unwrap().take() {
+            return (StatusCode::BAD_REQUEST, Json(refusal));
         }
         if let Some(address) = backend.wants_copy_for.lock().unwrap().take() {
             if let Some(then) = backend.after_change.lock().unwrap().take() {
@@ -620,6 +624,10 @@ impl Office {
 
     pub(super) fn sends_answer(&self, status: u16) {
         self.backend.send_status.store(status, Ordering::SeqCst);
+    }
+
+    pub(super) fn next_send_is_refused(&self, code: &str, reason: &str) {
+        *self.backend.send_refusal.lock().unwrap() = Some(json!({"error": reason, "code": code}));
     }
 
     pub(super) fn sent(&self) -> Vec<Value> {
@@ -2933,5 +2941,16 @@ fn a_limited_account_is_told_why_its_email_was_not_sent() {
     for reason in [crate::error::SENDING_LIMITED_TEXT, crate::error::SENDING_LIMITED_VERIFY_TEXT] {
         let error = crate::error::BridgeError::SendingLimited(reason.to_string());
         assert_eq!(changes::send_problem(&error), format!("The email wasn't sent. {reason}"));
+    }
+}
+
+#[test]
+fn a_recipient_key_problem_is_passed_on_as_it_is() {
+    let reason = "Nothing was sent to rosa@friends.test. Ask for a new key.";
+    for error in [
+        crate::error::BridgeError::RecipientKeyRefused(reason.to_string()),
+        crate::error::BridgeError::RecipientLookupUnavailable(reason.to_string()),
+    ] {
+        assert_eq!(changes::send_problem(&error), reason);
     }
 }

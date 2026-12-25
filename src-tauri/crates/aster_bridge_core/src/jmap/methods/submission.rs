@@ -679,7 +679,7 @@ fn parse_envelope(sub: &Value) -> Result<Option<Envelope>, Value> {
 
 fn send_error_json(error: &BridgeError) -> Value {
     let kind = match error {
-        BridgeError::EncryptionSettingUnknown(_) => "serverFail",
+        BridgeError::EncryptionSettingUnknown(_) | BridgeError::RecipientLookupUnavailable(_) => "serverFail",
         _ => "forbiddenToSend",
     };
     json!({"type": kind, "description": error.to_string()})
@@ -2464,8 +2464,18 @@ mod tests {
         recipients: &str,
         body: &str,
     ) -> (Value, Vec<Value>) {
-        let (ctx, account, _d) = test_ctx();
         let backend = crate::smtp::encryption_setting::test_support::send_backend(setting).await;
+        let result = submit_to(&backend, recipients, body, 1).await.remove(0);
+        (result, backend.sent())
+    }
+
+    async fn submit_to(
+        backend: &crate::smtp::encryption_setting::test_support::SendBackend,
+        recipients: &str,
+        body: &str,
+        times: usize,
+    ) -> Vec<Value> {
+        let (ctx, account, _d) = test_ctx();
         ctx.db
             .upsert_cached_message("s1", "drafts", Some("S"), Some("tester@aster.test"), Some(recipients), Some("2026-01-01T00:00:00Z"), 10, Some(body), Some("{}"))
             .unwrap();
@@ -2478,8 +2488,39 @@ mod tests {
         let args = json!({
             "create": {"c1": {"emailId": "s1", "identityId": format!("identity-{}", account)}}
         });
-        let result = ok(set(&ctx, args, &mut HashMap::new()).await);
-        (result, backend.sent())
+        let mut results = Vec::new();
+        for _ in 0..times {
+            results.push(ok(set(&ctx, args.clone(), &mut HashMap::new()).await));
+        }
+        results
+    }
+
+    #[tokio::test]
+    async fn a_submission_refused_for_a_recipient_key_says_why() {
+        for code in ["RECIPIENT_KEY_WITHDRAWN", "RECIPIENT_KEY_UNUSABLE", "RECIPIENT_KEY_TOO_WEAK"] {
+            let backend = crate::smtp::encryption_setting::test_support::send_backend(Some(false)).await;
+            backend.refuse_next(code, "Ask to@x.com for a new key.");
+            let results = submit_to(&backend, "to@x.com", "body", 1).await;
+            let problem = &results[0]["notCreated"]["c1"];
+            assert_eq!(problem["type"], "forbiddenToSend", "{code}");
+            assert_eq!(problem["description"], "Ask to@x.com for a new key.");
+            assert!(problem.get("mayHaveBeenSent").is_none(), "{problem}");
+            assert_eq!(backend.accepted(), 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn a_submission_can_be_retried_after_a_failed_recipient_lookup_and_goes_out_once() {
+        let backend = crate::smtp::encryption_setting::test_support::send_backend(Some(false)).await;
+        backend.refuse_next("ENCRYPTED_RECIPIENT_UNAVAILABLE", "Try to@x.com again later.");
+        let results = submit_to(&backend, "to@x.com", "body", 2).await;
+        let problem = &results[0]["notCreated"]["c1"];
+        assert_eq!(problem["type"], "serverFail");
+        assert_eq!(problem["description"], "Try to@x.com again later.");
+        assert!(problem.get("mayHaveBeenSent").is_none(), "{problem}");
+        assert!(results[1]["created"]["c1"].is_object(), "{:?}", results[1]);
+        assert_eq!(backend.sent().len(), 2);
+        assert_eq!(backend.accepted(), 1);
     }
 
     #[tokio::test]
