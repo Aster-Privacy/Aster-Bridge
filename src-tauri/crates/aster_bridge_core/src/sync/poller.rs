@@ -4433,12 +4433,27 @@ pub(crate) fn record_mailbox_diff(
     !(created.is_empty() && updated.is_empty() && destroyed.is_empty())
 }
 
+fn remove_mail_in_locked_folders(
+    db: &Database,
+    defs: &[crate::api_client::FolderDefinition],
+) -> Result<Vec<String>, String> {
+    let mut removed = Vec::new();
+    for def in defs.iter().filter(|def| def.is_password_protected && !def.label_token.is_empty()) {
+        for id in db.message_ids_in_folder(&crate::folders::folder_label(&def.label_token))? {
+            db.delete_message_by_aster_id(&id)?;
+            removed.push(id);
+        }
+    }
+    Ok(removed)
+}
+
 async fn sync_custom_folders(
     db: &Database,
     client: &ApiClient,
     access_token: &str,
     identity_key: Option<&str>,
     previous_keys: &[String],
+    removed: &mut Vec<String>,
 ) -> Result<bool, String> {
     let Some(identity_key) = identity_key else {
         return Ok(false);
@@ -4447,6 +4462,7 @@ async fn sync_custom_folders(
         .list_folders(access_token)
         .await
         .map_err(|e| format!("failed to sync folders: {}", e))?;
+    removed.extend(remove_mail_in_locked_folders(db, &defs)?);
     let folders = folders_from_definitions(&defs, identity_key, previous_keys);
     let before = db.list_custom_folders()?;
     if !db.replace_custom_folders(&folders)? {
@@ -4754,7 +4770,17 @@ async fn run_sync_pass(
 
     updated_ids.extend(retry_sealed_messages(db, &ratchet_ctx).await);
 
-    match sync_custom_folders(db, client, &access_token, identity_key.as_deref(), &previous_keys).await {
+    let mut destroyed_ids: Vec<String> = Vec::new();
+    match sync_custom_folders(
+        db,
+        client,
+        &access_token,
+        identity_key.as_deref(),
+        &previous_keys,
+        &mut destroyed_ids,
+    )
+    .await
+    {
         Ok(changed) => mailboxes_changed = changed,
         Err(msg) => {
             rate_limited = is_rate_limit_message(&msg);
@@ -5272,7 +5298,6 @@ async fn run_sync_pass(
     };
     let unlisted_web_drafts: HashSet<String> = unlisted_web_drafts.into_iter().collect();
 
-    let mut destroyed_ids: Vec<String> = Vec::new();
     if deep && all_folders_complete && last_err.is_none() {
         if let Ok(local) = db.list_all_cached_id_folder_dates() {
             for (id, folder, _) in local {
@@ -11912,6 +11937,51 @@ mod tests {
             .expect("Reports mailbox");
         let work = mailboxes.iter().find(|m| m.name == "Work").expect("Work mailbox");
         assert_eq!(reports.parent_id.as_deref(), Some(work.id.as_str()));
+    }
+
+    #[tokio::test]
+    async fn saved_mail_leaves_with_a_folder_that_gets_a_password() {
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        let session = mock_session_with_identity_key("test-ik");
+        let labels = vec![
+            label_json("srv-w", "tok_w", "Work", None),
+            label_json("srv-r", "tok_r", "Reports", None),
+        ];
+        let base = spawn_mock_server_with_folders(
+            labels.clone(),
+            vec![
+                ("tok_w", server_item_json("in-work", "work mail")),
+                ("tok_r", server_item_json("in-reports", "quarterly report")),
+            ],
+        )
+        .await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        run_sync_pass(&session, &client, &db, None, true).await.unwrap();
+        assert!(db.get_cached_message("in-work").unwrap().is_some());
+
+        let mut locked = labels;
+        locked[0]["is_password_protected"] = serde_json::json!(true);
+        let base = spawn_mock_server_with_folders(
+            locked,
+            vec![("tok_r", server_item_json("in-reports", "quarterly report"))],
+        )
+        .await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+        run_sync_pass(&session, &client, &db, None, false).await.unwrap();
+
+        assert!(db.get_cached_message("in-work").unwrap().is_none());
+        assert!(db.get_cached_message("in-reports").unwrap().is_some());
+        let destroyed: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT COUNT(*) FROM jmap_change_log WHERE type = 'Email' AND op = 'destroyed' AND object_id = 'in-work'",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert_eq!(destroyed, 1);
     }
 
     #[tokio::test]

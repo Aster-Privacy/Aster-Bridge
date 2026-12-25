@@ -4851,6 +4851,14 @@ impl Database {
         })
     }
 
+    pub fn message_ids_in_folder(&self, folder: &str) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT aster_id FROM message_cache WHERE folder = ?1")?;
+            let ids = stmt.query_map([folder], |r| r.get(0))?.collect();
+            ids
+        })
+    }
+
     pub fn relocate_folder_messages(&self, from: &str, to: &str) -> Result<Vec<String>, String> {
         let ids = self.with_conn(|conn| {
             let tx = conn.unchecked_transaction()?;

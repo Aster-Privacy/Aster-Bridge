@@ -109,7 +109,7 @@ If you set an AI app to answer questions for you, it can also answer these. Leav
 
 ### Know what you share
 
-The mail that an AI app reads goes to the company behind that app, under its privacy policy. Aster doesn't receive it. An email can also contain text written to trick an AI app, so check each request before you approve it. To keep something private, hide its sender, folder, or label.
+The mail that an AI app reads goes to the company behind that app, under its privacy policy. Aster doesn't receive it. An email can also contain text written to trick an AI app, so check each request before you approve it. In Automatic mode, the app can reply to people you know without asking, and a reply can include text from your mail. If that matters to you, use Ask first. To keep something private, hide its sender, folder, or label.
 
 ## Run Aster Bridge from the command line
 
