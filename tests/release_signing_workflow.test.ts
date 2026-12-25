@@ -146,23 +146,35 @@ test("every Windows build installs the pinned NASM archive", () => {
   }
 });
 
-test("the NASM installer rejects an archive with another hash", NEEDS_BASH, () => {
+function install_nasm(...overrides: string[]) {
   const dir = mkdtempSync(join(tmpdir(), "aster_nasm_"));
   try {
+    mkdirSync(join(dir, "System32"));
+    writeFileSync(join(dir, "System32", "tar.exe"), "#!/bin/sh\necho unpacked\n", { mode: 0o755 });
     const script = [
       "cygpath() { echo \"$2\"; }",
       "curl() { while [ \"$1\" != -o ]; do shift; done; echo other > \"$2\"; }",
-      "unzip() { echo unpacked; }",
+      ...overrides,
       read("scripts/install_nasm.sh"),
     ].join("\n");
-    const run = spawnSync("bash", ["-c", script], {
+    return spawnSync("bash", ["-c", script], {
       encoding: "utf8",
-      env: { ...process.env, RUNNER_TEMP: dir, GITHUB_PATH: join(dir, "path") },
+      env: { ...process.env, RUNNER_TEMP: dir, SYSTEMROOT: dir, GITHUB_PATH: join(dir, "path") },
     });
-    assert.notEqual(run.status, 0);
-    assert.match(run.stdout, /::error::NASM .* does not match the pinned hash/);
-    assert.doesNotMatch(run.stdout, /unpacked/);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+}
+
+test("the NASM installer rejects an archive with another hash", NEEDS_BASH, () => {
+  const run = install_nasm();
+  assert.notEqual(run.status, 0);
+  assert.match(run.stdout, /::error::NASM .* does not match the pinned hash/);
+  assert.doesNotMatch(run.stdout, /unpacked/);
+});
+
+test("the NASM installer unpacks with the tar that ships with Windows", NEEDS_BASH, () => {
+  const run = install_nasm("sha256sum() { return 0; }");
+  assert.match(run.stdout, /unpacked/);
+  assert.doesNotMatch(run.stdout, /::error::/);
 });

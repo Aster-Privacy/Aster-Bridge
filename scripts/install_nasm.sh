@@ -11,6 +11,6 @@ if ! echo "$NASM_SHA256  $archive" | sha256sum --check --strict --quiet -; then
   echo "::error::NASM $NASM_VERSION does not match the pinned hash"
   exit 1
 fi
-unzip -q -o "$archive" -d "$work"
+"$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -xf "$(cygpath -w "$archive")" -C "$(cygpath -w "$work")"
 "$work/nasm-$NASM_VERSION/nasm.exe" -v
 cygpath -w "$work/nasm-$NASM_VERSION" >> "$GITHUB_PATH"
