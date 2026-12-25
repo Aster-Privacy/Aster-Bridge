@@ -45,7 +45,9 @@ const NORMAL_SIZES: [(&str, &str); 4] = [
     fixture!("dsa_3072_256"),
 ];
 
-const LARGEST_VERIFIED: (&str, &str) = fixture!("dsa_4093_256");
+const NORMAL_REVOKED: (&str, &str) = fixture!("dsa_3072_256_revoked");
+
+const LARGEST_VERIFIED: [(&str, &str); 2] = [fixture!("dsa_4093_256"), fixture!("dsa_4096_256")];
 
 const TOO_LARGE_TO_VERIFY: [(&str, &str); 3] = [
     fixture!("dsa_4097_256"),
@@ -88,6 +90,28 @@ fn every_import(armored: &str) -> [(&'static str, Option<PublicKey>); 5] {
     ]
 }
 
+fn signature_checks(armored: &str) -> [pgp::errors::Result<()>; 3] {
+    let (key, _) = SignedPublicKey::from_string(armored).unwrap();
+    let primary = &key.primary_key;
+    let user = &key.details.users[0];
+    let subkey = &key.public_subkeys[0];
+    [
+        key.details.revocation_signatures[0].verify_key(primary),
+        user.signatures[0].verify_certification(primary, Tag::UserId, &user.id),
+        subkey.signatures[0].verify_key_binding(primary, &subkey.key),
+    ]
+}
+
+fn assert_refused_for_size(name: &str, armored: &str) {
+    for result in signature_checks(armored) {
+        let error = format!("{:?}", result.unwrap_err());
+        assert!(
+            error.contains("unsupported DSA parameter size"),
+            "{name}: {error}"
+        );
+    }
+}
+
 fn assert_accepted(name: &str, armored: &str) {
     assert!(ensure_publishable_key(armored).is_ok(), "{name}");
     for (path, key) in every_import(armored) {
@@ -106,8 +130,27 @@ fn normal_dsa_sizes_import_and_verify() {
 
 #[test]
 fn a_key_within_the_sizes_imports_and_verifies() {
-    let (name, armored) = LARGEST_VERIFIED;
-    assert_accepted(name, armored);
+    for (name, armored) in LARGEST_VERIFIED {
+        assert_accepted(name, armored);
+    }
+}
+
+#[test]
+fn a_revoked_key_of_a_normal_size_imports_as_revoked() {
+    let (name, armored) = NORMAL_REVOKED;
+
+    for result in signature_checks(armored) {
+        assert!(result.is_ok(), "{name}: {result:?}");
+    }
+    for (path, key) in every_import(armored) {
+        let key = key.unwrap_or_else(|| panic!("{name} {path}"));
+        assert!(!key.has_verified_user_id_for(ADDRESS), "{name} {path}");
+        assert!(!key.has_valid_encryption_key(), "{name} {path}");
+
+        for result in signature_checks(&key.to_armored().unwrap()) {
+            assert!(result.is_ok(), "{name} {path}: {result:?}");
+        }
+    }
 }
 
 #[test]
@@ -124,24 +167,7 @@ fn a_larger_key_has_no_usable_signature_after_import() {
 #[test]
 fn every_signature_of_a_larger_key_is_refused_for_its_size() {
     for (name, armored) in TOO_LARGE_TO_VERIFY {
-        let (key, _) = SignedPublicKey::from_string(armored).unwrap();
-        let primary = &key.primary_key;
-        let user = &key.details.users[0];
-        let subkey = &key.public_subkeys[0];
-
-        let results = [
-            key.details.revocation_signatures[0].verify_key(primary),
-            user.signatures[0].verify_certification(primary, Tag::UserId, &user.id),
-            subkey.signatures[0].verify_key_binding(primary, &subkey.key),
-        ];
-
-        for result in results {
-            let error = format!("{:?}", result.unwrap_err());
-            assert!(
-                error.contains("unsupported DSA parameter size"),
-                "{name}: {error}"
-            );
-        }
+        assert_refused_for_size(name, armored);
     }
 }
 
@@ -159,6 +185,7 @@ fn numbers_above_the_read_size_stop_every_import() {
 fn numbers_at_the_read_size_are_read_but_not_verified() {
     let (name, armored) = LARGEST_READ;
 
+    assert_refused_for_size(name, armored);
     for (path, key) in every_import(armored) {
         let key = key.unwrap_or_else(|| panic!("{name} {path}"));
         assert!(!key.has_verified_user_id_for(ADDRESS), "{name} {path}");
