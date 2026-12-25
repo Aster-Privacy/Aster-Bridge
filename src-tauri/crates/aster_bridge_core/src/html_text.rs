@@ -369,18 +369,20 @@ struct Converter<'a> {
     open: Vec<Element<'a>>,
     link: Option<Link>,
     base: Option<Url>,
+    unresolved: bool,
     in_head: bool,
     cut: bool,
 }
 
 impl<'a> Converter<'a> {
-    fn new(html: &str) -> Self {
+    fn new(html: &str, base: Option<Url>) -> Self {
         Converter {
             writer: Writer::default(),
             ends: TagEnds::new(html),
             open: Vec::new(),
             link: None,
-            base: None,
+            base,
+            unresolved: false,
             in_head: false,
             cut: false,
         }
@@ -512,6 +514,7 @@ impl<'a> Converter<'a> {
             }
             "a" => {
                 self.close_link();
+                self.unresolved |= self.base.is_none() && attribute(found, "href").is_some();
                 let target = attribute(found, "href").and_then(|href| link_target(href, self.base.as_ref()));
                 self.link = target.map(|target| Link {
                     target,
@@ -562,7 +565,7 @@ impl<'a> Converter<'a> {
         Some(tail)
     }
 
-    fn run(mut self, html: &'a str, shortened: bool) -> String {
+    fn run(mut self, html: &'a str, shortened: bool) -> Result<String, Url> {
         let mut rest = html;
         while !self.cut {
             let Some(at) = rest.find('<') else {
@@ -576,13 +579,16 @@ impl<'a> Converter<'a> {
             }
             self.cut |= self.writer.out.len() > MAX_OUTPUT_BYTES;
         }
+        if let Some(base) = self.base.take().filter(|_| self.unresolved) {
+            return Err(base);
+        }
         self.close_link();
         if (self.cut || shortened || self.look().removed) && !self.writer.out.is_empty() {
             self.writer.bullet = false;
             self.writer.line_break(2);
             self.writer.text(REST_NOT_SHOWN, false);
         }
-        self.writer.out
+        Ok(self.writer.out)
     }
 }
 
@@ -592,5 +598,9 @@ pub(crate) fn from_html(html: &str) -> String {
         end -= 1;
     }
     let kept = &html[..end];
-    Converter::new(kept).run(kept, end < html.len())
+    let shortened = end < html.len();
+    Converter::new(kept, None)
+        .run(kept, shortened)
+        .or_else(|base| Converter::new(kept, Some(base)).run(kept, shortened))
+        .unwrap_or_default()
 }

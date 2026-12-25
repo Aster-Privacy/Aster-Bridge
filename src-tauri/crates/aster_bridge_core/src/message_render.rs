@@ -1080,6 +1080,35 @@ mod tests {
         }
     }
 
+    #[test]
+    fn notice_text_stays_readable_in_a_quoted_reply() {
+        let source = msg(
+            Some("<p>Hello <b>there</b> &amp; welcome</p><p>second line</p>"),
+            Some(r#"{"is_html":true,"sender_unverified":true}"#),
+            0,
+        );
+        let shown = render(&source, &[], true);
+        let quoted: String = shown.body().lines().map(|line| format!("> {line}\r\n")).collect();
+        let raw = format!(
+            "From: bob@aster.test\r\nTo: alice@example.com\r\nSubject: Re: Hello\r\nContent-Type: text/plain; charset=utf-8\r\n\r\nmy reply\r\n\r\n{quoted}"
+        );
+        let payload = crate::smtp::server::build_send_payload(
+            raw.as_bytes(),
+            Some("bob@aster.test"),
+            &["alice@example.com".to_string()],
+            "bob@aster.test",
+            None,
+            b"pass",
+        )
+        .unwrap();
+        let html = payload["body_html"].as_str().expect("the reply has a body");
+        assert!(!html.contains("&lt;p&gt;"), "{html}");
+        assert!(!html.contains("&lt;b&gt;"), "{html}");
+        for kept in ["my reply", "could not confirm that this message comes from the sender shown", "Hello there &amp; welcome", "second line"] {
+            assert!(html.contains(kept), "{kept}: {html}");
+        }
+    }
+
     fn att(seq: i64, name: &str, ct: &str, data: &[u8]) -> CachedAttachment {
         CachedAttachment {
             seq,
@@ -1824,6 +1853,10 @@ X-Evil"
         ] {
             assert_eq!(text_below_notice(&format!("{base}<a href=\"{href}\">go</a>")), expected, "{href}");
         }
+        assert_eq!(
+            text_below_notice("<a href=\"#x\">one</a> <a href=\"/y\">two</a> <base href=\"https://b.example/\"><a href=\"z\">three</a>"),
+            "one (https://b.example/#x) two (https://b.example/y) three (https://b.example/z)"
+        );
         assert_eq!(text_below_notice("<a href=\"/page\">go</a>"), "go (/page)");
         assert_eq!(text_below_notice("<base href=\"javascript:x\"><a href=\"/page\">go</a>"), "go (/page)");
         assert_eq!(text_below_notice("<base target=\"_blank\"><a href=\"#top\">go</a>"), "go");

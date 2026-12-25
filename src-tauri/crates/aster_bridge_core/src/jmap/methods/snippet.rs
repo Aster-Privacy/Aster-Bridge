@@ -281,6 +281,19 @@ mod tests {
         assert!(after_notice(&shown).contains("<mark>needle</mark> here"), "{shown}");
     }
 
+    #[tokio::test]
+    async fn snippet_shows_every_notice_before_the_match() {
+        let meta = r#"{"is_html":true,"sender_unverified":true,"not_end_to_end_encrypted":true,"attachments_unverified":true}"#;
+        let shown = preview_for(meta, MARKUP, json!({"text": "ready"})).await;
+        let notices = [
+            crate::message_render::SENDER_UNVERIFIED_NOTE,
+            crate::message_render::NOT_END_TO_END_ENCRYPTED_NOTE,
+            crate::message_render::ATTACHMENTS_UNVERIFIED_NOTE,
+        ];
+        let expected = format!("{} Your order is <mark>ready</mark> &amp; packed", html_escape(&notices.join(" ")));
+        assert_eq!(shown, expected);
+    }
+
     #[test]
     fn html_escape_all_specials() {
         assert_eq!(html_escape("<a> & \"b\""), "&lt;a&gt; &amp; &quot;b&quot;");

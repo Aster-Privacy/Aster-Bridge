@@ -263,6 +263,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn tag_ends_match_a_fresh_scan_for_every_short_input() {
+        let letters = ['a', '=', '"', '\'', '>', ' '];
+        for length in 1..=7u32 {
+            for mut number in 0..letters.len().pow(length) {
+                let mut html = String::new();
+                for _ in 0..length {
+                    html.push(letters[number % letters.len()]);
+                    number /= letters.len();
+                }
+                let mut shared = TagEnds::new(&html);
+                let mut at = 0;
+                while at < html.len() {
+                    let found = shared.find(&html[at..]);
+                    assert_eq!(found, TagEnds::new(&html).find(&html[at..]), "{html:?} at {at}");
+                    let Some(end) = found else { break };
+                    at += end + 1;
+                }
+            }
+        }
+        assert_eq!(TagEnds::new("a b=\"x>y\" c>d").find("a b=\"x>y\" c>d"), Some(11));
+        assert_eq!(TagEnds::new("a b=\"x>y").find("a b=\"x>y"), Some(6));
+        assert_eq!(TagEnds::new("a b\">y").find("a b\">y"), Some(4));
+        assert_eq!(TagEnds::new("a b= 'x>").find("a b= 'x>"), Some(7));
+        assert_eq!(TagEnds::new("a b").find("a b"), None);
+    }
+
+    #[test]
     fn simple_html_becomes_readable_text() {
         assert_eq!(
             from_html("<html><body><p>Hello <b>there</b>,</p><p>your order shipped.</p></body></html>"),
