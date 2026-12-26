@@ -40,6 +40,7 @@ pub const ADDRESS_SIGNED_PREKEY_SALT: &[u8] = b"aster/ratchet/address-signed-pre
 const ADDRESS_PQ_IDENTITY_SALT: &[u8] = b"aster/ratchet/address-pq-identity/v1";
 const ENTRY_LABEL: &str = "aster/ratchet/address-entry/v1";
 const ENDORSEMENT_LABEL: &str = "aster/ratchet/address-endorsement/v1";
+const OWNER_BINDING_LABEL: &str = "aster/ratchet/address-owner/v1";
 const P256_SCALAR_LEN: usize = 32;
 const SCALAR_SEED_LEN: usize = 48;
 const PQ_SEED_LEN: usize = 64;
@@ -502,6 +503,17 @@ fn entry_digest(label: &str, form: &str, keys: &EntryKeys) -> Result<[u8; 32], (
     Ok(hasher.finalize().into())
 }
 
+pub fn address_owner_binding_text(entry: &SignedAddressEntry) -> Option<String> {
+    let keys = EntryKeys {
+        kem_identity_key: entry.kem_identity_key.clone(),
+        signed_prekey: entry.signed_prekey.clone(),
+        pq_kem_public_key: entry.pq_kem_public_key.clone(),
+    };
+    let digest = entry_digest(OWNER_BINDING_LABEL, &entry.address, &keys).ok()?;
+    let digest_hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Some(format!("{OWNER_BINDING_LABEL}\n{digest_hex}"))
+}
+
 fn sign_digest(digest: &[u8; 32], scalar: &[u8]) -> Option<Vec<u8>> {
     let key = SigningKey::from_slice(scalar).ok()?;
     let signature: Signature = key.sign_prehash(digest).ok()?;
@@ -727,6 +739,26 @@ pub(crate) mod tests {
         let expected_verification: AddressEntryVerification =
             serde_json::from_value(v["verification"].clone()).unwrap();
         assert_eq!(verification, expected_verification);
+    }
+
+    #[test]
+    fn the_owner_binding_text_matches_the_web_client() {
+        let mut entry = SignedAddressEntry {
+            address: "shop@astermail.org".to_string(),
+            kem_identity_key: STANDARD.encode([1u8; 65]),
+            signed_prekey: STANDARD.encode([2u8; 65]),
+            pq_kem_public_key: Some(STANDARD.encode([3u8; 16])),
+            signed_prekey_signature: String::new(),
+        };
+        assert_eq!(
+            address_owner_binding_text(&entry).unwrap(),
+            "aster/ratchet/address-owner/v1\n5187a47eedf576834adfba9a5441753d39207c6cf23222be15c2eeefa24a1d1e"
+        );
+        entry.pq_kem_public_key = None;
+        assert_eq!(
+            address_owner_binding_text(&entry).unwrap(),
+            "aster/ratchet/address-owner/v1\n048d60390195f76f3bc11fe5329908c6ad27da7e226756f9beeef2181cb152b6"
+        );
     }
 
     #[test]
