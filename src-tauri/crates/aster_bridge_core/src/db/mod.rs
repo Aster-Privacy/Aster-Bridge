@@ -877,6 +877,7 @@ where
 const WIRE_SIZE_REVISION: i64 = 1;
 const PIN_EVIDENCE_REVISION: i64 = 3;
 const THREAD_KEY_REVISION: i64 = 4;
+const NOTE_RECHECK_REVISION: i64 = 5;
 const PENDING_CLEAR_MARKER: &str = "user_data_clear_pending";
 const CLEAR_ATTEMPTS: u32 = 5;
 const CLEAR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
@@ -885,6 +886,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "message_thread_key",
     "message_cache",
     "system_message",
+    "attachment_note_recheck",
     "server_echo",
     "message_keywords",
     "message_tag",
@@ -1554,6 +1556,9 @@ impl Database {
             "CREATE TABLE IF NOT EXISTS system_message (
                 aster_id TEXT PRIMARY KEY
              );
+             CREATE TABLE IF NOT EXISTS attachment_note_recheck (
+                aster_id TEXT PRIMARY KEY
+             );
              CREATE TABLE IF NOT EXISTS server_echo (
                 aster_id TEXT PRIMARY KEY,
                 message_id TEXT NOT NULL,
@@ -1782,6 +1787,17 @@ impl Database {
                 let _ = conn.execute_batch("ROLLBACK");
                 return Err(format!("thread index failed: {}", e));
             }
+        }
+        if schema_revision < NOTE_RECHECK_REVISION {
+            conn.execute_batch(&format!(
+                "BEGIN IMMEDIATE;
+                 INSERT OR IGNORE INTO attachment_note_recheck (aster_id)
+                 SELECT aster_id FROM message_cache WHERE attachments_state = {};
+                 PRAGMA user_version = {};
+                 COMMIT;",
+                ATTACHMENTS_STORED, NOTE_RECHECK_REVISION
+            ))
+            .map_err(|e| format!("attachment note queue failed: {}", e))?;
         }
 
         verify_required_columns(conn)
@@ -5666,6 +5682,28 @@ impl Database {
         })
     }
 
+    pub fn queued_note_rechecks(&self, limit: i64) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare("SELECT aster_id FROM attachment_note_recheck ORDER BY rowid LIMIT ?1")?;
+            let rows = stmt.query_map([limit], |row| row.get::<_, String>(0))?;
+            rows.collect()
+        })
+    }
+
+    pub fn drop_note_recheck(&self, aster_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute("DELETE FROM attachment_note_recheck WHERE aster_id = ?1", [aster_id])?;
+            Ok(())
+        })
+    }
+
+    pub fn defer_note_recheck(&self, aster_id: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            conn.execute("INSERT OR REPLACE INTO attachment_note_recheck (aster_id) VALUES (?1)", [aster_id])?;
+            Ok(())
+        })
+    }
+
     pub fn set_attachments_state(&self, aster_id: &str, state: i64) -> Result<(), String> {
         self.with_conn(|conn| {
             conn.execute(
@@ -7799,7 +7837,7 @@ mod db_tests {
         }
         let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
         let revision: i64 = db.with_conn(|c| c.query_row("PRAGMA user_version", [], |r| r.get(0))).unwrap();
-        assert_eq!(revision, THREAD_KEY_REVISION);
+        assert_eq!(revision, NOTE_RECHECK_REVISION);
         assert_eq!(thread_of(&db, "orig"), "orig");
         assert_eq!(thread_of(&db, "reply"), "reply");
         assert!(thread_key_count(&db, "orig") > 0 && thread_key_count(&db, "reply") > 0);
@@ -9023,7 +9061,7 @@ mod db_tests {
         let revision: i64 = db
             .with_conn(|conn| conn.query_row("PRAGMA user_version", [], |r| r.get(0)))
             .unwrap();
-        assert_eq!(revision, THREAD_KEY_REVISION);
+        assert_eq!(revision, NOTE_RECHECK_REVISION);
     }
 
     #[test]

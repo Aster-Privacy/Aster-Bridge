@@ -1019,9 +1019,9 @@ fn anyone_could_write_row(row: &crate::api_client::AttachmentResponse) -> bool {
     is_unkeyed(&decoded(&row.meta_nonce))
         && serde_json::from_slice::<serde_json::Value>(&decoded(&row.encrypted_meta)).is_ok_and(|meta| {
             let text = |name: &str| meta.get(name).and_then(|v| v.as_str());
-            text("filename").is_some()
-                && text("content_type").is_some()
-                && text("session_key").is_some_and(|key| !key.is_empty())
+            text("session_key").is_some_and(|key| {
+                key.is_empty() || (text("filename").is_some() && text("content_type").is_some())
+            })
         })
 }
 
@@ -1453,6 +1453,92 @@ async fn backfill_pending_attachments(
             "{} message(s) have attachments this device cannot read; they will not be retried",
             unavailable
         );
+    }
+    updated
+}
+
+fn add_cached_attachment_note(db: &Database, cached: &CachedMessage) -> bool {
+    let aster_id = cached.aster_id.as_str();
+    let meta = mark_attachments_unverified(cached.raw_headers.as_deref());
+    if let Err(e) = db.set_cached_raw_headers(aster_id, &meta) {
+        tracing::warn!("attachment note for {} failed: {}", aster_id, e);
+        return false;
+    }
+    if cached.imap_uid > 0 {
+        if let Err(e) = db.remove_uid_mapping(cached.imap_uid as i64, &cached.folder) {
+            tracing::warn!("uid of {} could not be retired: {}", aster_id, e);
+            return false;
+        }
+    }
+    if let Err(e) = db.assign_uid_if_missing(&cached.folder, aster_id) {
+        tracing::warn!("uid of {} could not be reassigned: {}", aster_id, e);
+        return false;
+    }
+    true
+}
+
+async fn recheck_attachment_notes(db: &Database, client: &ApiClient, access_token: &str) -> Vec<String> {
+    let mut updated: Vec<String> = Vec::new();
+    let queued = match db.queued_note_rechecks(ATTACHMENT_BACKLOG_PER_PASS as i64) {
+        Ok(queued) => queued,
+        Err(e) => {
+            tracing::warn!("attachment note queue query failed: {}", e);
+            return updated;
+        }
+    };
+    for aster_id in queued {
+        let msg = match db.get_cached_message(&aster_id) {
+            Ok(Some(msg))
+                if msg.attachments_state == ATTACHMENTS_STORED
+                    && !crate::message_render::attachments_unverified(&serde_json::Value::Object(
+                        cached_meta_object(msg.raw_headers.as_deref()),
+                    )) =>
+            {
+                msg
+            }
+            Ok(_) => {
+                let _ = db.drop_note_recheck(&aster_id);
+                continue;
+            }
+            Err(_) => {
+                let _ = db.defer_note_recheck(&aster_id);
+                continue;
+            }
+        };
+        let listed = client
+            .list_attachments_for_mail(access_token, &aster_id, None)
+            .await
+            .map_err(classify_api_error);
+        match listed {
+            Ok(resp) => {
+                let rows = rows_of_message(resp.attachments, &aster_id);
+                let entries = cached_attachment_entries(msg.raw_headers.as_deref());
+                let Ok(parts) = db.get_message_attachments(&aster_id) else {
+                    let _ = db.defer_note_recheck(&aster_id);
+                    continue;
+                };
+                if has_unsealed_delivery(&rows, &entries, &parts) {
+                    if !add_cached_attachment_note(db, &msg) {
+                        let _ = db.defer_note_recheck(&aster_id);
+                        continue;
+                    }
+                    updated.push(aster_id.clone());
+                }
+                let _ = db.drop_note_recheck(&aster_id);
+            }
+            Err(AttachmentFetchError::Transport(e)) => {
+                tracing::debug!("attachment note check for {} deferred: {}", aster_id, e);
+                let _ = db.defer_note_recheck(&aster_id);
+                break;
+            }
+            Err(AttachmentFetchError::Permanent(_)) => {
+                let _ = db.drop_note_recheck(&aster_id);
+            }
+            Err(AttachmentFetchError::Content(e)) => {
+                tracing::debug!("attachment note check for {} failed: {}", aster_id, e);
+                let _ = db.defer_note_recheck(&aster_id);
+            }
+        }
     }
     updated
 }
@@ -5284,6 +5370,7 @@ async fn run_sync_pass(
         )
         .await;
         updated_ids.extend(backfilled);
+        updated_ids.extend(recheck_attachment_notes(db, client, &access_token).await);
 
         let unsealed = retry_sealed_messages(db, &ratchet_ctx).await;
         updated_ids.extend(unsealed);
@@ -14473,6 +14560,62 @@ mod tests {
         let entries = sealed_entries_for(&[(0, &key, b"first")]);
 
         assert!(!delivery_noted(sealed_row(0, &key, b"first"), &entries));
+    }
+
+    #[test]
+    fn a_row_with_an_empty_key_in_its_details_is_noted() {
+        let key = [6u8; 32];
+        let keyed = entries_of(serde_json::json!({"attachment_keys": [{"seq": 0, "key": STANDARD.encode(key)}]}));
+        let mut row = sealed_row(0, &key, RAW_BYTES);
+        row.meta_nonce = STANDARD.encode([0u8; 12]);
+        row.encrypted_meta = STANDARD.encode(
+            serde_json::json!({"filename": "statement.pdf", "content_type": "application/pdf", "session_key": ""})
+                .to_string(),
+        );
+
+        assert!(delivery_noted(row, &keyed));
+    }
+
+    #[tokio::test]
+    async fn a_file_stored_by_an_older_version_gets_the_note_once() {
+        let (dir, db) = temp_db();
+        let envelope = serde_json::json!({
+            "subject": "Statement",
+            "body_text": "see attached",
+            "attachment_keys": [{"seq": 0, "filename": "statement.pdf"}],
+        });
+        let item = item_with_envelope("mail-older", &envelope);
+        cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
+        let part = CachedAttachment {
+            seq: 0,
+            name: "statement.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: RAW_BYTES.len() as i64,
+            data: RAW_BYTES.to_vec(),
+        };
+        db.replace_message_attachments("mail-older", &[part]).unwrap();
+        db.set_attachments_state("mail-older", ATTACHMENTS_STORED).unwrap();
+        trust_local_attachments(&db, "mail-older").unwrap();
+        db.with_conn(|conn| conn.execute_batch("PRAGMA user_version = 4;")).unwrap();
+        drop(db);
+        let db = Arc::new(Database::open_with_key(dir.path(), &[7u8; 32]).unwrap());
+        db.settle_openings("account-1").unwrap();
+
+        let listed = server_item_with_envelope("mail-older", &envelope);
+        let (base, hits) =
+            spawn_mock_attachment_server(vec![listed.clone()], listed, vec![unkeyed_server_row()]).await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+
+        run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+
+        assert!(crate::message_render::attachments_unverified(&cached_meta(&db, "mail-older")));
+        assert_eq!(db.get_message_attachments("mail-older").unwrap()[0].data, RAW_BYTES);
+
+        run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     #[tokio::test]
