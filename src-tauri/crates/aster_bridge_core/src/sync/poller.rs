@@ -14260,7 +14260,7 @@ mod tests {
         row["data_nonce"] = serde_json::json!(STANDARD.encode([0u8; 12]));
         row["meta_nonce"] = serde_json::json!(STANDARD.encode([0u8; 12]));
         row["encrypted_meta"] = serde_json::json!(
-            STANDARD.encode(br#"{"filename":"added.pdf","content_type":"application/pdf"}"#)
+            STANDARD.encode(br#"{"filename":"added.pdf","content_type":"application/pdf","session_key":""}"#)
         );
         let requested = row["mail_item_id"].as_str().unwrap().to_string();
         let mut reported = false;
