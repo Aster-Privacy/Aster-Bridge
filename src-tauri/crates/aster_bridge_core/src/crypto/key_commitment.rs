@@ -17,7 +17,6 @@ const KEY_COMMITMENT_LEN: usize = 32;
 const ENCODED_COMMITMENT_MAX_LEN: usize = 48;
 
 pub const KEY_COMMITMENT_REQUIRED_FROM_US: i64 = 1_799_971_200_000_000;
-pub const KEY_COMMITMENT_REQUIRED_FOR_ALL_FROM_US: i64 = 1_807_747_200_000_000;
 pub const REQUIRE_KEY_COMMITMENT: bool = false;
 
 #[cfg(test)]
@@ -43,10 +42,6 @@ pub fn is_missing_when_required(commitment: Option<&Value>) -> bool {
 
 pub fn is_dated_from_requirement(first_published_at_us: Option<i64>) -> bool {
     first_published_at_us.is_some_and(|first| first >= KEY_COMMITMENT_REQUIRED_FROM_US)
-}
-
-pub fn is_received_from_full_requirement(received_at_us: Option<i64>) -> bool {
-    received_at_us.is_some_and(|received| received >= KEY_COMMITMENT_REQUIRED_FOR_ALL_FROM_US)
 }
 
 pub fn derive_key_commitment(message_key: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {

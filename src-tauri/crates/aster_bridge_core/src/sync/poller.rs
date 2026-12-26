@@ -3668,8 +3668,10 @@ async fn try_decrypt_internal_mail(
         let account_bound = claims_account_bound(attempt.data);
         let uncommitted = crate::crypto::key_commitment::is_missing_when_required(attempt.data.get("kc"));
         let refused = uncommitted
-            && (crate::crypto::key_commitment::is_received_from_full_requirement(received_at_us)
-                || sender_key_dated_from_requirement(ctx, &sender_email, sender_identity, received_at_us).await);
+            && match received_at_us {
+                Some(received) => crate::crypto::key_commitment::is_dated_from_requirement(Some(received)),
+                None => sender_key_dated_from_requirement(ctx, &sender_email, sender_identity, None).await,
+            };
         if refused {
             failed_steps.push("key_commitment");
         }
@@ -8744,58 +8746,56 @@ mod tests {
         opened
     }
 
+    const BEFORE_REQUIREMENT: &str = "2027-01-14T23:59:59Z";
+    const FROM_REQUIREMENT: &str = "2027-01-15T00:00:00Z";
+
+    fn unlisted_key_history(_: &str) -> serde_json::Value {
+        serde_json::json!({ "user_id": "u", "entries": [], "history_complete": true })
+    }
+
+    fn unavailable_key_history(_: &str) -> serde_json::Value {
+        serde_json::Value::Null
+    }
+
+    const DATED_HISTORIES: [fn(&str) -> serde_json::Value; 4] =
+        [early_key_history, late_key_history, unlisted_key_history, unavailable_key_history];
+
     #[tokio::test]
     async fn the_key_commitment_date_changes_nothing_while_the_switch_is_off() {
-        let opened = open_dated_mail(false, false, "2027-03-01T00:00:00Z", &late_key_history).await.unwrap();
-        assert_eq!(opened.body, "hello account bound");
-        assert!(!opened.sender_unverified);
+        for created_at in [BEFORE_REQUIREMENT, FROM_REQUIREMENT] {
+            let opened = open_dated_mail(false, false, created_at, &early_key_history).await.unwrap();
+            assert_eq!(opened.body, "hello account bound");
+            assert!(!opened.sender_unverified);
+        }
     }
 
     #[tokio::test]
-    async fn the_switch_leaves_an_uncommitted_message_from_a_key_dated_from_the_cutoff_sealed() {
-        assert!(open_dated_mail(false, true, "2027-03-01T00:00:00Z", &late_key_history).await.is_none());
+    async fn the_switch_leaves_an_uncommitted_message_received_from_the_cutoff_sealed() {
+        for history in DATED_HISTORIES {
+            assert!(open_dated_mail(false, true, FROM_REQUIREMENT, &history).await.is_none());
+        }
     }
 
     #[tokio::test]
-    async fn the_switch_shows_an_older_uncommitted_message_as_unverified() {
-        let opened = open_dated_mail(false, true, "2027-03-01T00:00:00Z", &early_key_history).await.unwrap();
-        assert_eq!(opened.body, "hello account bound");
-        assert!(opened.sender_unverified);
+    async fn the_switch_shows_an_uncommitted_message_received_before_the_cutoff_as_unverified() {
+        for history in DATED_HISTORIES {
+            let opened = open_dated_mail(false, true, BEFORE_REQUIREMENT, &history).await.unwrap();
+            assert_eq!(opened.body, "hello account bound");
+            assert!(opened.sender_unverified);
+        }
     }
 
     #[tokio::test]
-    async fn the_switch_opens_a_committed_message_from_a_key_dated_after_the_cutoff() {
-        let opened = open_dated_mail(true, true, "2027-03-01T00:00:00Z", &late_key_history).await.unwrap();
-        assert_eq!(opened.body, "hello account bound");
-        assert!(!opened.sender_unverified);
-    }
-
-    #[tokio::test]
-    async fn the_switch_refuses_an_uncommitted_message_received_from_the_full_requirement() {
-        assert!(open_dated_mail(false, true, "2027-04-15T00:00:00Z", &early_key_history).await.is_none());
-        let unlisted = |_: &str| serde_json::json!({ "entries": [] });
-        assert!(open_dated_mail(false, true, "2027-04-15T00:00:00Z", &unlisted).await.is_none());
-        let unavailable = |_: &str| serde_json::Value::Null;
-        assert!(open_dated_mail(false, true, "2027-04-15T00:00:00Z", &unavailable).await.is_none());
-    }
-
-    #[tokio::test]
-    async fn the_switch_shows_an_uncommitted_message_received_just_before_the_full_requirement_as_unverified() {
-        let opened = open_dated_mail(false, true, "2027-04-14T23:59:59Z", &early_key_history).await.unwrap();
+    async fn without_a_server_time_the_switch_judges_the_key_publish_date() {
+        assert!(open_dated_mail(false, true, "", &late_key_history).await.is_none());
+        let opened = open_dated_mail(false, true, "", &early_key_history).await.unwrap();
         assert_eq!(opened.body, "hello account bound");
         assert!(opened.sender_unverified);
     }
 
     #[tokio::test]
-    async fn the_full_requirement_changes_nothing_while_the_switch_is_off() {
-        let opened = open_dated_mail(false, false, "2027-04-15T00:00:00Z", &early_key_history).await.unwrap();
-        assert_eq!(opened.body, "hello account bound");
-        assert!(!opened.sender_unverified);
-    }
-
-    #[tokio::test]
-    async fn the_switch_opens_a_committed_message_received_after_the_full_requirement() {
-        let opened = open_dated_mail(true, true, "2027-04-15T00:00:00Z", &early_key_history).await.unwrap();
+    async fn the_switch_opens_a_committed_message_received_from_the_cutoff() {
+        let opened = open_dated_mail(true, true, FROM_REQUIREMENT, &early_key_history).await.unwrap();
         assert_eq!(opened.body, "hello account bound");
         assert!(!opened.sender_unverified);
     }
