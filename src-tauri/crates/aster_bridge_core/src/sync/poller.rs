@@ -14296,6 +14296,23 @@ mod tests {
         }
     }
 
+    fn sealed_details_row(key: &[u8; 32]) -> crate::api_client::AttachmentResponse {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+
+        let nonce = [9u8; 12];
+        let meta = serde_json::json!({"filename": "statement.pdf", "content_type": "application/pdf"}).to_string();
+        let sealed = Aes256Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&nonce), meta.as_bytes())
+            .unwrap();
+        crate::api_client::AttachmentResponse {
+            encrypted_meta: STANDARD.encode(sealed),
+            meta_nonce: STANDARD.encode(nonce),
+            ..sealed_row(0, key, RAW_BYTES)
+        }
+    }
+
     #[test]
     fn each_delivered_row_decides_the_note_without_a_sealed_list() {
         let key = [6u8; 32];
@@ -14307,7 +14324,7 @@ mod tests {
         assert!(delivery_noted(unkeyed_row(), &keyless));
         assert!(delivery_noted(plain_details_row(&key), &keyed));
         assert!(delivery_noted(plain_details_row(&key), &[]));
-        assert!(!delivery_noted(sealed_row(0, &key, RAW_BYTES), &keyed));
+        assert!(!delivery_noted(sealed_details_row(&key), &keyed));
     }
 
     #[test]
