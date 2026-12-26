@@ -15,11 +15,11 @@ permissions:
   contents: read
 
 env:
-  SIGNER_VERSION: 2.11.2
-  SIGNER_CLI_INTEGRITY: sha512-bk3HemqvGRoy+5D/dVMUQHKMYLglD0jVnMm/0iGMH6ufZ+p8r14m6BpIixwij3PBvZdvORUp1YifTD8QxVZ1Nw==
-  SIGNER_NATIVE_INTEGRITY: sha512-Ru4gwJKPG0ctVGchRGpRup4Y4lW2SSfFnrbQcyHhCliKy4g8Qz97TrUgCur4CbWyAgKxvGh3SjrkA0LDYzDGiw==
-  SIGNER_CLI_SHA256: 53273c6482fc9ea25927f7600daedaa63086196102291a21b58d17cc107c36c7
-  SIGNER_NATIVE_SHA256: 075efddf8f34f4b6d66e498279eb252c8fcc3b1b94d9367b1aafb011fc84d918
+  SIGNER_VERSION: 2.13.1
+  SIGNER_CLI_INTEGRITY: sha512-vWZwWKQonYVj82KWxLXXfY4v6wao53t+yFaDvwe+widsox7UJ2yJlzM/RKPFRyjNABkg9RTG6m7QprmZuyHk7g==
+  SIGNER_NATIVE_INTEGRITY: sha512-zwjFjOipdz2X6W9H77yCQGPVPrHy7qQheYKzVXXXoQR39IWsSqylgjgIZ+atq/HOoaEMyn5OxnhggHgjB7NgUg==
+  SIGNER_CLI_SHA256: f2dd476b6deb73de1e0684fee1a7e5bc587aecb64a912d43ba6223fa0209df38
+  SIGNER_NATIVE_SHA256: f89646105e3c6e93a0e86833e8ace8d163650e91c6fc0c794de06c3a6c2fd38d
   ARCH_BUILD_IMAGE: archlinux:base-devel@sha256:fa2d4ce3310ddd90a4208e5168be8ad367da5129af1245f38fd2d803bcbe3239
 
 jobs:
@@ -28,6 +28,8 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions: {}
+    outputs:
+      version: ${{ steps.version.outputs.version }}
     steps:
       - name: Check the ref
         shell: bash
@@ -36,6 +38,27 @@ jobs:
             refs/heads/main|refs/tags/v*) ;;
             *) echo "::error::releases run only from main or a v* tag, not $GITHUB_REF"; exit 1 ;;
           esac
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: |
+            package.json
+            src-tauri/tauri.conf.json
+          sparse-checkout-cone-mode: false
+
+      - name: Read the release version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_version="$(node -p "require('./package.json').version")"
+          tauri_version="$(node -p "require('./src-tauri/tauri.conf.json').version")"
+          if [ "$package_version" != "$tauri_version" ] || ! [[ "$package_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            echo "::error::package.json has version $package_version and tauri.conf.json has $tauri_version; both need the same x.y.z version"
+            exit 1
+          fi
+          echo "version=$package_version" >> "$GITHUB_OUTPUT"
 
   build:
     needs: ref_gate
@@ -87,9 +110,7 @@ jobs:
       - name: Install NASM (Windows, for vendored OpenSSL / SQLCipher)
         if: matrix.leg == 'win'
         shell: bash
-        run: |
-          choco install nasm -y
-          echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
+        run: bash scripts/install_nasm.sh
 
       - name: Install Linux system dependencies
         if: startsWith(matrix.leg, 'linux')
@@ -423,9 +444,7 @@ jobs:
       - name: Install NASM (Windows, for vendored OpenSSL / SQLCipher)
         if: matrix.target == 'x86_64-pc-windows-msvc'
         shell: bash
-        run: |
-          choco install nasm -y
-          echo "C:\\Program Files\\NASM" >> "$GITHUB_PATH"
+        run: bash scripts/install_nasm.sh
 
       - name: Fetch aster-crypto source (Aster-Mail)
         shell: bash
@@ -550,6 +569,7 @@ jobs:
 
       - name: Sign every updater bundle with the current and the next updater key
         env:
+          RELEASE_VERSION: ${{ needs.ref_gate.outputs.version }}
           UPDATER_KEY_V1: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           UPDATER_KEY_V1_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD_V1 }}
           UPDATER_KEY_V2: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_V2 }}
@@ -561,6 +581,10 @@ jobs:
             echo "::error::both updater keys must be set; installs on either key would stop updating"
             exit 1
           fi
+          if [ -z "$RELEASE_VERSION" ]; then
+            echo "::error::the release version is not set; updater signatures must name it"
+            exit 1
+          fi
           BUNDLES="$PWD/bundles"
           SIGS="$RUNNER_TEMP/signatures"
           TAURI="$RUNNER_TEMP/signer/node_modules/@tauri-apps/cli/tauri.js"
@@ -569,7 +593,11 @@ jobs:
           sign_with() {
             local key="$1" password="$2" file="$3" dest="$4"
             rm -f "$file.sig"
-            TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$password" node "$TAURI" signer sign "$file" </dev/null
+            TAURI_SIGNING_PRIVATE_KEY="$key" TAURI_SIGNING_PRIVATE_KEY_PASSWORD="$password" node "$TAURI" signer sign --app-version "$RELEASE_VERSION" "$file" </dev/null
+            if ! base64 -d < "$file.sig" | tr '\t' '\n' | grep -xF "version:$RELEASE_VERSION" >/dev/null; then
+              echo "::error::the signature of $(basename "$file") does not name version $RELEASE_VERSION"
+              exit 1
+            fi
             mv "$file.sig" "$dest"
           }
           COUNT=0
@@ -717,7 +745,7 @@ jobs:
             };
 
             const manifest = {
-              version: prior.version || v,
+              version: v,
               notes: fs.readFileSync(process.env.NOTES_FILE, "utf8").trim() || prior.notes || "",
               pub_date: new Date().toISOString(),
               platforms: {},
