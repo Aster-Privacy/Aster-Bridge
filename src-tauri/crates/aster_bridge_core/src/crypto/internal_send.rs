@@ -2247,14 +2247,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_peer_that_does_not_advertise_the_bound_handshake_is_refused_by_default() {
+    fn a_peer_that_does_not_advertise_the_bound_handshake_is_sealed_with_it_by_default() {
         let account = crate::crypto::recipient_trust::tests::owner("user");
         let mut bob = recipient();
         bob.bundle.x3dh_max_version = None;
         sign_v2(&mut bob.bundle, &account);
         let evaluation = evaluate_recipient("user@astermail.org", Some(&bob.bundle), Some(&account.public_key), None);
-        assert!(evaluation.outcome.is_err());
-        assert!(evaluation.pin.is_none());
+        match evaluation.outcome {
+            Ok(SendRoute::Ratchet(target)) => assert_eq!(target.x3dh_version(), 2),
+            other => panic!("expected the ratchet route, got {:?}", other),
+        }
     }
 
     #[test]
