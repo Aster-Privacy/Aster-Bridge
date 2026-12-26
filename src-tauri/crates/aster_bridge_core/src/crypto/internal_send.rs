@@ -2124,6 +2124,64 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_first_message_to_an_unreported_listing_opens_with_the_shared_recipient_keys() {
+        use crate::crypto::ratchet::{
+            decrypt_bootstrap, jwk_d_bytes, RatchetReceiverKeys, PQ_IDENTITY_KEY_ID,
+        };
+        use crate::crypto::recipient_trust::tests::owner;
+        use ml_kem::array::Array;
+
+        let vector: Value =
+            serde_json::from_str(include_str!("testdata/x3dh_v2_vectors.json")).unwrap();
+        let field = |name: &str| vector[name].as_str().unwrap().to_string();
+        let identity_d = jwk_d_bytes(&field("receiver_identity_jwk")).unwrap();
+        let prekey_d = jwk_d_bytes(&field("receiver_signed_prekey_jwk")).unwrap();
+        let public_of = |d: &[u8]| {
+            SecretKey::from_slice(d).unwrap().public_key().to_sec1_point(false).as_bytes().to_vec()
+        };
+        let seed = STANDARD.decode(field("kem_seed")).unwrap();
+        let (decap, encap) = MlKem768::generate_deterministic(
+            &Array::try_from(&seed[..32]).unwrap(),
+            &Array::try_from(&seed[32..]).unwrap(),
+        );
+        let keys = RatchetReceiverKeys {
+            identity_secret_d: identity_d.clone(),
+            signed_prekey_secret_d: prekey_d.clone(),
+            signed_prekey_public: public_of(&prekey_d),
+        };
+
+        let account = owner("user");
+        let me = owner("sender");
+        let plaintext = "first message";
+        for advertised in [None, Some(1i16)] {
+            let mut bob = recipient();
+            bob.bundle.kem_identity_key = field("receiver_identity_raw");
+            assert_eq!(
+                STANDARD.decode(&bob.bundle.kem_identity_key).unwrap(),
+                public_of(&identity_d)
+            );
+            bob.bundle.signed_prekey = STANDARD.encode(&keys.signed_prekey_public);
+            bob.bundle.pq_kem_public_key = Some(STANDARD.encode(encap.as_bytes()));
+            bob.bundle.x3dh_max_version = advertised;
+            sign_v2(&mut bob.bundle, &account);
+
+            let envelope = seal_routed(
+                &sender(&me),
+                &[routed("user@astermail.org", Some(&bob.bundle), &account)],
+                plaintext,
+            )
+            .expect("sealed");
+            let parsed: Value = serde_json::from_str(&envelope).expect("envelope json");
+            assert_eq!(parsed["recipients"]["user@astermail.org"]["x3dh_v"], json!(2));
+            let mut message =
+                parse_recipient_message(&parsed, "user@astermail.org").expect("parsed");
+            assert_eq!(message.pq_key_id, Some(PQ_IDENTITY_KEY_ID));
+            message.pq_secret = Some(decap.as_bytes().to_vec());
+            assert_eq!(decrypt_bootstrap(&keys, &message).expect("opened"), plaintext);
+        }
+    }
+
+    #[test]
     fn the_one_time_fields_are_written_only_for_the_one_time_bound_handshake() {
         use crate::crypto::ratchet::signed_prekey_id;
         use crate::crypto::recipient_trust::tests::owner;
@@ -2137,10 +2195,6 @@ pub(crate) mod tests {
             bob.bundle.x3dh_max_version = advertised;
             bob.bundle.ec_one_time_prekey = offered_one_time_prekey(41, &one_time);
             sign_v2(&mut bob.bundle, &account);
-            if advertised.unwrap_or(1) < 2 {
-                assert!(evaluate_recipient("user@astermail.org", Some(&bob.bundle), Some(&account.public_key), None).outcome.is_err());
-                continue;
-            }
             let envelope = seal_routed(
                 &sender(&me),
                 &[routed("user@astermail.org", Some(&bob.bundle), &account)],
@@ -2151,10 +2205,7 @@ pub(crate) mod tests {
             let entry = &parsed["recipients"]["user@astermail.org"];
             assert!(entry.get("opk_id").is_none(), "{:?}", advertised);
             assert!(entry.get("spk_id").is_none(), "{:?}", advertised);
-            match advertised.filter(|version| *version > 1) {
-                Some(version) => assert_eq!(entry["x3dh_v"], json!(version)),
-                None => assert!(entry.get("x3dh_v").is_none()),
-            }
+            assert_eq!(entry["x3dh_v"], json!(advertised.unwrap_or(2).max(2)), "{:?}", advertised);
             let message = parse_recipient_message(&parsed, "user@astermail.org").expect("parsed");
             assert_eq!(message.opk_id, None);
             assert_eq!(message.spk_id, None);
@@ -2247,14 +2298,16 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn a_peer_that_does_not_advertise_the_bound_handshake_is_refused_by_default() {
+    fn a_peer_that_does_not_advertise_the_bound_handshake_is_sealed_with_it_by_default() {
         let account = crate::crypto::recipient_trust::tests::owner("user");
         let mut bob = recipient();
         bob.bundle.x3dh_max_version = None;
         sign_v2(&mut bob.bundle, &account);
         let evaluation = evaluate_recipient("user@astermail.org", Some(&bob.bundle), Some(&account.public_key), None);
-        assert!(evaluation.outcome.is_err());
-        assert!(evaluation.pin.is_none());
+        match evaluation.outcome {
+            Ok(SendRoute::Ratchet(target)) => assert_eq!(target.x3dh_version(), 2),
+            other => panic!("expected the ratchet route, got {:?}", other),
+        }
     }
 
     #[test]
@@ -3672,9 +3725,10 @@ secret body
         assert!(stored.opk_grace_at > 0, "the first send without a one-time prekey starts the grace window");
 
         let mut again = payload_with(vec![address]);
-        assert!(seal_internal_body_with(
-            &mut again, &session, &client, &db, "token", true, &AddressEntryDirectory::new()
-        ).await.is_err());
+        seal_internal_body_with(&mut again, &session, &client, &db, "token", true, &AddressEntryDirectory::new())
+            .await
+            .unwrap();
+        assert_eq!(again["is_e2e_encrypted"], json!(true));
         let kept = crate::crypto::recipient_trust::read_recipient_pin(&db, &account_id, address)
             .unwrap()
             .pin
