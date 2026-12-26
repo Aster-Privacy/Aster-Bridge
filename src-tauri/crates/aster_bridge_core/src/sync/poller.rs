@@ -1528,6 +1528,7 @@ async fn recheck_attachment_notes(db: &Database, client: &ApiClient, access_toke
             }
             Err(AttachmentFetchError::Transport(e)) => {
                 tracing::debug!("attachment note check for {} deferred: {}", aster_id, e);
+                let _ = db.defer_note_recheck(&aster_id);
                 break;
             }
             Err(AttachmentFetchError::Permanent(_)) => {
