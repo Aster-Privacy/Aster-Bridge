@@ -183,6 +183,8 @@ pub(crate) mod test_support {
         pub base: String,
         pub readings: Arc<AtomicUsize>,
         pub sent: Arc<Mutex<Vec<Value>>>,
+        refusals: Arc<Mutex<Vec<Value>>>,
+        accepted: Arc<AtomicUsize>,
     }
 
     impl SendBackend {
@@ -194,6 +196,17 @@ pub(crate) mod test_support {
             self.sent.lock().unwrap().clone()
         }
 
+        pub(crate) fn refuse_next(&self, code: &str, reason: &str) {
+            self.refusals
+                .lock()
+                .unwrap()
+                .push(json!({"error": reason, "code": code}));
+        }
+
+        pub(crate) fn accepted(&self) -> usize {
+            self.accepted.load(Ordering::SeqCst)
+        }
+
         pub(crate) fn readings(&self) -> usize {
             self.readings.load(Ordering::SeqCst)
         }
@@ -202,7 +215,10 @@ pub(crate) mod test_support {
     pub(crate) async fn send_backend(setting: Option<bool>) -> SendBackend {
         let readings = Arc::new(AtomicUsize::new(0));
         let sent: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let refusals: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+        let accepted = Arc::new(AtomicUsize::new(0));
         let (counted, kept) = (readings.clone(), sent.clone());
+        let (refusing, taken) = (refusals.clone(), accepted.clone());
         let app = Router::new()
             .route(
                 "/settings/v1/encryption",
@@ -226,7 +242,16 @@ pub(crate) mod test_support {
                 "/bridge/v1/send",
                 post(move |Json(body): Json<Value>| {
                     kept.lock().unwrap().push(body);
-                    async { Json(json!({"success": true})) }
+                    let refusal = refusing.lock().unwrap().pop();
+                    if refusal.is_none() {
+                        taken.fetch_add(1, Ordering::SeqCst);
+                    }
+                    async move {
+                        match refusal {
+                            Some(refusal) => (StatusCode::BAD_REQUEST, Json(refusal)).into_response(),
+                            None => Json(json!({"success": true})).into_response(),
+                        }
+                    }
                 }),
             );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -234,7 +259,7 @@ pub(crate) mod test_support {
         tokio::spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-        SendBackend { base, readings, sent }
+        SendBackend { base, readings, sent, refusals, accepted }
     }
 
     pub(crate) fn armored(first_byte: u8) -> String {

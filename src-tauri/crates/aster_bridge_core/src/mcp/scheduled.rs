@@ -682,7 +682,8 @@ async fn settle(
     };
     let sent =
         smtp::deliver(&ctx.session, &ctx.client, &ctx.db, &sender, &recipients, &entry.raw, &may_send).await;
-    if !may_have_left.load(Ordering::SeqCst) {
+    let was_held_back = !was_tried && matches!(sent, Err(BridgeError::RecipientLookupUnavailable(_)));
+    if was_held_back || !may_have_left.load(Ordering::SeqCst) {
         release(&ctx.db, entry)?;
     }
     let end = match sent {
@@ -696,7 +697,7 @@ async fn settle(
             }
             Some(End::Sent)
         }
-        Err(BridgeError::EncryptionSettingUnknown(_)) => None,
+        Err(BridgeError::EncryptionSettingUnknown(_) | BridgeError::RecipientLookupUnavailable(_)) => None,
         Err(error) if is_transient_send_error(&error) || !is_running() => None,
         Err(_) if was_tried => Some(End::Unsure),
         Err(error) => Some(End::NotSent(changes::send_problem(&error))),

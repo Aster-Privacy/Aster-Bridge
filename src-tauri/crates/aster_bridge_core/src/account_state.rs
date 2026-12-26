@@ -116,6 +116,7 @@ pub fn classify_error(error: &BridgeError) -> Option<AccountState> {
         BridgeError::GuardPending { .. } => Some(AccountState::GuardPending),
         BridgeError::GuardRequired(_) => Some(AccountState::SignInAgain),
         BridgeError::ClientUpgradeRequired(_) => Some(AccountState::UpdateRequired),
+        BridgeError::RecipientKeyRefused(_) | BridgeError::RecipientLookupUnavailable(_) => None,
         other => classify(&other.to_string()),
     }
 }

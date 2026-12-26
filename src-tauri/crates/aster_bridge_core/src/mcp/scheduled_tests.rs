@@ -743,6 +743,37 @@ async fn a_scheduled_email_waits_until_the_encryption_setting_is_known() {
 }
 
 #[tokio::test]
+async fn a_scheduled_email_waits_for_the_recipient_lookup_and_goes_out_once() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.next_send_is_refused("ENCRYPTED_RECIPIENT_UNAVAILABLE", "Try rosa@friends.test again later.");
+    tick(&office, DUE).await;
+    assert_eq!(office.sent().len(), 1);
+    assert_eq!(notices(&office), 0);
+    assert!(!is_sending(&office.db));
+    tick(&office, DUE + 60).await;
+    assert_eq!(office.sent().len(), 2);
+    let text = list(&office).await;
+    assert!(!text.contains("Not sent") && !text.contains("Unsure"), "{text}");
+    tick(&office, DUE + 120).await;
+    assert_eq!(office.sent().len(), 2);
+}
+
+#[tokio::test]
+async fn a_scheduled_email_refused_after_a_failed_lookup_is_not_called_unsure() {
+    let office = office().await;
+    approved(&office, later()).await;
+    office.next_send_is_refused("ENCRYPTED_RECIPIENT_UNAVAILABLE", "Try rosa@friends.test again later.");
+    tick(&office, DUE).await;
+    office.next_send_is_refused("RECIPIENT_KEY_WITHDRAWN", "Ask rosa@friends.test for a current key.");
+    tick(&office, DUE + 60).await;
+    assert_eq!(office.sent().len(), 2);
+    let text = list(&office).await;
+    assert!(text.contains("Not sent") && text.contains("Ask rosa@friends.test for a current key."), "{text}");
+    assert!(!text.contains("Unsure"), "{text}");
+}
+
+#[tokio::test]
 async fn a_scheduled_email_says_that_required_encryption_stopped_it() {
     let office = office().await;
     approved(&office, later()).await;
