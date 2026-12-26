@@ -1549,7 +1549,7 @@ pub async fn set(
                     mailbox_counts_touched = true;
                     continue;
                 }
-                Err(crate::error::BridgeError::Api(ref msg)) if msg.starts_with("404") => {}
+                Err(ref e) if is_not_found(e) => {}
                 Err(e) => {
                     not_destroyed.insert(
                         id.clone(),
@@ -1561,6 +1561,13 @@ pub async fn set(
         }
         match ctx.client.delete_mail_item_permanent(&access_token, id).await {
             Ok(_) => {
+                let _ = ctx.db.delete_message_by_aster_id(id);
+                destroyed.push(id.clone());
+                mailbox_counts_touched = true;
+            }
+            // Already gone on the server: the cache was stale. Count it as
+            // destroyed so the change log and states converge.
+            Err(ref e) if is_not_found(e) => {
                 let _ = ctx.db.delete_message_by_aster_id(id);
                 destroyed.push(id.clone());
                 mailbox_counts_touched = true;
@@ -1607,6 +1614,11 @@ pub async fn set(
         "notUpdated": not_updated,
         "notDestroyed": not_destroyed,
     }))
+}
+
+/// True when the server answered 404, i.e. the object no longer exists there.
+fn is_not_found(err: &crate::error::BridgeError) -> bool {
+    matches!(err, crate::error::BridgeError::Api(msg) if msg.starts_with("404"))
 }
 
 #[cfg(test)]
@@ -3820,5 +3832,120 @@ mod tests {
         let download = crate::jmap::mime::build_rfc5322(&m, &[]);
         assert!(String::from_utf8_lossy(download.as_ref()).ends_with(&expected));
         assert_eq!(crate::jmap::mime::message_size(&m, &[]), download.len());
+    }
+
+    /// Mock backend whose delete routes (draft and permanent) answer with the
+    /// given status code and record each call as ("DELETE", "<route>/<id>").
+    async fn spawn_delete_status_backend(status: u16) -> (String, CapturedCalls) {
+        use axum::extract::Path as AxumPath;
+        use axum::{routing::delete, Router};
+        let calls: CapturedCalls = Arc::new(tokio::sync::Mutex::new(Vec::new()));
+        let c_draft = calls.clone();
+        let c_item = calls.clone();
+        let code = axum::http::StatusCode::from_u16(status).unwrap();
+        let app = Router::new()
+            .route(
+                "/mail/v1/drafts/:id",
+                delete(move |AxumPath(id): AxumPath<String>| {
+                    let calls = c_draft.clone();
+                    async move {
+                        calls.lock().await.push((
+                            "DELETE".to_string(),
+                            format!("drafts/{}", id),
+                            Value::Null,
+                        ));
+                        (code, "NOT_FOUND").into_response()
+                    }
+                }),
+            )
+            .route(
+                "/mail/v1/messages/:id",
+                delete(move |AxumPath(id): AxumPath<String>| {
+                    let calls = c_item.clone();
+                    async move {
+                        calls.lock().await.push((
+                            "DELETE".to_string(),
+                            format!("messages/{}", id),
+                            Value::Null,
+                        ));
+                        (code, "NOT_FOUND").into_response()
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://127.0.0.1:{}", port), calls)
+    }
+
+    /// Context whose server answers every delete with `status`.
+    async fn test_ctx_delete_status(
+        status: u16,
+    ) -> (Arc<JmapContext>, CapturedCalls, tempfile::TempDir) {
+        let (base_ctx, _unused, dir) = test_ctx_with_backend(false).await;
+        let (base, calls) = spawn_delete_status_backend(status).await;
+        let client = Arc::new(crate::api_client::ApiClient::new_with_base_url(&base));
+        let (tx, _rx) = broadcast::channel(8);
+        let ctx = JmapContext::new(base_ctx.session.clone(), base_ctx.db.clone(), client, tx);
+        (ctx, calls, dir)
+    }
+
+    #[test]
+    fn is_not_found_matches_only_a_404_api_error() {
+        use crate::error::BridgeError;
+        assert!(is_not_found(&BridgeError::Api("404 Not Found: NOT_FOUND".to_string())));
+        assert!(!is_not_found(&BridgeError::Api("500 Internal Server Error: boom".to_string())));
+        assert!(!is_not_found(&BridgeError::Api("403 Forbidden: no".to_string())));
+        assert!(!is_not_found(&BridgeError::Auth("404".to_string())));
+    }
+
+    #[tokio::test]
+    async fn set_destroy_draft_already_gone_on_server_counts_as_destroyed() {
+        let (ctx, calls, _d) = test_ctx_delete_status(404).await;
+        insert_msg(&ctx, &cached("gone-d", "drafts"));
+        let old_state = ctx.db.jmap_state_get("Email").unwrap_or(0);
+
+        let res = ok(set(&ctx, json!({"destroy": ["gone-d"]}), &mut HashMap::new()).await);
+
+        assert_eq!(res["destroyed"], json!(["gone-d"]));
+        assert!(res["notDestroyed"].as_object().unwrap().is_empty());
+        assert!(ctx.db.get_cached_message("gone-d").unwrap().is_none());
+        let captured = calls.lock().await.clone();
+        assert!(captured.iter().any(|(_, id, _)| id == "drafts/gone-d"));
+        assert!(captured.iter().any(|(_, id, _)| id == "messages/gone-d"));
+        let changed = ok(changes(&ctx, json!({"sinceState": old_state.to_string()})).await);
+        assert!(changed["destroyed"].as_array().unwrap().contains(&json!("gone-d")));
+    }
+
+    #[tokio::test]
+    async fn set_destroy_message_already_gone_on_server_counts_as_destroyed() {
+        let (ctx, calls, _d) = test_ctx_delete_status(404).await;
+        insert_msg(&ctx, &cached("gone-m", "inbox"));
+
+        let res = ok(set(&ctx, json!({"destroy": ["gone-m"]}), &mut HashMap::new()).await);
+
+        assert_eq!(res["destroyed"], json!(["gone-m"]));
+        assert!(res["notDestroyed"].as_object().unwrap().is_empty());
+        assert!(ctx.db.get_cached_message("gone-m").unwrap().is_none());
+        let captured = calls.lock().await.clone();
+        assert!(captured.iter().all(|(_, id, _)| id == "messages/gone-m"));
+        assert_eq!(captured.len(), 1);
+    }
+
+    #[tokio::test]
+    async fn set_destroy_draft_server_error_is_still_server_fail() {
+        let (ctx, calls, _d) = test_ctx_delete_status(500).await;
+        insert_msg(&ctx, &cached("err-d", "drafts"));
+
+        let res = ok(set(&ctx, json!({"destroy": ["err-d"]}), &mut HashMap::new()).await);
+
+        assert!(res["destroyed"].as_array().unwrap().is_empty());
+        assert_eq!(res["notDestroyed"]["err-d"]["type"], json!("serverFail"));
+        assert!(ctx.db.get_cached_message("err-d").unwrap().is_some());
+        let captured = calls.lock().await.clone();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].1, "drafts/err-d");
     }
 }
