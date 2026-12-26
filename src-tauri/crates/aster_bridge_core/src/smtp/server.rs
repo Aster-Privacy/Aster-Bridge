@@ -888,12 +888,6 @@ fn sanitize_display_name(value: &str) -> String {
 
 const PGP_MESSAGE_ARMOR: &str = "-----BEGIN PGP MESSAGE-----";
 
-fn has_html_body(parsed: &mail_parser::Message<'_>) -> bool {
-    parsed
-        .html_part(0)
-        .is_some_and(|part| matches!(part.body, mail_parser::PartType::Html(_)))
-}
-
 fn plain_text_to_html_fragment(text: &str) -> String {
     format!(
         "<div style=\"white-space: pre-wrap\">{}</div>",
@@ -950,7 +944,7 @@ pub fn build_send_payload_with_own_key(
     passphrase: &[u8],
     own_key: Option<&str>,
 ) -> std::result::Result<serde_json::Value, crate::error::BridgeError> {
-    use crate::parsed_mail::parse_mail;
+    use crate::parsed_mail::{has_html_body, joined_html, joined_text, parse_mail};
 
     let parsed = parse_mail(raw_message)
         .ok_or_else(|| crate::error::BridgeError::Smtp("failed to parse outbound message".to_string()))?;
@@ -1037,15 +1031,15 @@ pub fn build_send_payload_with_own_key(
         return Err(BridgeError::Smtp(PGP_MIME_UNSUPPORTED.into()));
     }
     let body_html = if has_html_body(&parsed) {
-        parsed.body_html(0).map(|s| s.to_string())
+        joined_html(&parsed)
     } else {
         pgp_mime_body
             .clone()
-            .or_else(|| parsed.body_text(0).map(|s| s.to_string()))
+            .or_else(|| joined_text(&parsed))
             .filter(|text| !text.trim().is_empty())
             .map(|text| plain_text_to_html_fragment(&text))
     };
-    let body_plain = parsed.body_text(0).map(|s| s.to_string());
+    let body_plain = joined_text(&parsed);
     let is_html = body_html.is_some();
     let body = body_html.as_deref()
         .or(body_plain.as_deref())
@@ -1149,7 +1143,7 @@ pub async fn build_send_payload_blocking(
         let parsed = crate::parsed_mail::parse_mail(&raw_message);
         let plain_text = parsed
             .as_ref()
-            .and_then(|m| pgp_mime_armor(m).or_else(|| m.body_text(0).map(|s| s.to_string())));
+            .and_then(|m| pgp_mime_armor(m).or_else(|| crate::parsed_mail::joined_text(m)));
         let message_id = parsed
             .as_ref()
             .and_then(|m| m.message_id())
@@ -1390,6 +1384,7 @@ pub(crate) async fn session_stores_sent_copy(session: &Arc<RwLock<Session>>) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsed_mail::fixtures::{multipart, FIRST_TEXT, HTML, IMAGE, LAST_TEXT, NOTES, PDF};
 
     fn io_err() -> BridgeError {
         BridgeError::Io(std::io::Error::new(std::io::ErrorKind::ConnectionReset, "reset"))
@@ -2777,6 +2772,49 @@ iQEz
         assert!(body.contains("signed hello<br>  indented"));
         assert!(!body.contains("BEGIN PGP SIGNATURE"));
     }
+
+    #[test]
+    fn sent_mail_keeps_the_text_on_both_sides_of_an_attachment() {
+        let payload = payload_for(&multipart("mixed", &[FIRST_TEXT, PDF, LAST_TEXT]));
+        assert_eq!(
+            payload["body"],
+            "<div style=\"white-space: pre-wrap\">Before the file.<br>After the file.</div>"
+        );
+        assert_eq!(payload["attachments"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sent_mail_keeps_the_body_after_a_leading_image() {
+        let plain = payload_for(&multipart("mixed", &[IMAGE, LAST_TEXT]));
+        assert_eq!(plain["body"], "<div style=\"white-space: pre-wrap\">After the file.</div>");
+        assert_eq!(plain["attachments"].as_array().unwrap().len(), 1);
+        let html = payload_for(&multipart("mixed", &[IMAGE, HTML]));
+        assert_eq!(html["body"], "<p>Styled words.</p>");
+        assert_eq!(html["attachments"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn sent_mail_keeps_plain_text_next_to_html() {
+        let payload = payload_for(&multipart("mixed", &[FIRST_TEXT, PDF, HTML]));
+        let body = payload["body_html"].as_str().unwrap();
+        assert!(body.contains("Before the file."), "{body}");
+        assert!(body.contains("<p>Styled words.</p>"), "{body}");
+    }
+
+    #[test]
+    fn a_named_text_attachment_stays_out_of_the_sent_body() {
+        let payload = payload_for(&multipart("mixed", &[FIRST_TEXT, NOTES]));
+        assert_eq!(payload["body"], "<div style=\"white-space: pre-wrap\">Before the file.</div>");
+        assert_eq!(payload["attachments"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn alternative_mail_still_sends_only_its_html() {
+        let payload = payload_for(&multipart("alternative", &[FIRST_TEXT, HTML]));
+        assert_eq!(payload["body"], "<p>Styled words.</p>");
+        assert!(payload.get("attachments").is_none());
+    }
+
 
     #[test]
     fn build_send_payload_body_is_never_empty() {
