@@ -956,6 +956,7 @@ async fn fetch_and_decrypt_attachments(
     owner: Option<[u8; 16]>,
     timeout: Option<std::time::Duration>,
     raw_rows_allowed: bool,
+    unlisted_open_row: &mut bool,
 ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
     let resp = client
         .list_attachments_for_mail(access_token, mail_id, timeout)
@@ -972,8 +973,8 @@ async fn fetch_and_decrypt_attachments(
     let identity_key = identity_key.map(str::to_string);
     let previous_keys = Zeroizing::new(previous_keys.to_vec());
     let external_key = external_key.cloned();
-    tokio::task::spawn_blocking(move || {
-        crate::crypto::login_salt_guard::with_owner(owner, || {
+    let (list, found) = tokio::task::spawn_blocking(move || {
+        let list = crate::crypto::login_salt_guard::with_owner(owner, || {
             decrypt_listed_rows(
                 &rows,
                 &entries,
@@ -983,10 +984,45 @@ async fn fetch_and_decrypt_attachments(
                 external_key.as_ref(),
                 raw_rows_allowed,
             )
-        })
+        });
+        let found = list.as_ref().is_ok_and(|list| has_unsealed_delivery(&rows, &entries, list));
+        (list, found)
     })
     .await
-    .map_err(|e| AttachmentFetchError::Content(format!("attachment decrypt task: {}", e)))?
+    .map_err(|e| AttachmentFetchError::Content(format!("attachment decrypt task: {}", e)))?;
+    *unlisted_open_row = found;
+    list
+}
+
+fn has_unsealed_delivery(
+    rows: &[crate::api_client::AttachmentResponse],
+    entries: &[EnvelopeAttachment],
+    delivered: &[CachedAttachment],
+) -> bool {
+    !entries.iter().any(|e| e.from_manifest)
+        && delivered.iter().any(|part| {
+            rows.iter()
+                .find(|row| row.seq_num as i64 == part.seq)
+                .is_some_and(anyone_could_write_row)
+        })
+}
+
+fn anyone_could_write_row(row: &crate::api_client::AttachmentResponse) -> bool {
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine as _;
+
+    let decoded = |value: &str| STANDARD.decode(value.trim()).unwrap_or_default();
+    let is_unkeyed = |nonce: &[u8]| nonce.len() == 12 && nonce.iter().all(|byte| *byte == 0);
+    if is_unkeyed(&decoded(&row.data_nonce)) {
+        return true;
+    }
+    is_unkeyed(&decoded(&row.meta_nonce))
+        && serde_json::from_slice::<serde_json::Value>(&decoded(&row.encrypted_meta)).is_ok_and(|meta| {
+            let text = |name: &str| meta.get(name).and_then(|v| v.as_str());
+            text("filename").is_some()
+                && text("content_type").is_some()
+                && text("session_key").is_some_and(|key| !key.is_empty())
+        })
 }
 
 fn rows_of_message(
@@ -1240,6 +1276,7 @@ async fn download_backlog_item(
             }
         }
     }
+    let mut unlisted_open_row = false;
     let result = fetch_and_decrypt_attachments(
         client,
         access_token,
@@ -1252,12 +1289,16 @@ async fn download_backlog_item(
         inbound_keys.iter().find_map(|key| key.owner),
         Some(crate::api_client::ATTACHMENT_TRANSFER_TIMEOUT),
         raw_rows_allowed,
+        &mut unlisted_open_row,
     )
     .await
     .map_err(|e| match e {
         AttachmentFetchError::Permanent(e) if keys_unconfirmed => AttachmentFetchError::Content(e),
         other => other,
     });
+    if unlisted_open_row && result.is_ok() {
+        meta_json = Some(mark_attachments_unverified(meta_json.as_deref()));
+    }
     BacklogDownload {
         aster_id,
         folder,
@@ -4984,10 +5025,11 @@ async fn run_sync_pass(
                         };
                         let outcome = match prepared {
                             Prepared::Done(outcome) => outcome,
-                            Prepared::Ready(prepared) => {
+                            Prepared::Ready(mut prepared) => {
                                 let mut downloaded: Option<Vec<CachedAttachment>> = None;
                                 let mut content_failed = false;
                                 let mut permanently_unavailable = false;
+                                let mut unlisted_open_row = false;
                                 if prepared.expected_attachments > 0
                                     && !prepared.unencrypted
                                     && inline_downloads < ATTACHMENT_INLINE_DOWNLOADS_PER_PASS
@@ -5008,6 +5050,7 @@ async fn run_sync_pass(
                                         !prepared.sealed_ratchet
                                             && !prepared.list_unreadable
                                             && message_body_opened(prepared.body_text.as_deref()),
+                                        &mut unlisted_open_row,
                                     )
                                     .await
                                     {
@@ -5037,6 +5080,7 @@ async fn run_sync_pass(
                                         }
                                     }
                                 }
+                                prepared.attachments_unlisted |= unlisted_open_row && downloaded.is_some();
                                 let Some(outcome) = db.unless_listing_predates_append(
                                     &item.id,
                                     &item_folder,
@@ -14176,6 +14220,18 @@ mod tests {
         rows: Vec<serde_json::Value>,
         key: &[u8; 32],
     ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
+        let entries = parse_envelope_attachments(&serde_json::json!({"attachment_keys": [
+            {"seq": 0, "key": STANDARD.encode(key), "filename": "report.pdf", "size": 7}
+        ]}));
+        fetch_rows_with(requested, rows, &entries, &mut false).await
+    }
+
+    async fn fetch_rows_with(
+        requested: &str,
+        rows: Vec<serde_json::Value>,
+        entries: &[EnvelopeAttachment],
+        unlisted_open_row: &mut bool,
+    ) -> std::result::Result<Vec<CachedAttachment>, AttachmentFetchError> {
         use axum::{routing::get, Json, Router};
         let body = serde_json::json!({"attachments": rows, "total": rows.len()});
         let app = Router::new().route(
@@ -14191,13 +14247,151 @@ mod tests {
             let _ = axum::serve(listener, app).await;
         });
         let client = ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port));
-        let entries = parse_envelope_attachments(&serde_json::json!({"attachment_keys": [
-            {"seq": 0, "key": STANDARD.encode(key), "filename": "report.pdf", "size": 7}
-        ]}));
         fetch_and_decrypt_attachments(
-            &client, "tok", requested, &entries, b"pass", None, &[], None, None, None, true,
+            &client, "tok", requested, entries, b"pass", None, &[], None, None, None, true, unlisted_open_row,
         )
         .await
+    }
+
+    #[tokio::test]
+    async fn a_stored_row_without_a_key_or_a_sealed_list_is_reported() {
+        let mut row = sealed_attachment_row(0, &[42u8; 32], b"payload", "report.pdf", "application/pdf");
+        row["encrypted_data"] = serde_json::json!(STANDARD.encode(b"payload"));
+        row["data_nonce"] = serde_json::json!(STANDARD.encode([0u8; 12]));
+        row["meta_nonce"] = serde_json::json!(STANDARD.encode([0u8; 12]));
+        row["encrypted_meta"] = serde_json::json!(
+            STANDARD.encode(br#"{"filename":"added.pdf","content_type":"application/pdf","session_key":""}"#)
+        );
+        let requested = row["mail_item_id"].as_str().unwrap().to_string();
+        let mut reported = false;
+
+        let list = fetch_rows_with(&requested, vec![row], &[], &mut reported).await.unwrap_or_else(|_| panic!("the row must download"));
+
+        assert_eq!(list.len(), 1);
+        assert!(reported);
+    }
+
+    fn entries_of(value: serde_json::Value) -> Vec<EnvelopeAttachment> {
+        parse_envelope_attachments(&value)
+    }
+
+    fn delivery_noted(row: crate::api_client::AttachmentResponse, entries: &[EnvelopeAttachment]) -> bool {
+        let rows = vec![row];
+        let list = decrypt_listed_rows(&rows, entries, b"pass", None, &[], None, true)
+            .unwrap_or_else(|_| panic!("the row must open"));
+        has_unsealed_delivery(&rows, entries, &list)
+    }
+
+    fn plain_details_row(key: &[u8; 32]) -> crate::api_client::AttachmentResponse {
+        let meta = serde_json::json!({
+            "filename": "statement.pdf",
+            "content_type": "application/pdf",
+            "session_key": STANDARD.encode(key),
+        })
+        .to_string();
+        crate::api_client::AttachmentResponse {
+            encrypted_meta: STANDARD.encode(meta),
+            meta_nonce: STANDARD.encode([0u8; 12]),
+            ..sealed_row(0, key, RAW_BYTES)
+        }
+    }
+
+    fn sealed_details_row(key: &[u8; 32]) -> crate::api_client::AttachmentResponse {
+        use aes_gcm::aead::Aead;
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+
+        let nonce = [9u8; 12];
+        let meta = serde_json::json!({"filename": "statement.pdf", "content_type": "application/pdf"}).to_string();
+        let sealed = Aes256Gcm::new_from_slice(key)
+            .unwrap()
+            .encrypt(Nonce::from_slice(&nonce), meta.as_bytes())
+            .unwrap();
+        crate::api_client::AttachmentResponse {
+            encrypted_meta: STANDARD.encode(sealed),
+            meta_nonce: STANDARD.encode(nonce),
+            ..sealed_row(0, key, RAW_BYTES)
+        }
+    }
+
+    #[test]
+    fn each_delivered_row_decides_the_note_without_a_sealed_list() {
+        let key = [6u8; 32];
+        let keyed = entries_of(serde_json::json!({"attachment_keys": [{"seq": 0, "key": STANDARD.encode(key)}]}));
+        let keyless = entries_of(serde_json::json!({"attachment_keys": [{"seq": 0, "filename": "statement.pdf"}]}));
+
+        assert!(delivery_noted(unkeyed_row(), &[]));
+        assert!(delivery_noted(unkeyed_row(), &keyed));
+        assert!(delivery_noted(unkeyed_row(), &keyless));
+        assert!(delivery_noted(plain_details_row(&key), &keyed));
+        assert!(delivery_noted(plain_details_row(&key), &[]));
+        assert!(!delivery_noted(sealed_details_row(&key), &keyed));
+    }
+
+    #[test]
+    fn a_sealed_list_needs_no_note() {
+        let key = [7u8; 32];
+        let entries = sealed_entries_for(&[(0, &key, b"first")]);
+
+        assert!(!delivery_noted(sealed_row(0, &key, b"first"), &entries));
+    }
+
+    #[tokio::test]
+    async fn the_note_reaches_a_message_whose_listed_key_does_not_open_the_row() {
+        let (_dir, db) = temp_db();
+        let db = Arc::new(db);
+        let envelope = serde_json::json!({
+            "subject": "Statement",
+            "body_text": "see attached",
+            "attachment_keys": [{
+                "seq": 0,
+                "key": STANDARD.encode([6u8; 32]),
+                "filename": "statement.pdf",
+                "size": RAW_BYTES.len(),
+                "sha256": crate::crypto::attachment::sha256_hex(RAW_BYTES),
+            }],
+        });
+        let item = server_item_with_envelope("mail-listed", &envelope);
+        let (base, _hits) =
+            spawn_mock_attachment_server(vec![item.clone()], item, vec![unkeyed_server_row()]).await;
+        let client = Arc::new(ApiClient::new_with_base_url(&base));
+
+        run_sync_pass(&mock_session(), &client, &db, None, false).await.unwrap();
+
+        assert_eq!(db.attachments_state("mail-listed").unwrap(), ATTACHMENTS_STORED);
+        assert!(crate::message_render::attachments_unverified(&cached_meta(&db, "mail-listed")));
+    }
+
+    #[test]
+    fn a_later_download_keeps_the_note_on_the_message() {
+        let (_dir, db) = temp_db();
+        let envelope = serde_json::json!({
+            "subject": "Statement",
+            "body_text": "see attached",
+            "attachment_keys": [{"seq": 0, "filename": "statement.pdf"}],
+        });
+        let item = item_with_envelope("mail-later", &envelope);
+        cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &[]);
+        trust_local_attachments(&db, "mail-later").unwrap();
+        let part = CachedAttachment {
+            seq: 0,
+            name: "statement.pdf".to_string(),
+            content_type: "application/pdf".to_string(),
+            content_id: None,
+            is_inline: false,
+            size: RAW_BYTES.len() as i64,
+            data: RAW_BYTES.to_vec(),
+        };
+        let advertised = vec![CachedAttachment { data: Vec::new(), ..part.clone() }];
+        db.store_on_demand_attachments("mail-later", &advertised).unwrap();
+        let msg = db.get_cached_message("mail-later").unwrap().unwrap();
+        let noted = mark_attachments_unverified(msg.raw_headers.as_deref());
+
+        assert!(!crate::message_render::attachments_unverified(&cached_meta(&db, "mail-later")));
+
+        on_demand::store_filled_attachments(&db, &msg, &advertised, Some(&noted), vec![part]);
+
+        assert_eq!(db.attachments_state("mail-later").unwrap(), ATTACHMENTS_STORED);
+        assert!(crate::message_render::attachments_unverified(&cached_meta(&db, "mail-later")));
     }
 
     #[tokio::test]

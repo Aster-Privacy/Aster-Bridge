@@ -178,6 +178,14 @@ fn settled(db: &Database, aster_id: &str) -> AttachmentFill {
     }
 }
 
+fn adds_attachment_note(before: Option<&str>, after: Option<&str>) -> bool {
+    let noted = |raw: Option<&str>| {
+        raw.and_then(|raw| serde_json::from_str::<serde_json::Value>(raw).ok())
+            .is_some_and(|meta| crate::message_render::attachments_unverified(&meta))
+    };
+    !noted(before) && noted(after)
+}
+
 pub(super) fn store_filled_attachments(
     db: &Database,
     msg: &CachedMessage,
@@ -186,7 +194,7 @@ pub(super) fn store_filled_attachments(
     list: Vec<CachedAttachment>,
 ) -> AttachmentFill {
     let snapshot = msg.raw_headers.as_deref();
-    if same_shape(advertised, &list) {
+    if same_shape(advertised, &list) && !adds_attachment_note(snapshot, meta_json) {
         let contents: Vec<(i64, Vec<u8>)> = list.into_iter().map(|a| (a.seq, a.data)).collect();
         let written: Vec<(i64, &[u8])> = contents.iter().map(|(seq, data)| (*seq, data.as_slice())).collect();
         return match db.write_attachments_checked(
