@@ -2891,6 +2891,7 @@ async fn try_bootstrap(
             ctx.client,
             ctx.access_token,
             ctx.our_email,
+            ctx.passphrase,
             one_time_key_id,
         )
         .await;
@@ -2934,6 +2935,7 @@ async fn try_bootstrap_unbound(
             ctx.client,
             ctx.access_token,
             ctx.our_email,
+            ctx.passphrase,
             one_time_key_id,
         )
         .await;

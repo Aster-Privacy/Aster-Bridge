@@ -18,16 +18,18 @@
 // You should have received a copy of the AGPLv3
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 //
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use aes_gcm::aead::{Aead, Payload};
 use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
 use p256::SecretKey;
 use zeroize::Zeroizing;
 
-use crate::api_client::ApiClient;
+use crate::api_client::{ApiClient, PrekeyRemoval};
 use crate::crypto::ratchet::{b64_decode, hkdf_sha256, is_valid_one_time_prekey_id};
 use crate::crypto::vault::VaultContents;
 
@@ -37,6 +39,11 @@ const WRAP_NONCE_LEN: usize = 12;
 const SECRET_LEN: usize = 32;
 const MAX_CACHED_SECRETS: usize = 256;
 const MAX_MISSING_MEMOS: usize = 1024;
+const LOGIN_PROOF_ITERATIONS: u32 = 310_000;
+const LOGIN_V2_INFO: &[u8] = b"aster-login-v2";
+const MAX_PASSWORD_UNITS: usize = 128;
+const MIN_V1_SALT_LEN: usize = 32;
+const MIN_V2_SALT_LEN: usize = 16;
 const PREKEY_SEAL_LABEL: &str = "aster-opk-seal-v1";
 const PREKEY_SEAL_KEY_LEN: usize = 32;
 const PREKEY_SECRET_BINDING_LABEL: &str = "aster-prekey-secret";
@@ -115,6 +122,7 @@ type StoreKey = (String, u32);
 struct OneTimeStore {
     secrets: HashMap<StoreKey, Zeroizing<Vec<u8>>>,
     missing: HashMap<StoreKey, Instant>,
+    proof_blocked: HashSet<String>,
 }
 
 fn store_key(account: &str, key_id: u32) -> StoreKey {
@@ -292,19 +300,89 @@ pub async fn consume_one_time_secret(
     client: &ApiClient,
     access_token: &str,
     account: &str,
+    passphrase: &[u8],
     key_id: u32,
 ) {
     with_store(|store| store.forget_secret(account, key_id));
-    if client.delete_ec_prekey(access_token, key_id).await.is_err() {
-        tracing::debug!("one-time prekey could not be removed from the server");
+    match client.delete_ec_prekey(access_token, key_id, None).await {
+        Ok(PrekeyRemoval::Removed) => {}
+        Ok(PrekeyRemoval::ProofRequired) => {
+            remove_with_proof(client, access_token, account, passphrase, key_id).await;
+        }
+        Err(_) => tracing::debug!("one-time prekey could not be removed from the server"),
     }
+}
+
+async fn remove_with_proof(
+    client: &ApiClient,
+    access_token: &str,
+    account: &str,
+    passphrase: &[u8],
+    key_id: u32,
+) {
+    if with_store(|store| store.proof_blocked.contains(account)) {
+        return;
+    }
+    let Ok(salt) = client.get_encryption_salt(access_token).await else {
+        tracing::debug!("one-time prekey could not be removed from the server");
+        return;
+    };
+    let proof = if salt.totp_required {
+        None
+    } else {
+        password_proof(passphrase, &salt.salt, salt.kdf_version).await
+    };
+    let removed = match proof {
+        Some(proof) => matches!(
+            client.delete_ec_prekey(access_token, key_id, Some(proof.as_str())).await,
+            Ok(PrekeyRemoval::Removed)
+        ),
+        None => false,
+    };
+    if !removed {
+        with_store(|store| store.proof_blocked.insert(account.to_string()));
+        tracing::info!("one-time prekey stays on the server until the password is confirmed");
+    }
+}
+
+async fn password_proof(
+    passphrase: &[u8],
+    salt_b64: &str,
+    kdf_version: u8,
+) -> Option<Zeroizing<String>> {
+    let salt = b64_decode(salt_b64).ok()?;
+    let minimum = if kdf_version == 2 { MIN_V2_SALT_LEN } else { MIN_V1_SALT_LEN };
+    if passphrase.is_empty() || salt.len() < minimum {
+        return None;
+    }
+    let text = std::str::from_utf8(passphrase).ok()?;
+    let units: Zeroizing<Vec<u16>> =
+        Zeroizing::new(text.encode_utf16().take(MAX_PASSWORD_UNITS).collect());
+    let password = Zeroizing::new(String::from_utf16_lossy(&units));
+    tokio::task::spawn_blocking(move || {
+        let mut derived = Zeroizing::new([0u8; 32]);
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(
+            password.as_bytes(),
+            &salt,
+            LOGIN_PROOF_ITERATIONS,
+            derived.as_mut_slice(),
+        );
+        if kdf_version != 2 {
+            return Some(Zeroizing::new(STANDARD.encode(derived.as_slice())));
+        }
+        let expanded = Zeroizing::new(
+            hkdf_sha256(derived.as_slice(), &[0u8; 32], LOGIN_V2_INFO, 32).ok()?,
+        );
+        Some(Zeroizing::new(STANDARD.encode(expanded.as_slice())))
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use base64::engine::general_purpose::STANDARD;
-    use base64::Engine as _;
 
     const SYNC_KEY: [u8; 32] = [7u8; 32];
 
@@ -452,5 +530,101 @@ mod tests {
         assert!(store
             .secret("user@astermail.org", MAX_CACHED_SECRETS as u32 + 1)
             .is_some());
+    }
+
+    type Seen = std::sync::Arc<Mutex<Vec<Option<serde_json::Value>>>>;
+
+    async fn step_up_server(salt: [u8; 32], kdf_version: u8, expected: String) -> (ApiClient, Seen) {
+        use axum::http::StatusCode;
+        use axum::routing::{delete, get};
+        use axum::{Json, Router};
+
+        let seen: Seen = Default::default();
+        let recorded = seen.clone();
+        let app = Router::new()
+            .route(
+                "/crypto/v1/encryption/salt",
+                get(move || async move {
+                    Json(serde_json::json!({
+                        "salt": STANDARD.encode(salt),
+                        "totp_required": false,
+                        "kdf_version": kdf_version,
+                    }))
+                }),
+            )
+            .route(
+                "/crypto/v1/keys/ec-prekeys/:key_id",
+                delete(move |body: String| {
+                    let recorded = recorded.clone();
+                    let expected = expected.clone();
+                    async move {
+                        let body: Option<serde_json::Value> = serde_json::from_str(&body).ok();
+                        let proven = body.as_ref().is_some_and(|b| b["password_hash"] == expected);
+                        recorded.lock().unwrap().push(body);
+                        if proven {
+                            (StatusCode::OK, Json(serde_json::json!({ "success": true })))
+                        } else {
+                            (StatusCode::FORBIDDEN, Json(serde_json::json!({ "code": "STEP_UP_REQUIRED" })))
+                        }
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port)), seen)
+    }
+
+    fn expected_proof(salt: &[u8], kdf_version: u8) -> String {
+        let mut derived = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"correct horse", salt, 310_000, &mut derived);
+        if kdf_version != 2 {
+            return STANDARD.encode(derived);
+        }
+        let mut expanded = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &derived)
+            .expand(b"aster-login-v2", &mut expanded)
+            .unwrap();
+        STANDARD.encode(expanded)
+    }
+
+    #[tokio::test]
+    async fn step_up_removal_is_retried_with_the_password_proof() {
+        for version in [1u8, 2u8] {
+            let salt: [u8; 32] = rand::random();
+            let proof = expected_proof(&salt, version);
+            let (client, seen) = step_up_server(salt, version, proof.clone()).await;
+            let account = format!("step-up-{version}@astermail.org");
+
+            consume_one_time_secret(&client, "tok", &account, b"correct horse", 41).await;
+
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(seen, vec![None, Some(serde_json::json!({ "password_hash": proof }))]);
+        }
+    }
+
+    #[tokio::test]
+    async fn step_up_rejected_proof_is_not_sent_again() {
+        let salt: [u8; 32] = rand::random();
+        let (client, seen) = step_up_server(salt, 2, expected_proof(&salt, 2)).await;
+        let account = "step-up-stale@astermail.org";
+
+        consume_one_time_secret(&client, "tok", account, b"old password", 41).await;
+        consume_one_time_secret(&client, "tok", account, b"old password", 42).await;
+
+        let proofs = seen.lock().unwrap().iter().filter(|body| body.is_some()).count();
+        assert_eq!(proofs, 1);
+    }
+
+    #[tokio::test]
+    async fn step_up_without_a_password_sends_no_proof() {
+        let salt: [u8; 32] = rand::random();
+        let (client, seen) = step_up_server(salt, 2, expected_proof(&salt, 2)).await;
+
+        consume_one_time_secret(&client, "tok", "step-up-empty@astermail.org", b"", 41).await;
+
+        assert_eq!(seen.lock().unwrap().clone(), vec![None]);
     }
 }

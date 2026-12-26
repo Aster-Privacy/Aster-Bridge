@@ -954,6 +954,23 @@ pub struct DomainAddressListResponse {
     pub total: i64,
 }
 
+const STEP_UP_REQUIRED_CODE: &str = "STEP_UP_REQUIRED";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PrekeyRemoval {
+    Removed,
+    ProofRequired,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct EncryptionSaltResponse {
+    pub salt: String,
+    #[serde(default)]
+    pub totp_required: bool,
+    #[serde(default)]
+    pub kdf_version: u8,
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LoginSaltsResponse {
     #[serde(default)]
@@ -1975,9 +1992,40 @@ impl ApiClient {
         resp.json().await.map(Some).map_err(BridgeError::from)
     }
 
-    pub async fn delete_ec_prekey(&self, access_token: &str, key_id: u32) -> Result<()> {
-        let resp = self.client
+    pub async fn delete_ec_prekey(
+        &self,
+        access_token: &str,
+        key_id: u32,
+        password_hash: Option<&str>,
+    ) -> Result<PrekeyRemoval> {
+        let mut request = self.client
             .delete(format!("{}/crypto/v1/keys/ec-prekeys/{}", self.base_url, key_id))
+            .bearer_auth(access_token);
+        if let Some(password_hash) = password_hash {
+            request = request.json(&serde_json::json!({ "password_hash": password_hash }));
+        }
+        let resp = request.send().await?;
+
+        let status = resp.status();
+        if status.is_success() {
+            return Ok(PrekeyRemoval::Removed);
+        }
+        if status != reqwest::StatusCode::FORBIDDEN {
+            return Err(map_response_error(resp).await);
+        }
+        let body = resp.text().await.unwrap_or_default();
+        let code = serde_json::from_str::<serde_json::Value>(&body)
+            .ok()
+            .and_then(|parsed| parsed.get("code").and_then(|v| v.as_str()).map(str::to_string));
+        if code.as_deref() == Some(STEP_UP_REQUIRED_CODE) {
+            return Ok(PrekeyRemoval::ProofRequired);
+        }
+        Err(map_error_parts(status, &body, None))
+    }
+
+    pub async fn get_encryption_salt(&self, access_token: &str) -> Result<EncryptionSaltResponse> {
+        let resp = self.client
+            .get(format!("{}/crypto/v1/encryption/salt", self.base_url))
             .bearer_auth(access_token)
             .send()
             .await?;
@@ -1985,7 +2033,8 @@ impl ApiClient {
         if !resp.status().is_success() {
             return Err(map_response_error(resp).await);
         }
-        Ok(())
+
+        resp.json().await.map_err(BridgeError::from)
     }
 
     pub async fn get_escrow_plaintext(
