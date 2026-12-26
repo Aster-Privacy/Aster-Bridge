@@ -168,6 +168,16 @@ fn strip_leading_blob(subject: &str) -> Option<&str> {
     }
 }
 
+const ANSWER_PREFIXES: &[&str] = &["re", "aw", "sv", "antw", "odp"];
+
+/// True when the subject starts like an answer ("Re:", "AW:"), not a forward.
+pub fn is_reply_subject(subject: &str) -> bool {
+    let collapsed = subject.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let text = collapsed.trim();
+    let word: String = text.chars().take_while(|c| c.is_ascii_alphabetic()).collect();
+    ANSWER_PREFIXES.contains(&word.as_str()) && strip_reply_prefix(text).is_some()
+}
+
 pub fn base_subject(subject: &str) -> String {
     let bounded: String = subject.chars().take(MAX_SUBJECT_CHARS).collect();
     let mut current = bounded.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
@@ -257,6 +267,19 @@ mod tests {
         assert_eq!(thread_keys_from_raw_headers(Some(r#"{"message_id":"junk"}"#), Some("<c@x>")), ["c@x"]);
         assert!(thread_keys_from_raw_headers(Some("not json"), None).is_empty());
         assert!(thread_keys_from_raw_headers(None, None).is_empty());
+    }
+
+    #[test]
+    fn only_answers_count_as_replies_not_forwards() {
+        assert!(is_reply_subject("Re: Add x"));
+        assert!(is_reply_subject("  RE:  Add x"));
+        assert!(is_reply_subject("Re[2]: Add x"));
+        assert!(is_reply_subject("AW: Add x"));
+        assert!(!is_reply_subject("Add x"));
+        assert!(!is_reply_subject("Fwd: Add x"));
+        assert!(!is_reply_subject("Fw: Add x"));
+        assert!(!is_reply_subject("Real news: Add x"));
+        assert!(!is_reply_subject("Re Add x"));
     }
 
     #[test]

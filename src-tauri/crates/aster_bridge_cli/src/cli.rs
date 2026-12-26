@@ -210,6 +210,11 @@ pub enum Command {
     Config(ConfigCommand),
     #[command(about = "Rebuild the local mail cache")]
     RepairCache,
+    #[command(
+        name = "repair-threads",
+        about = "Put cached mail back into the right conversations, without downloading it again"
+    )]
+    RepairThreads,
     #[command(subcommand, about = "Accept a recipient's changed encryption key")]
     RecipientKey(RecipientKeyCommand),
     #[command(subcommand, about = "Choose the labels that built-in email app tags sync to")]

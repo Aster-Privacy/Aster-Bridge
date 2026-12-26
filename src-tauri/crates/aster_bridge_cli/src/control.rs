@@ -44,7 +44,7 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 const PING_TIMEOUT: Duration = Duration::from_secs(3);
 const RESPONSE_READ_TIMEOUT: Duration = Duration::from_secs(45);
 const LONG_RESPONSE_READ_TIMEOUT: Duration = Duration::from_secs(4 * 60 * 60);
-const LONG_RUNNING_OPS: [&str; 3] = ["sync_now", "repair_cache", "outbox_retry"];
+const LONG_RUNNING_OPS: [&str; 4] = ["sync_now", "repair_cache", "repair_threads", "outbox_retry"];
 
 fn response_read_timeout(op: &str) -> Duration {
     if LONG_RUNNING_OPS.contains(&op) {

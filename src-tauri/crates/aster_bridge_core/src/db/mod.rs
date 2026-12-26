@@ -2137,7 +2137,16 @@ fn upsert_cached_message_on(
             date,
             raw_headers,
         )?;
-        place_in_thread_on(conn, aster_id, subject.as_deref(), &keys)?;
+        let parent_thread = sent_reply_parent_thread_on(
+            conn,
+            aster_id,
+            folder,
+            subject.as_deref(),
+            recipients.as_deref(),
+            date,
+            raw_headers,
+        )?;
+        place_in_thread_on(conn, aster_id, subject.as_deref(), &keys, parent_thread)?;
     }
     Ok(was_inserted)
 }
@@ -2349,13 +2358,80 @@ fn matching_thread_on(
     Ok(None)
 }
 
+/// A sent reply written before sent copies carried their reply headers has no
+/// header that names the message it answers, so nothing links it to that
+/// conversation. This finds the thread by what the reply says instead: a sent
+/// "Re:" message with no reply header joins the thread of the newest message,
+/// from one of its recipients and with the same subject, that is older than it
+/// by at most `ALIAS_WINDOW_DAYS`.
+fn sent_reply_parent_thread_on(
+    conn: &Connection,
+    aster_id: &str,
+    folder: &str,
+    subject: Option<&str>,
+    recipients: Option<&str>,
+    date: Option<&str>,
+    raw_headers: Option<&str>,
+) -> rusqlite::Result<Option<String>> {
+    if !folder.eq_ignore_ascii_case("sent") || crate::threading::reply_parent_key(raw_headers).is_some() {
+        return Ok(None);
+    }
+    let subject = subject.unwrap_or("");
+    if !crate::threading::is_reply_subject(subject) {
+        return Ok(None);
+    }
+    let own_subject = crate::threading::base_subject(subject);
+    let mut sent_to = crate::threading::addresses_in(recipients.unwrap_or(""));
+    sent_to.sort();
+    sent_to.dedup();
+    let Some(sent_at) = date.and_then(crate::imap::server::parse_datetime_lenient) else {
+        return Ok(None);
+    };
+    if own_subject.is_empty() || sent_to.is_empty() || sent_to.len() > 8 {
+        return Ok(None);
+    }
+    let mut stmt = conn.prepare(
+        "SELECT m.subject, m.sender, m.date, COALESCE(m.thread_id, m.aster_id) FROM message_cache m
+         WHERE m.folder NOT IN ('sent', 'drafts') AND m.aster_id != ?1 AND lower(m.sender) LIKE ?2
+         ORDER BY m.date DESC LIMIT ?3",
+    )?;
+    let mut best: Option<(chrono::DateTime<chrono::FixedOffset>, String)> = None;
+    for address in &sent_to {
+        let mut rows = stmt.query(rusqlite::params![aster_id, format!("%{}%", address), ALIAS_CANDIDATE_LIMIT])?;
+        while let Some(row) = rows.next()? {
+            let candidate_subject: Option<String> = row.get(0)?;
+            let candidate_sender: Option<String> = row.get(1)?;
+            let candidate_date: Option<String> = row.get(2)?;
+            let candidate_thread: String = row.get(3)?;
+            if crate::threading::base_subject(candidate_subject.as_deref().unwrap_or("")) != own_subject {
+                continue;
+            }
+            if !crate::threading::addresses_in(candidate_sender.as_deref().unwrap_or("")).contains(address) {
+                continue;
+            }
+            let Some(at) = candidate_date.as_deref().and_then(crate::imap::server::parse_datetime_lenient) else {
+                continue;
+            };
+            let age = sent_at.signed_duration_since(at);
+            if age < chrono::Duration::zero() || age > chrono::Duration::days(ALIAS_WINDOW_DAYS) {
+                continue;
+            }
+            if best.as_ref().is_none_or(|(held, _)| at > *held) {
+                best = Some((at, candidate_thread));
+            }
+        }
+    }
+    Ok(best.map(|(_, thread)| thread))
+}
+
 fn place_in_thread_on(
     conn: &Connection,
     aster_id: &str,
     subject: Option<&str>,
     keys: &[String],
+    parent_thread: Option<String>,
 ) -> rusqlite::Result<()> {
-    match matching_thread_on(conn, aster_id, subject, keys)? {
+    match matching_thread_on(conn, aster_id, subject, keys)?.or(parent_thread) {
         Some(thread_id) => {
             conn.execute(
                 "UPDATE message_cache SET thread_id = ?2 WHERE aster_id = ?1 AND thread_id IS NULL",
@@ -2420,6 +2496,128 @@ fn note_thread_shrunk_on(conn: &Connection, thread_id: &str) -> rusqlite::Result
     let op = if remaining { "updated" } else { "destroyed" };
     record_jmap_changes_on(conn, "Thread", &[thread_id], op)?;
     Ok(())
+}
+
+/// The most ids one change state holds when a bulk repair logs its changes. A
+/// state is never split across `/changes` answers, so a state with more ids
+/// than a client may fetch in one `/get` (500) would leave it unable to follow.
+const BULK_CHANGE_STATE_IDS: usize = 100;
+
+fn record_jmap_changes_in_chunks_on(conn: &Connection, ty: &str, ids: &[&str], op: &str) -> rusqlite::Result<()> {
+    for chunk in ids.chunks(BULK_CHANGE_STATE_IDS) {
+        record_jmap_changes_on(conn, ty, chunk, op)?;
+    }
+    Ok(())
+}
+
+/// Puts every cached message back into the thread it belongs in, without
+/// downloading anything. Threads are decided as mail arrives, so a reply that
+/// came in before its sent copy (a rebuilt cache downloads in no set order)
+/// was never linked to it. This clears the stored thread and the thread keys
+/// of every message, then replays the messages oldest first the way a live
+/// sync would, so each one sees only the keys of the messages before it.
+/// Returns how many messages ended up in a different thread.
+fn regroup_threads_on(conn: &Connection) -> rusqlite::Result<usize> {
+    type Row = (
+        String,
+        String,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        String,
+    );
+    let mut rows: Vec<Row> = {
+        let mut stmt = conn.prepare(
+            "SELECT aster_id, folder, subject, sender, recipients, date, raw_headers, COALESCE(thread_id, aster_id)
+             FROM message_cache",
+        )?;
+        let mapped = stmt.query_map([], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?))
+        })?;
+        mapped.collect::<rusqlite::Result<Vec<Row>>>()?
+    };
+    let before: HashMap<String, String> = rows.iter().map(|row| (row.0.clone(), row.7.clone())).collect();
+    let dated: HashMap<String, chrono::DateTime<chrono::FixedOffset>> = rows
+        .iter()
+        .filter_map(|row| {
+            let at = row.5.as_deref().and_then(crate::imap::server::parse_datetime_lenient)?;
+            Some((row.0.clone(), at))
+        })
+        .collect();
+    rows.sort_by(|a, b| match (dated.get(&a.0), dated.get(&b.0)) {
+        (Some(x), Some(y)) => x.cmp(y),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => std::cmp::Ordering::Equal,
+    }
+    .then_with(|| a.0.cmp(&b.0)));
+
+    conn.execute("DELETE FROM message_thread_key", [])?;
+    conn.execute("UPDATE message_cache SET thread_id = NULL WHERE thread_id IS NOT NULL", [])?;
+    for (aster_id, folder, subject, sender, recipients, date, raw_headers, _) in &rows {
+        let keys = refresh_thread_keys_on(conn, aster_id)?;
+        learn_reply_alias_on(
+            conn,
+            aster_id,
+            folder,
+            subject.as_deref(),
+            sender.as_deref(),
+            date.as_deref(),
+            raw_headers.as_deref(),
+        )?;
+        let thread = match matching_thread_on(conn, aster_id, subject.as_deref(), &keys)? {
+            Some(thread) => Some(thread),
+            None => sent_reply_parent_thread_on(
+                conn,
+                aster_id,
+                folder,
+                subject.as_deref(),
+                recipients.as_deref(),
+                date.as_deref(),
+                raw_headers.as_deref(),
+            )?,
+        };
+        if let Some(thread_id) = thread {
+            conn.execute(
+                "UPDATE message_cache SET thread_id = ?2 WHERE aster_id = ?1 AND thread_id IS NULL",
+                rusqlite::params![aster_id, thread_id],
+            )?;
+        }
+    }
+
+    let after: HashMap<String, String> = {
+        let mut stmt = conn.prepare("SELECT aster_id, COALESCE(thread_id, aster_id) FROM message_cache")?;
+        let mapped = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        mapped.collect::<rusqlite::Result<HashMap<_, _>>>()?
+    };
+    let mut moved: Vec<&str> = Vec::new();
+    let mut left: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    let mut joined: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+    for (aster_id, was) in &before {
+        if let Some(now) = after.get(aster_id).filter(|now| *now != was) {
+            moved.push(aster_id);
+            left.insert(was);
+            joined.insert(now);
+        }
+    }
+    if moved.is_empty() {
+        return Ok(0);
+    }
+    moved.sort_unstable();
+    let known: std::collections::HashSet<&str> = before.values().map(String::as_str).collect();
+    record_jmap_changes_in_chunks_on(conn, "Email", &moved, "updated")?;
+    for thread_id in left {
+        note_thread_shrunk_on(conn, thread_id)?;
+    }
+    for thread_id in joined {
+        let op = if known.contains(thread_id) { "updated" } else { "created" };
+        record_jmap_changes_on(conn, "Thread", &[thread_id], op)?;
+    }
+    let state = record_jmap_changes_on(conn, "Mailbox", &[], "updated")?;
+    log_mailbox_count_changes_on(conn, state)?;
+    Ok(moved.len())
 }
 
 fn index_thread_keys_on(conn: &Connection) -> rusqlite::Result<usize> {
@@ -5010,6 +5208,15 @@ impl Database {
         })
     }
 
+    pub fn repair_threads(&self) -> Result<usize, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let moved = regroup_threads_on(&tx)?;
+            tx.commit()?;
+            Ok(moved)
+        })
+    }
+
     pub fn clear_user_data(&self) -> Result<(), String> {
         let result = self.with_conn(|conn| {
             conn.execute_batch(
@@ -7018,6 +7225,123 @@ mod db_tests {
                 ("sent-2-id@example.test".to_string(), "sent-2".to_string()),
             ]
         );
+    }
+
+    #[test]
+    fn repairing_threads_links_a_reply_that_was_cached_before_its_sent_copy() {
+        let (_d, db) = open_db();
+        received(&db, "reply-1", "2026-03-02T09:30:00Z", serde_json::json!({"message_id": "<r1@host.test>", "in_reply_to": "<gone@me.test>"}));
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({}));
+        received(&db, "reply-2", "2026-03-02T10:30:00Z", serde_json::json!({"message_id": "<r2@host.test>", "in_reply_to": "<r1@host.test>", "references": "<gone@me.test> <r1@host.test>"}));
+        assert_ne!(thread_id_of(&db, "reply-1"), thread_id_of(&db, "sent-1"), "the arrival order left them apart");
+
+        let before = db.jmap_state_get("Email").unwrap();
+        assert!(db.repair_threads().unwrap() > 0);
+
+        let root = thread_id_of(&db, "sent-1");
+        assert_eq!(thread_id_of(&db, "reply-1"), root);
+        assert_eq!(thread_id_of(&db, "reply-2"), root);
+        assert!(db.jmap_state_get("Email").unwrap() > before, "clients are told the messages moved");
+        assert_eq!(learned_keys(&db), vec![("gone@me.test".to_string(), "sent-1".to_string())]);
+
+        let state = db.jmap_state_get("Email").unwrap();
+        assert_eq!(db.repair_threads().unwrap(), 0, "a second run has nothing left to move");
+        assert_eq!(db.jmap_state_get("Email").unwrap(), state);
+        assert_eq!(thread_id_of(&db, "reply-1"), root);
+    }
+
+    #[test]
+    fn a_bulk_repair_never_puts_more_ids_in_one_change_state_than_a_client_may_fetch() {
+        let (_d, db) = open_db();
+        let ids: Vec<String> = (0..250).map(|n| format!("m-{n}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        db.with_conn(|conn| record_jmap_changes_in_chunks_on(conn, "Email", &refs, "updated")).unwrap();
+        let largest: i64 = db
+            .with_conn(|conn| {
+                conn.query_row(
+                    "SELECT MAX(n) FROM (SELECT COUNT(*) AS n FROM jmap_change_log WHERE type = 'Email' GROUP BY state)",
+                    [],
+                    |r| r.get(0),
+                )
+            })
+            .unwrap();
+        assert!(largest as usize <= BULK_CHANGE_STATE_IDS);
+        let (entries, _, too_old, _) = db.jmap_changes_since_whole_states("Email", 0, 500).unwrap();
+        assert!(!too_old);
+        assert_eq!(entries.len(), 250);
+    }
+
+    fn bob() -> String {
+        format!("Bob <{}>", THEM)
+    }
+
+    fn answer() -> String {
+        format!("Re: {}", TOPIC)
+    }
+
+    #[test]
+    fn a_sent_reply_without_reply_headers_joins_the_conversation_it_answers() {
+        let (_d, db) = open_db();
+        thread_msg(&db, "q1", "inbox", TOPIC, &bob(), ME, "2026-03-02T09:00:00Z", serde_json::json!({"message_id": "<q1@host.test>"}));
+        thread_msg(&db, "mine-1", "sent", &answer(), ME, THEM, "2026-03-02T09:30:00Z", serde_json::json!({}));
+        thread_msg(
+            &db,
+            "a2",
+            "inbox",
+            &answer(),
+            &bob(),
+            ME,
+            "2026-03-02T10:00:00Z",
+            serde_json::json!({"message_id": "<a2@host.test>", "in_reply_to": "<server-1@me.test>", "references": "<q1@host.test> <server-1@me.test>"}),
+        );
+        thread_msg(&db, "mine-2", "sent", &answer(), ME, THEM, "2026-03-03T02:30:00Z", serde_json::json!({}));
+
+        let root = thread_id_of(&db, "q1");
+        for id in ["mine-1", "a2", "mine-2"] {
+            assert_eq!(thread_id_of(&db, id), root, "{} should be in the conversation it belongs to", id);
+        }
+    }
+
+    #[test]
+    fn repairing_threads_joins_a_sent_reply_that_was_cached_before_the_mail_it_answers() {
+        let (_d, db) = open_db();
+        thread_msg(&db, "mine-1", "sent", &answer(), ME, THEM, "2026-03-02T09:30:00Z", serde_json::json!({}));
+        thread_msg(&db, "q1", "inbox", TOPIC, &bob(), ME, "2026-03-02T09:00:00Z", serde_json::json!({"message_id": "<q1@host.test>"}));
+        assert_ne!(thread_id_of(&db, "mine-1"), thread_id_of(&db, "q1"));
+
+        assert!(db.repair_threads().unwrap() > 0);
+        assert_eq!(thread_id_of(&db, "mine-1"), thread_id_of(&db, "q1"));
+        assert_eq!(db.repair_threads().unwrap(), 0);
+    }
+
+    #[test]
+    fn a_sent_message_that_is_not_clearly_an_answer_stays_in_its_own_conversation() {
+        let cases: [(&str, &str, &str); 5] = [
+            ("Re: Project question", "carol@example.test", "2026-03-02T09:30:00Z"),
+            ("Project question", THEM, "2026-03-02T09:30:00Z"),
+            ("Fwd: Project question", THEM, "2026-03-02T09:30:00Z"),
+            ("Re: Project question", THEM, "2026-04-20T09:30:00Z"),
+            ("Re: Project question", THEM, "2026-03-02T08:30:00Z"),
+        ];
+        for (subject, to, date) in cases {
+            let (_d, db) = open_db();
+            thread_msg(&db, "q1", "inbox", TOPIC, &bob(), ME, "2026-03-02T09:00:00Z", serde_json::json!({"message_id": "<q1@host.test>"}));
+            thread_msg(&db, "mine", "sent", subject, ME, to, date, serde_json::json!({}));
+            assert_ne!(thread_id_of(&db, "mine"), thread_id_of(&db, "q1"), "{} to {} on {}", subject, to, date);
+            let _ = db.repair_threads().unwrap();
+            assert_ne!(thread_id_of(&db, "mine"), thread_id_of(&db, "q1"), "after repair: {} to {} on {}", subject, to, date);
+        }
+    }
+
+    #[test]
+    fn repairing_threads_keeps_unrelated_mail_apart() {
+        let (_d, db) = open_db();
+        sent(&db, "sent-1", "2026-03-02T09:00:00Z", serde_json::json!({}));
+        thread_msg(&db, "other", "inbox", "Lunch", "carol@example.test", ME, "2026-03-02T09:10:00Z", serde_json::json!({"message_id": "<o@host.test>"}));
+        let (a, b) = (thread_id_of(&db, "sent-1"), thread_id_of(&db, "other"));
+        assert_eq!(db.repair_threads().unwrap(), 0);
+        assert_eq!(thread_id_of(&db, "sent-1"), a);
+        assert_eq!(thread_id_of(&db, "other"), b);
     }
 
     #[test]

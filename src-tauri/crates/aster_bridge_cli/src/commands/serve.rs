@@ -926,6 +926,13 @@ impl Shared {
                     .map_err(|e| CliError::coded(CODE_SYNC, format!("The cache was rebuilt, but sync didn't finish: {}", e)))?;
                 Ok(json!({ "repaired": true, "synced": true }))
             }
+            "repair_threads" => {
+                let moved = self
+                    .db
+                    .repair_threads()
+                    .map_err(|e| CliError::coded(CODE_CACHE_REBUILD, format!("Couldn't regroup the conversations: {}", e)))?;
+                Ok(json!({ "regrouped": moved }))
+            }
             "recipient_key_show" => {
                 let token = self.access_token().await;
                 common::recipient_key_show(
