@@ -293,6 +293,22 @@ impl SenderKeyDirectory {
         second.standing
     }
 
+    pub async fn first_published_us<S: SenderKeySource>(
+        &self,
+        scope: &str,
+        email: &str,
+        identity_key: &str,
+        source: &S,
+    ) -> Option<i64> {
+        let key = format!("{}|{}", scope, email);
+        let backoff = self.backoff_for(scope);
+        let history = self
+            .history
+            .get(&key, self.ttl, None, &backoff, || source.history(email))
+            .await?;
+        crate::crypto::sender_key_retirement::first_published_at_us(identity_key, &history.value)
+    }
+
     fn backoff_for(&self, scope: &str) -> Arc<Mutex<Backoff>> {
         let mut backoffs = self.backoffs.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         if backoffs.len() >= MAX_ENTRIES && !backoffs.contains_key(scope) {

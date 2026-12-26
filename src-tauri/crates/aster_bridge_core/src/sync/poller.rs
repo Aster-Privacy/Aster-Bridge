@@ -3561,6 +3561,31 @@ async fn sender_key_standing_in(
         .await
 }
 
+async fn sender_key_dated_from_requirement(
+    ctx: &InternalDecryptContext<'_>,
+    sender_email: &str,
+    sender_identity: &str,
+    received_at_us: Option<i64>,
+) -> bool {
+    let address = sender_email.trim().to_lowercase();
+    let Some(username) = crate::crypto::internal_send::key_lookup_username(&address) else {
+        return false;
+    };
+    if sender_identity.is_empty() {
+        return false;
+    }
+    sender_key_standing(ctx, sender_email, sender_identity, received_at_us).await;
+    let source = PublishedSenderKeys {
+        client: ctx.client,
+        access_token: ctx.access_token,
+        username,
+    };
+    let first_published = crate::crypto::sender_key_directory::SenderKeyDirectory::shared()
+        .first_published_us(&sender_key_scope(ctx), &address, sender_identity, &source)
+        .await;
+    crate::crypto::key_commitment::is_dated_from_requirement(first_published)
+}
+
 async fn try_decrypt_internal_mail(
     item: &MailItem,
     ctx: &InternalDecryptContext<'_>,
@@ -3596,6 +3621,7 @@ async fn try_decrypt_internal_mail(
     let mut opened_with_account_keys = false;
     let mut opened_unbound_escrow = false;
     let mut trusted_bound_opening = false;
+    let mut opened_uncommitted = false;
     let received_at_us = item_received_at_us(item);
     let mut failed_steps: Vec<&str> = Vec::new();
     let mut bound_owner_unknown = false;
@@ -3640,7 +3666,13 @@ async fn try_decrypt_internal_mail(
             }
         }
         let account_bound = claims_account_bound(attempt.data);
-        if attempt.data.get("ephemeral_key").and_then(|v| v.as_str()).is_some() {
+        let uncommitted = crate::crypto::key_commitment::is_missing_when_required(attempt.data.get("kc"));
+        let refused = uncommitted
+            && sender_key_dated_from_requirement(ctx, &sender_email, sender_identity, received_at_us).await;
+        if refused {
+            failed_steps.push("key_commitment");
+        }
+        if !refused && attempt.data.get("ephemeral_key").and_then(|v| v.as_str()).is_some() {
             let ahead = opening_standing(ctx, &ratchet_obj, attempt.data, &sender_email, &item.id, false);
             let consume_one_time = ahead == OpeningStanding::Trusted;
             match try_bootstrap(ctx, &ratchet_obj, attempt.data, &attempt.address, &sender_email, consume_one_time).await {
@@ -3671,6 +3703,7 @@ async fn try_decrypt_internal_mail(
                     opened_account_bound = bootstrap.account_bound && account_bound;
                     trusted_bound_opening = opened_account_bound && !retired_sender_key && !sender_unverified;
                     opened = Some(bootstrap.plaintext);
+                    opened_uncommitted = uncommitted;
                     break;
                 }
                 BootstrapOutcome::SenderKeyUnverified => {
@@ -3690,7 +3723,7 @@ async fn try_decrypt_internal_mail(
         if opening_reused {
             continue;
         }
-        if !sender_identity.is_empty() && attempt.data.get("recovery").is_some() {
+        if !refused && !sender_identity.is_empty() && attempt.data.get("recovery").is_some() {
             let conversation =
                 crate::crypto::ratchet_recovery::conversation_id(&attempt.address, &sender_email);
             let mut derived = ctx.recovery.address_keys.lane_candidates(&attempt.address);
@@ -3723,6 +3756,7 @@ async fn try_decrypt_internal_mail(
                     continue;
                 }
                 opened = Some(plaintext);
+                opened_uncommitted = uncommitted;
                 sender_unverified = true;
                 opened_with_account_keys = account_keys || derived_for_primary(ctx, &attempt.address);
                 break;
@@ -3735,6 +3769,7 @@ async fn try_decrypt_internal_mail(
                 try_escrow(ctx, &dedupe_key, &sender_email, &conversations).await
             {
                 opened = Some(plaintext);
+                opened_uncommitted = uncommitted;
                 sender_unverified = unverified;
                 opened_unbound_escrow = !escrow_bound;
                 break;
@@ -3752,13 +3787,14 @@ async fn try_decrypt_internal_mail(
             try_escrow(ctx, &item.id, &sender_email, &conversations).await
         {
             opened = Some(plaintext);
+            opened_uncommitted = crate::crypto::key_commitment::is_key_commitment_required();
             sender_unverified = unverified;
             opened_unbound_escrow = !escrow_bound;
         }
         failed_steps.push("no_recipient_entry");
     }
     if opened.is_some() {
-        if bound_owner_unknown {
+        if bound_owner_unknown || opened_uncommitted {
             sender_unverified = true;
             trusted_bound_opening = false;
         }
@@ -8596,7 +8632,10 @@ mod tests {
             &keys.bob.fingerprint(),
             "hello account bound",
         );
-        let entry = crate::crypto::internal_send::recipient_entry(&message);
+        let mut entry = crate::crypto::internal_send::recipient_entry(&message);
+        if OMIT_KEY_COMMITMENT.with(|omit| omit.get()) {
+            entry.as_object_mut().unwrap().remove("kc");
+        }
         let mut entries = vec![(address.to_string(), entry.clone())];
         entries.extend(extra_keys.iter().map(|key| (key.to_string(), entry.clone())));
         let sender_b64 = STANDARD.encode(public(&sender));
@@ -8658,6 +8697,76 @@ mod tests {
             account_id: "account-1",
         };
         try_decrypt_internal_mail(&item, &ctx).await
+    }
+
+    thread_local! {
+        static OMIT_KEY_COMMITMENT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    }
+
+    fn early_key_history(sender: &str) -> serde_json::Value {
+        serde_json::json!({
+            "user_id": "u",
+            "entries": [history_entry(sender, Some("2026-06-01T00:00:00Z"), None)],
+            "history_complete": true,
+        })
+    }
+
+    fn late_key_history(sender: &str) -> serde_json::Value {
+        serde_json::json!({
+            "user_id": "u",
+            "entries": [history_entry(sender, Some("2027-01-15T00:00:00Z"), None)],
+            "history_complete": true,
+        })
+    }
+
+    async fn open_dated_mail(
+        committed: bool,
+        required: bool,
+        created_at: &str,
+        history_for: &dyn Fn(&str) -> serde_json::Value,
+    ) -> Option<crate::crypto::ratchet_recovery::SubjectBundle> {
+        let keys = account_bound_keys();
+        let (_dir, db) = temp_db();
+        OMIT_KEY_COMMITMENT.with(|omit| omit.set(!committed));
+        crate::crypto::key_commitment::require_key_commitment_for_tests(required);
+        let opened = open_bound_mail_trusted_as(
+            &keys,
+            &db,
+            Some(created_at),
+            Some(history_for),
+            SenderTrust::Current,
+            &[],
+        )
+        .await;
+        OMIT_KEY_COMMITMENT.with(|omit| omit.set(false));
+        crate::crypto::key_commitment::require_key_commitment_for_tests(false);
+        opened
+    }
+
+    #[tokio::test]
+    async fn the_key_commitment_date_changes_nothing_while_the_switch_is_off() {
+        let opened = open_dated_mail(false, false, "2027-03-01T00:00:00Z", &late_key_history).await.unwrap();
+        assert_eq!(opened.body, "hello account bound");
+        assert!(!opened.sender_unverified);
+    }
+
+    #[tokio::test]
+    async fn the_switch_leaves_an_uncommitted_message_from_a_key_dated_from_the_cutoff_sealed() {
+        assert!(open_dated_mail(false, true, "2027-03-01T00:00:00Z", &late_key_history).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn the_switch_shows_an_older_uncommitted_message_as_unverified() {
+        let opened = open_dated_mail(false, true, "2027-03-01T00:00:00Z", &early_key_history).await.unwrap();
+        assert_eq!(opened.body, "hello account bound");
+        assert!(opened.sender_unverified);
+    }
+
+    #[tokio::test]
+    async fn the_switch_opens_a_committed_message_from_a_key_dated_after_the_cutoff() {
+        let opened = open_dated_mail(true, true, "2027-03-01T00:00:00Z", &late_key_history).await.unwrap();
+        assert_eq!(opened.body, "hello account bound");
+        assert!(!opened.sender_unverified);
     }
 
     enum BoundFallback {
