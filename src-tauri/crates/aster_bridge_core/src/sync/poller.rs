@@ -14265,7 +14265,7 @@ mod tests {
         let requested = row["mail_item_id"].as_str().unwrap().to_string();
         let mut reported = false;
 
-        let list = fetch_rows_with(&requested, vec![row], &[], &mut reported).await.unwrap();
+        let list = fetch_rows_with(&requested, vec![row], &[], &mut reported).await.unwrap_or_else(|_| panic!("the row must download"));
 
         assert_eq!(list.len(), 1);
         assert!(reported);
