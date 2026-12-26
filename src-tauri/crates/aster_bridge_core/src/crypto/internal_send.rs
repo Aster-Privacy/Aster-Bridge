@@ -41,7 +41,7 @@ use crate::crypto::recipient_trust::{
     needs_root_review, read_recipient_pin, review_legacy_root, verify_bundle, BundleVerdict,
     DirectoryTrust, Evaluation, PinRead, PinWrite, RatchetTarget, RecipientPin, SendRoute,
 };
-use crate::crypto::address_directory::{AddressEntryDirectory, AddressEntryState, ADDRESS_ENTRIES};
+use crate::crypto::address_directory::{AddressEntryDirectory, AddressEntryState, EntryOwner, ADDRESS_ENTRIES};
 use crate::crypto::address_identity::{address_entry_forms, is_primary_address, SignedAddressEntry};
 use crate::db::Database;
 use crate::error::{BridgeError, Result};
@@ -657,18 +657,24 @@ async fn address_sender_secret(
     else {
         return Ok(None);
     };
-    let (primary, keyring) = {
+    let (owner, keyring) = {
         let guard = session.read().await;
-        (guard.email.clone(), guard.ratchet_recovery.address_keys.clone())
+        let owner = EntryOwner {
+            email: guard.email.clone(),
+            identity_key: guard.identity_key.clone().map(Zeroizing::new),
+            previous_keys: guard.previous_keys.clone(),
+            passphrase: Zeroizing::new(guard.vault_passphrase.clone()),
+        };
+        (owner, guard.ratchet_recovery.address_keys.clone())
     };
-    if is_primary_address(&primary, sender_email) {
+    if is_primary_address(&owner.email, sender_email) {
         return Ok(None);
     }
     if keyring.current_identity_public().is_none() {
         return Ok(None);
     }
     match directory
-        .entry_state(client, access_token, &keyring, sender_email)
+        .entry_state(client, access_token, &keyring, &owner, sender_email)
         .await
     {
         AddressEntryState::Inactive => Ok(None),
@@ -3509,7 +3515,9 @@ secret body
         let client = ApiClient::new_with_base_url(&base);
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
-        let session = sending_session(&owner("sender"));
+        let sender = owner("sender");
+        let session = sending_session(&sender);
+        directory.set_key("sender@astermail.org", Some(json!({"public_key": sender.public_key, "internal": true})));
         let keyring = fixed_keyring();
         session.write().await.ratchet_recovery.address_keys = keyring.clone();
         let account_identity = {
@@ -3549,7 +3557,7 @@ secret body
 
         directory.entry_status.store(200, Ordering::SeqCst);
         assert_eq!(send_from(Some(alias), AddressEntryDirectory::new()).await.unwrap(), vec![alias_identity.clone()]);
-        assert!(!directory.entries.lock().unwrap().is_empty());
+        assert!(directory.entries.lock().unwrap()[0]["owner_signature"].is_string());
 
         assert_eq!(send_from(None, AddressEntryDirectory::new()).await.unwrap(), vec![account_identity.clone()]);
         assert_eq!(

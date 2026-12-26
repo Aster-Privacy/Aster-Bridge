@@ -155,7 +155,7 @@ pub(crate) fn contains_key_ct(keys: &[AccountKey], key: &[u8; ACCOUNT_KEY_LEN]) 
     bool::from(found)
 }
 
-fn own_key_pairs(identity_key: &str, previous_keys: &[String]) -> Vec<aster_crypto::KeyPair> {
+pub(crate) fn own_key_pairs(identity_key: &str, previous_keys: &[String]) -> Vec<aster_crypto::KeyPair> {
     std::iter::once(identity_key)
         .chain(previous_keys.iter().map(String::as_str))
         .filter_map(|armored| aster_crypto::import_secret_key(armored).ok())
@@ -353,6 +353,14 @@ pub(crate) mod tests {
     }
 
     pub(crate) fn protected_keypair(passphrase: &str) -> aster_crypto::KeyPair {
+        owner_keypair(passphrase, true)
+    }
+
+    pub(crate) fn certify_only_keypair(passphrase: &str) -> aster_crypto::KeyPair {
+        owner_keypair(passphrase, false)
+    }
+
+    fn owner_keypair(passphrase: &str, primary_may_sign: bool) -> aster_crypto::KeyPair {
         use pgp::composed::{KeyType, SecretKeyParamsBuilder, SubkeyParamsBuilder};
         use pgp::crypto::ecc_curve::ECCCurve;
 
@@ -361,7 +369,7 @@ pub(crate) mod tests {
         let params = SecretKeyParamsBuilder::default()
             .key_type(KeyType::EdDSALegacy)
             .can_certify(true)
-            .can_sign(true)
+            .can_sign(primary_may_sign)
             .primary_user_id("Owner <owner@astermail.org>".into())
             .passphrase(Some(pw.clone()))
             .subkey(
