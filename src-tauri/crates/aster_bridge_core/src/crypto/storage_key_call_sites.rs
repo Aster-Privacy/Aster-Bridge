@@ -42,6 +42,7 @@ const ALLOWED: &[(&str, &str, usize)] = &[
     ("crypto/attachment.rs", "encrypt_pbkdf2_envelope(", 1),
     ("crypto/envelope.rs", "encrypt_pbkdf2_envelope(", 1),
     ("crypto/envelope.rs", "pbkdf2_hmac", 2),
+    ("crypto/one_time_prekeys.rs", "pbkdf2_hmac", 1),
     ("crypto/ratchet_recovery.rs", "derive_storage_key_v1(", 2),
     ("crypto/ratchet_recovery.rs", "derive_storage_key_v2(", 2),
     ("crypto/ratchet_recovery.rs", "derive_storage_base_keys(", 2),

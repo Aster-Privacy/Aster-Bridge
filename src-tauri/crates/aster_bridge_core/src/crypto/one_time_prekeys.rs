@@ -534,7 +534,7 @@ mod tests {
 
     type Seen = std::sync::Arc<Mutex<Vec<Option<serde_json::Value>>>>;
 
-    async fn step_up_server(salt: [u8; 32], kdf_version: u8, expected: &'static str) -> (ApiClient, Seen) {
+    async fn step_up_server(salt: [u8; 32], kdf_version: u8, expected: String) -> (ApiClient, Seen) {
         use axum::http::StatusCode;
         use axum::routing::{delete, get};
         use axum::{Json, Router};
@@ -556,6 +556,7 @@ mod tests {
                 "/crypto/v1/keys/ec-prekeys/:key_id",
                 delete(move |body: String| {
                     let recorded = recorded.clone();
+                    let expected = expected.clone();
                     async move {
                         let body: Option<serde_json::Value> = serde_json::from_str(&body).ok();
                         let proven = body.as_ref().is_some_and(|b| b["password_hash"] == expected);
@@ -576,13 +577,25 @@ mod tests {
         (ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port)), seen)
     }
 
-    const V1_PROOF: &str = "/cw4wRjVSO7xNqfjDTobb8d/DDzkLxskrfhj4kOkXZc=";
-    const V2_PROOF: &str = "9f7uyxedqk/W0l2EZL6NwOtXIz3tn7vLwpuUjAUGoJY=";
+    fn expected_proof(salt: &[u8], kdf_version: u8) -> String {
+        let mut derived = [0u8; 32];
+        pbkdf2::pbkdf2_hmac::<sha2::Sha256>(b"correct horse", salt, 310_000, &mut derived);
+        if kdf_version != 2 {
+            return STANDARD.encode(derived);
+        }
+        let mut expanded = [0u8; 32];
+        hkdf::Hkdf::<sha2::Sha256>::new(None, &derived)
+            .expand(b"aster-login-v2", &mut expanded)
+            .unwrap();
+        STANDARD.encode(expanded)
+    }
 
     #[tokio::test]
     async fn step_up_removal_is_retried_with_the_password_proof() {
-        for (version, proof) in [(1u8, V1_PROOF), (2u8, V2_PROOF)] {
-            let (client, seen) = step_up_server([9u8; 32], version, proof).await;
+        for version in [1u8, 2u8] {
+            let salt: [u8; 32] = rand::random();
+            let proof = expected_proof(&salt, version);
+            let (client, seen) = step_up_server(salt, version, proof.clone()).await;
             let account = format!("step-up-{version}@astermail.org");
 
             consume_one_time_secret(&client, "tok", &account, b"correct horse", 41).await;
@@ -594,7 +607,8 @@ mod tests {
 
     #[tokio::test]
     async fn step_up_rejected_proof_is_not_sent_again() {
-        let (client, seen) = step_up_server([9u8; 32], 2, V2_PROOF).await;
+        let salt: [u8; 32] = rand::random();
+        let (client, seen) = step_up_server(salt, 2, expected_proof(&salt, 2)).await;
         let account = "step-up-stale@astermail.org";
 
         consume_one_time_secret(&client, "tok", account, b"old password", 41).await;
@@ -606,7 +620,8 @@ mod tests {
 
     #[tokio::test]
     async fn step_up_without_a_password_sends_no_proof() {
-        let (client, seen) = step_up_server([9u8; 32], 2, V2_PROOF).await;
+        let salt: [u8; 32] = rand::random();
+        let (client, seen) = step_up_server(salt, 2, expected_proof(&salt, 2)).await;
 
         consume_one_time_secret(&client, "tok", "step-up-empty@astermail.org", b"", 41).await;
 
