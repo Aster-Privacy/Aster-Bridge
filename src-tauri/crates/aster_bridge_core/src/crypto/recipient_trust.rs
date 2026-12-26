@@ -665,6 +665,11 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
         (existing.binding_epoch, existing.binding_fingerprint.clone())
     };
     let replaced = if owner_changed { existing.owner_fingerprint.as_str() } else { "" };
+    let pending = normalize_fingerprint(&existing.pending_identity);
+    let new_identity = owner_changed
+        || existing.address_rooted
+        || (!pending.is_empty() && !pending.eq_ignore_ascii_case(&existing.identity_fingerprint));
+    let x3dh_floor = if new_identity { 0 } else { existing.x3dh_floor };
     if existing.address_rooted {
         let retired_fingerprints = retired_with(
             &existing.retired_fingerprints,
@@ -682,11 +687,11 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
             signature_level: 0,
             flagged: false,
             address_rooted: false,
+            x3dh_floor,
             root_evidence: ROOT_EVIDENCE_USER_CONFIRMED,
             ..existing
         };
     }
-    let pending = normalize_fingerprint(&existing.pending_identity);
     let identity_fingerprint = if pending.is_empty() {
         existing.identity_fingerprint.clone()
     } else {
@@ -719,6 +724,7 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
         binding_fingerprint,
         signature_level: 0,
         flagged: false,
+        x3dh_floor,
         root_evidence,
         retired_fingerprints,
         ..existing
@@ -3028,7 +3034,9 @@ X1OEWHpsCOAO
         let mut bundle = signed_v2_bundle(&alice);
         for advertised in [None, Some(1)] {
             bundle.x3dh_max_version = advertised;
-            assert!(with_floor(&bundle, &alice, None, true).outcome.is_err());
+            let sealed = ratchet(with_floor(&bundle, &alice, None, true));
+            assert_eq!(sealed.x3dh_version(), 2);
+            assert_eq!(sealed.one_time_prekey, None);
             assert!(!ratchet(with_floor(&bundle, &alice, None, false)).transcript_bound);
         }
         bundle.x3dh_max_version = Some(2);
@@ -3103,13 +3111,9 @@ X1OEWHpsCOAO
 
         for advertised in [Some(3i16), Some(2), Some(1), None] {
             bundle.x3dh_max_version = advertised;
-            if advertised.unwrap_or(1) < 2 {
-                assert!(with_floor(&bundle, &alice, None, true).outcome.is_err());
-                continue;
-            }
             let chosen = chosen_target(&bundle, &alice);
             assert_eq!(chosen.one_time_prekey, None);
-            assert_eq!(i16::from(chosen.x3dh_version()), advertised.unwrap());
+            assert_eq!(i16::from(chosen.x3dh_version()), advertised.unwrap_or(2).max(2));
         }
     }
 
@@ -3576,6 +3580,22 @@ X1OEWHpsCOAO
     }
 
     #[test]
+    fn accepting_a_new_identity_starts_the_handshake_version_again() {
+        let pin = RecipientPin {
+            owner_fingerprint: "owner".to_string(),
+            identity_fingerprint: "first".to_string(),
+            x3dh_floor: 3,
+            ..RecipientPin::default()
+        };
+        assert_eq!(accepted_pin(pin.clone(), "owner").x3dh_floor, 3);
+        assert_eq!(accepted_pin(pin.clone(), "other").x3dh_floor, 0);
+        let replaced = RecipientPin { pending_identity: "second".to_string(), ..pin.clone() };
+        assert_eq!(accepted_pin(replaced, "owner").x3dh_floor, 0);
+        let rooted = RecipientPin { address_rooted: true, ..pin };
+        assert_eq!(accepted_pin(rooted, "owner").x3dh_floor, 0);
+    }
+
+    #[test]
     fn accepting_a_key_records_the_confirmation_as_evidence() {
         let rooted = legacy_rooted(&STANDARD.encode([0x04u8; 65]), "old");
         let accepted = accepted_pin(rooted, "new");
@@ -3754,6 +3774,7 @@ X1OEWHpsCOAO
                 binding_fingerprint: String::new(),
                 signature_level: 0,
                 flagged: false,
+                x3dh_floor: 0,
                 retired_fingerprints: vec!["old".to_string()],
                 ..loose
             }

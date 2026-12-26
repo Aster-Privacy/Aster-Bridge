@@ -2137,10 +2137,6 @@ pub(crate) mod tests {
             bob.bundle.x3dh_max_version = advertised;
             bob.bundle.ec_one_time_prekey = offered_one_time_prekey(41, &one_time);
             sign_v2(&mut bob.bundle, &account);
-            if advertised.unwrap_or(1) < 2 {
-                assert!(evaluate_recipient("user@astermail.org", Some(&bob.bundle), Some(&account.public_key), None).outcome.is_err());
-                continue;
-            }
             let envelope = seal_routed(
                 &sender(&me),
                 &[routed("user@astermail.org", Some(&bob.bundle), &account)],
@@ -2151,10 +2147,7 @@ pub(crate) mod tests {
             let entry = &parsed["recipients"]["user@astermail.org"];
             assert!(entry.get("opk_id").is_none(), "{:?}", advertised);
             assert!(entry.get("spk_id").is_none(), "{:?}", advertised);
-            match advertised.filter(|version| *version > 1) {
-                Some(version) => assert_eq!(entry["x3dh_v"], json!(version)),
-                None => assert!(entry.get("x3dh_v").is_none()),
-            }
+            assert_eq!(entry["x3dh_v"], json!(advertised.unwrap_or(2).max(2)), "{:?}", advertised);
             let message = parse_recipient_message(&parsed, "user@astermail.org").expect("parsed");
             assert_eq!(message.opk_id, None);
             assert_eq!(message.spk_id, None);
