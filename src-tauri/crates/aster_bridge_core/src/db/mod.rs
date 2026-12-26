@@ -3467,6 +3467,16 @@ impl Database {
         })
     }
 
+    pub fn drop_stale_flag_pushes(&self, max_age_ms: i64) -> Result<usize, String> {
+        let queued_before = unix_millis() as i64 - max_age_ms;
+        self.with_conn(|conn| {
+            conn.execute(
+                "DELETE FROM pending_flag_push WHERE queued_at < ?1",
+                rusqlite::params![queued_before],
+            )
+        })
+    }
+
     pub fn pending_flag_pushes(&self, min_age_ms: i64, limit: usize) -> Result<Vec<(String, i64, bool)>, String> {
         let queued_before = unix_millis() as i64 - min_age_ms;
         self.with_conn(|conn| {
@@ -7168,6 +7178,17 @@ mod db_tests {
         db.note_failed_flag_push("m2", 1, false).unwrap();
         assert_eq!(db.drop_exhausted_flag_pushes(3).unwrap(), 1);
         assert_eq!(db.pending_flag_pushes(0, 100).unwrap(), vec![("m2".to_string(), 1, true)]);
+    }
+
+    #[test]
+    fn pending_flag_push_is_dropped_only_when_it_is_very_old() {
+        let (_d, db) = open_db();
+        db.record_pending_flag_pushes(&[("m1".to_string(), true)], 1).unwrap();
+        assert_eq!(db.drop_exhausted_flag_pushes(20).unwrap(), 0);
+        assert_eq!(db.drop_stale_flag_pushes(60_000).unwrap(), 0);
+        assert_eq!(db.pending_flag_pushes(0, 100).unwrap().len(), 1);
+        assert_eq!(db.drop_stale_flag_pushes(-1).unwrap(), 1);
+        assert!(db.pending_flag_pushes(0, 100).unwrap().is_empty());
     }
 
     #[test]

@@ -3023,7 +3023,12 @@ fn push_flag_status(
 
 const PENDING_FLAG_PUSH_BATCH: usize = 500;
 const PENDING_FLAG_PUSH_SETTLE_MS: i64 = 120_000;
+// Only permanent per-message failures (see `flag_push_failure_is_permanent`)
+// count towards this limit.
 const PENDING_FLAG_PUSH_MAX_ATTEMPTS: i64 = 20;
+// Outage backstop: a queued change that has not been delivered after this
+// long is discarded so the table cannot grow without bound.
+const PENDING_FLAG_PUSH_MAX_AGE_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 fn flag_field(bit: i64) -> Option<&'static str> {
     match bit {
@@ -3042,6 +3047,11 @@ pub(crate) async fn retry_pending_flag_pushes(
         Ok(0) => {}
         Ok(n) => tracing::warn!("gave up syncing {} flag changes to the server", n),
         Err(e) => tracing::warn!("could not prune queued flag changes: {}", e),
+    }
+    match db.drop_stale_flag_pushes(PENDING_FLAG_PUSH_MAX_AGE_MS) {
+        Ok(0) => {}
+        Ok(n) => tracing::warn!("gave up syncing {} flag changes that stayed queued too long", n),
+        Err(e) => tracing::warn!("could not prune stale queued flag changes: {}", e),
     }
     let rows = match db.pending_flag_pushes(PENDING_FLAG_PUSH_SETTLE_MS, PENDING_FLAG_PUSH_BATCH) {
         Ok(rows) => rows,
@@ -3076,6 +3086,21 @@ fn flag_push_should_retry(error: &crate::error::BridgeError) -> bool {
         || matches!(error, crate::error::BridgeError::Api(msg) if msg.starts_with("401"))
 }
 
+/// A failure that will not go away by retrying: the server rejected this
+/// message with a 4xx other than auth, timeout or rate limiting. Network
+/// errors, timeouts, 5xx and 429 are transient and must not use up an attempt,
+/// so a queued change survives an outage.
+fn flag_push_failure_is_permanent(error: &crate::error::BridgeError) -> bool {
+    match error {
+        crate::error::BridgeError::Api(msg) => {
+            msg.get(..3)
+                .is_some_and(|code| code.starts_with('4') && code.bytes().all(|b| b.is_ascii_digit()))
+                && !flag_push_should_retry(error)
+        }
+        _ => false,
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn push_read_status_chunk(
     db: &Database,
@@ -3108,9 +3133,6 @@ async fn push_read_status_chunk(
             Err(e) if crate::imap::append::is_rate_limited(&e) => {
                 if attempt >= retries {
                     tracing::warn!("{} sync for {} messages stopped by rate limiting: {}", field, ids.len(), e);
-                    for aster_id in &ids {
-                        let _ = db.note_failed_flag_push(aster_id, bit, is_read);
-                    }
                     return;
                 }
                 let wait = crate::imap::append::rate_limit_backoff(attempt);
@@ -3152,7 +3174,9 @@ async fn push_read_status_chunk(
                     }
                     Err(e) => {
                         tracing::warn!("{} sync failed for {}: {}", field, aster_id, e);
-                        let _ = db.note_failed_flag_push(&aster_id, bit, is_read);
+                        if flag_push_failure_is_permanent(&e) {
+                            let _ = db.note_failed_flag_push(&aster_id, bit, is_read);
+                        }
                         return;
                     }
                 }
@@ -11420,6 +11444,32 @@ pub(crate) mod tests {
         ))));
         assert!(!flag_push_should_retry(&BridgeError::Api("404 Not Found: x".into())));
         assert!(!flag_push_should_retry(&BridgeError::Api("400 Bad Request: x".into())));
+    }
+
+    #[test]
+    fn only_permanent_flag_push_failures_use_up_an_attempt() {
+        use crate::error::BridgeError;
+        for msg in ["400 Bad Request: x", "403 Forbidden: x", "410 Gone: x", "422 Unprocessable Entity: x"] {
+            assert!(flag_push_failure_is_permanent(&BridgeError::Api(msg.into())), "{}", msg);
+        }
+        for msg in [
+            "401 Unauthorized: x",
+            "408 Request Timeout: x",
+            "429 Too Many Requests: slow",
+            "500 Internal Server Error: x",
+            "502 Bad Gateway: x",
+            "503 Service Unavailable: x",
+            "504 Gateway Timeout: x",
+            "",
+            "no status code here",
+        ] {
+            assert!(!flag_push_failure_is_permanent(&BridgeError::Api(msg.into())), "{}", msg);
+        }
+        assert!(!flag_push_failure_is_permanent(&BridgeError::Io(std::io::Error::new(
+            std::io::ErrorKind::ConnectionReset,
+            "reset"
+        ))));
+        assert!(!flag_push_failure_is_permanent(&BridgeError::Auth("expired".into())));
     }
 
     #[tokio::test]
