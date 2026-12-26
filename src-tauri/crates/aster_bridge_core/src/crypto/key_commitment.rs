@@ -16,6 +16,34 @@ const KEY_COMMITMENT_LABEL: &[u8] = b"aster-ratchet-key-commit-v1";
 const KEY_COMMITMENT_LEN: usize = 32;
 const ENCODED_COMMITMENT_MAX_LEN: usize = 48;
 
+pub const KEY_COMMITMENT_REQUIRED_FROM_US: i64 = 1_799_971_200_000_000;
+pub const REQUIRE_KEY_COMMITMENT: bool = false;
+
+#[cfg(test)]
+thread_local! {
+    static THREAD_REQUIRED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+#[cfg(test)]
+pub(crate) fn require_key_commitment_for_tests(value: bool) {
+    THREAD_REQUIRED.with(|cell| cell.set(value));
+}
+
+pub fn is_key_commitment_required() -> bool {
+    #[cfg(test)]
+    return REQUIRE_KEY_COMMITMENT || THREAD_REQUIRED.with(|cell| cell.get());
+    #[cfg(not(test))]
+    REQUIRE_KEY_COMMITMENT
+}
+
+pub fn is_missing_when_required(commitment: Option<&Value>) -> bool {
+    is_key_commitment_required() && matches!(commitment, None | Some(Value::Null))
+}
+
+pub fn is_dated_from_requirement(first_published_at_us: Option<i64>) -> bool {
+    first_published_at_us.is_some_and(|first| first >= KEY_COMMITMENT_REQUIRED_FROM_US)
+}
+
 pub fn derive_key_commitment(message_key: &[u8]) -> Result<Zeroizing<Vec<u8>>, String> {
     let mut okm = Zeroizing::new(vec![0u8; KEY_COMMITMENT_LEN]);
     Hkdf::<Sha256>::new(None, message_key)
