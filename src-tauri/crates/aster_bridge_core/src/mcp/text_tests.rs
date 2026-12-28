@@ -714,7 +714,7 @@ fn a_newsletter_keeps_everything_its_reader_sees() {
         a[x-apple-data-detectors]{color:inherit!important;font-size:inherit!important}\
         div[style*=\"margin: 16px 0;\"]{margin:0!important}u + #body a{color:inherit}\
         .content td{font-size:0;padding:10px}.content td p{font-size:16px;line-height:24px;color:#333}\
-        .button a{color:#ffffff;display:inline-block}\
+        .button a{color:#ffffff;background:#06c;display:inline-block}\
         @media only screen and (max-width:600px){.desktop-only{display:none!important}\
         .mobile-only{display:block!important;max-height:none!important}.content p{font-size:0}}\
         @media screen{@font-face{font-family:'Lato';src:url(https://x.test/a.woff)}}\
@@ -1946,5 +1946,42 @@ fn text_that_fades_step_by_step_is_removed() {
     ] {
         assert_eq!(from_html(shown), "SEEN", "{shown}");
         assert!(!hides_text(shown), "{shown}");
+    }
+}
+
+#[test]
+fn text_the_same_color_as_its_background_is_left_out() {
+    for hidden in [
+        "<p style='color:#fff'>SECRET</p>",
+        "<p style='color:#FEFEFE'>SECRET</p>",
+        "<font color='white'>SECRET</font>",
+        "<div style='background:#000'><p style='color:black'>SECRET</p></div>",
+        "<table><tr><td bgcolor='#336699' style='color:rgb(51, 102, 153)'>SECRET</td></tr></table>",
+    ] {
+        let html = format!("{hidden}<p>ok</p>");
+        assert_eq!(from_html(&html), "ok", "{hidden}");
+        assert!(hides_text(&html), "{hidden}");
+    }
+    for shown in [
+        "<div style='background:#000'><p style='color:#fff'>SEEN</p></div>",
+        "<table><tr><td bgcolor='#336699'><font color='white'>SEEN</font></td></tr></table>",
+        "<p style='color:#777'>SEEN</p>",
+    ] {
+        assert_eq!(from_html(shown), "SEEN", "{shown}");
+        assert!(!Seen::of_html(shown).colors_unchecked, "{shown}");
+    }
+}
+
+#[test]
+fn colors_that_cannot_be_compared_are_reported() {
+    for html in [
+        "<div style='background-image:url(a.png)'><p style='color:#fff'>SEEN</p></div>",
+        "<p style='color:var(--ink)'>SEEN</p>",
+        "<div style='background:linear-gradient(#000,#fff)'>SEEN</div>",
+        "<p style='color:#fff;text-shadow:0 0 0 #fff'>SEEN</p>",
+    ] {
+        let seen = Seen::of_html(html);
+        assert_eq!(seen.text, "SEEN", "{html}");
+        assert!(seen.colors_unchecked, "{html}");
     }
 }

@@ -1261,3 +1261,14 @@ async fn a_long_list_of_people_ends_with_a_whole_address() {
     let count = shown.matches('@').count();
     assert_eq!(more, format!("{} more", 200 - count), "{line}");
 }
+
+#[tokio::test]
+async fn mail_with_colors_that_cannot_be_compared_says_so() {
+    let desk = desk();
+    let body = "<p style='color:var(--ink)'>Lunch at noon</p>";
+    desk.put_with(Letter { body, ..LETTER }, json!({"is_html": true}));
+    let opened = desk.ok("read_message", json!({"message_id": "m1"})).await;
+    assert!(opened.contains("colors in this message weren't all checked"), "{opened}");
+    let found = desk.ok("search_mail", json!({})).await;
+    assert!(found.contains("(colors not all checked)"), "{found}");
+}

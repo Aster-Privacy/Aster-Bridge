@@ -24,6 +24,7 @@ use std::rc::Rc;
 use html5ever::{ns, QualName};
 use mail_parser::decoders::html::add_html_token;
 
+use super::colors::{blends, Shade, BLACK, WHITE};
 use super::markup::{scan_attributes, Kind, Node, Page};
 use super::styles::{self, Styles};
 use crate::address::split_address_list;
@@ -1970,6 +1971,9 @@ struct Look {
     shadowed: bool,
     outlined: bool,
     text_size: Option<f64>,
+    ink: Option<Shade>,
+    fill_ink: Option<Shade>,
+    ground: Option<Shade>,
     root_size: Option<f64>,
     scale: Option<(f64, f64)>,
     own_scales: Option<[(f64, f64); 4]>,
@@ -2011,7 +2015,65 @@ impl Look {
                 !self.clear_stroke && !self.thin_stroke && draws(self.stroke.unwrap_or(Paint::Nothing));
             return !is_filled && !is_outlined;
         }
-        !(self.painted || self.shadowed || self.outlined) && self.clear_fill.unwrap_or(self.clear)
+        let is_blended = matches!(self.shades(), (Shade::Known(ink), Shade::Known(ground)) if blends(ink, ground));
+        !(self.painted || self.shadowed || self.outlined) && (self.clear_fill.unwrap_or(self.clear) || is_blended)
+    }
+
+    fn shades(self) -> (Shade, Shade) {
+        let ink = self.fill_ink.or(self.ink).unwrap_or(Shade::Known(BLACK));
+        (ink, self.ground.unwrap_or(Shade::Known(WHITE)))
+    }
+
+    fn is_color_unchecked(self) -> bool {
+        let (ink, ground) = self.shades();
+        let is_blended = matches!((ink, ground), (Shade::Known(ink), Shade::Known(ground)) if blends(ink, ground));
+        self.drawing == Drawing::Words
+            || ink == Shade::Unknown
+            || ground == Shade::Unknown
+            || self.painted
+            || is_blended
+    }
+
+    fn shaded(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
+        let declared = |name: &str| style.get(name);
+        let attribute = |name: &str| attributes.get(name).map(|value| Shade::attribute(value));
+        let is_control = matches!(name, "button" | "select" | "textarea");
+        self.ink = match declared("color").map(|declared| (declared.meaning, &*declared.value)) {
+            Some((Meaning::Shows, value)) => Some(Shade::css(value)),
+            Some((Meaning::Resets, _)) => Some(Shade::Unknown),
+            Some(_) => self.ink,
+            None => match name {
+                "font" => attribute("color").or(self.ink),
+                "body" => attribute("text").or(self.ink),
+                "a" if attributes.contains_key("href") => Some(Shade::LINK),
+                "mark" => Some(Shade::Known(BLACK)),
+                _ if is_control => Some(Shade::Unknown),
+                _ => self.ink,
+            },
+        };
+        self.fill_ink = match declared("-webkit-text-fill-color").map(|declared| (declared.meaning, &*declared.value)) {
+            Some((Meaning::Shows, value)) => Some(Shade::css(value)),
+            Some((Meaning::Resets, _)) => None,
+            _ => self.fill_ink,
+        };
+        let paints = |name: &str| declared(name).filter(|declared| declared.meaning == Meaning::Shows);
+        let flat = paints("background-color").map(|declared| Shade::css(&declared.value));
+        let short = paints("background").map(|declared| Shade::css(&declared.value));
+        let declares = ["background", "background-color", "background-image"].iter().any(|name| declared(name).is_some());
+        let takes_attributes = matches!(name, "body" | "table" | "tbody" | "thead" | "tfoot" | "tr" | "td" | "th");
+        let own = match (paints("background-image"), flat, short) {
+            (Some(_), _, _) => Some(Shade::Unknown),
+            (None, Some(flat), Some(short)) if flat != short => Some(Shade::Unknown),
+            (None, Some(shade), _) | (None, None, Some(shade)) => Some(shade),
+            (None, None, None) if takes_attributes && attributes.contains_key("background") => Some(Shade::Unknown),
+            (None, None, None) if takes_attributes && !declares => attribute("bgcolor"),
+            (None, None, None) if name == "mark" => Some(Shade::MARK),
+            (None, None, None) if is_control => Some(Shade::Unknown),
+            (None, None, None) => None,
+        };
+        let is_placed = declared("position").is_some_and(|declared| declared.meaning == Meaning::Placed);
+        self.ground = own.or(if is_placed { Some(Shade::Unknown) } else { self.ground });
+        self
     }
 
     fn colored(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
@@ -2069,7 +2131,7 @@ impl Look {
     }
 
     fn inside(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
-        self = self.colored(name, attributes, style);
+        self = self.colored(name, attributes, style).shaded(name, attributes, style);
         self.removed |= matches!(name, "audio" | "canvas" | "datalist" | "meter" | "progress" | "template" | "video")
             || name == "dialog" && !attributes.contains_key("open")
             || ["hidden", "popover"].iter().any(|name| attributes.contains_key(*name));
@@ -2195,6 +2257,7 @@ struct Reader {
     unwritten: HashMap<usize, (usize, String)>,
     copies: HashMap<usize, usize>,
     hides_text: bool,
+    colors_unchecked: bool,
     styles: Styles,
     sheets: Vec<String>,
     names: Vec<Names>,
@@ -2408,6 +2471,7 @@ impl Reader {
                 || text.chars().any(|ch| !ch.is_whitespace() && !is_invisible(ch));
             return;
         }
+        self.colors_unchecked |= look.is_color_unchecked() && !text.trim().is_empty();
         for ch in text.chars() {
             if look.preformatted && ch == '\n' {
                 self.breaks += 1;
@@ -2605,6 +2669,7 @@ pub(super) struct Seen {
     pub(super) text: String,
     pub(super) hides_text: bool,
     pub(super) unchecked: bool,
+    pub(super) colors_unchecked: bool,
     pub(super) omits_quotes: bool,
 }
 
@@ -2619,6 +2684,7 @@ impl Seen {
             text: clean(&reader.out),
             hides_text: reader.hides_text,
             unchecked: reader.is_cut_short || reader.depends_on_the_reader || reader.styles.is_too_complex(),
+            colors_unchecked: reader.colors_unchecked,
             omits_quotes: false,
         }
     }

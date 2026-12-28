@@ -485,6 +485,7 @@ pub(super) fn send_draft(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> 
         (body.hides_text, "This draft has hidden text that isn't shown here."),
         (body.omits_quotes, "This draft quotes text that may be from blocked mail. That text isn't shown here."),
         (body.unchecked, "The styles in this draft are too complex to check for hidden text."),
+        (body.colors_unchecked, "The colors in this draft weren't all checked for hidden text."),
     ]));
     Ok(Plan {
         action: Action::SendMail(standing(desk, &everyone)?, content),
@@ -631,6 +632,7 @@ pub(super) fn forward_message(desk: &Desk<'_>, mut args: Args) -> Result<Plan, S
         (quoted.hides_text, "This email has hidden text that won't be forwarded."),
         (quoted.omits_quotes, "Quoted text that may be from blocked mail won't be forwarded."),
         (quoted.unchecked, "The styles in this email are too complex to check for hidden text."),
+        (quoted.colors_unchecked, "The colors in this email weren't all checked for hidden text."),
     ]));
     Ok(Plan {
         action: Action::SendMail(standing(desk, &recipients)?, MailContent::Forwarded),
@@ -1213,6 +1215,9 @@ fn document_notes(contents: &Contents) -> String {
             "\nSome of this file isn't shown, such as hidden or deleted text, comments, or pictures.",
         );
     }
+    if contents.colors_unchecked {
+        notes.push_str(UNCHECKED_COLORS);
+    }
     if contents.cut {
         notes.push_str("\nOnly the first part of this file can be read here, because it's very long.");
     }
@@ -1287,6 +1292,7 @@ async fn read_file(
             Some(Err(problem)) => return explain(unread_document(&name, problem)),
             None => match files::seen(&file.name, &file.content_type, &file.data) {
                 Some(seen) if seen.unchecked => (Some(seen.text), UNCHECKED_STYLES.to_string()),
+                Some(seen) if seen.colors_unchecked => (Some(seen.text), UNCHECKED_COLORS.to_string()),
                 seen => (seen.map(|seen| seen.text), String::new()),
             },
         };
@@ -1310,6 +1316,9 @@ async fn read_file(
     })
     .await
 }
+
+const UNCHECKED_COLORS: &str = "\nThe colors in this file weren't all checked, so it can include text that's the same \
+    color as its background.";
 
 const UNCHECKED_STYLES: &str = "\nWarning: the styles in this file are too complex to check for hidden text. \
      The text above can include text the user can't see.";

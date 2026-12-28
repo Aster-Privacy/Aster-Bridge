@@ -743,6 +743,15 @@ fn only_sorts(rule: &Value) -> bool {
         .all(|action| action["type"].as_str().is_some_and(|kind| SORTING.contains(&kind)))
 }
 
+fn hides(rule: &Value) -> bool {
+    list(rule, "actions").iter().any(|action| match action["type"].as_str().unwrap_or_default() {
+        "move_to" | "skip_inbox" | "snooze" => true,
+        "mark_as" => action["value"] != json!("unread"),
+        "categorize" => action["category"] != json!("primary"),
+        _ => false,
+    })
+}
+
 fn starts_acting(before: Option<&Value>, after: &Value, new_content: bool, run: bool) -> bool {
     new_content || run || (before.is_some_and(|before| !is_on(before)) && is_on(after))
 }
@@ -754,6 +763,8 @@ fn effect(before: Option<&Value>, after: &Value, new_content: bool, run: bool, n
         RuleEffect::TouchesBlocked
     } else if run {
         RuleEffect::SortsOldMail
+    } else if starts_acting(before, after, new_content, run) && hides(after) {
+        RuleEffect::Hides
     } else if before.is_some() && new_content {
         RuleEffect::Replaces
     } else {
@@ -822,8 +833,10 @@ pub(super) fn save_rule(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     let mut merged = before.and_then(Value::as_object).cloned().unwrap_or_default();
     merged.extend(change.clone());
     let after = Value::Object(merged);
-    let near_blocked = starts_acting(before, &after, new_content, run)
-        && (desk.blocks.has_places() || desk.blocks.hides_any_sender() || desk.blocks.hides_codes());
+    let is_acting = starts_acting(before, &after, new_content, run);
+    let near_places = is_acting && (desk.blocks.has_places() || desk.blocks.hides_any_sender());
+    let near_codes = is_acting && desk.blocks.hides_codes() && hides(&after);
+    let near_blocked = near_places || near_codes;
     let effect = effect(before, &after, new_content, run, near_blocked);
     let names = Names::load(desk)?;
     let was = |shown: &dyn Fn(&Value) -> String| before.map(shown);
@@ -841,8 +854,10 @@ pub(super) fn save_rule(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
     if run {
         show("Runs on", "New mail and existing mail".to_string());
     }
-    if near_blocked {
+    if near_places {
         show("Note", "This rule could also change mail that you blocked.".to_string());
+    } else if near_codes {
+        show("Note", "This rule could also change sign-in codes, which are hidden from AI apps.".to_string());
     }
     Ok(Plan {
         action: Action::ChangeRule(effect),

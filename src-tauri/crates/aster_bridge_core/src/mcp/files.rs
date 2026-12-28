@@ -290,15 +290,16 @@ fn emails<'d>(name: &str, content_type: &str, data: &'d [u8]) -> Vec<&'d [u8]> {
 
 fn together(parts: impl Iterator<Item = Seen>) -> Option<Seen> {
     let mut texts = Vec::new();
-    let (mut hides_text, mut unchecked) = (false, false);
+    let (mut hides_text, mut unchecked, mut colors_unchecked) = (false, false, false);
     for part in parts {
         hides_text |= part.hides_text;
         unchecked |= part.unchecked;
+        colors_unchecked |= part.colors_unchecked;
         texts.push(part.text);
     }
     let is_found = !texts.is_empty();
     texts.retain(|text| !text.is_empty());
-    is_found.then(|| Seen { text: texts.join("\n\n"), hides_text, unchecked, omits_quotes: false })
+    is_found.then(|| Seen { text: texts.join("\n\n"), hides_text, unchecked, colors_unchecked, omits_quotes: false })
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]

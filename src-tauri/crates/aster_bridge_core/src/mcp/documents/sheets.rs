@@ -22,6 +22,7 @@ use std::ops::Range;
 
 use chrono::{Duration, NaiveDate, NaiveDateTime};
 
+use super::super::colors::{blends, hex, Rgb, BLACK, WHITE};
 use super::office::{hide_part, links, note_piece, text_part, Link, Output};
 use super::slides;
 use super::xml::{is_on, Piece, Tag, Xml};
@@ -64,8 +65,28 @@ struct Sheet {
 struct Book {
     sheets: Vec<Sheet>,
     starts_in_1904: bool,
-    strings: Vec<String>,
+    strings: Vec<Vec<Run>>,
     styles: Vec<Format>,
+}
+
+#[derive(Default)]
+struct Run {
+    ink: Option<Tone>,
+    text: String,
+}
+
+struct Shown {
+    text: String,
+    unseen: String,
+    is_cut: bool,
+    is_rich: bool,
+    is_color_unchecked: bool,
+}
+
+fn tidy(text: &str) -> (String, bool) {
+    let end = text.char_indices().nth(LONGEST_CELL).map(|(end, _)| end);
+    let within = &text[..end.unwrap_or(text.len())];
+    (within.split_whitespace().collect::<Vec<_>>().join(" "), end.is_some())
 }
 
 #[derive(Clone, Copy, Default)]
@@ -75,6 +96,43 @@ struct Format {
     hides_less: bool,
     hides_zero: bool,
     hides_text: bool,
+    is_camouflaged: bool,
+    is_color_unchecked: bool,
+    colors: Option<(Tone, Tone)>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Tone {
+    Solid(Rgb),
+    Themed(usize, bool),
+    Unknown,
+}
+
+impl Tone {
+    fn of(tag: &Tag) -> Self {
+        let number = |name: &str| tag.own(name).and_then(|value| value.parse::<usize>().ok());
+        let has_tint = tag.own("tint").is_some();
+        if let Some(code) = tag.own("rgb") {
+            let color = code.get(code.len().saturating_sub(6)..).and_then(hex);
+            return color.map_or(Self::Unknown, Self::Solid);
+        }
+        match (number("theme"), number("indexed")) {
+            (Some(0), _) if !has_tint => Self::Solid(WHITE),
+            (Some(1), _) if !has_tint => Self::Solid(BLACK),
+            (Some(theme), _) => Self::Themed(theme, has_tint),
+            (None, Some(8 | 64)) => Self::Solid(BLACK),
+            (None, Some(9 | 65)) => Self::Solid(WHITE),
+            _ => Self::Unknown,
+        }
+    }
+
+    fn matches(self, ground: Self) -> Option<bool> {
+        match (self, ground) {
+            (Self::Solid(ink), Self::Solid(ground)) => Some(blends(ink, ground)),
+            (Self::Themed(ink, false), Self::Themed(ground, false)) if ink == ground => Some(true),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -83,6 +141,7 @@ struct Cell {
     kind: String,
     format: Format,
     value: String,
+    runs: Vec<Run>,
 }
 
 struct Reading<'b, 'o> {
@@ -93,6 +152,7 @@ struct Reading<'b, 'o> {
     are_columns_hidden: bool,
     column_ranges: usize,
     is_sheet_hidden: bool,
+    is_repainted: bool,
     is_row_hidden: bool,
     next_column: usize,
     last_written: Option<usize>,
@@ -294,8 +354,10 @@ fn sections(code: &str) -> (Vec<bool>, bool) {
 impl Format {
     fn of(code: &str) -> Self {
         let is_date = shows_date(code);
+        let lowered = code.to_ascii_lowercase();
+        let is_color_unchecked = ["[white]", "[color"].iter().any(|name| lowered.contains(name));
         if code.trim().is_empty() {
-            return Self { is_date, ..Self::default() };
+            return Self { is_date, is_color_unchecked, ..Self::default() };
         }
         let (blank, has_condition) = sections(code);
         let numbers = &blank[..blank.len().min(3)];
@@ -305,10 +367,13 @@ impl Format {
         };
         Self {
             is_date,
+            is_color_unchecked,
+            is_camouflaged: false,
             hides_more: hides(0),
             hides_less: hides(1),
             hides_zero: hides(2),
             hides_text: blank.get(3).copied().unwrap_or_default(),
+            ..Self::default()
         }
     }
 
@@ -380,15 +445,25 @@ impl Book {
         loop {
             match xml.next()? {
                 Piece::Open(tag) => match tag.name.as_str() {
-                    "si" => self.strings.push(String::new()),
+                    "si" => self.strings.push(vec![Run::default()]),
+                    "r" if xml.is_in(&["si"]) => {
+                        if let Some(string) = self.strings.last_mut() {
+                            string.push(Run::default());
+                        }
+                    }
+                    "color" if xml.is_in(&["si", "r", "rPr"]) => {
+                        if let Some(run) = self.strings.last_mut().and_then(|string| string.last_mut()) {
+                            run.ink = Some(Tone::of(&tag));
+                        }
+                    }
                     "rPh" => note_hint(&mut xml, output)?,
                     "t" => is_text = true,
                     _ => {}
                 },
                 Piece::Close(name) if name == "t" => is_text = false,
                 Piece::Text(text) if is_text => {
-                    if let Some(string) = self.strings.last_mut() {
-                        string.push_str(&text);
+                    if let Some(run) = self.strings.last_mut().and_then(|string| string.last_mut()) {
+                        run.text.push_str(&text);
                     }
                 }
                 Piece::End => return Ok(()),
@@ -400,6 +475,9 @@ impl Book {
     fn read_styles(&mut self, text: &str) -> Result<(), Problem> {
         let mut xml = Xml::new(text);
         let mut codes: HashMap<usize, Format> = HashMap::new();
+        let mut fonts: Vec<Tone> = Vec::new();
+        let mut fills: Vec<Tone> = Vec::new();
+        let mut is_solid = false;
         let number = |tag: &Tag| tag.own("numFmtId").and_then(|id| id.parse::<usize>().ok());
         loop {
             match xml.next()? {
@@ -408,9 +486,40 @@ impl Book {
                         codes.insert(id, Format::of(code));
                     }
                 }
+                Piece::Open(tag) if tag.name == "font" && xml.is_in(&["fonts"]) => fonts.push(Tone::Solid(BLACK)),
+                Piece::Open(tag) if tag.name == "color" && xml.is_in(&["fonts", "font"]) => {
+                    if let Some(font) = fonts.last_mut() {
+                        *font = Tone::of(&tag);
+                    }
+                }
+                Piece::Open(tag) if tag.name == "fill" && xml.is_in(&["fills"]) => fills.push(Tone::Solid(WHITE)),
+                Piece::Open(tag) if tag.name == "patternFill" && xml.is_in(&["fills", "fill"]) => {
+                    is_solid = tag.own("patternType") == Some("solid");
+                    if let Some(fill) = fills.last_mut().filter(|_| !matches!(tag.own("patternType"), None | Some("none"))) {
+                        *fill = Tone::Unknown;
+                    }
+                }
+                Piece::Open(tag) if tag.name == "fgColor" && is_solid && xml.is_in(&["fill", "patternFill"]) => {
+                    if let Some(fill) = fills.last_mut() {
+                        *fill = Tone::of(&tag);
+                    }
+                }
+                Piece::Open(tag) if tag.name == "gradientFill" && xml.is_in(&["fills", "fill"]) => {
+                    if let Some(fill) = fills.last_mut() {
+                        *fill = Tone::Unknown;
+                    }
+                }
                 Piece::Open(tag) if tag.name == "xf" && xml.is_in(&["cellXfs"]) => {
                     let id = number(&tag).unwrap_or_default();
-                    self.styles.push(codes.get(&id).copied().unwrap_or_else(|| Format::numbered(id)));
+                    let at = |name: &str| tag.own(name).and_then(|at| at.parse::<usize>().ok()).unwrap_or_default();
+                    let ink = fonts.get(at("fontId")).copied().unwrap_or(Tone::Solid(BLACK));
+                    let ground = fills.get(at("fillId")).copied().unwrap_or(Tone::Solid(WHITE));
+                    let same = ink.matches(ground);
+                    let mut format = codes.get(&id).copied().unwrap_or_else(|| Format::numbered(id));
+                    format.colors = Some((ink, ground));
+                    format.is_camouflaged = same == Some(true);
+                    format.is_color_unchecked |= same.is_none();
+                    self.styles.push(format);
                 }
                 Piece::End => return Ok(()),
                 _ => {}
@@ -450,34 +559,58 @@ impl Reading<'_, '_> {
             kind: tag.own("t").unwrap_or("n").to_string(),
             format: self.book.styles.get(style).copied().unwrap_or_default(),
             value: String::new(),
+            runs: Vec::new(),
         };
         Ok(())
     }
 
-    fn shown(&self) -> (String, bool) {
+    fn sift(&self, runs: &[Run]) -> Shown {
+        let (own, ground) = self.cell.format.colors.unwrap_or((Tone::Solid(BLACK), Tone::Solid(WHITE)));
+        let is_rich = runs.iter().any(|run| run.ink.is_some());
+        let (mut text, mut unseen, mut is_color_unchecked) = (String::new(), String::new(), false);
+        for run in runs {
+            let same = run.ink.unwrap_or(own).matches(ground).filter(|_| is_rich);
+            is_color_unchecked |= is_rich && same.is_none();
+            if same == Some(true) && !self.is_repainted {
+                unseen.push_str(&run.text);
+            } else {
+                text.push_str(&run.text);
+            }
+        }
+        let (text, is_cut) = tidy(&text);
+        let (unseen, is_unseen_cut) = tidy(&unseen);
+        Shown { text, unseen, is_cut: is_cut || is_unseen_cut, is_rich, is_color_unchecked }
+    }
+
+    fn shown(&self) -> Shown {
         let value = self.cell.value.trim();
         let whole = match self.cell.kind.as_str() {
             "s" => {
                 let at = value.parse::<usize>().ok();
-                at.and_then(|at| self.book.strings.get(at)).map(String::as_str).unwrap_or_default()
+                return self.sift(at.and_then(|at| self.book.strings.get(at)).map(Vec::as_slice).unwrap_or_default());
             }
-            "b" if value == "1" => "TRUE",
-            "b" => "FALSE",
+            "inlineStr" if !self.cell.runs.is_empty() => return self.sift(&self.cell.runs),
+            "b" if value == "1" => "TRUE".to_string(),
+            "b" => "FALSE".to_string(),
             "n" if self.cell.format.is_date => {
                 let serial = value.parse().ok();
                 let date = serial.and_then(|serial| shown_date(serial, self.book.starts_in_1904));
-                return (date.unwrap_or_else(|| value.to_string()), false);
+                date.unwrap_or_else(|| value.to_string())
             }
-            _ => value,
+            _ => value.to_string(),
         };
-        let end = whole.char_indices().nth(LONGEST_CELL).map(|(end, _)| end);
-        let within = &whole[..end.unwrap_or(whole.len())];
-        (within.split_whitespace().collect::<Vec<_>>().join(" "), end.is_some())
+        let (text, is_cut) = tidy(&whole);
+        Shown { text, unseen: String::new(), is_cut, is_rich: false, is_color_unchecked: false }
     }
 
     fn close_cell(&mut self) {
-        let (shown, is_cut) = self.shown();
+        let Shown { text: shown, unseen, is_cut, is_rich, is_color_unchecked } = self.shown();
         self.output.is_unchecked |= is_cut;
+        self.output.colors_unchecked |= is_color_unchecked;
+        if !unseen.is_empty() {
+            self.output.hide(&unseen);
+            self.output.hide("\t");
+        }
         if shown.is_empty() {
             return;
         }
@@ -486,7 +619,9 @@ impl Reading<'_, '_> {
         let is_blank = self.cell.format.hides(&self.cell.kind, &self.cell.value);
         let is_covered = self.merged.cover(column);
         self.output.left_out |= is_covered;
-        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden || is_covered || is_blank
+        let is_camouflaged = !is_rich && self.cell.format.is_camouflaged && !self.is_repainted;
+        self.output.colors_unchecked |= self.cell.format.is_color_unchecked || self.is_repainted;
+        if self.is_sheet_hidden || self.is_row_hidden || is_column_hidden || is_covered || is_blank || is_camouflaged
         {
             self.output.hide(&shown);
             self.output.hide("\t");
@@ -515,6 +650,12 @@ impl Reading<'_, '_> {
             }
             "c" => self.open_cell(tag)?,
             "rPh" => note_hint(xml, self.output)?,
+            "r" if xml.is_in(&["c", "is"]) => self.cell.runs.push(Run::default()),
+            "color" if xml.is_in(&["is", "r", "rPr"]) => {
+                if let Some(run) = self.cell.runs.last_mut() {
+                    run.ink = Some(Tone::of(tag));
+                }
+            }
             "headerFooter" => {
                 self.has_even_pages = is_set(tag, "differentOddEven");
                 self.has_first_page = is_set(tag, "differentFirst");
@@ -538,6 +679,7 @@ impl Reading<'_, '_> {
         let Some(Margin { text, is_shown }) = self.margin.take() else {
             return;
         };
+        self.output.colors_unchecked |= text.replace("&K000000", "").contains("&K");
         let text = margin_text(&text);
         if !text.is_empty() && !self.margins.iter().any(|known| known.text == text && known.is_shown == is_shown) {
             self.margins.push(Margin { text, is_shown });
@@ -556,7 +698,12 @@ impl Reading<'_, '_> {
                     name if MARGINS.contains(&name) => self.close_margin(),
                     _ => {}
                 },
-                Piece::Text(text) if self.is_value => self.cell.value.push_str(&text),
+                Piece::Text(text) if self.is_value => {
+                    if let Some(run) = self.cell.runs.last_mut() {
+                        run.text.push_str(&text);
+                    }
+                    self.cell.value.push_str(&text);
+                }
                 Piece::Text(text) => {
                     if let Some(margin) = &mut self.margin {
                         margin.text.push_str(&text);
@@ -649,6 +796,7 @@ pub(super) fn read(package: &mut Package<'_>, main: &str, text: &str) -> Reply {
             are_columns_hidden: false,
             column_ranges: 0,
             is_sheet_hidden: sheet.is_hidden,
+            is_repainted: ["conditionalFormatting", "tablePart"].iter().any(|name| text.contains(name)),
             is_row_hidden: false,
             next_column: 0,
             last_written: None,

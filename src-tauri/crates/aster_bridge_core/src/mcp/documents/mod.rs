@@ -63,6 +63,7 @@ pub(super) struct Contents {
     pub left_out: bool,
     pub cut: bool,
     pub unchecked: bool,
+    pub colors_unchecked: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]

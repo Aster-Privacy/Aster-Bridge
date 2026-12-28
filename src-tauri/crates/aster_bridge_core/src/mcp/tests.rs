@@ -79,7 +79,7 @@ const READS: [Action; 12] = [
     Action::ReadVacation,
 ];
 
-const UNDOABLE_CHANGES: [Action; 19] = [
+const UNDOABLE_CHANGES: [Action; 18] = [
     Action::SaveDraft,
     Action::MoveMail,
     Action::LabelMail,
@@ -95,7 +95,6 @@ const UNDOABLE_CHANGES: [Action; 19] = [
     Action::ChangeLabel,
     Action::ReportSpam,
     Action::NotSpam,
-    Action::BlockSender(BlockEffect::Stranger),
     Action::UnblockSender,
     Action::CancelScheduled,
     Action::StopVacation,
@@ -110,6 +109,25 @@ const SENDS_TO_ALLOWED: [Action; 2] = [
     Action::SendMail(Recipients::AlwaysAllowed, MailContent::Written),
     Action::ScheduleMail(Recipients::AlwaysAllowed, MailContent::Written),
 ];
+
+#[test]
+fn ask_first_asks_before_mail_goes_out_of_sight() {
+    for action in [
+        Action::ChangeRule(RuleEffect::Hides),
+        Action::BlockSender(BlockEffect::Stranger),
+    ] {
+        assert_eq!(
+            decide(&all_abilities(Mode::AskFirst), action, Pace::Usual),
+            Decision::Ask(AskReason::StopsMail),
+            "{action:?}"
+        );
+        assert_eq!(
+            decide(&all_abilities(Mode::Automatic), action, Pace::Usual),
+            Decision::Allow,
+            "{action:?}"
+        );
+    }
+}
 
 const RISKY_CHANGES: [(Action, AskReason); 21] = [
     (Action::SetVacation, AskReason::LeavesAccount),
@@ -163,6 +181,8 @@ fn every_change() -> Vec<Action> {
     let mut list = UNDOABLE_CHANGES.to_vec();
     list.extend(SENDS_TO_KNOWN);
     list.extend(SENDS_TO_ALLOWED);
+    list.push(Action::ChangeRule(RuleEffect::Hides));
+    list.push(Action::BlockSender(BlockEffect::Stranger));
     list.extend(RISKY_CHANGES.iter().map(|(a, _)| *a));
     list
 }
@@ -695,7 +715,7 @@ fn the_same_block_is_kept_once_and_nonsense_is_refused() {
 }
 
 #[test]
-fn sign_in_codes_are_hidden_once_the_user_asks() {
+fn sign_in_codes_are_hidden_until_the_user_shows_them() {
     let (_d, db) = open_db();
     let a = app(&db, "Claude");
     text_mail(
@@ -714,10 +734,13 @@ fn sign_in_codes_are_hidden_once_the_user_asks() {
         "Lunch",
         "See you at noon",
     );
-    assert!(!blocks::hides_codes(&db).unwrap());
-    blocks::set_hides_codes(&db, true).unwrap();
+    assert!(blocks::hides_codes(&db).unwrap());
     let set = BlockSet::load(&db, &a.id).unwrap();
     assert_eq!(set.visible(&db, &ids(&["m1", "m2"])).unwrap(), ids(&["m2"]));
+    blocks::set_hides_codes(&db, false).unwrap();
+    assert!(!blocks::hides_codes(&db).unwrap());
+    let set = BlockSet::load(&db, &a.id).unwrap();
+    assert_eq!(set.visible(&db, &ids(&["m1", "m2"])).unwrap(), ids(&["m1", "m2"]));
 }
 
 #[test]
@@ -928,7 +951,7 @@ fn signing_out_forgets_everything() {
     for full in [false, true] {
         let new = apps::connect(&db, "Claude", Mode::ReadOnly, 100).unwrap();
         blocks::add(&db, &Target::Sender("bank.example".into()), None, 100).unwrap();
-        blocks::set_hides_codes(&db, true).unwrap();
+        blocks::set_hides_codes(&db, false).unwrap();
         activity::record(&db, &new.app, Action::SearchMail, 1, Outcome::Done, 100).unwrap();
         if full {
             db.clear_all_user_data().unwrap()
@@ -940,7 +963,7 @@ fn signing_out_forgets_everything() {
             Entry::Unknown
         );
         assert!(blocks::list(&db).unwrap().is_empty());
-        assert!(!blocks::hides_codes(&db).unwrap());
+        assert!(blocks::hides_codes(&db).unwrap());
         assert!(activity::since(&db, 0, 0, 50).unwrap().is_empty());
     }
 }

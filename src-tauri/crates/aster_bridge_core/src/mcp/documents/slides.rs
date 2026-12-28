@@ -19,6 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashMap, HashSet};
 
+use super::super::colors::{blends, hex, Rgb};
 use super::office::{hide_part, hide_piece, links, text_part, Flow, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
@@ -93,6 +94,8 @@ struct Shapes<'b> {
     is_off_by_layout: bool,
     is_number: bool,
     size: Option<f64>,
+    ink: Option<Rgb>,
+    ground: Option<Rgb>,
     scale: Option<f64>,
     held: String,
 }
@@ -298,6 +301,10 @@ fn holders(text: &str, size: Option<Pair>) -> Result<Holders, Problem> {
 }
 
 impl Shapes<'_> {
+    fn is_camouflaged(&self) -> bool {
+        self.ink.zip(self.ground).is_some_and(|(ink, ground)| blends(ink, ground))
+    }
+
     fn is_too_small(&self) -> bool {
         let scale = self.scale.unwrap_or(100.0);
         scale < LEAST_SCALE || self.size.is_some_and(|size| size * scale / 100.0 <= TINY_HUNDREDTHS)
@@ -325,7 +332,9 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, shapes: &mut Shapes<'
             flow.end_line();
         }
         "normAutofit" => shapes.scale = tag.own("fontScale").and_then(percent),
-        "r" | "fld" => shapes.size = None,
+        "r" | "fld" => (shapes.size, shapes.ink) = (None, None),
+        "srgbClr" if xml.is_in(&["rPr", "solidFill"]) => shapes.ink = tag.own("val").and_then(hex),
+        "srgbClr" if xml.is_in(&["spPr", "solidFill"]) => shapes.ground = tag.own("val").and_then(hex),
         "rPr" if xml.is_in(&["r"]) || xml.is_in(&["fld"]) => {
             shapes.size = tag.own("sz").and_then(|size| size.trim().parse().ok());
         }
@@ -377,6 +386,8 @@ fn tell_shapes(
         is_off_by_layout: false,
         is_number: false,
         size: None,
+        ink: None,
+        ground: None,
         scale: None,
         held: String::new(),
     };
@@ -389,8 +400,12 @@ fn tell_shapes(
                 "t" => is_text = false,
                 "p" if shapes.is_number => shapes.held.push('\n'),
                 "p" => flow.end_line(),
-                "sp" => shapes.end(&mut flow),
-                "r" | "fld" => shapes.size = None,
+                "sp" => {
+                    shapes.end(&mut flow);
+                    shapes.ground = None;
+                }
+                "pic" | "cxnSp" => shapes.ground = None,
+                "r" | "fld" => (shapes.size, shapes.ink) = (None, None),
                 "tc" => flow.close_cell(),
                 "tr" => flow.close_row(),
                 "xfrm" => shapes.places.close(&mut xml, &mut flow)?,
@@ -399,9 +414,14 @@ fn tell_shapes(
                 }
                 _ => {}
             },
-            Piece::Text(text) if is_text && shapes.is_too_small() => flow.output.hide(&text),
+            Piece::Text(text) if is_text && (shapes.is_too_small() || shapes.is_camouflaged()) => {
+                flow.output.hide(&text)
+            }
             Piece::Text(text) if is_text && shapes.is_number => shapes.held.push_str(&text),
-            Piece::Text(text) if is_text => flow.push(&text),
+            Piece::Text(text) if is_text => {
+                flow.output.colors_unchecked |= !text.trim().is_empty();
+                flow.push(&text);
+            }
             Piece::Text(_) => {}
             Piece::Unused(text) => flow.output.hide(&text),
             Piece::End => break,

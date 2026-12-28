@@ -36,6 +36,7 @@ use hayro_interpret::{
     InterpreterCache, InterpreterSettings, InterpreterWarning, Paint, SoftMask, TransformExt,
 };
 
+use super::super::colors::{blends, WHITE};
 use super::office::Output;
 use super::{Family, Problem, Reply};
 
@@ -63,6 +64,7 @@ struct Letter {
     end: Point,
     ahead: Vec2,
     size: f64,
+    is_pale: bool,
 }
 
 #[derive(Default)]
@@ -92,6 +94,8 @@ struct Sight {
     clips: Vec<Rect>,
     left_out: bool,
     has_picture: bool,
+    has_painting: bool,
+    has_pattern_text: bool,
     is_full: bool,
     is_unchecked: bool,
 }
@@ -171,8 +175,18 @@ fn width_of(glyph: &PositionedGlyph<'_>) -> f64 {
     width.map_or(USUAL_WIDTH, |width| f64::from(width) / UNITS)
 }
 
+const FAINTEST: u8 = 12;
+
 fn is_clear(paint: &Paint<'_>) -> bool {
-    matches!(paint, Paint::Color(color) if color.to_rgba().to_rgba8()[3] == 0)
+    matches!(paint, Paint::Color(color) if color.to_rgba().to_rgba8()[3] <= FAINTEST)
+}
+
+fn is_pale(paint: &Paint<'_>) -> bool {
+    let Paint::Color(color) = paint else {
+        return false;
+    };
+    let [red, green, blue, _] = color.to_rgba().to_rgba8();
+    blends([red, green, blue], WHITE)
 }
 
 fn has_overlap(one: Rect, other: Rect) -> bool {
@@ -192,7 +206,7 @@ impl Sight {
         self.bounds.contains(start) && clip.area() > 0.0 && has_overlap(place, clip)
     }
 
-    fn see(&mut self, glyph: &PositionedGlyph<'_>, place: Affine, mode: WritingMode, look: Look) {
+    fn see(&mut self, glyph: &PositionedGlyph<'_>, place: Affine, mode: WritingMode, look: Look, is_pale: bool) {
         let Some(text) = text_of(glyph).filter(|text| !text.is_empty()) else {
             self.left_out = true;
             return;
@@ -230,13 +244,15 @@ impl Sight {
             return;
         }
         if !letters.is_drawn_again(start, glyph.char_code(), size) {
-            letters.all.push(Letter { text, start, end, ahead, size });
+            letters.all.push(Letter { text, start, end, ahead, size, is_pale });
         }
     }
 }
 
 impl<'a> Device<'a> for Sight {
-    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {}
+    fn draw_path(&mut self, _: &BezPath, _: DrawProps<'a>, _: &DrawMode) {
+        self.has_painting = true;
+    }
 
     fn push_clip_path(&mut self, clip: &ClipPath) {
         self.push_clip_rect(&clip.path.bounding_box());
@@ -260,8 +276,10 @@ impl<'a> Device<'a> for Sight {
         let is_masked = props.soft_mask.is_some() || self.groups.iter().any(|group| group.is_masked);
         let has_text = |glyph| text_of(glyph).is_none_or(|text| !text.trim().is_empty());
         self.left_out |= is_dropped || is_masked && run.glyphs().iter().any(has_text);
+        self.has_pattern_text |= !matches!(props.paint, Paint::Color(_));
+        let is_pale = is_pale(&props.paint);
         for glyph in run.glyphs() {
-            self.see(glyph, props.transform * glyph.transform(), run.writing_mode(), look);
+            self.see(glyph, props.transform * glyph.transform(), run.writing_mode(), look, is_pale);
         }
     }
 
@@ -397,6 +415,8 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
         clips: Vec::new(),
         left_out: false,
         has_picture: false,
+        has_painting: false,
+        has_pattern_text: false,
         is_full: false,
         is_unchecked: false,
     };
@@ -416,6 +436,13 @@ fn read_page<'a>(pdf: &'a Pdf, page: &'a Page<'a>, cache: &InterpreterCache<'a>,
         output.end_line();
         sight.unseen.write(output);
     } else {
+        let is_plain = !sight.has_painting && !sight.has_picture;
+        output.colors_unchecked |= is_seen && (!is_plain || sight.has_pattern_text);
+        if is_plain {
+            let (pale, seen) = std::mem::take(&mut sight.seen.all).into_iter().partition(|letter| letter.is_pale);
+            sight.seen.all = seen;
+            Letters { all: pale, ..Letters::default() }.hide(output);
+        }
         sight.seen.write(output);
         sight.unseen.hide(output);
     }
