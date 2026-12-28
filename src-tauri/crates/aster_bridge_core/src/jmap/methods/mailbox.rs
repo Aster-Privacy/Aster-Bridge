@@ -430,13 +430,7 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
         .get("sinceState")
         .and_then(|v| v.as_str())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
-    let max_changes = match args.get("maxChanges") {
-        None | Some(Value::Null) => 500,
-        Some(v) => match v.as_u64() {
-            Some(n) if n >= 1 => n.min(500) as usize,
-            _ => return Err(MethodError::invalid_args("maxChanges must be a positive integer")),
-        },
-    };
+    let max_changes = crate::jmap::methods::max_changes_arg(&args)?;
     let current = ctx.db.jmap_state_get("Mailbox").unwrap_or(0);
     let since = match since_state.parse::<i64>() {
         Ok(n) if (0..=current).contains(&n) => n,
@@ -1550,15 +1544,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn changes_never_returns_more_than_max_changes() {
+        let (ctx, _d) = test_ctx();
+        ctx.db.jmap_record_sync_batch("Mailbox", &["a", "b"]).unwrap();
+        assert_eq!(
+            err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": 1})).await),
+            "cannotCalculateChanges"
+        );
+    }
+
+    #[tokio::test]
     async fn changes_honours_max_changes_without_splitting_a_state() {
         let (ctx, _d) = test_ctx();
         ctx.db.jmap_record_sync_batch("Mailbox", &["a", "b"]).unwrap();
         ctx.db.jmap_record_updated_batch("Mailbox", &["c"]).unwrap();
-        let first = ok(changes(&ctx, json!({"sinceState": "0", "maxChanges": 1})).await);
+        let first = ok(changes(&ctx, json!({"sinceState": "0", "maxChanges": 2})).await);
         assert_eq!(first["hasMoreChanges"], json!(true));
         assert_eq!(first["created"].as_array().unwrap().len(), 2);
         assert_eq!(first["newState"], json!("1"));
-        let rest = ok(changes(&ctx, json!({"sinceState": "1", "maxChanges": 1})).await);
+        let rest = ok(changes(&ctx, json!({"sinceState": "1", "maxChanges": 2})).await);
         assert_eq!(rest["hasMoreChanges"], json!(false));
         assert_eq!(rest["updated"], json!(["c"]));
         assert_eq!(rest["newState"], json!("2"));

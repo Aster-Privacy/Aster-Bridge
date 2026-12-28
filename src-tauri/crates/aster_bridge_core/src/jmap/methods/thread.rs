@@ -67,9 +67,10 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
+    let max_changes = crate::jmap::methods::max_changes_arg(&args)?;
     let (entries, _partial_state, too_old, has_more) = ctx
         .db
-        .jmap_changes_since("Thread", since)
+        .jmap_changes_since_limited("Thread", since, max_changes)
         .map_err(|e| MethodError::new("serverError", e))?;
     if too_old {
         return Err(MethodError::new(
@@ -334,6 +335,32 @@ mod tests {
         let res = ok(changes(&ctx, json!({"sinceState": "0"})).await);
         assert_eq!(res["created"], json!(["t1"]));
         assert_eq!(res["oldState"], json!("0"));
+    }
+
+    #[tokio::test]
+    async fn changes_honours_max_changes_and_continues_from_the_new_state() {
+        let (ctx, _d) = test_ctx();
+        ctx.db.jmap_record_sync_batch("Thread", &["t1"]).unwrap();
+        ctx.db.jmap_record_sync_batch("Thread", &["t2"]).unwrap();
+        let first = ok(changes(&ctx, json!({"sinceState": "0", "maxChanges": 1})).await);
+        assert_eq!(first["created"], json!(["t1"]));
+        assert_eq!(first["hasMoreChanges"], json!(true));
+        assert_eq!(first["newState"], json!("1"));
+        let rest = ok(changes(&ctx, json!({"sinceState": "1", "maxChanges": 1})).await);
+        assert_eq!(rest["created"], json!(["t2"]));
+        assert_eq!(rest["hasMoreChanges"], json!(false));
+        assert_eq!(rest["newState"], json!("2"));
+    }
+
+    #[tokio::test]
+    async fn changes_reject_a_max_changes_that_is_not_positive() {
+        let (ctx, _d) = test_ctx();
+        for bad in [json!(0), json!(-1), json!("5"), json!(1.5)] {
+            assert_eq!(
+                err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": bad})).await),
+                "invalidArguments"
+            );
+        }
     }
 
     #[tokio::test]

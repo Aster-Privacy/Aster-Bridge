@@ -1019,16 +1019,10 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
         .and_then(|v| v.as_str())
         .and_then(|s| s.parse::<i64>().ok())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
-    let max_changes = match args.get("maxChanges") {
-        None | Some(Value::Null) => 500,
-        Some(v) => match v.as_u64() {
-            Some(n) if n > 0 => n.min(500) as usize,
-            _ => return Err(MethodError::invalid_args("maxChanges must be a positive integer")),
-        },
-    };
+    let max_changes = crate::jmap::methods::max_changes_arg(&args)?;
     let (entries, _partial_state, too_old, has_more) = ctx
         .db
-        .jmap_changes_since_whole_states("Email", since, max_changes)
+        .jmap_changes_since_limited("Email", since, max_changes)
         .map_err(|e| MethodError::new("serverError", e))?;
     if too_old {
         return Err(MethodError::new(
@@ -2955,6 +2949,37 @@ mod tests {
         let third = ok(changes(&ctx, json!({"sinceState": "2", "maxChanges": 2})).await);
         assert_eq!(third["created"], json!(["d"]));
         assert_eq!(third["hasMoreChanges"], json!(false));
+    }
+
+    #[tokio::test]
+    async fn changes_never_returns_more_than_max_changes() {
+        let (ctx, _d) = test_ctx();
+        let ids: Vec<String> = (0..250).map(|i| format!("m{i}")).collect();
+        let refs: Vec<&str> = ids.iter().map(String::as_str).collect();
+        ctx.db.jmap_record_updated_batch("Email", &refs).unwrap();
+
+        let mut since = "0".to_string();
+        let mut updated = Vec::new();
+        loop {
+            let page = ok(changes(&ctx, json!({"sinceState": since, "maxChanges": 120})).await);
+            let batch = page["updated"].as_array().unwrap();
+            assert!(batch.len() <= 120);
+            updated.extend(batch.iter().map(|v| v.as_str().unwrap().to_string()));
+            since = page["newState"].as_str().unwrap().to_string();
+            if page["hasMoreChanges"] == json!(false) {
+                break;
+            }
+        }
+        let mut expected = ids.clone();
+        expected.sort();
+        updated.sort();
+        assert_eq!(updated, expected, "every id arrives exactly once");
+
+        assert_eq!(
+            err_kind(changes(&ctx, json!({"sinceState": "0", "maxChanges": 50})).await),
+            "cannotCalculateChanges",
+            "a 100 id state cannot be sent in a 50 change answer"
+        );
     }
 
     #[tokio::test]

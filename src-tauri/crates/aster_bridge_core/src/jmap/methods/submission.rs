@@ -33,7 +33,6 @@ const SUBMISSION_PROPERTIES: &[&str] = &[
     "dsnBlobIds",
     "mdnBlobIds",
 ];
-const MAX_CHANGES: usize = 500;
 const SUBMISSIONS_KEPT: usize = 1_000;
 const DEFAULT_QUERY_LIMIT: i64 = 50;
 const MAX_QUERY_LIMIT: i64 = 500;
@@ -137,13 +136,7 @@ pub async fn changes(ctx: &Arc<JmapContext>, args: Value) -> Result<Value, Metho
         .get("sinceState")
         .and_then(|v| v.as_str())
         .ok_or_else(|| MethodError::invalid_args("sinceState required"))?;
-    let max_changes = match args.get("maxChanges") {
-        None | Some(Value::Null) => MAX_CHANGES,
-        Some(v) => match v.as_u64() {
-            Some(n) if n >= 1 => n.min(MAX_CHANGES as u64) as usize,
-            _ => return Err(MethodError::invalid_args("maxChanges must be a positive integer")),
-        },
-    };
+    let max_changes = crate::jmap::methods::max_changes_arg(&args)?;
     let current = ctx
         .db
         .jmap_state_get("EmailSubmission")
