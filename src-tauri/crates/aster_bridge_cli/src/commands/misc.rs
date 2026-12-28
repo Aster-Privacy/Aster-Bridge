@@ -424,6 +424,33 @@ pub async fn repair_cache(ctx: &Context) -> CliResult<i32> {
     Ok(EXIT_OK)
 }
 
+pub async fn repair_threads(ctx: &Context) -> CliResult<i32> {
+    common::require_account(&ctx.data_dir)?;
+    let out = &ctx.out;
+    let result = spinner::while_working(
+        out,
+        out.json,
+        "Regrouping conversations",
+        common::call_or_offline(ctx, "repair_threads", Value::Null, |offline| {
+            let moved = offline.db.repair_threads().map_err(|e| {
+                CliError::coded(exit::CODE_CACHE_REBUILD, format!("Couldn't regroup the conversations: {}", e))
+            })?;
+            Ok(json!({ "regrouped": moved }))
+        }),
+    )
+    .await?;
+    if out.json {
+        out.json(result);
+    } else {
+        match result["regrouped"].as_u64().unwrap_or(0) {
+            0 => out.banner(Tone::Good, "Every conversation was already grouped correctly"),
+            1 => out.banner(Tone::Good, "Moved 1 message into the right conversation"),
+            moved => out.banner(Tone::Good, &format!("Moved {} messages into the right conversations", moved)),
+        }
+    }
+    Ok(EXIT_OK)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

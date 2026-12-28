@@ -41,6 +41,7 @@ const SUBCOMMANDS: &[&str] = &[
     "secret-key",
     "config",
     "repair-cache",
+    "repair-threads",
     "recipient-key",
     "tags",
     "service",
