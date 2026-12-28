@@ -3259,7 +3259,7 @@ fn format_attachment_size(bytes: usize) -> String {
 }
 
 fn draft_content_from_mime(raw_message: &[u8]) -> Option<crate::crypto::draft::DraftContent> {
-    use crate::parsed_mail::parse_mail;
+    use crate::parsed_mail::{joined_html, joined_text, parse_mail};
 
     use crate::imap::append::header_address_list;
 
@@ -3268,10 +3268,8 @@ fn draft_content_from_mime(raw_message: &[u8]) -> Option<crate::crypto::draft::D
     let cc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Cc);
     let bcc_recipients = header_address_list(&parsed, mail_parser::HeaderName::Bcc);
     let subject = parsed.subject().unwrap_or("").to_string();
-    let message = parsed
-        .body_html(0)
-        .map(|s| s.to_string())
-        .or_else(|| parsed.body_text(0).map(|s| s.to_string()))
+    let message = joined_html(&parsed)
+        .or_else(|| joined_text(&parsed))
         .unwrap_or_default();
 
     let attachments: Vec<crate::crypto::draft::DraftAttachment> =
@@ -11941,5 +11939,29 @@ pub(crate) mod tests {
         let partial = imap_cmd_bytes(&mut reader, &mut writer, "n3", &format!("FETCH 1 (BODY.PEEK[]<{from}.100>)")).await;
         let expected = format!("BODY[]<{from}> {{20}}\r\n{})", &rendered.text[from..]);
         assert!(String::from_utf8_lossy(&partial).contains(&expected), "{}", String::from_utf8_lossy(&partial));
+    }
+
+    #[test]
+    fn drafts_keep_every_text_part() {
+        use crate::parsed_mail::fixtures::{multipart, FIRST_TEXT, HTML, IMAGE, LAST_TEXT, NOTES, PDF};
+
+        let draft = |kind: &str, parts: &[&str]| {
+            let content = draft_content_from_mime(&multipart(kind, parts)).unwrap();
+            let names = content.attachments.unwrap_or_default().into_iter().map(|file| file.name).collect::<Vec<_>>();
+            (content.message, names.join(","))
+        };
+        let expected = |message: &str, names: &str| (message.to_string(), names.to_string());
+        let plain = |words: &str| format!("<html><body>{words}</body></html>");
+
+        assert_eq!(
+            draft("mixed", &[FIRST_TEXT, PDF, LAST_TEXT]),
+            expected(&plain("Before the file.<br/>After the file."), "report.pdf")
+        );
+        assert_eq!(draft("mixed", &[IMAGE, LAST_TEXT]), expected(&plain("After the file."), "pic.png"));
+        assert_eq!(draft("mixed", &[IMAGE, HTML]), expected("<p>Styled words.</p>", "pic.png"));
+        assert_eq!(draft("mixed", &[FIRST_TEXT, NOTES]), expected(&plain("Before the file."), "notes.txt"));
+        assert_eq!(draft("alternative", &[FIRST_TEXT, HTML]), expected("<p>Styled words.</p>", ""));
+        let single = draft_content_from_mime(b"Subject: s\r\n\r\nJust words.").unwrap();
+        assert_eq!(single.message, plain("Just words."));
     }
 }
