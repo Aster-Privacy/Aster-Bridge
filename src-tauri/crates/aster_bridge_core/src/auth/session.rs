@@ -100,6 +100,11 @@ impl Session {
         crate::crypto::envelope::forget_storage_envelope_keys();
         crate::crypto::envelope::remember_storage_envelope_keys(data_kek, &self.ratchet_recovery.storage_keys);
         crate::crypto::envelope_v2::begin_envelope_v2_unlock(data_kek);
+        self.keep_derived_keys();
+    }
+
+    pub fn keep_derived_keys(&self) {
+        crate::crypto::derived_key_cache::open(&self.vault_passphrase);
     }
 
     // Returns the identity whose address matches `address` (case-insensitive),
@@ -144,6 +149,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        crate::crypto::derived_key_cache::close_owned_by(&self.vault_passphrase);
         self.vault_passphrase.zeroize();
         if let Some(ref mut k) = self.identity_key {
             k.zeroize();

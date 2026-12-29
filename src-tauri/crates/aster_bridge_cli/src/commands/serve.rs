@@ -484,6 +484,7 @@ async fn serve(ctx: &Context, ndjson: bool, network: &ResolvedNetwork) -> CliRes
     account_state::clear_guard_state();
     let user_id = session.user_id.to_string();
     common::take_over_data(&db, &dir, &session, identity.device_id, cached.cache_user_id.as_deref())?;
+    session.keep_derived_keys();
     common::save_state(&dir, |s| s.cache_user_id = Some(user_id));
     let email = session.default_sender_address();
     let account = AccountInfo {

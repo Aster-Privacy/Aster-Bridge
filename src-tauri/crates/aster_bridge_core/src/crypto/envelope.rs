@@ -26,6 +26,7 @@ use hkdf::Hkdf;
 use sha2::Sha256;
 use zeroize::{Zeroize, Zeroizing};
 
+use crate::crypto::derived_key_cache;
 use crate::crypto::external_pgp_key::ExternalPgpKey;
 use crate::crypto::inbound::{
     decrypt_inbound_envelope, has_inbound_header, InboundKeyCandidate,
@@ -112,6 +113,7 @@ pub(crate) fn mail_storage_envelope_keys() -> Vec<Zeroizing<[u8; 32]>> {
 }
 
 pub fn forget_storage_envelope_keys() {
+    derived_key_cache::clear();
     crate::crypto::envelope_v2::forget_envelope_v2_state();
     CURRENT_STORAGE_KEYS
         .write()
@@ -435,17 +437,25 @@ pub(crate) fn decrypt_pbkdf2_envelope(encrypted_data_b64: &str, passphrase: &[u8
     let nonce = &data[SALT_LEN..SALT_LEN + NONCE_LEN];
     let ciphertext = &data[SALT_LEN + NONCE_LEN..];
 
-    let mut key = [0u8; 32];
-    pbkdf2::pbkdf2_hmac::<Sha256>(passphrase, salt, PBKDF2_ITERATIONS, &mut key);
+    let owner = crate::crypto::login_salt_guard::current_owner();
+    let (kept, ticket) = derived_key_cache::lookup(salt, owner, passphrase);
+    let was_kept = kept.is_some();
+    let key = kept.unwrap_or_else(|| {
+        let mut key = Zeroizing::new([0u8; 32]);
+        pbkdf2::pbkdf2_hmac::<Sha256>(passphrase, salt, PBKDF2_ITERATIONS, key.as_mut_slice());
+        key
+    });
 
-    let cipher = Aes256Gcm::new_from_slice(&key)
+    let cipher = Aes256Gcm::new_from_slice(key.as_slice())
         .map_err(|e| BridgeError::Crypto(format!("cipher init: {}", e)))?;
-    key.zeroize();
 
     let nonce = Nonce::from_slice(nonce);
     let plaintext = cipher
         .decrypt(nonce, ciphertext)
         .map_err(|_| BridgeError::Crypto("PBKDF2 envelope decrypt failed".to_string()))?;
+    if let (false, Some(ticket)) = (was_kept, ticket) {
+        derived_key_cache::keep(ticket, &key);
+    }
 
     String::from_utf8(plaintext)
         .map_err(|e| BridgeError::Crypto(format!("utf8 decode: {}", e)))

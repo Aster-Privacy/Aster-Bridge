@@ -44,6 +44,10 @@ pub(crate) fn with_owner<T>(owner: Option<[u8; 16]>, open: impl FnOnce() -> T) -
     }
 }
 
+pub(crate) fn current_owner() -> Option<Uuid> {
+    OWNER.try_with(|id| *id).ok()
+}
+
 fn salts_path(dir: &Path, user_id: &Uuid) -> PathBuf {
     dir.join(format!("{}{}", FILE_PREFIX, user_id))
 }
