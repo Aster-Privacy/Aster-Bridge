@@ -80,6 +80,7 @@ pub(super) struct Styles {
     on_roots: Vec<Rc<Declarations>>,
     places: HashMap<String, Vec<usize>>,
     work: usize,
+    skips_colors: bool,
 }
 
 impl Layers {
@@ -248,6 +249,10 @@ impl Styles {
         self.steps.is_empty()
     }
 
+    pub(super) fn skips_colors(&self) -> bool {
+        self.skips_colors
+    }
+
     pub(super) fn is_too_complex(&self) -> bool {
         self.work > MOST_WORK
     }
@@ -300,7 +305,11 @@ impl Styles {
                         open.push(layer);
                         inside
                     }
-                    None => block(inside).1,
+                    None => {
+                        let (body, after) = block(inside);
+                        self.skips_colors |= is_shown_somewhere(start) && names_a_color(body);
+                        after
+                    }
                 },
                 Some(inside) => {
                     let (body, after) = block(inside);
@@ -346,6 +355,7 @@ impl Styles {
             return;
         };
         let mut declared = declarations(&without_blocks(body));
+        self.skips_colors |= check.is_unsure && declared.keys().any(|name| is_color_name(name));
         declared.retain(|name, declared| {
             declared.valid && (!check.is_unsure || declared.can_hide() || name == UNREAD_SUM)
         });
@@ -835,6 +845,21 @@ fn without_gaps(mut rest: &str) -> &str {
             return rest;
         };
     }
+}
+
+fn is_shown_somewhere(start: &str) -> bool {
+    let (name, about) = at_rule(start);
+    let about = about.trim().to_ascii_lowercase();
+    matches!(name.as_str(), "media" | "supports") && !matches!(about.as_str(), "print" | "only print")
+}
+
+fn is_color_name(name: &str) -> bool {
+    matches!(name, "color" | "-webkit-text-fill-color" | "background" | "background-color" | "background-image")
+}
+
+fn names_a_color(body: &str) -> bool {
+    let body = body.to_ascii_lowercase();
+    body.contains("color") || body.contains("background")
 }
 
 fn block(rest: &str) -> (&str, &str) {

@@ -335,6 +335,12 @@ fn open(tag: &Tag, xml: &mut Xml<'_>, flow: &mut Flow<'_>, shapes: &mut Shapes<'
         "r" | "fld" => (shapes.size, shapes.ink) = (None, None),
         "srgbClr" if xml.is_in(&["rPr", "solidFill"]) => shapes.ink = tag.own("val").and_then(hex),
         "srgbClr" if xml.is_in(&["spPr", "solidFill"]) => shapes.ground = tag.own("val").and_then(hex),
+        "alpha" | "lumMod" | "lumOff" | "tint" | "shade" if xml.is_in(&["rPr", "solidFill", "srgbClr"]) => {
+            shapes.ink = None
+        }
+        "alpha" | "lumMod" | "lumOff" | "tint" | "shade" if xml.is_in(&["spPr", "solidFill", "srgbClr"]) => {
+            shapes.ground = None
+        }
         "rPr" if xml.is_in(&["r"]) || xml.is_in(&["fld"]) => {
             shapes.size = tag.own("sz").and_then(|size| size.trim().parse().ok());
         }

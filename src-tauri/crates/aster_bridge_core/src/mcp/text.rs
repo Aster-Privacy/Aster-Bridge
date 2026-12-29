@@ -24,7 +24,7 @@ use std::rc::Rc;
 use html5ever::{ns, QualName};
 use mail_parser::decoders::html::add_html_token;
 
-use super::colors::{blends, Shade, BLACK, WHITE};
+use super::colors::{blends, is_faint, Shade, BLACK, WHITE};
 use super::markup::{scan_attributes, Kind, Node, Page};
 use super::styles::{self, Styles};
 use crate::address::split_address_list;
@@ -666,6 +666,16 @@ fn has_unread_sum(value: &str) -> bool {
     deepest > DEEPEST_SUM || NOT_WORKED_OUT.iter().any(|start| is_called(start))
 }
 
+fn note_unsettled_color(style: &mut Declarations, name: &str) {
+    let marker = match name {
+        "color" | "-webkit-text-fill-color" => UNSETTLED_INK,
+        "background" | "background-color" | "background-image" => UNSETTLED_GROUND,
+        _ => return,
+    };
+    let noted = Declared { value: "".into(), meaning: Meaning::Plain, important: false, valid: true, source: None };
+    style.insert(Cow::Borrowed(marker), noted);
+}
+
 fn declare_all(found: &mut Declarations, name: &str, value: &str, important: bool) {
     if name.starts_with("--") {
         let kept = Declared { value: value.into(), meaning: Meaning::Plain, important, valid: true, source: None };
@@ -970,6 +980,8 @@ const NOT_WORKED_OUT: &[&str] = &[
     "-webkit-calc(", "-moz-calc(",
 ];
 pub(super) const UNREAD_SUM: &str = "-unread-sum";
+const UNSETTLED_INK: &str = "-unsettled-ink";
+const UNSETTLED_GROUND: &str = "-unsettled-ground";
 const DEEPEST_SUM: usize = 8;
 const TEXT_SIZE: f64 = 16.0;
 const SMALLEST_TEXT: f64 = 2.0;
@@ -2026,12 +2038,12 @@ impl Look {
 
     fn is_color_unchecked(self) -> bool {
         let (ink, ground) = self.shades();
-        let is_blended = matches!((ink, ground), (Shade::Known(ink), Shade::Known(ground)) if blends(ink, ground));
+        let is_low = matches!((ink, ground), (Shade::Known(ink), Shade::Known(ground)) if is_faint(ink, ground));
         self.drawing == Drawing::Words
             || ink == Shade::Unknown
             || ground == Shade::Unknown
             || self.painted
-            || is_blended
+            || is_low
     }
 
     fn shaded(mut self, name: &str, attributes: &HashMap<String, String>, style: &Declarations) -> Self {
@@ -2073,6 +2085,13 @@ impl Look {
         };
         let is_placed = declared("position").is_some_and(|declared| declared.meaning == Meaning::Placed);
         self.ground = own.or(if is_placed { Some(Shade::Unknown) } else { self.ground });
+        if style.contains_key(UNSETTLED_INK) {
+            self.ink = Some(Shade::Unknown);
+            self.fill_ink = self.fill_ink.map(|_| Shade::Unknown);
+        }
+        if style.contains_key(UNSETTLED_GROUND) {
+            self.ground = Some(Shade::Unknown);
+        }
         self
     }
 
@@ -2388,8 +2407,11 @@ impl Reader {
                 declare_all(&mut settled, source, value.trim(), declared.important);
             }
             self.depends_on_the_reader |= settled.contains_key(UNREAD_SUM);
-            if let Some(settled) = settled.remove(&name).filter(|settled| settled.valid && settled.source.is_none()) {
-                style.insert(name, settled);
+            match settled.remove(&name).filter(|settled| settled.valid && settled.source.is_none()) {
+                Some(settled) => {
+                    style.insert(name, settled);
+                }
+                None => note_unsettled_color(style, &name),
             }
             self.styles.spend(filling.written + filling.seen - done);
         }
@@ -2684,7 +2706,7 @@ impl Seen {
             text: clean(&reader.out),
             hides_text: reader.hides_text,
             unchecked: reader.is_cut_short || reader.depends_on_the_reader || reader.styles.is_too_complex(),
-            colors_unchecked: reader.colors_unchecked,
+            colors_unchecked: reader.colors_unchecked || reader.styles.skips_colors(),
             omits_quotes: false,
         }
     }

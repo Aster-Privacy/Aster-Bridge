@@ -553,6 +553,7 @@ async fn a_slow_download_can_be_checked_by_a_read_only_app() {
 async fn a_sign_in_code_in_an_attached_email_is_hidden_too() {
     let mail = b"From: Shop <hi@shop.test>\r\nSubject: Your code\r\n\r\nUse 482913 to sign in";
     let office = office_with(&[file("fwd.eml", "message/rfc822", mail)]).await;
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.ok("read_attachment", json!({"message_id": "m1"})).await;
     blocks::set_hides_codes(&office.db, true).unwrap();
     let text = office.refused("read_attachment", json!({"message_id": "m1"})).await;

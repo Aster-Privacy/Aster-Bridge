@@ -1979,6 +1979,9 @@ fn colors_that_cannot_be_compared_are_reported() {
         "<p style='color:var(--ink)'>SEEN</p>",
         "<div style='background:linear-gradient(#000,#fff)'>SEEN</div>",
         "<p style='color:#fff;text-shadow:0 0 0 #fff'>SEEN</p>",
+        "<p style='color:#f0f0f0'>SEEN</p>",
+        "<style>@media screen and (max-width:9999px){p{color:#fff}}</style><p>SEEN</p>",
+        "<style>:is(:is(:is(:is(:is(:is(:is(:is(:is(.x))))))))){color:#fff}</style><p class=x>SEEN</p>",
     ] {
         let seen = Seen::of_html(html);
         assert_eq!(seen.text, "SEEN", "{html}");

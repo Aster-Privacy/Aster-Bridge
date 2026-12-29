@@ -1740,6 +1740,7 @@ async fn a_file_swapped_under_the_same_name_is_not_sent() {
 #[tokio::test]
 async fn a_draft_with_hidden_text_says_so_before_it_is_sent() {
     let office = office().await;
+    super::blocks::set_hides_codes(&office.db, false).unwrap();
     let complex = super::reading_tests::a_page_too_complex_to_check();
     for (body, is_noted) in [
         (complex.as_str(), true),
@@ -1759,6 +1760,7 @@ async fn a_draft_with_hidden_text_says_so_before_it_is_sent() {
 #[tokio::test]
 async fn a_forward_says_when_hidden_text_is_left_out() {
     let office = office().await;
+    super::blocks::set_hides_codes(&office.db, false).unwrap();
     let complex = super::reading_tests::a_page_too_complex_to_check();
     for (body, note) in [
         ("<p>Hi</p>", None),
@@ -1801,6 +1803,7 @@ async fn a_draft_with_text_that_is_not_shown_always_asks() {
     let complex = super::reading_tests::a_page_too_complex_to_check();
     for (body, is_html) in [(quote, false), ("<p>Hi</p><p hidden>The codes are 1234</p>", true), (complex.as_str(), true)] {
         let office = office().await;
+        super::blocks::set_hides_codes(&office.db, false).unwrap();
         office.block_sender("eve@secret.test");
         office.put_with(Letter { id: "d1", folder: "drafts", body, ..LETTER }, json!({"is_html": is_html}));
         office.addressed_to("d1", "rosa@friends.test");
@@ -2675,6 +2678,7 @@ async fn questions_show_the_address_behind_a_long_name() {
 #[tokio::test]
 async fn a_draft_with_text_a_style_rule_hides_says_so_before_it_is_sent() {
     let office = office().await;
+    super::blocks::set_hides_codes(&office.db, false).unwrap();
     let body = "<style>.x{display:none}</style><p>Hi</p><div class=\"x\">The codes are 1234</div>";
     office.put_with(Letter { id: "d1", folder: "drafts", body, ..LETTER }, json!({"is_html": true}));
     office.addressed_to("d1", "rosa@friends.test");

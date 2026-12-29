@@ -504,8 +504,9 @@ fn app_names_are_cleaned_and_kept_apart() {
 }
 
 #[test]
-fn nothing_is_hidden_by_default() {
+fn nothing_else_is_hidden_once_codes_are_shown() {
     let (_d, db) = open_db();
+    blocks::set_hides_codes(&db, false).unwrap();
     let a = app(&db, "Claude");
     text_mail(
         &db,

@@ -129,6 +129,8 @@ async fn an_account_without_rules_says_so() {
 #[tokio::test]
 async fn one_rule_comes_back_in_the_form_save_rule_takes() {
     let office = office_with_places().await;
+    office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.rule(
         "r1",
         "Invoices",
@@ -380,6 +382,7 @@ async fn replacing_what_a_rule_does_asks_first() {
 async fn new_conditions_replace_a_written_expression() {
     let office = office().await;
     office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.rule("r1", "Old", invoices(), marks_read());
     office.backend_rule_expression("subject:invoice");
     office
@@ -563,6 +566,8 @@ async fn deeply_nested_conditions_are_refused() {
 #[tokio::test]
 async fn a_problem_that_the_server_finds_is_passed_on() {
     let office = office().await;
+    office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.server_refuses(400, json!({"error": "conditions[0]: invalid regex"}));
     let args = json!({"name": "A", "conditions": invoices(), "actions": marks_read()});
     let text = office.refused("save_rule", args.clone()).await;

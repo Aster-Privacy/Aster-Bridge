@@ -24,6 +24,7 @@ pub(super) const WHITE: Rgb = [255, 255, 255];
 const LINK: Rgb = [0, 0, 238];
 const YELLOW: Rgb = [255, 255, 0];
 const CLOSEST: u8 = 12;
+const LEAST_CONTRAST: f64 = 1.5;
 
 const NAMED: &[(&str, Rgb)] = &[
     ("aliceblue", [240, 248, 255]),
@@ -67,6 +68,16 @@ impl Shade {
 
 pub(super) fn blends(one: Rgb, other: Rgb) -> bool {
     one.iter().zip(other).all(|(one, other)| one.abs_diff(other) <= CLOSEST)
+}
+
+pub(super) fn is_faint(one: Rgb, other: Rgb) -> bool {
+    let (one, other) = (brightness(one), brightness(other));
+    (one.max(other) + 0.05) / (one.min(other) + 0.05) < LEAST_CONTRAST
+}
+
+fn brightness(color: Rgb) -> f64 {
+    let [red, green, blue] = color.map(|channel| (f64::from(channel) / 255.0).powf(2.2));
+    0.2126 * red + 0.7152 * green + 0.0722 * blue
 }
 
 pub(super) fn hex(digits: &str) -> Option<Rgb> {

@@ -905,7 +905,7 @@ mod reader {
 
     #[test]
     fn an_answer_is_taken() {
-        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","unseen":"","left_out":false,"cut":false,"unchecked":false}}'"#;
+        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","unseen":"","left_out":false,"cut":false,"unchecked":false,"colors_unchecked":false}}'"#;
         assert_eq!(ask(answer, Duration::from_secs(10)).unwrap().text, "Hi");
         assert_eq!(ask(r#"printf '{"Err":"locked"}'"#, Duration::from_secs(10)), Err(Problem::Locked));
     }
@@ -1009,6 +1009,7 @@ async fn a_sign_in_code_in_a_document_is_hidden() {
         );
         for file in [document, file("fwd.eml", "message/rfc822", mail.as_bytes())] {
             let office = office_with(file).await;
+            blocks::set_hides_codes(&office.db, false).unwrap();
             office.ok("read_attachment", json!({"message_id": "m1"})).await;
             blocks::set_hides_codes(&office.db, true).unwrap();
             for tool in ["read_attachment", "save_attachment"] {
@@ -1068,6 +1069,7 @@ async fn left_out_text_is_checked_before_a_file_leaves() {
     for (hidden, hides_codes) in [(code, true), (sender, false)] {
         for file in files(hidden) {
             let office = office_with(file).await;
+            blocks::set_hides_codes(&office.db, false).unwrap();
             carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
             assert_eq!(office.sent().len(), 1);
             match hides_codes {
@@ -1192,6 +1194,7 @@ fn assert_kept(office: &Office, outcome: Result<String, String>, case: &str) {
 
 async fn assert_stays_when_not_checked(name: &str, data: &[u8]) {
     let office = office_with(file(name, "application/octet-stream", data)).await;
+    blocks::set_hides_codes(&office.db, false).unwrap();
     carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
     assert_eq!(office.sent().len(), 1);
     blocks::set_hides_codes(&office.db, true).unwrap();
@@ -1852,4 +1855,23 @@ fn white_pdf_text_on_a_plain_page_is_left_out() {
     let contents = reply("pdf", &pdf(&[&painted])).unwrap();
     assert_eq!(contents.text, "Page 1:\nReversed", "{contents:?}");
     assert!(contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn slide_colors_with_modifiers_are_not_compared() {
+    let fill = |color: &str| format!("<a:solidFill>{color}</a:solidFill>");
+    let shape = format!(
+        "<p:sp><p:spPr>{}</p:spPr><p:txBody><a:p><a:r><a:rPr>{}</a:rPr><a:t>Seen</a:t></a:r></a:p></p:txBody></p:sp>",
+        fill("<a:srgbClr val=\"000000\"><a:alpha val=\"0\"/></a:srgbClr>"),
+        fill("<a:srgbClr val=\"000000\"/>")
+    );
+    let contents = reply("pptx", &one_slide(&shape)).unwrap();
+    assert!(contents.text.contains("Seen") && contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn word_text_effect_colors_are_reported() {
+    let look = "<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"FFFFFF\"/></w14:solidFill></w14:textFill>";
+    let body = format!("<w:p><w:r><w:rPr>{look}</w:rPr><w:t>Words</w:t></w:r></w:p>");
+    assert!(reply("docx", &word(&body)).unwrap().colors_unchecked);
 }

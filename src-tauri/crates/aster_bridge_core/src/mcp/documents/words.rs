@@ -19,7 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashMap, HashSet};
 
-use super::super::colors::{blends, hex, Rgb, Shade, BLACK, WHITE};
+use super::super::colors::{blends, hex, is_faint, Rgb, Shade, BLACK, WHITE};
 use super::office::{hide_part, hide_piece, links, text_part, Flow, Link, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
@@ -149,6 +149,7 @@ impl Look {
         match tag.name.as_str() {
             "vanish" => self.is_hidden = Some(is_on(tag.value("val"))),
             "sz" => self.is_tiny = half_points(value(tag)).map(|size| size <= TINY_HALF_POINTS),
+            "textFill" => self.ink = Some(Shade::Unknown),
             "color" if tag.value("themeColor").is_some() => self.ink = Some(Shade::Unknown),
             "color" => {
                 self.ink = match value(tag) {
@@ -196,10 +197,10 @@ impl Styles {
                         style.based_on = Some(value(&tag).to_string());
                     }
                 }
-                "vanish" | "sz" | "color" | "highlight" | "shd" if xml.is_in(&["rPrDefault", "rPr"]) => {
+                "vanish" | "sz" | "color" | "highlight" | "shd" | "textFill" if xml.is_in(&["rPrDefault", "rPr"]) => {
                     styles.look.read(&tag)
                 }
-                "vanish" | "sz" | "color" | "highlight" | "shd" if xml.is_in(&["style", "rPr"]) => {
+                "vanish" | "sz" | "color" | "highlight" | "shd" | "textFill" if xml.is_in(&["style", "rPr"]) => {
                     if let Some(style) = styles.named.get_mut(&current) {
                         style.look.read(&tag);
                     }
@@ -267,7 +268,10 @@ impl Story<'_, '_> {
                 self.flow.output.colors_unchecked |= is_assumed;
                 !is_assumed
             }
-            (Shade::Known(_), Shade::Known(_)) => false,
+            (Shade::Known(ink), Shade::Known(ground)) => {
+                self.flow.output.colors_unchecked |= is_faint(ink, ground);
+                false
+            }
             _ => {
                 self.flow.output.colors_unchecked = true;
                 false
@@ -342,7 +346,7 @@ impl Story<'_, '_> {
                     *is_styled = true;
                 }
             }
-            "vanish" | "sz" | "color" | "highlight" | "shd" if self.xml.is_in(&["r", "rPr"]) => {
+            "vanish" | "sz" | "color" | "highlight" | "shd" | "textFill" if self.xml.is_in(&["r", "rPr"]) => {
                 if let Some(run) = self.runs.last_mut() {
                     run.look.read(tag);
                 }
