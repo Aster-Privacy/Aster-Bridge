@@ -1102,7 +1102,11 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
         tracing::warn!("the saved record of account keys was not removed: {}", e);
     }
     if let Some(session) = guard.session.clone() {
-        let user_id = session.read().await.user_id.to_string();
+        let user_id = {
+            let session = session.read().await;
+            aster_bridge_core::crypto::derived_key_cache::open(&session.vault_passphrase);
+            session.user_id.to_string()
+        };
         if let Err(e) = guard.db.record_cache_owner(&user_id) {
             tracing::warn!("could not record whose data is stored: {}", e);
         }

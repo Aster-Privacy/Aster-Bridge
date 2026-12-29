@@ -21,32 +21,28 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Mutex, MutexGuard};
 
-use sha2::{Digest, Sha256};
+use hmac::{Hmac, Mac};
+use rand_core::{OsRng, RngCore};
+use sha2::Sha256;
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
 const MAX_KEPT_KEYS: usize = 4096;
-const BINDING_DOMAIN: &[u8] = b"aster-bridge-derived-key";
+const SLOT_DOMAIN: &[u8] = b"aster-bridge-derived-key";
+const OPEN_DOMAIN: &[u8] = b"aster-bridge-derived-key-owner";
 
 static CACHE: Mutex<KeyCache> = Mutex::new(KeyCache::new(MAX_KEPT_KEYS));
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct Slot {
+struct Slot {
     salt: [u8; 16],
     binding: [u8; 32],
 }
 
-impl Slot {
-    pub(crate) fn new(salt: &[u8], owner: Option<Uuid>, passphrase: &[u8]) -> Option<Self> {
-        let mut hasher = Sha256::new();
-        hasher.update(BINDING_DOMAIN);
-        hasher.update(owner.unwrap_or_else(Uuid::nil).as_bytes());
-        hasher.update(passphrase);
-        Some(Self {
-            salt: salt.try_into().ok()?,
-            binding: hasher.finalize().into(),
-        })
-    }
+#[derive(Clone, Copy)]
+pub(crate) struct Ticket {
+    slot: Slot,
+    generation: u64,
 }
 
 struct Entry {
@@ -56,6 +52,8 @@ struct Entry {
 
 struct KeyCache {
     capacity: usize,
+    binding_key: Option<Zeroizing<[u8; 32]>>,
+    open_for: Option<[u8; 32]>,
     entries: Option<HashMap<Slot, Entry>>,
     order: BTreeMap<u64, Slot>,
     clock: u64,
@@ -66,6 +64,8 @@ impl KeyCache {
     const fn new(capacity: usize) -> Self {
         Self {
             capacity,
+            binding_key: None,
+            open_for: None,
             entries: None,
             order: BTreeMap::new(),
             clock: 0,
@@ -73,23 +73,61 @@ impl KeyCache {
         }
     }
 
-    fn get(&mut self, slot: &Slot) -> Option<Zeroizing<[u8; 32]>> {
-        let entry = self.entries.as_mut()?.get_mut(slot)?;
+    fn bind(&mut self, domain: &[u8], account: Uuid, passphrase: &[u8]) -> Option<[u8; 32]> {
+        let binding_key = self.binding_key.get_or_insert_with(|| {
+            let mut fresh = Zeroizing::new([0u8; 32]);
+            OsRng.fill_bytes(fresh.as_mut_slice());
+            fresh
+        });
+        let mut mac = Hmac::<Sha256>::new_from_slice(binding_key.as_slice()).ok()?;
+        mac.update(domain);
+        mac.update(account.as_bytes());
+        mac.update(passphrase);
+        Some(mac.finalize().into_bytes().into())
+    }
+
+    fn is_open_for(&mut self, passphrase: &[u8]) -> bool {
+        self.open_for.is_some() && self.bind(OPEN_DOMAIN, Uuid::nil(), passphrase) == self.open_for
+    }
+
+    fn open(&mut self, passphrase: &[u8]) {
+        if !self.is_open_for(passphrase) {
+            self.clear();
+            self.open_for = self.bind(OPEN_DOMAIN, Uuid::nil(), passphrase);
+        }
+    }
+
+    fn ticket(&mut self, salt: &[u8], owner: Option<Uuid>, passphrase: &[u8]) -> Option<Ticket> {
+        if !self.is_open_for(passphrase) {
+            return None;
+        }
+        let slot = Slot {
+            salt: salt.try_into().ok()?,
+            binding: self.bind(SLOT_DOMAIN, owner.unwrap_or_else(Uuid::nil), passphrase)?,
+        };
+        Some(Ticket {
+            slot,
+            generation: self.generation,
+        })
+    }
+
+    fn get(&mut self, ticket: &Ticket) -> Option<Zeroizing<[u8; 32]>> {
+        let entry = self.entries.as_mut()?.get_mut(&ticket.slot)?;
         let mut key = Zeroizing::new([0u8; 32]);
         key.copy_from_slice(&entry.key);
         self.clock += 1;
         self.order.remove(&entry.used);
         entry.used = self.clock;
-        self.order.insert(self.clock, *slot);
+        self.order.insert(self.clock, ticket.slot);
         Some(key)
     }
 
-    fn insert(&mut self, slot: Slot, key: &[u8; 32], generation: u64) {
-        if generation != self.generation || self.capacity == 0 {
+    fn insert(&mut self, ticket: Ticket, key: &[u8; 32]) {
+        if ticket.generation != self.generation || self.capacity == 0 {
             return;
         }
         let entries = self.entries.get_or_insert_with(HashMap::new);
-        if let Some(previous) = entries.remove(&slot) {
+        if let Some(previous) = entries.remove(&ticket.slot) {
             self.order.remove(&previous.used);
         }
         while entries.len() >= self.capacity {
@@ -99,9 +137,9 @@ impl KeyCache {
             entries.remove(&oldest);
         }
         self.clock += 1;
-        self.order.insert(self.clock, slot);
+        self.order.insert(self.clock, ticket.slot);
         entries.insert(
-            slot,
+            ticket.slot,
             Entry {
                 key: Zeroizing::new(key.to_vec()),
                 used: self.clock,
@@ -111,6 +149,8 @@ impl KeyCache {
 
     fn clear(&mut self) {
         self.generation += 1;
+        self.binding_key = None;
+        self.open_for = None;
         self.entries = None;
         self.order.clear();
     }
@@ -124,13 +164,30 @@ fn cache() -> MutexGuard<'static, KeyCache> {
     CACHE.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
-pub(crate) fn lookup(slot: &Slot) -> (Option<Zeroizing<[u8; 32]>>, u64) {
+pub(crate) fn lookup(
+    salt: &[u8],
+    owner: Option<Uuid>,
+    passphrase: &[u8],
+) -> (Option<Zeroizing<[u8; 32]>>, Option<Ticket>) {
     let mut cache = cache();
-    (cache.get(slot), cache.generation)
+    let ticket = cache.ticket(salt, owner, passphrase);
+    let kept = ticket.as_ref().and_then(|ticket| cache.get(ticket));
+    (kept, ticket)
 }
 
-pub(crate) fn keep(slot: Slot, key: &[u8; 32], generation: u64) {
-    cache().insert(slot, key, generation);
+pub(crate) fn keep(ticket: Ticket, key: &[u8; 32]) {
+    cache().insert(ticket, key);
+}
+
+pub fn open(passphrase: &[u8]) {
+    cache().open(passphrase);
+}
+
+pub(crate) fn close_for(passphrase: &[u8]) {
+    let mut cache = cache();
+    if cache.is_open_for(passphrase) {
+        cache.clear();
+    }
 }
 
 pub fn clear() {
@@ -145,42 +202,80 @@ pub fn kept_keys() -> usize {
 mod tests {
     use super::*;
 
-    fn slot(salt: u8, passphrase: &[u8]) -> Slot {
-        Slot::new(&[salt; 16], None, passphrase).unwrap()
+    fn opened(capacity: usize) -> KeyCache {
+        let mut cache = KeyCache::new(capacity);
+        cache.open(b"p");
+        cache
+    }
+
+    fn ticket(cache: &mut KeyCache, salt: u8) -> Ticket {
+        cache.ticket(&[salt; 16], None, b"p").unwrap()
+    }
+
+    fn put(cache: &mut KeyCache, salt: u8) {
+        let ticket = ticket(cache, salt);
+        cache.insert(ticket, &[salt; 32]);
+    }
+
+    fn holds(cache: &mut KeyCache, salt: u8) -> bool {
+        let ticket = ticket(cache, salt);
+        cache.get(&ticket).is_some()
     }
 
     #[test]
     fn a_kept_key_is_returned_only_for_its_salt_passphrase_and_account() {
-        let mut cache = KeyCache::new(8);
-        cache.insert(slot(1, b"one"), &[7; 32], 0);
+        let mut cache = opened(8);
+        put(&mut cache, 1);
 
-        assert_eq!(*cache.get(&slot(1, b"one")).unwrap(), [7; 32]);
-        assert!(cache.get(&slot(2, b"one")).is_none());
-        assert!(cache.get(&slot(1, b"two")).is_none());
-        let account = Slot::new(&[1; 16], Some(Uuid::from_bytes([3; 16])), b"one").unwrap();
+        assert!(holds(&mut cache, 1));
+        assert!(!holds(&mut cache, 2));
+        assert!(cache.ticket(&[1; 16], None, b"other").is_none());
+        let account = cache.ticket(&[1; 16], Some(Uuid::from_bytes([3; 16])), b"p").unwrap();
         assert!(cache.get(&account).is_none());
     }
 
     #[test]
     fn the_key_used_longest_ago_leaves_first() {
-        let mut cache = KeyCache::new(2);
-        cache.insert(slot(1, b"p"), &[1; 32], 0);
-        cache.insert(slot(2, b"p"), &[2; 32], 0);
-        assert!(cache.get(&slot(1, b"p")).is_some());
-        cache.insert(slot(3, b"p"), &[3; 32], 0);
+        let mut cache = opened(2);
+        put(&mut cache, 1);
+        put(&mut cache, 2);
+        assert!(holds(&mut cache, 1));
+        put(&mut cache, 3);
 
         assert_eq!(cache.len(), 2);
-        assert!(cache.get(&slot(1, b"p")).is_some());
-        assert!(cache.get(&slot(2, b"p")).is_none());
-        assert!(cache.get(&slot(3, b"p")).is_some());
+        assert!(holds(&mut cache, 1));
+        assert!(!holds(&mut cache, 2));
+        assert!(holds(&mut cache, 3));
     }
 
     #[test]
     fn a_key_derived_before_a_clear_is_not_kept() {
-        let mut cache = KeyCache::new(2);
-        let before = cache.generation;
+        let mut cache = opened(2);
+        let before = ticket(&mut cache, 1);
         cache.clear();
-        cache.insert(slot(1, b"p"), &[1; 32], before);
+        cache.open(b"p");
+        cache.insert(before, &[1; 32]);
         assert_eq!(cache.len(), 0);
+    }
+
+    #[test]
+    fn a_clear_changes_how_the_passphrase_is_bound() {
+        let mut cache = opened(2);
+        let before = ticket(&mut cache, 1).slot.binding;
+        cache.clear();
+        assert!(cache.ticket(&[1; 16], None, b"p").is_none());
+        cache.open(b"p");
+        assert_ne!(ticket(&mut cache, 1).slot.binding, before);
+    }
+
+    #[test]
+    fn opening_for_another_passphrase_drops_what_was_kept() {
+        let mut cache = opened(2);
+        put(&mut cache, 1);
+        cache.open(b"p");
+        assert_eq!(cache.len(), 1);
+        cache.open(b"other");
+        assert_eq!(cache.len(), 0);
+        assert!(cache.ticket(&[1; 16], None, b"p").is_none());
     }
 }

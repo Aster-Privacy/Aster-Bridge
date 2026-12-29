@@ -36,6 +36,12 @@ fn empty_cache() -> MutexGuard<'static, ()> {
     turn
 }
 
+fn signed_in() -> Session {
+    let session = session();
+    session.use_only_its_storage_keys();
+    session
+}
+
 fn read(data: &str, passphrase: &[u8]) -> Option<String> {
     decrypt_envelope(data, Some(&pbkdf2_envelope_nonce_marker()), passphrase, None, &[]).ok()
 }
@@ -65,6 +71,7 @@ fn session() -> Session {
 #[test]
 fn a_second_read_reuses_the_derived_key() {
     let _turn = empty_cache();
+    let _live = signed_in();
     let data = encrypt_pbkdf2_envelope("body", b"vault-pass").unwrap();
     assert_eq!(kept_keys(), 0);
 
@@ -86,6 +93,7 @@ fn a_second_read_reuses_the_derived_key() {
 #[test]
 fn another_passphrase_never_reuses_a_kept_key() {
     let _turn = empty_cache();
+    let _live = signed_in();
     let data = encrypt_pbkdf2_envelope("body", b"vault-pass").unwrap();
     assert!(read(&data, b"vault-pass").is_some());
 
@@ -96,6 +104,7 @@ fn another_passphrase_never_reuses_a_kept_key() {
 #[test]
 fn signing_out_or_changing_account_forgets_the_derived_keys() {
     let _turn = empty_cache();
+    let _live = signed_in();
     let data = encrypt_pbkdf2_envelope("body", b"vault-pass").unwrap();
     assert!(read(&data, b"vault-pass").is_some());
     assert_eq!(kept_keys(), 1);
@@ -107,11 +116,26 @@ fn signing_out_or_changing_account_forgets_the_derived_keys() {
 #[test]
 fn ending_a_session_after_a_password_change_forgets_the_derived_keys() {
     let _turn = empty_cache();
-    let before_change = session();
+    let before_change = signed_in();
     let data = encrypt_pbkdf2_envelope("body", &before_change.vault_passphrase).unwrap();
     assert!(read(&data, &before_change.vault_passphrase).is_some());
     assert_eq!(kept_keys(), 1);
 
     drop(before_change);
+    assert_eq!(kept_keys(), 0);
+}
+
+#[test]
+fn a_batch_still_running_after_sign_out_keeps_no_keys() {
+    let _turn = empty_cache();
+    let _live = signed_in();
+    let first = encrypt_pbkdf2_envelope("first", b"vault-pass").unwrap();
+    let second = encrypt_pbkdf2_envelope("second", b"vault-pass").unwrap();
+    assert_eq!(read(&first, b"vault-pass").as_deref(), Some("first"));
+    assert_eq!(kept_keys(), 1);
+
+    forget_storage_envelope_keys();
+
+    assert_eq!(read(&second, b"vault-pass").as_deref(), Some("second"));
     assert_eq!(kept_keys(), 0);
 }

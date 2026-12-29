@@ -438,9 +438,7 @@ pub(crate) fn decrypt_pbkdf2_envelope(encrypted_data_b64: &str, passphrase: &[u8
     let ciphertext = &data[SALT_LEN + NONCE_LEN..];
 
     let owner = crate::crypto::login_salt_guard::current_owner();
-    let slot = derived_key_cache::Slot::new(salt, owner, passphrase)
-        .ok_or_else(|| BridgeError::Crypto("envelope too short".to_string()))?;
-    let (kept, generation) = derived_key_cache::lookup(&slot);
+    let (kept, ticket) = derived_key_cache::lookup(salt, owner, passphrase);
     let was_kept = kept.is_some();
     let key = kept.unwrap_or_else(|| {
         let mut key = Zeroizing::new([0u8; 32]);
@@ -455,8 +453,8 @@ pub(crate) fn decrypt_pbkdf2_envelope(encrypted_data_b64: &str, passphrase: &[u8
     let plaintext = cipher
         .decrypt(nonce, ciphertext)
         .map_err(|_| BridgeError::Crypto("PBKDF2 envelope decrypt failed".to_string()))?;
-    if !was_kept {
-        derived_key_cache::keep(slot, &key, generation);
+    if let (false, Some(ticket)) = (was_kept, ticket) {
+        derived_key_cache::keep(ticket, &key);
     }
 
     String::from_utf8(plaintext)

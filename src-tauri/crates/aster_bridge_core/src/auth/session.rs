@@ -100,6 +100,7 @@ impl Session {
         crate::crypto::envelope::forget_storage_envelope_keys();
         crate::crypto::envelope::remember_storage_envelope_keys(data_kek, &self.ratchet_recovery.storage_keys);
         crate::crypto::envelope_v2::begin_envelope_v2_unlock(data_kek);
+        crate::crypto::derived_key_cache::open(&self.vault_passphrase);
     }
 
     // Returns the identity whose address matches `address` (case-insensitive),
@@ -144,7 +145,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
-        crate::crypto::derived_key_cache::clear();
+        crate::crypto::derived_key_cache::close_for(&self.vault_passphrase);
         self.vault_passphrase.zeroize();
         if let Some(ref mut k) = self.identity_key {
             k.zeroize();
@@ -1094,6 +1095,7 @@ async fn sign_in_with_passphrase(
         .await
         .unwrap_or(None);
 
+    crate::crypto::derived_key_cache::open(&passphrase);
     Ok(Session {
         user_id: login_resp.user_id,
         username: login_resp.username,
@@ -1458,6 +1460,7 @@ pub async fn first_time_setup(
                 crate::crypto::envelope_v2::begin_envelope_v2_unlock(
                     data_kek.as_deref().map(|k| k.as_str()),
                 );
+                crate::crypto::derived_key_cache::open(&passphrase);
                 return Ok(Session {
                     user_id: login_resp.user_id,
                     username: login_resp.username,
