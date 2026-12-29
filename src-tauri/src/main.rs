@@ -1094,6 +1094,7 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
     guard.stop_runtime_and_wait(runtime::StopReason::UserRequested).await;
     aster_bridge_core::crypto::own_address::clear_all_learned();
     aster_bridge_core::crypto::sender_key_directory::invalidate_all();
+    aster_bridge_core::crypto::derived_key_cache::clear();
     guard.db.clear_all_user_data().map_err(|e| e.to_string())?;
     forget_ai_app_keys(&guard.config.data_dir);
     guard.db.forget_openings().map_err(|e| e.to_string())?;

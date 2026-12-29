@@ -24,6 +24,7 @@ pub mod address_identity;
 pub mod alias;
 pub mod attachment;
 pub mod contacts;
+pub mod derived_key_cache;
 pub mod draft;
 pub mod envelope;
 pub mod envelope_capability;

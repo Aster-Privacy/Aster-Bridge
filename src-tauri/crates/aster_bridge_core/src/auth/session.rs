@@ -144,6 +144,7 @@ impl Session {
 
 impl Drop for Session {
     fn drop(&mut self) {
+        crate::crypto::derived_key_cache::clear();
         self.vault_passphrase.zeroize();
         if let Some(ref mut k) = self.identity_key {
             k.zeroize();
