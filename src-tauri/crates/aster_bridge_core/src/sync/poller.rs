@@ -3205,25 +3205,31 @@ async fn try_escrow(
     Some((plaintext, true, false))
 }
 
-async fn confirmed_copy(
+async fn bound_copy_verdict(
     ctx: &InternalDecryptContext<'_>,
-    item_id: &str,
-    entry: &serde_json::Value,
+    dedupe_key: &str,
     sender: &str,
     conversation_ids: &[String],
-    plaintext: &str,
-) -> Option<bool> {
-    if ctx.escrow_keys.is_empty() || ctx.account_id.is_empty() {
+    opened_text: &str,
+) -> Option<(bool, bool)> {
+    if ctx.escrow_keys.is_empty() {
         return None;
     }
-    let dedupe_key = crate::crypto::ratchet_recovery::escrow_dedupe_key(item_id, entry)?;
-    let BoundEscrowLookup::Opened(bound) = try_bound_escrow(ctx, &dedupe_key).await else {
+    use sha2::Digest;
+    let item = dedupe_key.split(':').next()?;
+    if ctx.account_id.is_empty() || !crate::crypto::ratchet_recovery::valid_escrow_message_id(item) {
+        return None;
+    }
+    let BoundEscrowLookup::Opened(bound) = try_bound_escrow(ctx, dedupe_key).await else {
         return None;
     };
-    if bound.unconfirmed() || bound.plaintext != plaintext || !bound.matches(sender, conversation_ids) {
+    if !bound.matches(sender, conversation_ids) {
+        tracing::warn!("ratchet escrow entry belongs to another conversation; ignored");
         return None;
     }
-    Some(bound.exempts_floor())
+    let digest: [u8; 32] = sha2::Sha256::digest(item.as_bytes()).into();
+    ctx.db.remember_bound_copy(ctx.account_id, &digest).ok()?;
+    (bound.plaintext == opened_text).then(|| (bound.unconfirmed(), bound.exempts_floor()))
 }
 
 fn escrow_conversations(our_email: &str, attempt_address: &str, sender_email: &str) -> Vec<String> {
@@ -3949,14 +3955,26 @@ async fn try_decrypt_internal_mail(
                     failed_steps.push("recovery_copy_history");
                     continue;
                 }
-                let conversations = escrow_conversations(ctx.our_email, &attempt.address, &sender_email);
-                let confirmed =
-                    confirmed_copy(ctx, &item.id, attempt.data, &sender_email, &conversations, &plaintext).await;
+                let verdict = match crate::crypto::ratchet_recovery::escrow_dedupe_key(&item.id, attempt.data) {
+                    Some(dedupe_key) => {
+                        let conversations = escrow_conversations(ctx.our_email, &attempt.address, &sender_email);
+                        bound_copy_verdict(ctx, &dedupe_key, &sender_email, &conversations, &plaintext).await
+                    }
+                    None => None,
+                };
                 opened = Some(plaintext);
                 opened_uncommitted = uncommitted;
-                sender_unverified = confirmed.is_none();
-                opened_with_account_keys =
-                    confirmed != Some(true) && (account_keys || derived_for_primary(ctx, &attempt.address));
+                match verdict {
+                    Some((unverified, escrow_bound)) => {
+                        sender_unverified = unverified;
+                        opened_unbound_escrow = !escrow_bound;
+                    }
+                    None => {
+                        sender_unverified = true;
+                        opened_with_account_keys =
+                            account_keys || derived_for_primary(ctx, &attempt.address);
+                    }
+                }
                 break;
             }
             failed_steps.push("recovery_lane");

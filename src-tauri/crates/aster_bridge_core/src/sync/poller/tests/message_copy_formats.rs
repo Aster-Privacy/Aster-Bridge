@@ -227,6 +227,17 @@ fn material(owner: &Party) -> RecoveryMaterial {
 }
 
 async fn server(owner: &Party, rows: Vec<Value>, item: &MailItem, failures: usize) -> (ApiClient, Arc<AtomicUsize>) {
+    escrow_server(owner, rows, item, failures, Default::default(), false).await
+}
+
+async fn escrow_server(
+    owner: &Party,
+    rows: Vec<Value>,
+    item: &MailItem,
+    failures: usize,
+    escrow: std::collections::HashMap<String, Value>,
+    escrow_down: bool,
+) -> (ApiClient, Arc<AtomicUsize>) {
     use axum::extract::Query;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -255,6 +266,19 @@ async fn server(owner: &Party, rows: Vec<Value>, item: &MailItem, failures: usiz
                         StatusCode::SERVICE_UNAVAILABLE.into_response()
                     } else {
                         Json(json!({ "keys": keys })).into_response()
+                    }
+                }
+            }),
+        )
+        .route(
+            "/crypto/v1/ratchet/plaintext/:key",
+            get(move |axum::extract::Path(key): axum::extract::Path<String>| {
+                let entry = escrow.get(&key).cloned();
+                async move {
+                    match entry {
+                        _ if escrow_down => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                        Some(entry) => Json(entry).into_response(),
+                        None => StatusCode::NOT_FOUND.into_response(),
                     }
                 }
             }),
@@ -445,4 +469,107 @@ async fn copies_that_disagree_stay_sealed() {
     let (recovery, inbound_keys) = (material(&owner), [inbound_candidate(&inbound)]);
 
     assert!(try_decrypt_internal_mail(&item, &context(&client, &db, &recovery, &inbound_keys)).await.is_none());
+}
+
+const ESCROW_KEY: [u8; 32] = [12u8; 32];
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Stored {
+    Confirmed,
+    OtherText,
+    Unconfirmed,
+    Unbound,
+    Absent,
+    Down,
+}
+
+fn escrow_entry(row_key: &str, aad_prefix: &[u8], dedupe_key: &str, payload: &str) -> (String, Value) {
+    let nonce = [4u8; 12];
+    let mut aad = aad_prefix.to_vec();
+    aad.extend_from_slice(dedupe_key.as_bytes());
+    let sealed = seal(&ESCROW_KEY, &nonce, payload.as_bytes(), &aad);
+    let entry = json!({
+        "message_id": row_key,
+        "encrypted_plaintext": STANDARD.encode(sealed),
+        "plaintext_nonce": STANDARD.encode(nonce),
+    });
+    (row_key.to_string(), entry)
+}
+
+fn escrow_entries(state: Stored, item_id: &str, entry: &Value, text: &str) -> std::collections::HashMap<String, Value> {
+    let dedupe_key = crate::crypto::ratchet_recovery::escrow_dedupe_key(item_id, entry).unwrap();
+    let mut header = json!({
+        "s": SENDER,
+        "c": crate::crypto::ratchet_recovery::conversation_id(OWNER, SENDER),
+    });
+    if state == Stored::Unconfirmed {
+        header["u"] = json!(1);
+    }
+    let stored = if state == Stored::OtherText { "another body" } else { text };
+    let bound = escrow_entry(
+        &format!("v3:{dedupe_key}"),
+        b"aster.escrow.v3\0",
+        &dedupe_key,
+        &format!("{header}\n{stored}"),
+    );
+    match state {
+        Stored::Confirmed | Stored::OtherText | Stored::Unconfirmed | Stored::Down => [bound].into(),
+        Stored::Unbound => [escrow_entry(&dedupe_key, b"aster.escrow.v2\0", &dedupe_key, text)].into(),
+        Stored::Absent => Default::default(),
+    }
+}
+
+async fn open_beside_escrow(keyed: bool, state: Stored, claimed_elsewhere: bool) -> Option<(String, bool)> {
+    let (sender, owner) = (party(0x11), party(0x12));
+    let (entry, rows) = if keyed {
+        let (entry, row) = keyed_copy(&sender, &owner, "lane body");
+        (entry, vec![row])
+    } else {
+        let message_key = [5u8; 32];
+        let mut entry = recipient_entry(&message_key, "lane body");
+        entry["recovery"] = proof_lane(&sender, &owner, &entry, &message_key, true);
+        (entry, Vec::new())
+    };
+    let escrow = escrow_entries(state, "copy-item", &entry, "lane body");
+    let (item, inbound) = message(&sender, entry.clone());
+    let (client, _) = escrow_server(&owner, rows, &item, 0, escrow, state == Stored::Down).await;
+    let (_dir, db) = temp_db();
+    if claimed_elsewhere {
+        let key = recovery_copy_key(&entry).unwrap();
+        assert!(db.claim_recovery_copy("account-1", &key, "first-item").unwrap());
+    }
+    let (recovery, inbound_keys) = (material(&owner), [inbound_candidate(&inbound)]);
+    let escrow_keys = [Zeroizing::new(ESCROW_KEY)];
+    let ctx = InternalDecryptContext {
+        escrow_keys: &escrow_keys,
+        ..context(&client, &db, &recovery, &inbound_keys)
+    };
+    try_decrypt_internal_mail(&item, &ctx)
+        .await
+        .map(|bundle| (bundle.body, bundle.sender_unverified))
+}
+
+#[tokio::test]
+async fn a_confirmed_copy_with_the_same_text_keeps_no_notice() {
+    for keyed in [true, false] {
+        let opened = open_beside_escrow(keyed, Stored::Confirmed, false).await;
+        assert_eq!(opened, Some(("lane body".to_string(), false)), "keyed {keyed}");
+    }
+}
+
+#[tokio::test]
+async fn other_escrow_states_leave_the_opened_text_flagged() {
+    for keyed in [true, false] {
+        for state in [Stored::OtherText, Stored::Unconfirmed, Stored::Unbound, Stored::Absent, Stored::Down] {
+            let opened = open_beside_escrow(keyed, state, false).await;
+            assert_eq!(opened, Some(("lane body".to_string(), true)), "keyed {keyed} {state:?}");
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copy_already_read_under_another_message_stays_sealed() {
+    for keyed in [true, false] {
+        assert_eq!(open_beside_escrow(keyed, Stored::Confirmed, true).await, None, "keyed {keyed}");
+    }
 }
