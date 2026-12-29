@@ -46,6 +46,7 @@ pub struct ContactEntry {
     pub etag: String,
     pub vcard: String,
     pub(crate) payload: Value,
+    pub(crate) revision: Option<i64>,
 }
 
 struct CachedListing {
@@ -179,6 +180,7 @@ fn decode_record_for(
 
     let vcard = super::vcard::contact_to_vcard(&uid, &payload, &record.updated_at);
     Ok(ContactEntry {
+        revision: record.revision,
         binding,
         uid,
         contact_id: record.id.clone(),
@@ -462,6 +464,7 @@ impl ContactsStore {
                         &token,
                         &entry.contact_id,
                         &UpdateContactRequest {
+                            expected_revision: entry.revision,
                             encrypted_data: sealed.encrypted_data,
                             data_nonce: sealed.data_nonce,
                             integrity_hash: sealed.integrity_hash,
@@ -497,6 +500,10 @@ impl ContactsStore {
             Err(e) => {
                 if matches!(&e, BridgeError::Api(message) if message.starts_with("409")) {
                     self.vault.mark_stale().await;
+                    if existing.is_some() {
+                        self.invalidate().await;
+                        return Ok(PutOutcome::PreconditionFailed);
+                    }
                 }
                 return Err(e);
             }
@@ -589,6 +596,7 @@ mod tests {
 
     fn entry(uid: &str, vcard: &str) -> ContactEntry {
         ContactEntry {
+            revision: None,
             binding: Vec::new(),
             uid: uid.to_string(),
             contact_id: uid.to_string(),
@@ -668,6 +676,7 @@ mod tests {
             data_nonce: sealed.data_nonce,
             integrity_hash: Some(sealed.integrity_hash),
             data_version: Some(CONTACT_DATA_VERSION),
+            revision: None,
             created_at: "2026-01-01T00:00:00Z".to_string(),
             updated_at: "2026-01-01T00:00:00Z".to_string(),
         }
@@ -995,21 +1004,23 @@ END:VCARD
         assert!(saved.get("pronouns").is_none());
     }
 
-    async fn edited_after(payload: Value, edit: impl Fn(String) -> String) -> Value {
-        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
+    type Row = Arc<std::sync::Mutex<Value>>;
+
+    async fn revisioned_server(payload: Value) -> (ContactsStore, Row, ContactsKeys) {
         use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, FakeServer};
         use axum::routing::get;
 
         let raw_key = [3u8; 32];
         let keys = ContactsKeys::from_raw(&raw_key);
         let sealed = keys.encrypt_data(&payload).unwrap();
-        let row = Arc::new(std::sync::Mutex::new(serde_json::json!({
+        let row: Row = Arc::new(std::sync::Mutex::new(serde_json::json!({
             "id": "c1",
             "contact_token": "token",
             "encrypted_data": sealed.encrypted_data,
             "data_nonce": sealed.data_nonce,
             "integrity_hash": sealed.integrity_hash,
             "data_version": CONTACT_DATA_VERSION,
+            "revision": 1,
             "created_at": "2026-11-06T00:00:00Z",
             "updated_at": "2026-11-06T00:00:00Z",
         })));
@@ -1036,10 +1047,19 @@ END:VCARD
                     let row = put_row.clone();
                     async move {
                         let mut row = row.lock().unwrap();
+                        let revision = row["revision"].as_i64().unwrap();
+                        if body["expected_revision"].as_i64().is_some_and(|expected| expected != revision) {
+                            let conflict = serde_json::json!({
+                                "error": "This contact changed on another device.",
+                                "code": "CONTACT_REVISION_CONFLICT",
+                            });
+                            return (axum::http::StatusCode::CONFLICT, axum::Json(conflict));
+                        }
                         for field in ["encrypted_data", "data_nonce", "integrity_hash"] {
                             row[field] = body[field].clone();
                         }
-                        axum::Json(serde_json::json!({ "success": true }))
+                        row["revision"] = Value::from(revision + 1);
+                        (axum::http::StatusCode::OK, axum::Json(serde_json::json!({ "success": true })))
                     }
                 }),
             );
@@ -1048,17 +1068,56 @@ END:VCARD
             Arc::new(ApiClient::new_with_base_url(&base)),
             Arc::new(RwLock::new(session_with(Some(raw_key), None))),
         );
+        (store, row, keys)
+    }
 
-        let card = store.get("c1").await.unwrap().unwrap().vcard;
-        let outcome = store.put("c1", &edit(card), &Preconditions::default()).await.unwrap();
-        assert!(matches!(outcome, PutOutcome::Stored(_, false)));
-
+    fn opened(keys: &ContactsKeys, row: &Row) -> Value {
         let row = row.lock().unwrap().clone();
         keys.decrypt_data(
             row["encrypted_data"].as_str().unwrap(),
             row["data_nonce"].as_str().unwrap(),
         )
         .unwrap()
+    }
+
+    async fn edited_after(payload: Value, edit: impl Fn(String) -> String) -> Value {
+        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
+        let (store, row, keys) = revisioned_server(payload).await;
+
+        let card = store.get("c1").await.unwrap().unwrap().vcard;
+        let outcome = store.put("c1", &edit(card), &Preconditions::default()).await.unwrap();
+        assert!(matches!(outcome, PutOutcome::Stored(_, false)));
+
+        opened(&keys, &row)
+    }
+
+    #[tokio::test]
+    async fn a_save_over_a_newer_server_copy_is_refused_then_merges() {
+        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
+        let (store, row, keys) = revisioned_server(full_contact()).await;
+        let card = store.get("c1").await.unwrap().unwrap().vcard;
+
+        let mut newer = full_contact();
+        newer["relationship"] = Value::from("friend");
+        let sealed = keys.encrypt_data(&newer).unwrap();
+        {
+            let mut row = row.lock().unwrap();
+            row["encrypted_data"] = Value::from(sealed.encrypted_data);
+            row["data_nonce"] = Value::from(sealed.data_nonce);
+            row["integrity_hash"] = Value::from(sealed.integrity_hash);
+            row["revision"] = Value::from(2);
+        }
+
+        let edited = card.replace("ORG:Acme", "ORG:Initech");
+        let outcome = store.put("c1", &edited, &Preconditions::default()).await.unwrap();
+        assert!(matches!(outcome, PutOutcome::PreconditionFailed));
+        assert_eq!(opened(&keys, &row), newer);
+
+        let outcome = store.put("c1", &edited, &Preconditions::default()).await.unwrap();
+        assert!(matches!(outcome, PutOutcome::Stored(_, false)));
+        let saved = opened(&keys, &row);
+        assert_eq!(saved["relationship"], Value::from("friend"));
+        assert_eq!(saved["company"], Value::from("Initech"));
     }
 
     fn full_contact() -> Value {
