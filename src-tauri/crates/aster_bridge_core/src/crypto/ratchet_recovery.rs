@@ -838,6 +838,7 @@ pub struct SubjectBundle {
     pub body: String,
     pub sender_unverified: bool,
     pub sender_held: bool,
+    pub sender_recheck_due: bool,
     pub attachment_manifest: Option<Vec<Value>>,
     pub details: Option<SealedMessageDetails>,
 }
@@ -864,6 +865,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
             body,
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: bundle_payload(decrypted).map(|_| vec![Value::Null]),
             details: None,
         };
@@ -873,6 +875,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
         body,
         sender_unverified: false,
         sender_held: false,
+        sender_recheck_due: false,
         attachment_manifest,
         details,
     }

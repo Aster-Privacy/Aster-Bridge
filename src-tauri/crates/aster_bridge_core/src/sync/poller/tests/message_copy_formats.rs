@@ -211,8 +211,10 @@ fn message(sender: &Party, entry: Value) -> (MailItem, p256::SecretKey) {
         "recipients": {OWNER: entry},
     });
     let envelope = json!({"from": SENDER, "subject": "s", "body_text": ratchet.to_string()});
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    let id = format!("copy-item-{}", NEXT.fetch_add(1, Ordering::SeqCst));
     let inbound = party(0x25).secret;
-    (inbound_item("copy-item", &envelope, &inbound), inbound)
+    (inbound_item(&id, &envelope, &inbound), inbound)
 }
 
 fn material(owner: &Party) -> RecoveryMaterial {
@@ -226,8 +228,10 @@ fn material(owner: &Party) -> RecoveryMaterial {
     recovery
 }
 
+type Shelf = Arc<std::sync::Mutex<(std::collections::HashMap<String, Value>, bool)>>;
+
 async fn server(owner: &Party, rows: Vec<Value>, item: &MailItem, failures: usize) -> (ApiClient, Arc<AtomicUsize>) {
-    escrow_server(owner, rows, item, failures, Default::default(), false).await
+    escrow_server(owner, rows, item, failures, Default::default()).await
 }
 
 async fn escrow_server(
@@ -235,8 +239,7 @@ async fn escrow_server(
     rows: Vec<Value>,
     item: &MailItem,
     failures: usize,
-    escrow: std::collections::HashMap<String, Value>,
-    escrow_down: bool,
+    shelf: Shelf,
 ) -> (ApiClient, Arc<AtomicUsize>) {
     use axum::extract::Query;
     use axum::http::StatusCode;
@@ -273,7 +276,10 @@ async fn escrow_server(
         .route(
             "/crypto/v1/ratchet/plaintext/:key",
             get(move |axum::extract::Path(key): axum::extract::Path<String>| {
-                let entry = escrow.get(&key).cloned();
+                let (entry, escrow_down) = {
+                    let shelf = shelf.lock().unwrap();
+                    (shelf.0.get(&key).cloned(), shelf.1)
+                };
                 async move {
                     match entry {
                         _ if escrow_down => StatusCode::SERVICE_UNAVAILABLE.into_response(),
@@ -530,9 +536,10 @@ async fn open_beside_escrow(keyed: bool, state: Stored, claimed_elsewhere: bool)
         entry["recovery"] = proof_lane(&sender, &owner, &entry, &message_key, true);
         (entry, Vec::new())
     };
-    let escrow = escrow_entries(state, "copy-item", &entry, "lane body");
     let (item, inbound) = message(&sender, entry.clone());
-    let (client, _) = escrow_server(&owner, rows, &item, 0, escrow, state == Stored::Down).await;
+    let escrow = escrow_entries(state, &item.id, &entry, "lane body");
+    let shelf = Arc::new(std::sync::Mutex::new((escrow, state == Stored::Down)));
+    let (client, _) = escrow_server(&owner, rows, &item, 0, shelf).await;
     let (_dir, db) = temp_db();
     if claimed_elsewhere {
         let key = recovery_copy_key(&entry).unwrap();
@@ -572,4 +579,149 @@ async fn a_copy_already_read_under_another_message_stays_sealed() {
     for keyed in [true, false] {
         assert_eq!(open_beside_escrow(keyed, Stored::Confirmed, true).await, None, "keyed {keyed}");
     }
+}
+
+struct Flagged {
+    dir: tempfile::TempDir,
+    db: Database,
+    client: ApiClient,
+    shelf: Shelf,
+    entry: Value,
+    item: MailItem,
+    recovery: RecoveryMaterial,
+    inbound_keys: [crate::crypto::inbound::InboundKeyCandidate; 1],
+    escrow_keys: [Zeroizing<[u8; 32]>; 1],
+}
+
+impl Flagged {
+    async fn opened_while(down: bool, stored: Stored) -> Self {
+        let (sender, owner) = (party(0x11), party(0x12));
+        let (entry, row) = keyed_copy(&sender, &owner, "lane body");
+        let (item, inbound) = message(&sender, entry.clone());
+        let escrow = escrow_entries(stored, &item.id, &entry, "lane body");
+        let shelf = Arc::new(std::sync::Mutex::new((escrow, down)));
+        let (client, _) = escrow_server(&owner, vec![row], &item, 0, shelf.clone()).await;
+        let (dir, db) = temp_db();
+        let inbound_keys = [inbound_candidate(&inbound)];
+        assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &inbound_keys).was_new);
+        let flagged = Flagged {
+            dir,
+            db,
+            client,
+            shelf,
+            entry,
+            recovery: material(&owner),
+            inbound_keys,
+            escrow_keys: [Zeroizing::new(ESCROW_KEY)],
+            item,
+        };
+        assert_eq!(retry_sealed_messages(&flagged.db, &flagged.context()).await, vec![flagged.item.id.clone()]);
+        flagged
+    }
+
+    fn context(&self) -> InternalDecryptContext<'_> {
+        InternalDecryptContext {
+            escrow_keys: &self.escrow_keys,
+            ..context(&self.client, &self.db, &self.recovery, &self.inbound_keys)
+        }
+    }
+
+    fn publish(&self, stored: Stored) {
+        let entries = escrow_entries(stored, &self.item.id, &self.entry, "lane body");
+        *self.shelf.lock().unwrap() = (entries, false);
+    }
+
+    async fn recheck(&self) -> Vec<String> {
+        sender_recheck_state().lock().unwrap().remove(&self.item.id);
+        recheck_flagged_senders(&self.db, &self.context()).await
+    }
+
+    fn meta(&self) -> Value {
+        cached_meta(&self.db, &self.item.id)
+    }
+
+    fn unverified(&self) -> bool {
+        crate::message_render::sender_unverified(&self.meta())
+    }
+
+    fn pending(&self) -> bool {
+        self.meta().get(SENDER_RECHECK_META_KEY).is_some()
+    }
+}
+
+#[tokio::test]
+async fn a_copy_stored_later_clears_the_notice_after_a_restart() {
+    for down in [false, true] {
+        let mut flagged = Flagged::opened_while(down, Stored::Absent).await;
+        assert!(flagged.unverified() && flagged.pending(), "down {down}");
+        let before = flagged.db.get_cached_message(&flagged.item.id).unwrap().unwrap();
+        flagged.publish(Stored::Confirmed);
+        flagged.db = Database::open_with_key(flagged.dir.path(), &[7u8; 32]).unwrap();
+
+        assert_eq!(flagged.recheck().await, vec![flagged.item.id.clone()], "down {down}");
+
+        let after = flagged.db.get_cached_message(&flagged.item.id).unwrap().unwrap();
+        assert!(!flagged.unverified() && !flagged.pending(), "down {down}");
+        assert_eq!((after.body_text, after.folder, after.flags), (before.body_text, before.folder, before.flags));
+        assert!(after.imap_uid > before.imap_uid);
+    }
+}
+
+#[tokio::test]
+async fn a_later_copy_that_does_not_confirm_keeps_the_notice_and_ends_the_recheck() {
+    for stored in [Stored::Unconfirmed, Stored::OtherText] {
+        let flagged = Flagged::opened_while(false, Stored::Absent).await;
+        flagged.publish(stored);
+
+        assert!(flagged.recheck().await.is_empty(), "{stored:?}");
+
+        assert!(flagged.unverified() && !flagged.pending(), "{stored:?}");
+        assert_eq!(flagged.db.get_cached_message(&flagged.item.id).unwrap().unwrap().body_text.as_deref(), Some("lane body"));
+    }
+}
+
+#[tokio::test]
+async fn no_recheck_is_recorded_for_a_copy_that_cannot_confirm() {
+    for stored in [Stored::Unconfirmed, Stored::OtherText] {
+        let flagged = Flagged::opened_while(false, stored).await;
+
+        assert!(flagged.unverified() && !flagged.pending(), "{stored:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_held_sender_stays_flagged() {
+    let flagged = Flagged::opened_while(false, Stored::Absent).await;
+    let mut meta = flagged.meta().as_object().unwrap().clone();
+    crate::db::hold_sender_meta(&mut meta);
+    flagged.db.update_opened_body(&flagged.item.id, "lane body", &Value::Object(meta).to_string()).unwrap();
+    flagged.publish(Stored::Confirmed);
+
+    assert!(flagged.recheck().await.is_empty());
+
+    assert!(flagged.unverified() && !flagged.pending());
+}
+
+#[tokio::test]
+async fn a_recheck_stops_after_the_age_limit() {
+    let flagged = Flagged::opened_while(false, Stored::Absent).await;
+    let mut meta = flagged.meta();
+    meta[SENDER_RECHECK_META_KEY] = json!(0);
+    flagged.db.update_opened_body(&flagged.item.id, "lane body", &meta.to_string()).unwrap();
+    flagged.publish(Stored::Confirmed);
+
+    assert!(flagged.recheck().await.is_empty());
+
+    assert!(flagged.unverified() && !flagged.pending());
+}
+
+#[tokio::test]
+async fn a_deleted_message_is_not_restored() {
+    let flagged = Flagged::opened_while(false, Stored::Absent).await;
+    flagged.publish(Stored::Confirmed);
+    flagged.db.delete_message_by_aster_id(&flagged.item.id).unwrap();
+
+    assert!(flagged.recheck().await.is_empty());
+
+    assert!(flagged.db.get_cached_message(&flagged.item.id).unwrap().is_none());
 }

@@ -33,6 +33,7 @@ use crate::crypto::envelope::{
 use crate::crypto::attachment::{decrypt_attachment_with_external_key, AttachmentKeyEntry};
 use crate::crypto::external_pgp_key::ExternalPgpKey;
 use crate::crypto::sealed_details::SEALED_DETAILS_META_KEY;
+use crate::db::SENDER_RECHECK_META_KEY;
 use crate::db::{
     AttachmentWrite, BodyRewrite, CachedAttachment, CachedMessage, CachedSyncState, Database, ATTACHMENTS_FAILED,
     ATTACHMENTS_NONE, ATTACHMENTS_PENDING, ATTACHMENTS_STORED,
@@ -3119,6 +3120,7 @@ enum BoundEscrowLookup {
     Absent,
     Opened(crate::crypto::ratchet_recovery::BoundEscrow),
     Refused,
+    Failed,
 }
 
 async fn try_bound_escrow(ctx: &InternalDecryptContext<'_>, dedupe_key: &str) -> BoundEscrowLookup {
@@ -3132,7 +3134,7 @@ async fn try_bound_escrow(ctx: &InternalDecryptContext<'_>, dedupe_key: &str) ->
         Ok(None) => return BoundEscrowLookup::Absent,
         Err(e) => {
             tracing::debug!("bound ratchet escrow lookup failed: {}", e);
-            return BoundEscrowLookup::Refused;
+            return BoundEscrowLookup::Failed;
         }
     };
     match crate::crypto::ratchet_recovery::open_bound_escrow_entry(
@@ -3175,7 +3177,7 @@ async fn try_escrow(
             let account_bound = bound.exempts_floor();
             return Some((bound.plaintext, unconfirmed, account_bound));
         }
-        BoundEscrowLookup::Refused => return None,
+        BoundEscrowLookup::Refused | BoundEscrowLookup::Failed => return None,
         BoundEscrowLookup::Absent => {}
     }
     if ctx.db.has_bound_copy(ctx.account_id, &digest).ok()? {
@@ -3205,31 +3207,41 @@ async fn try_escrow(
     Some((plaintext, true, false))
 }
 
+enum BoundCopy {
+    Matches { unconfirmed: bool, account_bound: bool },
+    Missing,
+    Unusable,
+}
+
 async fn bound_copy_verdict(
     ctx: &InternalDecryptContext<'_>,
     dedupe_key: &str,
     sender: &str,
     conversation_ids: &[String],
     opened_text: &str,
-) -> Option<(bool, bool)> {
-    if ctx.escrow_keys.is_empty() {
-        return None;
-    }
+) -> BoundCopy {
     use sha2::Digest;
-    let item = dedupe_key.split(':').next()?;
-    if ctx.account_id.is_empty() || !crate::crypto::ratchet_recovery::valid_escrow_message_id(item) {
-        return None;
+    let item = dedupe_key.split(':').next().unwrap_or("");
+    if ctx.escrow_keys.is_empty()
+        || ctx.account_id.is_empty()
+        || !crate::crypto::ratchet_recovery::valid_escrow_message_id(item)
+    {
+        return BoundCopy::Unusable;
     }
-    let BoundEscrowLookup::Opened(bound) = try_bound_escrow(ctx, dedupe_key).await else {
-        return None;
+    let bound = match try_bound_escrow(ctx, dedupe_key).await {
+        BoundEscrowLookup::Opened(bound) => bound,
+        BoundEscrowLookup::Absent | BoundEscrowLookup::Failed => return BoundCopy::Missing,
+        BoundEscrowLookup::Refused => return BoundCopy::Unusable,
     };
     if !bound.matches(sender, conversation_ids) {
         tracing::warn!("ratchet escrow entry belongs to another conversation; ignored");
-        return None;
+        return BoundCopy::Unusable;
     }
     let digest: [u8; 32] = sha2::Sha256::digest(item.as_bytes()).into();
-    ctx.db.remember_bound_copy(ctx.account_id, &digest).ok()?;
-    (bound.plaintext == opened_text).then(|| (bound.unconfirmed(), bound.exempts_floor()))
+    if ctx.db.remember_bound_copy(ctx.account_id, &digest).is_err() || bound.plaintext != opened_text {
+        return BoundCopy::Unusable;
+    }
+    BoundCopy::Matches { unconfirmed: bound.unconfirmed(), account_bound: bound.exempts_floor() }
 }
 
 fn escrow_conversations(our_email: &str, attempt_address: &str, sender_email: &str) -> Vec<String> {
@@ -3809,6 +3821,7 @@ async fn try_decrypt_internal_mail(
     let mut opened: Option<String> = None;
     let mut sender_unverified = false;
     let mut sender_held = false;
+    let mut recheck_due = false;
     let mut opened_account_bound = false;
     let mut opened_with_account_keys = false;
     let mut opened_unbound_escrow = false;
@@ -3960,16 +3973,17 @@ async fn try_decrypt_internal_mail(
                         let conversations = escrow_conversations(ctx.our_email, &attempt.address, &sender_email);
                         bound_copy_verdict(ctx, &dedupe_key, &sender_email, &conversations, &plaintext).await
                     }
-                    None => None,
+                    None => BoundCopy::Unusable,
                 };
                 opened = Some(plaintext);
                 opened_uncommitted = uncommitted;
                 match verdict {
-                    Some((unverified, escrow_bound)) => {
-                        sender_unverified = unverified;
-                        opened_unbound_escrow = !escrow_bound;
+                    BoundCopy::Matches { unconfirmed, account_bound } => {
+                        sender_unverified = unconfirmed;
+                        opened_unbound_escrow = !account_bound;
                     }
-                    None => {
+                    missing => {
+                        recheck_due = matches!(missing, BoundCopy::Missing);
                         sender_unverified = true;
                         opened_with_account_keys =
                             account_keys || derived_for_primary(ctx, &attempt.address);
@@ -4032,6 +4046,7 @@ async fn try_decrypt_internal_mail(
         Some(plaintext) => {
             let mut bundle = unsealed_bundle(&plaintext, sender_unverified);
             bundle.sender_held = sender_held;
+            bundle.sender_recheck_due = recheck_due && sender_unverified && !sender_held;
             Some(bundle)
         }
         None => {
@@ -4245,6 +4260,14 @@ fn store_unsealed_message(
         meta_map.remove("sender_unverified");
         meta_map.remove("reply_to");
     }
+    if bundle.sender_recheck_due && sender_unverified && !held {
+        if !meta_map.contains_key(SENDER_RECHECK_META_KEY) {
+            meta_map.insert(SENDER_RECHECK_META_KEY.to_string(), serde_json::json!(unix_seconds()));
+            note_sender_recheck(aster_id, std::time::Instant::now());
+        }
+    } else {
+        meta_map.remove(SENDER_RECHECK_META_KEY);
+    }
     let details = bundle.details.as_ref().filter(|_| !sender_unverified);
     if let Some(details) = details {
         match details.cc_text() {
@@ -4343,6 +4366,8 @@ fn repair_cached_bundles(db: &Database) -> Vec<String> {
         bundle.details = None;
         bundle.sender_unverified = meta_map_of(&cached)
             .is_some_and(|meta| crate::message_render::sender_unverified(&serde_json::Value::Object(meta)));
+        bundle.sender_recheck_due = meta_map_of(&cached)
+            .is_some_and(|meta| meta.contains_key(SENDER_RECHECK_META_KEY));
         let sealed_subject = cached.subject.as_deref().is_none_or(|s| s.trim().is_empty());
         if bundle.subject.is_none() || !sealed_subject {
             if let Ok(mut s) = skipped.lock() {
@@ -4456,6 +4481,122 @@ async fn retry_sealed_messages(
         tracing::info!("decrypted {} previously sealed message(s)", unsealed.len());
     }
     unsealed
+}
+
+const SENDER_RECHECK_MAX_AGE_SECS: u64 = 30 * 24 * 60 * 60;
+
+static SENDER_RECHECK: OnceLock<StdMutex<HashMap<String, (u32, std::time::Instant)>>> = OnceLock::new();
+
+fn sender_recheck_state() -> &'static StdMutex<HashMap<String, (u32, std::time::Instant)>> {
+    SENDER_RECHECK.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+fn sender_recheck_due(aster_id: &str, now: std::time::Instant) -> bool {
+    let Ok(state) = sender_recheck_state().lock() else {
+        return false;
+    };
+    state.get(aster_id).is_none_or(|(_, next)| now >= *next)
+}
+
+fn note_sender_recheck(aster_id: &str, now: std::time::Instant) {
+    let Ok(mut state) = sender_recheck_state().lock() else {
+        return;
+    };
+    if state.len() >= SEALED_RETRY_TRACKED_CAP && !state.contains_key(aster_id) {
+        state.retain(|_, (_, next)| *next > now);
+        if state.len() >= SEALED_RETRY_TRACKED_CAP {
+            return;
+        }
+    }
+    let entry = state.entry(aster_id.to_string()).or_insert((0, now));
+    entry.0 = entry.0.saturating_add(1);
+    entry.1 = now + sealed_retry_delay(entry.0);
+}
+
+fn unix_seconds() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0)
+}
+
+fn drop_sender_recheck(db: &Database, aster_id: &str) {
+    if let Err(e) = db.remove_meta_key(aster_id, SENDER_RECHECK_META_KEY) {
+        tracing::warn!("clearing a sender recheck for {} failed: {}", aster_id, e);
+    }
+}
+
+async fn recheck_flagged_senders(
+    db: &Database,
+    ctx: &InternalDecryptContext<'_>,
+) -> Vec<String> {
+    let ids = match db.list_ids_with_meta_key(SENDER_RECHECK_META_KEY, SEALED_RETRY_SCAN_LIMIT) {
+        Ok(ids) => ids,
+        Err(e) => {
+            tracing::warn!("listing messages with a pending sender recheck failed: {}", e);
+            return Vec::new();
+        }
+    };
+    let now = std::time::Instant::now();
+    let due: Vec<String> = ids
+        .into_iter()
+        .filter(|id| is_valid_item_id(id) && sender_recheck_due(id, now))
+        .take(SEALED_RETRY_BATCH)
+        .collect();
+    let mut cleared = Vec::new();
+    for aster_id in due {
+        let Some(since) = cached_meta_map(db, &aster_id)
+            .and_then(|meta| meta.get(SENDER_RECHECK_META_KEY).and_then(serde_json::Value::as_u64))
+        else {
+            continue;
+        };
+        if unix_seconds().saturating_sub(since) >= SENDER_RECHECK_MAX_AGE_SECS {
+            drop_sender_recheck(db, &aster_id);
+            continue;
+        }
+        let item = match ctx.client.fetch_mail_item(ctx.access_token, &aster_id).await {
+            Ok(item) if item.id == aster_id => item,
+            Ok(_) => {
+                note_sender_recheck(&aster_id, now);
+                continue;
+            }
+            Err(e) => {
+                note_sender_recheck(&aster_id, now);
+                if is_rate_limit_message(&e.to_string()) {
+                    break;
+                }
+                continue;
+            }
+        };
+        let Some(bundle) = try_decrypt_internal_mail(&item, ctx).await else {
+            note_sender_recheck(&aster_id, now);
+            continue;
+        };
+        if bundle.sender_recheck_due {
+            note_sender_recheck(&aster_id, now);
+            continue;
+        }
+        let Ok(Some(cached)) = db.get_cached_message(&aster_id) else {
+            continue;
+        };
+        let held = meta_map_of(&cached)
+            .is_some_and(|meta| crate::db::meta_sender_held(&serde_json::Value::Object(meta)));
+        let same_text = cached.body_text.as_deref()
+            == Some(crate::db::strip_c0_controls(&bundle.body).as_str());
+        if bundle.sender_unverified || bundle.sender_held || held || !same_text {
+            drop_sender_recheck(db, &aster_id);
+            continue;
+        }
+        if !store_unsealed_message(db, &aster_id, &bundle) {
+            continue;
+        }
+        if cached.imap_uid > 0 {
+            let _ = db.remove_uid_mapping(cached.imap_uid as i64, &cached.folder);
+        }
+        let _ = db.assign_uid_if_missing(&cached.folder, &aster_id);
+        cleared.push(aster_id);
+    }
+    cleared
 }
 
 const INBOUND_HEAL_COOLDOWN_SECS: u64 = 300;
@@ -5075,6 +5216,7 @@ async fn run_sync_pass(
     }
 
     updated_ids.extend(retry_sealed_messages(db, &ratchet_ctx).await);
+    updated_ids.extend(recheck_flagged_senders(db, &ratchet_ctx).await);
 
     let mut destroyed_ids: Vec<String> = Vec::new();
     match sync_custom_folders(
@@ -5499,6 +5641,7 @@ async fn run_sync_pass(
 
         let unsealed = retry_sealed_messages(db, &ratchet_ctx).await;
         updated_ids.extend(unsealed);
+        updated_ids.extend(recheck_flagged_senders(db, &ratchet_ctx).await);
     }
     sweep_account_unbound_openings(db);
     if last_err.is_none() && capped_only && !rate_limited {
@@ -6590,6 +6733,7 @@ mod tests {
                     body: "opened".to_string(),
                     sender_unverified: false,
                     sender_held: false,
+                    sender_recheck_due: false,
                     attachment_manifest: None,
                     details: None,
                 };
@@ -7836,6 +7980,7 @@ mod tests {
             body: "hi".to_string(),
             sender_unverified,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: None,
             details: None,
         };
@@ -7872,6 +8017,7 @@ mod tests {
             body: "real body".to_string(),
             sender_unverified,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: None,
             details: Some(details.clone()),
         };
@@ -15354,6 +15500,7 @@ mod tests {
             body: "opened body".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: manifest,
             details: None,
         }
@@ -15721,6 +15868,7 @@ mod sealed_retry_tests {
             body: "see attached".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: Some(vec![serde_json::json!({
                 "seq": 0,
                 "key": "a2V5",
@@ -15832,6 +15980,7 @@ mod sealed_retry_tests {
             body: "no files".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: Some(Vec::new()),
             details: None,
         };
@@ -15900,6 +16049,7 @@ mod sealed_retry_tests {
             body: "no files".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: Some(Vec::new()),
             details: None,
         };
@@ -15996,6 +16146,7 @@ mod sealed_retry_tests {
             body: "opened body".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: manifest,
             details: None,
         }
@@ -16303,6 +16454,7 @@ mod sealed_retry_tests {
             body: "see attached".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: None,
             details: None,
         };
@@ -16361,6 +16513,7 @@ mod sealed_retry_tests {
             body: "<p>Hi there</p>".to_string(),
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: None,
             details: None,
         };
@@ -16380,6 +16533,7 @@ mod sealed_retry_tests {
             body: "text".to_string(),
             sender_unverified: true,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: None,
             details: None,
         };

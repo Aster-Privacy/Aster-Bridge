@@ -35,6 +35,7 @@ pub(crate) use history::page_size_bytes;
 
 const KEYRING_DB_USER: &str = "db-encryption-key-v1";
 
+pub const SENDER_RECHECK_META_KEY: &str = "sender_recheck_due";
 pub const SENDER_HELD_META_KEY: &str = "sender_held";
 pub const ACCOUNT_UNBOUND_SENDERS_KEPT: usize = 512;
 
@@ -115,6 +116,9 @@ fn merged_raw_headers(
         hold_sender_meta(&mut meta);
     } else {
         meta.insert("sender_unverified".to_string(), serde_json::json!(true));
+        if let Some(since) = current.as_ref().and_then(|value| value.get(SENDER_RECHECK_META_KEY)) {
+            meta.entry(SENDER_RECHECK_META_KEY).or_insert_with(|| since.clone());
+        }
     }
     Ok(Some(serde_json::Value::Object(meta).to_string()))
 }
@@ -867,7 +871,7 @@ fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
     })
 }
 
-fn strip_c0_controls(s: &str) -> String {
+pub(crate) fn strip_c0_controls(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
         .collect()
@@ -3245,6 +3249,38 @@ impl Database {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn list_ids_with_meta_key(&self, key: &str, limit: usize) -> Result<Vec<String>, String> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let needle = format!("\"{}\":", key);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT aster_id FROM message_cache WHERE body_cached = 1 AND instr(raw_headers, ?1) > 0 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![needle, limit], |row| row.get::<_, String>(0))?;
+            let ids = rows.collect::<rusqlite::Result<Vec<_>>>();
+            ids
+        })
+    }
+
+    pub fn remove_meta_key(&self, aster_id: &str, key: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT raw_headers FROM message_cache WHERE aster_id=?1", [aster_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let Some(serde_json::Value::Object(mut meta)) = raw.and_then(|raw| serde_json::from_str(&raw).ok()) else {
+                return Ok(());
+            };
+            if meta.remove(key).is_some() {
+                conn.execute(
+                    "UPDATE message_cache SET raw_headers=?2 WHERE aster_id=?1",
+                    rusqlite::params![aster_id, serde_json::Value::Object(meta).to_string()],
+                )?;
+            }
+            Ok(())
         })
     }
 
