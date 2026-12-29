@@ -537,6 +537,7 @@ fn attach_sent_copy_with_storage_key(
         }
         tracing::warn!("sent copy seal failed; using the legacy envelope");
     }
+    let envelope = crate::crypto::sent_copy::with_own_signature(envelope, identity_key, passphrase);
     if let Some(key) = storage_key {
         match crate::crypto::envelope::encrypt_storage_key_envelope(&envelope, key) {
             Ok(encrypted) => {
@@ -930,6 +931,28 @@ mod tests {
         let env: Value = serde_json::from_str(&opened).unwrap();
         assert_eq!(env["body_text"], "hello");
         assert_eq!(env["from"]["email"], "me@aster.test");
+    }
+
+    #[test]
+    fn attach_sent_copy_signs_the_password_sealed_copy() {
+        let key = crate::crypto::account_key::tests::protected_keypair("vault-pass")
+            .to_armored()
+            .unwrap();
+        let mut payload = json!({"to": ["a@x.test"], "subject": "S", "body": "hello", "is_html": false});
+        attach_sent_copy(&mut payload, "me@aster.test", None, Some(&key), b"vault-pass", false);
+        assert_eq!(open_sent_copy_with(&payload, &key)["own_signature"].as_str().map(|s| s.starts_with("-----BEGIN PGP SIGNATURE-----")), Some(true));
+    }
+
+    fn open_sent_copy_with(payload: &Value, key: &str) -> Value {
+        let opened = crate::crypto::envelope::decrypt_envelope(
+            payload["encrypted_envelope"].as_str().unwrap(),
+            payload["envelope_nonce"].as_str(),
+            b"vault-pass",
+            Some(key),
+            &[],
+        )
+        .unwrap();
+        serde_json::from_str(&opened).unwrap()
     }
 
     #[test]
