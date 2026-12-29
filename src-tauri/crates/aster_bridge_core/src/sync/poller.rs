@@ -349,7 +349,7 @@ fn envelope_list_unreadable(v: &serde_json::Value) -> bool {
 
 fn message_body_opened(body: Option<&str>) -> bool {
     body.is_none_or(|body| {
-        body != RATCHET_PLACEHOLDER && !crate::crypto::pgp_mime::contains_armored_message(body)
+        !is_ratchet_placeholder(body) && !crate::crypto::pgp_mime::contains_armored_message(body)
     })
 }
 
@@ -463,7 +463,7 @@ fn fail_pending_download(db: &Database, msg: &CachedMessage) {
 }
 
 fn requeue_if_opened_since(db: &Database, msg: &CachedMessage) {
-    if msg.body_text.as_deref() == Some(RATCHET_PLACEHOLDER) && !db_body_is_placeholder(db, &msg.aster_id) {
+    if msg.body_text.as_deref().is_some_and(is_ratchet_placeholder) && !db_body_is_placeholder(db, &msg.aster_id) {
         requeue_attachments(db, &msg.aster_id);
     }
 }
@@ -1879,8 +1879,15 @@ enum Prepared {
     Ready(PreparedMessage),
 }
 
-pub(crate) const RATCHET_PLACEHOLDER: &str = "[This message is end-to-end encrypted with Aster's double-ratchet protocol. \
+pub(crate) const RATCHET_PLACEHOLDER: &str = "[Aster Bridge can't open this end-to-end encrypted message yet. \
+    Bridge tries again automatically, including after you update it. \
+    You can also open it in the Aster web or mobile app.]";
+pub(crate) const EARLIER_RATCHET_PLACEHOLDER: &str = "[This message is end-to-end encrypted with Aster's double-ratchet protocol. \
      Open it in the Aster web or mobile app to decrypt.]";
+
+pub(crate) fn is_ratchet_placeholder(body: &str) -> bool {
+    body == RATCHET_PLACEHOLDER || body == EARLIER_RATCHET_PLACEHOLDER
+}
 
 #[allow(clippy::too_many_arguments)]
 fn prepare_mail_item(
@@ -3611,7 +3618,7 @@ fn hold_cached_sender(db: &Database, cached: &crate::db::CachedMessage) -> bool 
     if held {
         return true;
     }
-    let renumber = cached.body_text.as_deref() != Some(RATCHET_PLACEHOLDER)
+    let renumber = !cached.body_text.as_deref().is_some_and(is_ratchet_placeholder)
         && !meta.as_ref().is_some_and(crate::message_render::sender_unverified);
     mark_cached_sender_unverified(db, cached, renumber)
 }
@@ -4064,7 +4071,7 @@ const SEALED_RETRY_BATCH: usize = 40;
 const SEALED_RETRY_SCAN_LIMIT: usize = 2000;
 const SEALED_RETRY_BASE_SECS: u64 = 300;
 const SEALED_RETRY_MAX_SECS: u64 = 6 * 60 * 60;
-const SEALED_RETRY_TRACKED_CAP: usize = 10_000;
+const SEALED_RETRY_TRACKED_CAP: usize = 100_000;
 
 static SEALED_RETRY: OnceLock<StdMutex<HashMap<String, (u32, std::time::Instant)>>> = OnceLock::new();
 
@@ -4082,6 +4089,13 @@ fn sealed_retry_due(aster_id: &str, now: std::time::Instant) -> bool {
         return false;
     };
     state.get(aster_id).is_none_or(|(_, next)| now >= *next)
+}
+
+fn sealed_retry_attempts(aster_id: &str) -> u32 {
+    let Ok(state) = sealed_retry_state().lock() else {
+        return 0;
+    };
+    state.get(aster_id).map_or(0, |(attempts, _)| *attempts)
 }
 
 fn note_sealed_retry(aster_id: &str, now: std::time::Instant) {
@@ -4118,7 +4132,7 @@ fn is_newly_sealed(aster_id: &str) -> bool {
 }
 
 fn sealed_ids(db: &Database) -> Vec<String> {
-    db.list_ids_with_body(RATCHET_PLACEHOLDER, SEALED_RETRY_SCAN_LIMIT).unwrap_or_default()
+    db.list_sealed_ids(SEALED_RETRY_SCAN_LIMIT).unwrap_or_default()
 }
 
 async fn refresh_addresses_if_due(session: &Arc<RwLock<Session>>, client: &Arc<ApiClient>, db: &Database) {
@@ -4144,7 +4158,7 @@ fn has_new_address(user_id: uuid::Uuid, addresses: &[&str]) -> bool {
 fn db_body_is_placeholder(db: &Database, aster_id: &str) -> bool {
     matches!(
         db.get_cached_message(aster_id),
-        Ok(Some(ref m)) if m.body_text.as_deref() == Some(RATCHET_PLACEHOLDER)
+        Ok(Some(ref m)) if m.body_text.as_deref().is_some_and(is_ratchet_placeholder)
     )
 }
 
@@ -4436,18 +4450,19 @@ async fn retry_sealed_messages(
 ) -> Vec<String> {
     let mut unsealed = repair_cached_bundles(db);
     let now = std::time::Instant::now();
-    let ids = match db.list_ids_with_body(RATCHET_PLACEHOLDER, SEALED_RETRY_SCAN_LIMIT) {
+    let ids = match db.list_sealed_ids(usize::MAX) {
         Ok(ids) => ids,
         Err(e) => {
             tracing::warn!("listing sealed ratchet messages failed: {}", e);
             return Vec::new();
         }
     };
-    let due: Vec<String> = ids
+    let mut due: Vec<String> = ids
         .into_iter()
         .filter(|id| is_valid_item_id(id) && sealed_retry_due(id, now))
-        .take(SEALED_RETRY_BATCH)
         .collect();
+    due.sort_by_cached_key(|id| sealed_retry_attempts(id));
+    due.truncate(SEALED_RETRY_BATCH);
     for aster_id in due {
         let item = match ctx.client.fetch_mail_item(ctx.access_token, &aster_id).await {
             Ok(item) => item,

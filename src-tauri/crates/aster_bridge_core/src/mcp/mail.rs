@@ -36,7 +36,7 @@ use crate::folders::is_custom_label;
 use crate::ics;
 use crate::list_unsubscribe::UnsubscribeHeaders;
 use crate::message_render::{detect_html, sender_unverified, shown_pictures};
-use crate::sync::poller::RATCHET_PLACEHOLDER;
+use crate::sync::poller::is_ratchet_placeholder;
 
 pub(super) const DEFAULT_HITS: usize = 20;
 pub(super) const MAX_HITS: usize = 50;
@@ -625,7 +625,7 @@ fn failed_checks(meta: &serde_json::Value) -> bool {
 
 pub(super) fn seen(message: &CachedMessage, max_bytes: usize) -> Result<Seen, &'static str> {
     let body = message.body_text.as_deref().ok_or(NOT_SYNCED)?;
-    if body.trim() == RATCHET_PLACEHOLDER {
+    if is_ratchet_placeholder(body.trim()) {
         return Err(NOT_OPENED);
     }
     let end = (0..=max_bytes.min(body.len()))

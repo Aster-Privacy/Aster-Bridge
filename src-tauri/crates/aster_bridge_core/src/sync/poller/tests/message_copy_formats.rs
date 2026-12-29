@@ -766,3 +766,48 @@ async fn a_reply_without_a_local_session_opens_and_still_opens_after_a_restart()
     let again = try_decrypt_internal_mail(&item, &context(&client, &db, &recovery, &inbound_keys)).await;
     assert_eq!(again.map(|bundle| bundle.body).as_deref(), Some("keyed body"));
 }
+
+#[tokio::test]
+async fn a_sealed_message_behind_two_thousand_others_still_opens() {
+    let (sender, owner) = (party(0x11), party(0x12));
+    let (entry, row) = keyed_copy(&sender, &owner, "keyed body");
+    let (item, inbound) = message(&sender, entry);
+    let (client, _) = server(&owner, vec![row], &item, 0).await;
+    let (_dir, db) = temp_db();
+    let (recovery, inbound_keys) = (material(&owner), [inbound_candidate(&inbound)]);
+    assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &inbound_keys).was_new);
+    let others = 2001;
+    for index in 0..others {
+        let mut other = item.clone();
+        other.id = format!("sealed-filler-{index}");
+        assert!(cache_mail_item(&db, "inbox", &other, b"pass", IK, &[], &inbound_keys).was_new);
+    }
+    let ctx = context(&client, &db, &recovery, &inbound_keys);
+
+    let mut opened = Vec::new();
+    for _ in 0..=(others + 1) / SEALED_RETRY_BATCH {
+        opened.extend(retry_sealed_messages(&db, &ctx).await);
+    }
+
+    assert_eq!(opened, vec![item.id.clone()]);
+}
+
+#[tokio::test]
+async fn a_message_sealed_by_an_earlier_build_opens() {
+    let (sender, owner) = (party(0x11), party(0x12));
+    let (entry, row) = keyed_copy(&sender, &owner, "keyed body");
+    let (item, inbound) = message(&sender, entry);
+    let (client, _) = server(&owner, vec![row], &item, 0).await;
+    let (_dir, db) = temp_db();
+    let (recovery, inbound_keys) = (material(&owner), [inbound_candidate(&inbound)]);
+    assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &inbound_keys).was_new);
+    let meta = cached_meta(&db, &item.id).to_string();
+    db.update_opened_body(&item.id, EARLIER_RATCHET_PLACEHOLDER, &meta).unwrap();
+    clear_sealed_retry(&item.id);
+
+    let opened = retry_sealed_messages(&db, &context(&client, &db, &recovery, &inbound_keys)).await;
+
+    assert_eq!(opened, vec![item.id.clone()]);
+    let body = db.get_cached_message(&item.id).unwrap().unwrap().body_text;
+    assert_eq!(body.as_deref(), Some("keyed body"));
+}

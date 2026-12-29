@@ -1687,11 +1687,12 @@ impl Database {
         ).map_err(|e| e.to_string())?;
 
         conn.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS idx_message_cache_sealed ON message_cache(created_at)
+            "DROP INDEX IF EXISTS idx_message_cache_sealed;
+             CREATE INDEX IF NOT EXISTS idx_message_cache_sealed_bodies ON message_cache(created_at)
               WHERE {};
              CREATE INDEX IF NOT EXISTS idx_message_cache_bundle ON message_cache(created_at)
               WHERE {};",
-            body_is_predicate(crate::sync::poller::RATCHET_PLACEHOLDER),
+            sealed_body_predicate(),
             body_starts_with_predicate(crate::crypto::ratchet_recovery::SUBJECT_BUNDLE_MARKER),
         )).map_err(|e| e.to_string())?;
 
@@ -3249,6 +3250,19 @@ impl Database {
                 out.push(row?);
             }
             Ok(out)
+        })
+    }
+
+    pub fn list_sealed_ids(&self, limit: usize) -> Result<Vec<String>, String> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT aster_id FROM message_cache WHERE {} ORDER BY created_at DESC LIMIT ?1",
+                sealed_body_predicate(),
+            ))?;
+            let rows = stmt.query_map([limit], |row| row.get::<_, String>(0))?;
+            let ids = rows.collect::<rusqlite::Result<Vec<_>>>();
+            ids
         })
     }
 
@@ -5437,6 +5451,14 @@ fn sql_text_literal(s: &str) -> String {
 
 fn body_is_predicate(body_text: &str) -> String {
     format!("body_cached = 1 AND body_text = {}", sql_text_literal(body_text))
+}
+
+fn sealed_body_predicate() -> String {
+    format!(
+        "body_cached = 1 AND body_text IN ({}, {})",
+        sql_text_literal(crate::sync::poller::RATCHET_PLACEHOLDER),
+        sql_text_literal(crate::sync::poller::EARLIER_RATCHET_PLACEHOLDER),
+    )
 }
 
 fn body_starts_with_predicate(marker: &str) -> String {
@@ -7781,7 +7803,7 @@ mod db_tests {
         let placeholder = crate::sync::poller::RATCHET_PLACEHOLDER;
         let marker = crate::crypto::ratchet_recovery::SUBJECT_BUNDLE_MARKER;
         for (index, predicate) in [
-            ("idx_message_cache_sealed", body_is_predicate(placeholder)),
+            ("idx_message_cache_sealed_bodies", sealed_body_predicate()),
             ("idx_message_cache_bundle", body_starts_with_predicate(marker)),
         ] {
             let plan: Vec<String> = db
