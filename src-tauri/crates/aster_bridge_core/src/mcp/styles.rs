@@ -355,7 +355,7 @@ impl Styles {
             return;
         };
         let mut declared = declarations(&without_blocks(body));
-        self.skips_colors |= check.is_unsure && declared.keys().any(|name| is_color_name(name));
+        self.skips_colors |= (check.is_unsure || check.is_dropped) && declared.keys().any(|name| is_color_name(name));
         declared.retain(|name, declared| {
             declared.valid && (!check.is_unsure || declared.can_hide() || name == UNREAD_SUM)
         });
@@ -653,6 +653,7 @@ fn identifier(text: &str) -> Option<(String, &str)> {
 struct Check {
     depth: usize,
     is_unsure: bool,
+    is_dropped: bool,
 }
 
 impl Check {
@@ -811,7 +812,10 @@ fn listed(selectors: &str, check: &mut Check) -> Option<Vec<Vec<(Selector, bool)
         if !is_selector(part.trim(), check) {
             return None;
         }
-        found.extend(path_of(part.trim()));
+        match path_of(part.trim()) {
+            Some(path) => found.push(path),
+            None => check.is_dropped = true,
+        }
         match after.strip_prefix(',') {
             Some(after) => rest = after,
             None => return Some(found),
