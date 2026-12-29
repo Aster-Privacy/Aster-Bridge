@@ -2725,7 +2725,7 @@ fn read(html: &str) -> Reader {
     let page = Page::of(html);
     let reader = read_with(&page, Styles::default());
     let styles = Styles::of(&reader.sheets);
-    if styles.is_empty() {
+    if styles.is_empty() && !styles.skips_colors() {
         return reader;
     }
     read_with(&page, styles)
