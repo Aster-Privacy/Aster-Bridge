@@ -20,6 +20,7 @@
 //
 pub mod app_password;
 pub mod common;
+pub mod domains;
 pub mod guard_text;
 pub mod login;
 pub mod logout;
@@ -90,6 +91,7 @@ pub async fn dispatch(cli: Cli, out: Output) -> CliResult<i32> {
         Command::RepairThreads => misc::repair_threads(&ctx).await,
         Command::RecipientKey(command) => recipient_key::run(&ctx, command).await,
         Command::Tags(command) => tags::run(&ctx, command).await,
+        Command::Domains(command) => domains::run(&ctx, command).await,
         Command::Service(command) => service::run(&ctx, command).await,
         Command::Errors { code } => misc::errors(&ctx.out, code.as_deref()),
         Command::Version => misc::version(&ctx.out),

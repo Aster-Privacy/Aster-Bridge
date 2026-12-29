@@ -59,6 +59,7 @@ const API_BASE_URL: &str = "https://app.astermail.org/api";
 const ERR_BODY_MAX: usize = 256;
 const SEND_MAIL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(900);
 pub const ATTACHMENT_TRANSFER_TIMEOUT: std::time::Duration = SEND_MAIL_TIMEOUT;
+pub const DOMAIN_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(45);
 
 #[allow(dead_code)]
 async fn err_body(resp: reqwest::Response) -> String {
@@ -923,6 +924,64 @@ pub struct CustomDomainResponse {
     pub id: String,
     pub domain_name: String,
     pub status: String,
+    #[serde(default)]
+    pub catch_all_enabled: Option<bool>,
+    #[serde(default)]
+    pub txt_verified: Option<bool>,
+    #[serde(default)]
+    pub mx_verified: Option<bool>,
+    #[serde(default)]
+    pub spf_verified: Option<bool>,
+    #[serde(default)]
+    pub dkim_verified: Option<bool>,
+    #[serde(default)]
+    pub dmarc_configured: Option<bool>,
+    #[serde(default)]
+    pub is_shared: Option<bool>,
+    #[serde(default)]
+    pub is_purchased: Option<bool>,
+}
+
+impl CustomDomainResponse {
+    pub fn is_named(&self, name: &str) -> bool {
+        let ascii = |domain: &str| idna::domain_to_ascii(domain).unwrap_or_else(|_| domain.to_lowercase());
+        ascii(&self.domain_name) == ascii(name)
+    }
+}
+
+#[derive(Debug, Deserialize, Clone)]
+pub struct DomainDnsRecord {
+    pub record_type: String,
+    pub host: String,
+    #[serde(default)]
+    pub zone: Option<String>,
+    #[serde(default)]
+    pub zone_host: Option<String>,
+    #[serde(default)]
+    pub fqdn: Option<String>,
+    pub value: String,
+    #[serde(default)]
+    pub purpose: Option<String>,
+    #[serde(default)]
+    pub is_verified: Option<bool>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub required: Option<bool>,
+    #[serde(default)]
+    pub caveat_key: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DomainDnsRecordsResponse {
+    pub records: Vec<DomainDnsRecord>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DomainCheckResponse {
+    pub status: String,
+    #[serde(default)]
+    pub message: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -2701,6 +2760,53 @@ impl ApiClient {
         resp.json().await.map_err(BridgeError::from)
     }
 
+    pub async fn get_domain_dns_records(
+        &self,
+        access_token: &str,
+        domain_id: &str,
+    ) -> Result<DomainDnsRecordsResponse> {
+        let resp = self.client
+            .get(format!(
+                "{}/addresses/v1/domains/{}/dns-records",
+                self.base_url,
+                urlencoding_path(domain_id)
+            ))
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        resp.json().await.map_err(BridgeError::from)
+    }
+
+    pub async fn check_domain(
+        &self,
+        access_token: &str,
+        domain_id: &str,
+        timeout: std::time::Duration,
+    ) -> Result<DomainCheckResponse> {
+        let resp = self.client
+            .post(format!(
+                "{}/addresses/v1/domains/{}/verify",
+                self.base_url,
+                urlencoding_path(domain_id)
+            ))
+            .bearer_auth(access_token)
+            .timeout(timeout)
+            .json(&serde_json::json!({}))
+            .send()
+            .await?;
+
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        resp.json().await.map_err(BridgeError::from)
+    }
+
     pub async fn list_domain_addresses(
         &self,
         access_token: &str,
@@ -3658,6 +3764,33 @@ mod tests {
         let body = seen.lock().await.clone().unwrap();
         assert_eq!(body["is_archived"], true);
         assert_eq!(body["is_trashed"], false);
+    }
+
+    #[test]
+    fn a_domain_is_read_with_or_without_its_checks() {
+        let read = |body: serde_json::Value| serde_json::from_value::<CustomDomainResponse>(body).unwrap();
+        let plain = read(serde_json::json!({"id": "1", "domain_name": "example.test", "status": "active"}));
+        assert_eq!(plain.mx_verified, None);
+        let empty = read(serde_json::json!({
+            "id": "1", "domain_name": "example.test", "status": "active",
+            "txt_verified": null, "mx_verified": null, "spf_verified": null, "dkim_verified": null,
+            "dmarc_configured": null, "catch_all_enabled": null, "is_shared": null, "is_purchased": null,
+        }));
+        assert_eq!(empty.is_shared, None);
+    }
+
+    #[test]
+    fn a_domain_is_named_by_either_spelling() {
+        let domain: CustomDomainResponse = serde_json::from_value(
+            serde_json::json!({"id": "1", "domain_name": "xn--bcher-kva.test", "status": "active"}),
+        )
+        .unwrap();
+        for name in ["xn--bcher-kva.test", "XN--BCHER-KVA.test", "b\u{fc}cher.test", "B\u{dc}CHER.TEST"] {
+            assert!(domain.is_named(name), "{name}");
+        }
+        for name in ["bucher.test", "bcher-kva.test", "", "xn--\u{fc}.test"] {
+            assert!(!domain.is_named(name), "{name}");
+        }
     }
 
     #[tokio::test]

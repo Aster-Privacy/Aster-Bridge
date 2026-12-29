@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 
 use aster_bridge_core::auth::device_identity::seal_vault_envelope;
 use aster_bridge_core::crypto::vault::encrypt_vault_for_test;
-use axum::extract::State;
+use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
@@ -83,6 +83,14 @@ struct Inner {
     sync_calls: AtomicUsize,
     code_requests: Mutex<Vec<CodeRequest>>,
     sent: Mutex<Vec<Value>>,
+    domains: Mutex<Vec<Value>>,
+    domain_list_status: AtomicU16,
+    domain_reads_status: AtomicU16,
+    domain_checks_status: AtomicU16,
+    domain_records_body: Mutex<Option<String>>,
+    domain_checks: AtomicUsize,
+    domain_check_answer: Mutex<(String, String)>,
+    domain_refusal: Mutex<Value>,
     user_id: Uuid,
     device_id: Uuid,
 }
@@ -108,6 +116,14 @@ impl Mock {
             sync_calls: AtomicUsize::new(0),
             code_requests: Mutex::new(Vec::new()),
             sent: Mutex::new(Vec::new()),
+            domains: Mutex::new(Vec::new()),
+            domain_list_status: AtomicU16::new(200),
+            domain_reads_status: AtomicU16::new(200),
+            domain_checks_status: AtomicU16::new(200),
+            domain_records_body: Mutex::new(None),
+            domain_checks: AtomicUsize::new(0),
+            domain_check_answer: Mutex::new(("active".to_string(), "Domain verified".to_string())),
+            domain_refusal: Mutex::new(json!({ "error": "refused" })),
             user_id: Uuid::new_v4(),
             device_id: Uuid::new_v4(),
         });
@@ -178,6 +194,38 @@ impl Mock {
         self.inner.code_requests.lock().unwrap().clone()
     }
 
+    pub fn set_domains(&self, domains: Vec<Value>) {
+        *self.inner.domains.lock().unwrap() = domains;
+    }
+
+    pub fn refuse_domain_list(&self, status: u16) {
+        self.inner.domain_list_status.store(status, Ordering::SeqCst);
+    }
+
+    pub fn refuse_domain_checks(&self, status: u16) {
+        self.inner.domain_checks_status.store(status, Ordering::SeqCst);
+    }
+
+    pub fn answer_domain_records(&self, body: impl Into<String>) {
+        *self.inner.domain_records_body.lock().unwrap() = Some(body.into());
+    }
+
+    pub fn refuse_domain_reads(&self, status: u16) {
+        self.inner.domain_reads_status.store(status, Ordering::SeqCst);
+    }
+
+    pub fn answer_domain_checks(&self, status: &str, message: &str) {
+        *self.inner.domain_check_answer.lock().unwrap() = (status.to_string(), message.to_string());
+    }
+
+    pub fn explain_domain_refusals(&self, body: Value) {
+        *self.inner.domain_refusal.lock().unwrap() = body;
+    }
+
+    pub fn domain_checks(&self) -> usize {
+        self.inner.domain_checks.load(Ordering::SeqCst)
+    }
+
     pub fn user_id(&self) -> Uuid {
         self.inner.user_id
     }
@@ -199,6 +247,8 @@ fn router(inner: Arc<Inner>) -> Router {
         .route("/mail/v1/drafts", get(list_drafts))
         .route("/addresses/v1/aliases", get(list_aliases))
         .route("/addresses/v1/domains", get(list_domains))
+        .route("/addresses/v1/domains/:id/dns-records", get(domain_records))
+        .route("/addresses/v1/domains/:id/verify", post(check_domain))
         .route("/mail/v1/labels", get(list_labels))
         .fallback(not_found)
         .with_state(inner)
@@ -395,8 +445,115 @@ async fn list_aliases() -> Json<Value> {
     Json(json!({ "aliases": [], "total": 0, "has_more": false, "max_aliases": 0 }))
 }
 
-async fn list_domains() -> Json<Value> {
-    Json(json!({ "domains": [], "total": 0, "max_domains": 0 }))
+fn refused(inner: &Inner, status: &AtomicU16) -> Option<Response> {
+    let status = status.load(Ordering::SeqCst);
+    let code = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    let body = inner.domain_refusal.lock().unwrap().clone();
+    (status != 200).then(|| (code, Json(body)).into_response())
+}
+
+async fn list_domains(State(inner): State<Arc<Inner>>) -> Response {
+    if let Some(response) = refused(&inner, &inner.domain_list_status) {
+        return response;
+    }
+    let domains = inner.domains.lock().unwrap().clone();
+    Json(json!({ "total": domains.len(), "max_domains": 10, "domains": domains })).into_response()
+}
+
+fn domain_name(inner: &Inner, id: &str) -> Option<String> {
+    let domains = inner.domains.lock().unwrap();
+    let found = domains.iter().find(|domain| domain["id"] == id)?;
+    found["domain_name"].as_str().map(str::to_string)
+}
+
+fn domain_record(domain: &str, host: &str, details: Value) -> Value {
+    let (zone_host, zone) = match domain.split_once('.') {
+        Some((below, zone)) if zone.contains('.') && host == "@" => (below.to_string(), zone),
+        Some((below, zone)) if zone.contains('.') => (format!("{host}.{below}"), zone),
+        _ => (host.to_string(), domain),
+    };
+    let fqdn = if host == "@" { domain.to_string() } else { format!("{host}.{domain}") };
+    let mut record = json!({
+        "host": host,
+        "zone": zone,
+        "zone_host": zone_host,
+        "fqdn": fqdn,
+        "required": true,
+    });
+    for (key, value) in details.as_object().unwrap() {
+        record[key] = value.clone();
+    }
+    record
+}
+
+async fn domain_records(State(inner): State<Arc<Inner>>, Path(id): Path<String>) -> Response {
+    if let Some(response) = refused(&inner, &inner.domain_reads_status) {
+        return response;
+    }
+    if let Some(body) = inner.domain_records_body.lock().unwrap().clone() {
+        return ([("content-type", "application/json")], body).into_response();
+    }
+    let Some(domain) = domain_name(&inner, &id) else {
+        return not_found().await;
+    };
+    let checked = inner.domain_checks.load(Ordering::SeqCst) > 0;
+    Json(json!({
+        "records": [
+            domain_record(&domain, "_aster-verify", json!({
+                "record_type": "TXT",
+                "value": "aster-verify=placeholder",
+                "purpose": "verification",
+                "is_verified": true,
+            })),
+            domain_record(&domain, "@", json!({
+                "record_type": "MX",
+                "value": "mx.astermail.org",
+                "purpose": "mx",
+                "is_verified": checked,
+                "priority": 10,
+                "caveat_key": "mx_replaces_existing",
+            })),
+            domain_record(&domain, "@", json!({
+                "record_type": "TXT",
+                "value": "v=spf1 include:spf.astermail.org -all",
+                "purpose": "spf",
+                "is_verified": checked,
+                "caveat_key": "spf_single_record_other_senders",
+            })),
+            domain_record(&domain, "_dmarc", json!({
+                "record_type": "TXT",
+                "value": "v=DMARC1; p=quarantine",
+                "purpose": "dmarc",
+                "is_verified": false,
+                "required": false,
+                "caveat_key": "a_caveat_from_the_future",
+            })),
+        ],
+        "verification_status": {},
+    }))
+    .into_response()
+}
+
+async fn check_domain(State(inner): State<Arc<Inner>>, Path(id): Path<String>) -> Response {
+    if domain_name(&inner, &id).is_none() {
+        return not_found().await;
+    }
+    if let Some(response) = refused(&inner, &inner.domain_checks_status) {
+        return response;
+    }
+    let (status, message) = inner.domain_check_answer.lock().unwrap().clone();
+    inner.domain_checks.fetch_add(1, Ordering::SeqCst);
+    Json(json!({
+        "success": true,
+        "txt_verified": true,
+        "mx_verified": true,
+        "spf_verified": true,
+        "dkim_verified": true,
+        "dmarc_configured": false,
+        "status": status,
+        "message": message,
+    }))
+    .into_response()
 }
 
 async fn send_mail(State(inner): State<Arc<Inner>>, Json(body): Json<Value>) -> Json<Value> {
