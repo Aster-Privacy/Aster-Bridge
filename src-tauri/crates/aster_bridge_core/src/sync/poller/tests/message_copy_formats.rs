@@ -725,3 +725,19 @@ async fn a_deleted_message_is_not_restored() {
 
     assert!(flagged.db.get_cached_message(&flagged.item.id).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_refetched_envelope_from_another_sender_keeps_the_notice() {
+    for shown in ["contact@astermail.org", "bob@astermail.org, contact@astermail.org", ""] {
+        let flagged = Flagged::opened_while(false, Stored::Absent).await;
+        let served = if shown.is_empty() { "not an address" } else { shown };
+        flagged.db.update_cached_addressing(&flagged.item.id, Some(served), None, "2026-12-29T10:00:00Z").unwrap();
+        flagged.publish(Stored::Confirmed);
+
+        assert!(flagged.recheck().await.is_empty(), "{served}");
+
+        assert!(flagged.unverified() && !flagged.pending(), "{served}");
+        let cached = flagged.db.get_cached_message(&flagged.item.id).unwrap().unwrap();
+        assert_eq!(cached.sender.as_deref(), Some(served));
+    }
+}
