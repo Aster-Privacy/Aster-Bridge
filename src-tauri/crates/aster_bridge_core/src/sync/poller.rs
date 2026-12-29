@@ -3734,6 +3734,44 @@ async fn sender_key_dated_from_requirement(
     crate::crypto::key_commitment::is_dated_from_requirement(first_published)
 }
 
+async fn open_keyed_copy(
+    ctx: &InternalDecryptContext<'_>,
+    recipient: &serde_json::Value,
+    conversation: &str,
+    sender_identity: &str,
+    key_sets: [(&[crate::crypto::ratchet_recovery::LaneCandidate], bool); 2],
+) -> Option<(String, bool)> {
+    let (rid, lane_key_id) = crate::crypto::recovery_lane_bound::keyed_target(recipient)?;
+    let (candidate, account_keys) = key_sets.into_iter().find_map(|(candidates, account_keys)| {
+        candidates
+            .iter()
+            .find(|candidate| candidate.identity_public == rid)
+            .map(|candidate| (candidate, account_keys))
+    })?;
+    let lane_key = crate::crypto::lane_key::own_lane_key(
+        &ctx.recovery.lane_keys,
+        ctx.client,
+        ctx.access_token,
+        &candidate.identity_public,
+        &candidate.identity_secret_d,
+        lane_key_id,
+    )
+    .await?;
+    let encoded = crate::crypto::recovery_lane_bound::open_keyed(
+        recipient,
+        conversation,
+        sender_identity,
+        candidate,
+        &lane_key,
+    )?;
+    use base64::Engine as _;
+    let message_key = Zeroizing::new(
+        base64::engine::general_purpose::STANDARD.decode(encoded.as_str()).ok()?,
+    );
+    crate::crypto::ratchet_recovery::decrypt_with_message_key(recipient, &message_key)
+        .map(|plaintext| (plaintext, account_keys))
+}
+
 async fn try_decrypt_internal_mail(
     item: &MailItem,
     ctx: &InternalDecryptContext<'_>,
@@ -3878,19 +3916,24 @@ async fn try_decrypt_internal_mail(
             let conversation =
                 crate::crypto::ratchet_recovery::conversation_id(&attempt.address, &sender_email);
             let mut derived = ctx.recovery.address_keys.lane_candidates(&attempt.address);
-            let lane = crate::crypto::ratchet::single_opening(
-                [(ctx.recovery.lane_candidates.as_slice(), true), (derived.as_slice(), false)],
-                |(candidates, account_keys)| {
-                    let opened = crate::crypto::ratchet_recovery::decrypt_via_every_recovery_lane(
-                        attempt.data,
-                        &conversation,
-                        sender_identity,
-                        candidates,
-                    )?;
-                    Ok(opened.map(|plaintext| (plaintext, account_keys)))
-                },
-                |first, next| first.0 == next.0,
-            );
+            let key_sets = [(ctx.recovery.lane_candidates.as_slice(), true), (derived.as_slice(), false)];
+            let lane = if crate::crypto::recovery_lane_bound::is_keyed(attempt.data) {
+                Ok(open_keyed_copy(ctx, attempt.data, &conversation, sender_identity, key_sets).await)
+            } else {
+                crate::crypto::ratchet::single_opening(
+                    key_sets,
+                    |(candidates, account_keys)| {
+                        let opened = crate::crypto::ratchet_recovery::decrypt_via_every_recovery_lane(
+                            attempt.data,
+                            &conversation,
+                            sender_identity,
+                            candidates,
+                        )?;
+                        Ok(opened.map(|plaintext| (plaintext, account_keys)))
+                    },
+                    |first, next| first.0 == next.0,
+                )
+            };
             for candidate in derived.iter_mut() {
                 candidate.zeroize();
             }
@@ -5863,6 +5906,8 @@ mod tests {
     use super::*;
     use base64::engine::general_purpose::STANDARD;
     use base64::Engine as _;
+
+    mod message_copy_formats;
 
     fn temp_db() -> (tempfile::TempDir, Database) {
         let dir = tempfile::tempdir().unwrap();
@@ -7989,6 +8034,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
@@ -8091,6 +8137,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
@@ -8166,6 +8213,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
@@ -8277,6 +8325,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
@@ -8961,6 +9010,7 @@ mod tests {
             address_keys,
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         if case.pinned_owner.is_some() || trust != SenderTrust::Untrusted {
             let (owner_fingerprint, flagged) = case.pinned_owner.unwrap_or_default();
@@ -9466,6 +9516,7 @@ mod tests {
             address_keys,
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -9591,6 +9642,7 @@ mod tests {
             address_keys,
             prekey_seal: Default::default(),
             opening_records: crate::crypto::opening_records::OpeningRecords::from_value(shared.as_ref()),
+            lane_keys: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -9969,6 +10021,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -10305,6 +10358,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
         let ctx = |our_email: &'static str| InternalDecryptContext {
             aliases: &["alias@astermail.org", "bound@astermail.org"],
@@ -11491,6 +11545,7 @@ mod tests {
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),
+            lane_keys: Default::default(),
         };
 
         let other_since = |first: &str| history_entry(&other_b64, Some(first), Some("2026-06-20T00:00:00+00:00"));

@@ -96,6 +96,7 @@ pub struct RecoveryMaterial {
     pub address_keys: AddressKeyring,
     pub prekey_seal: PrekeySeal,
     pub opening_records: crate::crypto::opening_records::OpeningRecords,
+    pub lane_keys: std::sync::Arc<crate::crypto::lane_key::LaneKeyCache>,
 }
 
 impl Drop for RecoveryMaterial {
@@ -118,6 +119,7 @@ impl RecoveryMaterial {
             address_keys: AddressKeyring::from_vault(vault),
             prekey_seal: PrekeySeal::from_vault(vault),
             opening_records: crate::crypto::opening_records::OpeningRecords::from_value(vault.bootstrap_replay.as_ref()),
+            lane_keys: Default::default(),
         }
     }
 
@@ -330,7 +332,7 @@ pub(crate) fn lane_key(secrets: &[&[u8]], binding: &[u8; 32]) -> Option<Zeroizin
     to_key(hkdf_sha256(ikm.as_slice(), &salt, binding, 32).ok()?)
 }
 
-fn aes_gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn aes_gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if nonce.len() != 12 {
         return None;
     }
@@ -381,19 +383,25 @@ pub fn open_recovery_lane_with(
     String::from_utf8(plaintext.to_vec()).ok().map(Zeroizing::new)
 }
 
+fn named_recipient_first<'a>(
+    lane: &'a Value,
+    candidates: &'a [LaneCandidate],
+) -> impl Iterator<Item = &'a LaneCandidate> {
+    let rid = json_str(lane, "rid").unwrap_or("");
+    candidates
+        .iter()
+        .filter(move |c| c.identity_public == rid)
+        .chain(candidates.iter().filter(move |c| c.identity_public != rid))
+}
+
 pub fn open_recovery_lane_with_every(
     lane: &Value,
     conversation_id: &str,
     sender_identity_public: &str,
     candidates: &[LaneCandidate],
 ) -> Result<Option<Zeroizing<String>>, crate::crypto::ratchet::AmbiguousOpening> {
-    let rid = json_str(lane, "rid").unwrap_or("");
-    let ordered = candidates
-        .iter()
-        .filter(|c| c.identity_public == rid)
-        .chain(candidates.iter().filter(|c| c.identity_public != rid));
     crate::crypto::ratchet::single_opening(
-        ordered,
+        named_recipient_first(lane, candidates),
         |candidate| Ok(open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate)),
         |first, next| first.as_str() == next.as_str(),
     )
@@ -470,7 +478,25 @@ pub fn decrypt_via_every_recovery_lane(
     let Some(lane) = recipient.get("recovery") else {
         return Ok(None);
     };
-    let message_key = open_recovery_lane_with_every(lane, conversation_id, sender_identity_public, candidates)?
+    let opened = crate::crypto::ratchet::single_opening(
+        named_recipient_first(lane, candidates),
+        |candidate| {
+            let proven = crate::crypto::recovery_lane_bound::open_sender_proof(
+                recipient,
+                conversation_id,
+                sender_identity_public,
+                candidate,
+            )?;
+            let unproven = open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate);
+            crate::crypto::ratchet::single_opening(
+                [proven, unproven],
+                Ok,
+                |first, next| first.as_str() == next.as_str(),
+            )
+        },
+        |first, next| first.as_str() == next.as_str(),
+    )?;
+    let message_key = opened
         .and_then(|encoded| b64_decode(encoded.as_str()).ok())
         .map(Zeroizing::new);
     Ok(message_key.and_then(|key| decrypt_with_message_key(recipient, &key)))
@@ -902,6 +928,7 @@ pub(crate) fn seal_lane_recipient_for_tests(
 
 #[cfg(test)]
 mod tests {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use super::*;
     use p256::elliptic_curve::sec1::ToSec1Point;
     use serde_json::json;
@@ -1002,6 +1029,39 @@ mod tests {
     fn lane_cases() -> Vec<Value> {
         let vectors: Value = serde_json::from_str(LANE_VECTORS).unwrap();
         vectors["cases"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_rotated_out_ratchet_key_still_opens_the_shared_hybrid_vector() {
+        let vectors: Value = serde_json::from_str(LANE_VECTORS).unwrap();
+        let case = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "hybrid_post_quantum")
+            .unwrap();
+        let newer = identity();
+        let vault = vault_from(json!({
+            "ratchet_identity_key": json!({ "kty": "EC", "crv": "P-256", "d": URL_SAFE_NO_PAD.encode(newer.secret.to_bytes()) }).to_string(),
+            "ratchet_identity_public": newer.public_b64,
+            "ratchet_previous_keys": [{
+                "ratchet_identity_key": case["recipient_identity_jwk"],
+                "ratchet_identity_public": case["recipient_identity_public"],
+                "ratchet_pq_identity_key": case["recipient_pq_identity_secret"],
+                "ratchet_pq_identity_public": case["recipient_pq_identity_public"],
+            }],
+        }));
+        let candidates = build_lane_candidates(&vault);
+
+        let opened = open_recovery_lane(
+            &case["lane"],
+            case["conversation_id"].as_str().unwrap(),
+            case["sender_identity_public"].as_str().unwrap(),
+            &candidates,
+        );
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(opened.expect("opens").as_str(), case["plaintext"].as_str().unwrap());
     }
 
     #[test]
