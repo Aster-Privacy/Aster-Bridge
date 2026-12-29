@@ -389,8 +389,9 @@ impl ContactsStore {
             return Err(BridgeError::Api("unsupported contact name".to_string()));
         }
 
-        let build = |existing: Option<&ContactEntry>| {
-            super::vcard::vcard_to_contact_update(vcard, existing.map(|entry| entry.vcard.as_str()))
+        let build = |existing: Option<&ContactEntry>| match existing {
+            Some(entry) => super::vcard::vcard_to_contact_overlay(vcard, &entry.vcard, &entry.payload),
+            None => super::vcard::vcard_to_contact_update(vcard, None),
         };
         self.store(uid, build, preconditions, None).await
     }
@@ -992,6 +993,137 @@ END:VCARD
 
         let saved = saved_after_put("they/them", "X-ASTER-PRONOUNS:\r\n").await;
         assert!(saved.get("pronouns").is_none());
+    }
+
+    async fn edited_after(payload: Value, edit: impl Fn(String) -> String) -> Value {
+        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
+        use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, FakeServer};
+        use axum::routing::get;
+
+        let raw_key = [3u8; 32];
+        let keys = ContactsKeys::from_raw(&raw_key);
+        let sealed = keys.encrypt_data(&payload).unwrap();
+        let row = Arc::new(std::sync::Mutex::new(serde_json::json!({
+            "id": "c1",
+            "contact_token": "token",
+            "encrypted_data": sealed.encrypted_data,
+            "data_nonce": sealed.data_nonce,
+            "integrity_hash": sealed.integrity_hash,
+            "data_version": CONTACT_DATA_VERSION,
+            "created_at": "2026-11-06T00:00:00Z",
+            "updated_at": "2026-11-06T00:00:00Z",
+        })));
+        let (list_row, get_row, put_row) = (row.clone(), row.clone(), row.clone());
+        let app = FakeServer::new(seal_vault(&vault_json("", raw_key, &[])), None)
+            .router()
+            .route(
+                "/contacts/v1",
+                get(move || {
+                    let row = list_row.clone();
+                    async move {
+                        let item = row.lock().unwrap().clone();
+                        axum::Json(serde_json::json!({ "items": [item], "has_more": false }))
+                    }
+                }),
+            )
+            .route(
+                "/contacts/v1/c1",
+                get(move || {
+                    let row = get_row.clone();
+                    async move { axum::Json(row.lock().unwrap().clone()) }
+                })
+                .put(move |axum::Json(body): axum::Json<Value>| {
+                    let row = put_row.clone();
+                    async move {
+                        let mut row = row.lock().unwrap();
+                        for field in ["encrypted_data", "data_nonce", "integrity_hash"] {
+                            row[field] = body[field].clone();
+                        }
+                        axum::Json(serde_json::json!({ "success": true }))
+                    }
+                }),
+            );
+        let base = spawn(app).await;
+        let store = ContactsStore::new(
+            Arc::new(ApiClient::new_with_base_url(&base)),
+            Arc::new(RwLock::new(session_with(Some(raw_key), None))),
+        );
+
+        let card = store.get("c1").await.unwrap().unwrap().vcard;
+        let outcome = store.put("c1", &edit(card), &Preconditions::default()).await.unwrap();
+        assert!(matches!(outcome, PutOutcome::Stored(_, false)));
+
+        let row = row.lock().unwrap().clone();
+        keys.decrypt_data(
+            row["encrypted_data"].as_str().unwrap(),
+            row["data_nonce"].as_str().unwrap(),
+        )
+        .unwrap()
+    }
+
+    fn full_contact() -> Value {
+        serde_json::json!({
+            "first_name": "Ada",
+            "last_name": "Lovelace",
+            "emails": ["ada@example.com"],
+            "email_entries": [{ "value": "ada@example.com", "type": "work", "label": "desk" }],
+            "company": "Acme",
+            "is_favorite": true,
+            "avatar_url": "data:image/png;base64,AAAA",
+            "profile_color": "#112233",
+            "relationship": "colleague",
+            "future_field": { "a": 1 },
+            "date_entries": [{ "value": "2020-01-01", "type": "graduation" }],
+            "social_links": { "website": "https://ada.example", "github": "ada" },
+        })
+    }
+
+    fn without_lines(card: String, names: &[&str]) -> String {
+        card.split("\r\n")
+            .filter(|line| !names.iter().any(|name| line.starts_with(name)))
+            .collect::<Vec<_>>()
+            .join("\r\n")
+    }
+
+    #[tokio::test]
+    async fn an_edit_keeps_fields_the_card_cannot_express() {
+        let saved = edited_after(full_contact(), |card| card.replace("ORG:Acme", "ORG:Initech")).await;
+
+        assert_eq!(saved["company"], Value::from("Initech"));
+        for field in ["avatar_url", "profile_color", "relationship", "future_field", "social_links", "email_entries", "date_entries"] {
+            assert_eq!(saved[field], full_contact()[field], "{field}");
+        }
+        assert_eq!(saved["is_favorite"], Value::from(true));
+    }
+
+    #[tokio::test]
+    async fn stripped_private_lines_do_not_clear_anything() {
+        let saved = edited_after(full_contact(), |card| without_lines(card, &["X-ASTER"])).await;
+
+        assert_eq!(saved["is_favorite"], Value::from(true));
+        assert_eq!(saved["date_entries"], full_contact()["date_entries"]);
+    }
+
+    #[tokio::test]
+    async fn fields_cleared_in_the_card_stay_cleared() {
+        let saved = edited_after(full_contact(), |card| without_lines(card, &["ORG", "EMAIL", "URL"])).await;
+
+        assert!(saved.get("company").is_none());
+        assert_eq!(saved["emails"], serde_json::json!([]));
+        assert!(saved.get("email_entries").is_none());
+        assert_eq!(saved["social_links"], serde_json::json!({ "github": "ada" }));
+        assert_eq!(saved["relationship"], Value::from("colleague"));
+    }
+
+    #[tokio::test]
+    async fn an_added_email_keeps_the_details_of_the_others() {
+        let saved = edited_after(full_contact(), |card| {
+            card.replace("END:VCARD", "EMAIL;TYPE=HOME:ada@home.example\r\nEND:VCARD")
+        })
+        .await;
+
+        assert_eq!(saved["email_entries"][0], full_contact()["email_entries"][0]);
+        assert_eq!(saved["email_entries"][1]["value"], Value::from("ada@home.example"));
     }
 
     #[test]

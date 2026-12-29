@@ -668,6 +668,109 @@ pub fn vcard_to_contact_update(text: &str, previous: Option<&str>) -> Map<String
     contact
 }
 
+pub fn vcard_to_contact_overlay(
+    text: &str,
+    previous_card: &str,
+    previous: &Value,
+) -> Map<String, Value> {
+    let Some(mut contact) = previous.as_object().cloned() else {
+        return vcard_to_contact_update(text, Some(previous_card));
+    };
+    let base = vcard_to_contact(previous_card);
+    let received = vcard_to_contact_update(text, Some(previous_card));
+    let carries = |name: &str| parse_properties(text).iter().any(|p| p.name == name);
+    let keys: std::collections::BTreeSet<&String> = base.keys().chain(received.keys()).collect();
+    for key in keys {
+        let (before, after) = (base.get(key), received.get(key));
+        if before == after || (key == "is_favorite" && !carries("X-ASTER-FAVORITE")) {
+            continue;
+        }
+        let Some(after) = after else {
+            contact.remove(key);
+            continue;
+        };
+        let value = overlay_entries(contact.get(key), before, after);
+        contact.insert(key.clone(), value);
+    }
+    if !carries("X-ASTER-DATE") {
+        keep_custom_dates(&mut contact, previous);
+    }
+    drop_cleared_website(&mut contact, &base, &received);
+    contact
+}
+
+fn overlay_entries(previous: Option<&Value>, base: Option<&Value>, received: &Value) -> Value {
+    let (Some(previous), Some(base), Some(list)) = (
+        previous.and_then(Value::as_array),
+        base.and_then(Value::as_array),
+        received.as_array(),
+    ) else {
+        return received.clone();
+    };
+    let same_value = |a: &Value, b: &Value| a.get("value").is_some() && a.get("value") == b.get("value");
+    let merged = list.iter().map(|entry| {
+        if base.len() == previous.len() {
+            if let Some(index) = base.iter().position(|b| b == entry) {
+                return previous[index].clone();
+            }
+        }
+        let (Some(kept), Some(fields)) = (
+            previous.iter().find(|p| same_value(p, entry)).and_then(Value::as_object),
+            entry.as_object(),
+        ) else {
+            return entry.clone();
+        };
+        let before = base.iter().find(|b| same_value(b, entry));
+        let mut kept = kept.clone();
+        for (name, value) in fields {
+            if before.and_then(|b| b.get(name)) != Some(value) {
+                kept.insert(name.clone(), value.clone());
+            }
+        }
+        Value::Object(kept)
+    });
+    Value::Array(merged.collect())
+}
+
+fn keep_custom_dates(contact: &mut Map<String, Value>, previous: &Value) {
+    let custom = |entry: &&Value| string_field(entry, "type") != "anniversary";
+    let kept: Vec<Value> = entries(previous, "date_entries").iter().filter(custom).cloned().collect();
+    if kept.is_empty() {
+        return;
+    }
+    let mut dates: Vec<Value> = contact
+        .get("date_entries")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter(|entry| !custom(entry)).cloned().collect())
+        .unwrap_or_default();
+    dates.extend(kept);
+    contact.insert("date_entries".to_string(), Value::Array(dates));
+}
+
+fn drop_cleared_website(
+    contact: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    received: &Map<String, Value>,
+) {
+    let links = |card: &Map<String, Value>| -> Vec<String> {
+        card.get("websites")
+            .and_then(Value::as_array)
+            .map(|list| list.iter().map(|e| string_field(e, "value").to_string()).collect())
+            .unwrap_or_default()
+    };
+    let (before, after) = (links(base), links(received));
+    let Some(social) = contact.get_mut("social_links").and_then(Value::as_object_mut) else {
+        return;
+    };
+    let Some(website) = social.get("website").and_then(Value::as_str).map(|v| v.trim().to_string()) else {
+        return;
+    };
+    let removed = before.contains(&website) || (after.is_empty() && !before.is_empty());
+    if removed && !after.contains(&website) {
+        social.remove("website");
+    }
+}
+
 pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
     let mut contact = Map::new();
     let mut emails: Vec<Value> = Vec::new();
