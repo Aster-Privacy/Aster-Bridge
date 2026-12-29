@@ -115,20 +115,22 @@ pub fn open_armored_body(
 }
 
 pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
+    use crate::parsed_mail::{has_html_body, has_plain_body, joined_html, joined_text, parse_mail};
+
     if !looks_like_mime(plain) {
         return DecryptedMime {
             text: Some(String::from_utf8_lossy(plain).into_owned()),
             ..DecryptedMime::default()
         };
     }
-    let Some(parsed) = crate::parsed_mail::parse_mail(plain) else {
+    let Some(parsed) = parse_mail(plain) else {
         return DecryptedMime {
             text: Some(String::from_utf8_lossy(plain).into_owned()),
             ..DecryptedMime::default()
         };
     };
-    let html = first_body(&parsed, &parsed.html_body, true);
-    let text = first_body(&parsed, &parsed.text_body, false);
+    let html = joined_html(&parsed).filter(|html| has_html_body(&parsed) && !html.trim().is_empty());
+    let text = joined_text(&parsed).filter(|text| has_plain_body(&parsed) && !text.trim().is_empty());
     let mut attachments = Vec::new();
     let mut total = 0usize;
     for id in parsed.attachments.iter().copied() {
@@ -227,15 +229,6 @@ fn part_type(part: &mail_parser::MessagePart<'_>) -> String {
         })
         .map(|t| t.to_ascii_lowercase())
         .unwrap_or_else(|| DEFAULT_ATTACHMENT_CONTENT_TYPE.to_string())
-}
-
-fn first_body(parsed: &mail_parser::Message<'_>, ids: &[usize], html: bool) -> Option<String> {
-    ids.iter()
-        .filter_map(|id| parsed.part(*id))
-        .filter(|part| part.is_text() && part.is_text_html() == html)
-        .filter(|part| !SKIPPED_TYPES.contains(&part_type(part).as_str()))
-        .filter_map(|part| part.text_contents().map(str::to_string))
-        .find(|body| !body.trim().is_empty())
 }
 
 #[cfg(test)]
@@ -707,5 +700,24 @@ mod tests {
         assert!(!is_html);
         assert!(body.starts_with("Your order is out for delivery."));
         assert_no_forwarded_headers(&body);
+    }
+
+    #[test]
+    fn decrypted_mail_keeps_every_text_part() {
+        use crate::parsed_mail::fixtures::{multipart, FIRST_TEXT, HTML, IMAGE, LAST_TEXT, NOTES, PDF};
+
+        let opened = parse_decrypted(&multipart("mixed", &[FIRST_TEXT, PDF, LAST_TEXT]));
+        assert_eq!(opened.body(), Some(("Before the file.\r\nAfter the file.".to_string(), false)));
+        assert_eq!(opened.attachments.len(), 1);
+        let opened = parse_decrypted(&multipart("mixed", &[HTML, PDF, LAST_TEXT]));
+        let (body, is_html) = opened.body().unwrap();
+        assert!(is_html);
+        assert!(body.contains("<p>Styled words.</p>") && body.contains("After the file."), "{body}");
+        let opened = parse_decrypted(&multipart("mixed", &[IMAGE, HTML]));
+        assert_eq!(opened.body(), Some(("<p>Styled words.</p>".to_string(), true)));
+        assert_eq!(opened.text, None);
+        let opened = parse_decrypted(&multipart("mixed", &[FIRST_TEXT, NOTES]));
+        assert_eq!(opened.body(), Some(("Before the file.".to_string(), false)));
+        assert_eq!(opened.attachments[0].name, "notes.txt");
     }
 }

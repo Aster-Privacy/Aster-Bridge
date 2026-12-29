@@ -337,7 +337,7 @@ pub fn build_imported_message(
     now: DateTime<Utc>,
     identity_key: &str,
 ) -> Option<ImportedMessage> {
-    use crate::parsed_mail::parse_mail;
+    use crate::parsed_mail::{has_html_body, has_plain_body, joined_html, joined_text, parse_mail};
 
 
     fn header_text(parsed: &mail_parser::Message<'_>, name: &str) -> Option<String> {
@@ -385,12 +385,9 @@ pub fn build_imported_message(
         (None, None) => (now, false),
     };
 
-    let html_body = parsed
-        .body_html(0)
-        .map(|s| s.to_string())
-        .filter(|_| parsed.html_part(0).is_some_and(|part| part.is_text_html()));
-    let text_body = parsed.body_text(0).map(|s| s.to_string());
-    let text_converted = parsed.text_part(0).is_some_and(|part| part.is_text_html());
+    let html_body = joined_html(&parsed).filter(|_| has_html_body(&parsed));
+    let text_body = joined_text(&parsed);
+    let text_converted = !has_plain_body(&parsed);
 
     let attachments = crate::crypto::attachment::mime_attachments(&parsed, usize::MAX);
 
@@ -1396,6 +1393,7 @@ async fn apply_placement(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::parsed_mail::fixtures::{multipart, FIRST_TEXT, HTML, IMAGE, LAST_TEXT, NOTES, PDF};
 
     fn ts(s: &str) -> DateTime<Utc> {
         DateTime::parse_from_rfc3339(s).unwrap().with_timezone(&Utc)
@@ -1831,6 +1829,63 @@ Cc: dea@old.example
         assert_eq!(envelope["body_html"], "<p>hello</p>\r\n");
         assert_eq!(envelope["html_body"], "<p>hello</p>\r\n");
     }
+
+    fn imported(raw: &[u8]) -> (ImportedMessage, serde_json::Value) {
+        let message = build_imported_message(raw, "inbox", None, ts("2026-08-11T00:00:00Z"), TEST_IDENTITY).unwrap();
+        let envelope = serde_json::from_str(&message.envelope_json).unwrap();
+        (message, envelope)
+    }
+
+    #[test]
+    fn appended_mail_keeps_the_text_on_both_sides_of_an_attachment() {
+        let (message, envelope) = imported(&multipart("mixed", &[FIRST_TEXT, PDF, LAST_TEXT]));
+        assert_eq!(envelope["body_text"], "Before the file.\r\nAfter the file.");
+        assert!(envelope["body_html"].is_null());
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].name, "report.pdf");
+        assert_eq!(message.attachments[0].data, b"hello pdf");
+    }
+
+    #[test]
+    fn appended_mail_keeps_the_body_after_a_leading_image() {
+        let (message, envelope) = imported(&multipart("mixed", &[IMAGE, LAST_TEXT]));
+        assert_eq!(envelope["body_text"], "After the file.");
+        assert!(envelope["body_html"].is_null());
+        assert_eq!(message.attachments.len(), 1);
+        let (message, envelope) = imported(&multipart("mixed", &[IMAGE, HTML]));
+        assert_eq!(envelope["body_html"], "<p>Styled words.</p>");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(
+            message.content_hash,
+            compute_content_hash(
+                TEST_IDENTITY,
+                "sender@aster.test",
+                &["rcpt@example.com".to_string()],
+                "parts",
+                None,
+                "",
+                "<p>Styled words.</p>",
+            )
+        );
+    }
+
+    #[test]
+    fn a_named_text_attachment_stays_out_of_the_appended_body() {
+        let (message, envelope) = imported(&multipart("mixed", &[FIRST_TEXT, NOTES]));
+        assert_eq!(envelope["body_text"], "Before the file.");
+        assert_eq!(message.attachments.len(), 1);
+        assert_eq!(message.attachments[0].name, "notes.txt");
+        assert_eq!(message.attachments[0].data, b"Private notes.");
+    }
+
+    #[test]
+    fn alternative_mail_still_keeps_one_text_and_one_html_body() {
+        let (message, envelope) = imported(&multipart("alternative", &[FIRST_TEXT, HTML]));
+        assert_eq!(envelope["body_text"], "Before the file.");
+        assert_eq!(envelope["body_html"], "<p>Styled words.</p>");
+        assert!(message.attachments.is_empty());
+    }
+
 
     #[test]
     fn flag_bits_map_to_the_local_cache_layout() {
