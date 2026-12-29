@@ -43,8 +43,9 @@ fn deleted(office: &Office) -> usize {
 }
 
 #[tokio::test]
-async fn blocking_a_stranger_needs_no_prompt_and_keeps_the_address_sealed() {
+async fn blocking_a_stranger_in_automatic_needs_no_prompt_and_keeps_the_address_sealed() {
     let office = office().await;
+    office.mode(Mode::Automatic);
     let text = office.ok("block_mail_from", json!({"addresses": ["Ads@Shop.test", ADS]})).await;
     assert!(text.contains(ADS) && text.contains("Spam"), "{text}");
 
@@ -70,11 +71,21 @@ async fn blocking_a_stranger_needs_no_prompt_and_keeps_the_address_sealed() {
 #[tokio::test]
 async fn blocking_never_touches_the_list_that_hides_mail_from_ai_apps() {
     let office = office().await;
+    office.mode(Mode::Automatic);
     office.block_sender("lee@else.test");
     let before = blocks::list(&office.db).unwrap();
     office.ok("block_mail_from", ads()).await;
     office.ok("unblock_mail_from", ads()).await;
     assert_eq!(blocks::list(&office.db).unwrap(), before);
+}
+
+#[tokio::test]
+async fn blocking_a_stranger_asks_first() {
+    let office = office().await;
+    let call = office.start("block_mail_from", ads());
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+    assert!(posted(&office).is_empty());
 }
 
 #[tokio::test]
@@ -187,6 +198,7 @@ async fn only_whole_addresses_of_other_people_are_accepted() {
 #[tokio::test]
 async fn a_refusal_from_the_server_is_passed_on() {
     let office = office().await;
+    office.mode(Mode::Automatic);
     office.server_refuses(400, json!({"error": "Aster system senders can't be blocked"}));
     let text = office.refused("block_mail_from", ads()).await;
     assert!(text.contains("Nothing was changed") && text.contains(ADS), "{text}");
@@ -195,6 +207,7 @@ async fn a_refusal_from_the_server_is_passed_on() {
 #[tokio::test]
 async fn a_block_whose_reply_is_lost_is_not_reported_as_no_change() {
     let office = office().await;
+    office.mode(Mode::Automatic);
     office.replies_get_lost();
     let text = office.refused("block_mail_from", ads()).await;
     assert_eq!(office.blocked_senders().len(), 1);

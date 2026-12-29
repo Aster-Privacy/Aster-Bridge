@@ -61,6 +61,7 @@ pub enum MailContent {
 pub enum RuleEffect {
     SortsMail,
     SortsOldMail,
+    Hides,
     Replaces,
     TouchesBlocked,
     ForwardsOrDeletes,
@@ -406,6 +407,12 @@ pub fn decide(access: &Access, action: Action, pace: Pace) -> Decision {
                 | Action::ChangeAlias(AliasEffect::Replaces)
         ) {
         return Decision::Ask(AskReason::Replaces);
+    }
+    if access.mode == Mode::AskFirst && matches!(
+            action,
+            Action::ChangeRule(RuleEffect::Hides) | Action::BlockSender(BlockEffect::Stranger)
+        ) {
+        return Decision::Ask(AskReason::StopsMail);
     }
     match (action.sends_to(), access.mode, pace) {
         (None, _, _) => Decision::Allow,

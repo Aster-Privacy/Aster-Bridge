@@ -383,7 +383,7 @@ pub fn list(db: &Database) -> Result<Vec<Block>, String> {
 }
 
 fn codes_hidden(conn: &Connection) -> rusqlite::Result<bool> {
-    Ok(super::setting(conn, HIDES_CODES)?.is_some_and(|value| value != "0"))
+    Ok(super::setting(conn, HIDES_CODES)?.is_none_or(|value| value != "0"))
 }
 
 pub fn hides_codes(db: &Database) -> Result<bool, String> {

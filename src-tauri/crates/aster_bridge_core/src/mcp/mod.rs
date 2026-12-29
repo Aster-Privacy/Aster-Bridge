@@ -26,6 +26,7 @@ mod args;
 pub mod blocks;
 mod calendar;
 mod changes;
+mod colors;
 mod compose;
 mod contacts;
 pub mod documents;

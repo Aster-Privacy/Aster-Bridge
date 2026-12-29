@@ -19,6 +19,7 @@
 // along with this program. If not, see <https://www.gnu.org/licenses/>.
 use std::collections::{HashMap, HashSet};
 
+use super::super::colors::{blends, hex, is_faint, Rgb, Shade, BLACK, WHITE};
 use super::office::{hide_part, hide_piece, links, text_part, Flow, Link, Output};
 use super::xml::{is_on, Piece, Tag, Xml};
 use super::zip::Package;
@@ -40,6 +41,9 @@ const EXTRAS: &[(&str, &str)] = &[
 struct Look {
     is_hidden: Option<bool>,
     is_tiny: Option<bool>,
+    ink: Option<Shade>,
+    marked: Option<Shade>,
+    shaded: Option<Shade>,
 }
 
 #[derive(Default)]
@@ -68,6 +72,10 @@ struct Story<'x, 'o> {
     paragraphs: Vec<Look>,
     runs: Vec<Run>,
     boxes: Vec<bool>,
+    cell_grounds: Vec<Option<Shade>>,
+    table_grounds: Vec<Option<Shade>>,
+    styled_tables: Vec<bool>,
+    page_ground: Option<Shade>,
     merged_cells: Vec<bool>,
     is_text: bool,
 }
@@ -80,6 +88,35 @@ fn symbol(tag: &Tag) -> Option<char> {
     let code = u32::from_str_radix(tag.value("char")?, 16).ok()?;
     let is_from_symbol_font = (SYMBOL_FONT_START..=SYMBOL_FONT_START + 0xFF).contains(&code);
     char::from_u32(if is_from_symbol_font { code - SYMBOL_FONT_START } else { code })
+}
+
+const HIGHLIGHTS: &[(&str, Rgb)] = &[
+    ("black", BLACK),
+    ("blue", [0, 0, 255]),
+    ("cyan", [0, 255, 255]),
+    ("darkBlue", [0, 0, 128]),
+    ("darkCyan", [0, 128, 128]),
+    ("darkGray", [128, 128, 128]),
+    ("darkGreen", [0, 128, 0]),
+    ("darkMagenta", [128, 0, 128]),
+    ("darkRed", [128, 0, 0]),
+    ("darkYellow", [128, 128, 0]),
+    ("green", [0, 255, 0]),
+    ("lightGray", [192, 192, 192]),
+    ("magenta", [255, 0, 255]),
+    ("red", [255, 0, 0]),
+    ("white", WHITE),
+    ("yellow", [255, 255, 0]),
+];
+
+fn painted(tag: &Tag, key: &str, themed: &str) -> Option<Shade> {
+    if tag.value(themed).is_some() {
+        return Some(Shade::Unknown);
+    }
+    match tag.value(key) {
+        Some("auto") | None => None,
+        Some(code) => Some(hex(code).map_or(Shade::Unknown, Shade::Known)),
+    }
 }
 
 fn half_points(size: &str) -> Option<f64> {
@@ -99,13 +136,34 @@ fn half_points(size: &str) -> Option<f64> {
 
 impl Look {
     fn or(self, other: Self) -> Self {
-        Self { is_hidden: self.is_hidden.or(other.is_hidden), is_tiny: self.is_tiny.or(other.is_tiny) }
+        Self {
+            is_hidden: self.is_hidden.or(other.is_hidden),
+            is_tiny: self.is_tiny.or(other.is_tiny),
+            ink: self.ink.or(other.ink),
+            marked: self.marked.or(other.marked),
+            shaded: self.shaded.or(other.shaded),
+        }
     }
 
     fn read(&mut self, tag: &Tag) {
         match tag.name.as_str() {
             "vanish" => self.is_hidden = Some(is_on(tag.value("val"))),
             "sz" => self.is_tiny = half_points(value(tag)).map(|size| size <= TINY_HALF_POINTS),
+            "textFill" => self.ink = Some(Shade::Unknown),
+            "color" if tag.value("themeColor").is_some() => self.ink = Some(Shade::Unknown),
+            "color" => {
+                self.ink = match value(tag) {
+                    "auto" => None,
+                    code => Some(hex(code).map_or(Shade::Unknown, Shade::Known)),
+                }
+            }
+            "highlight" => {
+                self.marked = HIGHLIGHTS.iter().find(|(name, _)| *name == value(tag)).map(|(_, color)| Shade::Known(*color));
+            }
+            "shd" if matches!(tag.value("val"), None | Some("clear" | "nil")) => {
+                self.shaded = painted(tag, "fill", "themeFill");
+            }
+            "shd" => self.shaded = Some(Shade::Unknown),
             _ => {}
         }
     }
@@ -139,8 +197,15 @@ impl Styles {
                         style.based_on = Some(value(&tag).to_string());
                     }
                 }
-                "vanish" | "sz" if xml.is_in(&["rPrDefault", "rPr"]) => styles.look.read(&tag),
-                "vanish" | "sz" if xml.is_in(&["style", "rPr"]) => {
+                "vanish" | "sz" | "color" | "highlight" | "shd" | "textFill" if xml.is_in(&["rPrDefault", "rPr"]) => {
+                    styles.look.read(&tag)
+                }
+                "vanish" | "sz" | "color" | "highlight" | "shd" | "textFill" if xml.is_in(&["style", "rPr"]) => {
+                    if let Some(style) = styles.named.get_mut(&current) {
+                        style.look.read(&tag);
+                    }
+                }
+                "shd" if xml.is_in(&["style", "pPr"]) => {
                     if let Some(style) = styles.named.get_mut(&current) {
                         style.look.read(&tag);
                     }
@@ -185,8 +250,37 @@ impl Story<'_, '_> {
         self.is_covered() || self.look().hides()
     }
 
+    fn is_camouflaged(&mut self, text: &str) -> bool {
+        if text.trim().is_empty() {
+            return false;
+        }
+        let look = self.look();
+        let cell = self.cell_grounds.last().copied().flatten();
+        let ground = look.marked.or(look.shaded).or(cell).or(self.page_ground);
+        let is_assumed = ground.is_none() && (!self.boxes.is_empty() || self.styled_tables.last() == Some(&true));
+        let Some(ink) = look.ink else {
+            let is_dark = matches!(ground, Some(Shade::Unknown));
+            self.flow.output.colors_unchecked |= is_dark;
+            return false;
+        };
+        match (ink, ground.unwrap_or(Shade::Known(WHITE))) {
+            (Shade::Known(ink), Shade::Known(ground)) if blends(ink, ground) => {
+                self.flow.output.colors_unchecked |= is_assumed;
+                !is_assumed
+            }
+            (Shade::Known(ink), Shade::Known(ground)) => {
+                self.flow.output.colors_unchecked |= is_faint(ink, ground);
+                false
+            }
+            _ => {
+                self.flow.output.colors_unchecked = true;
+                false
+            }
+        }
+    }
+
     fn push(&mut self, text: &str) {
-        if self.hides_text() {
+        if self.hides_text() || self.is_camouflaged(text) {
             self.flow.output.hide(text);
         } else {
             self.flow.push(text);
@@ -218,7 +312,41 @@ impl Story<'_, '_> {
                     run.style = self.styles.look_of(value(tag));
                 }
             }
-            "vanish" | "sz" if self.xml.is_in(&["r", "rPr"]) => {
+            "shd" if self.xml.is_in(&["p", "pPr"]) => {
+                if let Some(paragraph) = self.paragraphs.last_mut() {
+                    paragraph.read(tag);
+                }
+            }
+            "shd" if self.xml.is_in(&["tc", "tcPr"]) => {
+                if let Some(ground) = self.cell_grounds.last_mut() {
+                    *ground = painted(tag, "fill", "themeFill").or(*ground);
+                }
+            }
+            "background" if self.xml.is_in(&["document"]) => {
+                let is_white = |ground: &Shade| matches!(ground, Shade::Known(color) if blends(*color, WHITE));
+                let painted = painted(tag, "color", "themeColor").filter(|ground| !is_white(ground));
+                self.page_ground = painted.map(|_| Shade::Unknown);
+            }
+            "tbl" => {
+                self.styled_tables.push(false);
+                self.table_grounds.push(self.cell_grounds.last().copied().flatten());
+            }
+            "shd" if self.xml.is_in(&["tbl", "tblPr"]) => {
+                if let Some(ground) = self.table_grounds.last_mut() {
+                    *ground = painted(tag, "fill", "themeFill").or(*ground);
+                }
+            }
+            "shd" if self.xml.is_in(&["tr", "tblPrEx"]) => {
+                if let Some(ground) = self.table_grounds.last_mut() {
+                    *ground = Some(Shade::Unknown);
+                }
+            }
+            "tblStyle" => {
+                if let Some(is_styled) = self.styled_tables.last_mut() {
+                    *is_styled = true;
+                }
+            }
+            "vanish" | "sz" | "color" | "highlight" | "shd" | "textFill" if self.xml.is_in(&["r", "rPr"]) => {
                 if let Some(run) = self.runs.last_mut() {
                     run.look.read(tag);
                 }
@@ -244,6 +372,7 @@ impl Story<'_, '_> {
             "tr" => self.flow.open_row(),
             "tc" => {
                 self.merged_cells.push(self.is_under_another_cell());
+                self.cell_grounds.push(self.table_grounds.last().copied().flatten());
                 self.flow.open_cell();
             }
             "vMerge" | "hMerge" if self.xml.is_in(&["tc", "tcPr"]) && value(tag) != "restart" => {
@@ -276,9 +405,14 @@ impl Story<'_, '_> {
             }
             "tc" => {
                 self.merged_cells.pop();
+                self.cell_grounds.pop();
                 self.flow.close_cell();
             }
             "tr" => self.flow.close_row(),
+            "tbl" => {
+                self.styled_tables.pop();
+                self.table_grounds.pop();
+            }
             _ => {}
         }
     }
@@ -306,6 +440,10 @@ fn tell(text: &str, styles: &Styles, output: &mut Output) -> Result<(), Problem>
         paragraphs: Vec::new(),
         runs: Vec::new(),
         boxes: Vec::new(),
+        cell_grounds: Vec::new(),
+        table_grounds: Vec::new(),
+        styled_tables: Vec::new(),
+        page_ground: None,
         merged_cells: Vec::new(),
         is_text: false,
     }

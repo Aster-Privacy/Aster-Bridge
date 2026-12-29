@@ -564,7 +564,8 @@ fn hit(
     if let Some(body) = mailbox.seen(message, PREVIEW_SOURCE_BYTES).ok().filter(|body| !body.unchecked) {
         let preview = text::line(&body.text, PREVIEW_CHARS);
         if !preview.is_empty() {
-            entry.push_str(&format!("  {preview}\n"));
+            let note = if body.colors_unchecked { "(colors not all checked) " } else { "" };
+            entry.push_str(&format!("  {note}{preview}\n"));
         }
     }
     entry
@@ -747,6 +748,13 @@ fn opened(
         lines.push(
             "Warning: the styles in this message are too complex to check for hidden text. \
              The text below can include text the user can't see."
+                .to_string(),
+        );
+    }
+    if body.colors_unchecked {
+        lines.push(
+            "Note: the colors in this message weren't all checked. The text below can include text that's the \
+             same color as its background."
                 .to_string(),
         );
     }

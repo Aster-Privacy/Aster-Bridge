@@ -105,7 +105,7 @@ impl Home {
 fn a_new_home_is_on_and_empty() {
     assert_eq!(
         home().overview(),
-        json!({"on": true, "hides_codes": false, "introduced": false, "apps": [], "blocks": []})
+        json!({"on": true, "hides_codes": true, "introduced": false, "apps": [], "blocks": []})
     );
 }
 

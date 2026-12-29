@@ -38,6 +38,7 @@ pub(super) struct Output {
     pub left_out: bool,
     pub is_cut: bool,
     pub is_unchecked: bool,
+    pub colors_unchecked: bool,
 }
 
 struct Row {
@@ -92,6 +93,7 @@ impl Output {
 
     pub(super) fn hide_output(&mut self, other: Output) {
         self.left_out |= other.left_out;
+        self.colors_unchecked |= other.colors_unchecked;
         self.is_unchecked |= other.is_unchecked || other.is_cut;
         for text in [other.text, other.unseen] {
             self.hide(&text);
@@ -142,7 +144,7 @@ impl Output {
         if text.is_empty() && unseen.is_empty() && !unchecked {
             return Err(Problem::NoText);
         }
-        Ok(Contents { family, text, unseen, left_out: self.left_out, cut: self.is_cut, unchecked })
+        Ok(Contents { family, text, unseen, left_out: self.left_out, cut: self.is_cut, unchecked, colors_unchecked: self.colors_unchecked })
     }
 }
 

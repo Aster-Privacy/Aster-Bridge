@@ -905,7 +905,7 @@ mod reader {
 
     #[test]
     fn an_answer_is_taken() {
-        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","unseen":"","left_out":false,"cut":false,"unchecked":false}}'"#;
+        let answer = r#"cat > /dev/null; printf '{"Ok":{"family":"pdf","text":"Hi","unseen":"","left_out":false,"cut":false,"unchecked":false,"colors_unchecked":false}}'"#;
         assert_eq!(ask(answer, Duration::from_secs(10)).unwrap().text, "Hi");
         assert_eq!(ask(r#"printf '{"Err":"locked"}'"#, Duration::from_secs(10)), Err(Problem::Locked));
     }
@@ -1009,6 +1009,7 @@ async fn a_sign_in_code_in_a_document_is_hidden() {
         );
         for file in [document, file("fwd.eml", "message/rfc822", mail.as_bytes())] {
             let office = office_with(file).await;
+            blocks::set_hides_codes(&office.db, false).unwrap();
             office.ok("read_attachment", json!({"message_id": "m1"})).await;
             blocks::set_hides_codes(&office.db, true).unwrap();
             for tool in ["read_attachment", "save_attachment"] {
@@ -1068,6 +1069,7 @@ async fn left_out_text_is_checked_before_a_file_leaves() {
     for (hidden, hides_codes) in [(code, true), (sender, false)] {
         for file in files(hidden) {
             let office = office_with(file).await;
+            blocks::set_hides_codes(&office.db, false).unwrap();
             carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
             assert_eq!(office.sent().len(), 1);
             match hides_codes {
@@ -1192,6 +1194,7 @@ fn assert_kept(office: &Office, outcome: Result<String, String>, case: &str) {
 
 async fn assert_stays_when_not_checked(name: &str, data: &[u8]) {
     let office = office_with(file(name, "application/octet-stream", data)).await;
+    blocks::set_hides_codes(&office.db, false).unwrap();
     carried_out_within(&office, forward(&office), true, PLENTY).await.unwrap();
     assert_eq!(office.sent().len(), 1);
     blocks::set_hides_codes(&office.db, true).unwrap();
@@ -1734,4 +1737,141 @@ fn a_part_that_is_missing_is_reported() {
         assert!(contents.text.contains("Seen"), "{case}: {contents:?}");
         assert!(contents.left_out && contents.unchecked, "{case}: {contents:?}");
     }
+}
+
+#[test]
+fn word_text_the_same_color_as_its_background_is_left_out() {
+    let run = |look: &str, text: &str| format!("<w:p><w:r><w:rPr>{look}</w:rPr><w:t>{text}</w:t></w:r></w:p>");
+    let body = line("Seen")
+        + &run("<w:color w:val=\"FFFFFF\"/>", "secret")
+        + &run("<w:color w:val=\"FFFFFF\"/><w:shd w:val=\"clear\" w:fill=\"000000\"/>", "Reversed");
+    let contents = reply("docx", &word(&body)).unwrap();
+    assert_eq!(contents.text, "Seen\n\nReversed", "{contents:?}");
+    assert!(contents.unseen.contains("secret") && contents.left_out, "{contents:?}");
+    assert!(!contents.colors_unchecked, "{contents:?}");
+    let themed = run("<w:shd w:val=\"clear\" w:themeFill=\"text1\"/>", "Words");
+    assert!(reply("docx", &word(&themed)).unwrap().colors_unchecked);
+}
+
+#[test]
+fn sheet_cells_the_same_color_as_their_fill_are_left_out() {
+    let styles = "<styleSheet><fonts><font/><font><color rgb=\"FFFFFFFF\"/></font></fonts>\
+                  <fills><fill/><fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF000000\"/></patternFill></fill></fills>\
+                  <cellXfs><xf/><xf fontId=\"1\"/><xf fontId=\"1\" fillId=\"1\"/></cellXfs></styleSheet>";
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let cell = |style: usize, text: &str| format!("<c s=\"{style}\" t=\"str\"><v>{text}</v></c>");
+    let cells = cell(0, "Seen") + &cell(1, "secret") + &cell(2, "Reversed");
+    let sheet = format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>");
+    let contents = reply("xlsx", &sheets(book, "<sst/>", styles, &[&sheet])).unwrap();
+    assert!(contents.text.contains("Seen") && contents.text.contains("Reversed"), "{contents:?}");
+    assert!(!contents.text.contains("secret") && contents.unseen.contains("secret"), "{contents:?}");
+    assert!(!contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn sheet_words_the_same_color_as_their_cell_are_left_out() {
+    let styles = "<styleSheet><fonts><font/></fonts><fills><fill/></fills><cellXfs><xf/></cellXfs></styleSheet>";
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let runs = |first: &str, second: &str| {
+        format!("<r><t>{first} </t></r><r><rPr><color rgb=\"FFFFFFFF\"/></rPr><t>{second}</t></r>")
+    };
+    let strings = format!("<sst><si>{}</si></sst>", runs("Seen", "secret"));
+    let cells = format!("<c t=\"s\"><v>0</v></c><c t=\"inlineStr\"><is>{}</is></c>", runs("Shown", "hidden"));
+    let sheet = format!("<worksheet><sheetData><row>{cells}</row></sheetData></worksheet>");
+    let contents = reply("xlsx", &sheets(book, &strings, styles, &[&sheet])).unwrap();
+    assert!(contents.text.contains("Seen") && contents.text.contains("Shown"), "{contents:?}");
+    assert!(!contents.text.contains("secret") && !contents.text.contains("hidden"), "{contents:?}");
+    assert!(contents.unseen.contains("secret") && contents.unseen.contains("hidden"), "{contents:?}");
+}
+
+#[test]
+fn word_table_shading_is_the_background_of_its_cells() {
+    let run = |color: &str, text: &str| {
+        format!("<w:p><w:r><w:rPr><w:color w:val=\"{color}\"/></w:rPr><w:t>{text}</w:t></w:r></w:p>")
+    };
+    let cells = format!("<w:tr><w:tc>{}{}</w:tc></w:tr>", run("FFFFFF", "Reversed"), run("000000", "secret"));
+    let table = format!("<w:tbl><w:tblPr><w:shd w:val=\"clear\" w:fill=\"000000\"/></w:tblPr>{cells}</w:tbl>");
+    let contents = reply("docx", &word(&table)).unwrap();
+    assert!(contents.text.contains("Reversed") && !contents.text.contains("secret"), "{contents:?}");
+    assert!(contents.unseen.contains("secret"), "{contents:?}");
+}
+
+#[test]
+fn slide_text_the_same_color_as_its_shape_is_left_out() {
+    let fill = |color: &str| format!("<a:solidFill><a:srgbClr val=\"{color}\"/></a:solidFill>");
+    let shape = |ink: &str, text: &str| {
+        format!(
+            "<p:sp><p:spPr>{}</p:spPr><p:txBody><a:p><a:r><a:rPr>{}</a:rPr><a:t>{text}</a:t></a:r></a:p></p:txBody></p:sp>",
+            fill("FFFFFF"),
+            fill(ink)
+        )
+    };
+    let contents = reply("pptx", &one_slide(&(shape("000000", "Seen") + &shape("FFFFFF", "secret")))).unwrap();
+    assert!(contents.text.contains("Seen") && !contents.text.contains("secret"), "{contents:?}");
+    assert!(contents.unseen.contains("secret") && contents.left_out, "{contents:?}");
+    assert!(contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn word_colors_that_depend_on_the_theme_or_page_are_reported() {
+    let run = |look: &str| format!("<w:p><w:r><w:rPr>{look}</w:rPr><w:t>Words</w:t></w:r></w:p>");
+    let themed = run("<w:color w:val=\"000000\" w:themeColor=\"background1\"/>");
+    assert!(reply("docx", &word(&themed)).unwrap().colors_unchecked);
+    let filled = run("<w:color w:val=\"000000\"/><w:shd w:val=\"clear\" w:fill=\"000000\" w:themeFill=\"background1\"/>");
+    let contents = reply("docx", &word(&filled)).unwrap();
+    assert!(contents.text.contains("Words") && contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn sheet_number_colors_are_reported() {
+    let styles = "<styleSheet><numFmts><numFmt numFmtId=\"170\" formatCode=\"[Color2]0\"/></numFmts><fonts><font/></fonts>\
+                  <fills><fill/></fills><cellXfs><xf numFmtId=\"170\"/></cellXfs></styleSheet>";
+    let book = r#"<workbook xmlns:r="r"><sheets><sheet name="Costs" r:id="s1"/></sheets></workbook>"#;
+    let sheet = "<worksheet><sheetData><row><c s=\"0\"><v>5</v></c></row></sheetData></worksheet>";
+    assert!(reply("xlsx", &sheets(book, "<sst/>", styles, &[sheet])).unwrap().colors_unchecked);
+}
+
+#[test]
+fn nearly_transparent_pdf_text_is_left_out() {
+    let faint = format!("/Faint gs {}", at(50, 600, "secret"));
+    let data = pdf_page(Page {
+        content: &(at(50, 700, "Seen") + &faint),
+        resources: "/ExtGState << /Faint << /ca 0.01 >> >>",
+        ..Page::default()
+    });
+    let contents = reply("pdf", &data).unwrap();
+    assert!(contents.text.contains("Seen") && !contents.text.contains("secret"), "{contents:?}");
+}
+
+#[test]
+fn white_pdf_text_on_a_plain_page_is_left_out() {
+    let white = format!("1 g {}", at(50, 600, "secret"));
+    let data = pdf(&[&(at(50, 700, "Seen") + &white)]);
+    let contents = reply("pdf", &data).unwrap();
+    assert_eq!(contents.text, "Page 1:\nSeen", "{contents:?}");
+    assert!(contents.unseen.contains("secret") && contents.left_out, "{contents:?}");
+    assert!(!contents.colors_unchecked, "{contents:?}");
+    let painted = format!("0 g 0 0 600 800 re f 1 g {}", at(50, 600, "Reversed"));
+    let contents = reply("pdf", &pdf(&[&painted])).unwrap();
+    assert_eq!(contents.text, "Page 1:\nReversed", "{contents:?}");
+    assert!(contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn slide_colors_with_modifiers_are_not_compared() {
+    let fill = |color: &str| format!("<a:solidFill>{color}</a:solidFill>");
+    let shape = format!(
+        "<p:sp><p:spPr>{}</p:spPr><p:txBody><a:p><a:r><a:rPr>{}</a:rPr><a:t>Seen</a:t></a:r></a:p></p:txBody></p:sp>",
+        fill("<a:srgbClr val=\"000000\"><a:alpha val=\"0\"/></a:srgbClr>"),
+        fill("<a:srgbClr val=\"000000\"/>")
+    );
+    let contents = reply("pptx", &one_slide(&shape)).unwrap();
+    assert!(contents.text.contains("Seen") && contents.colors_unchecked, "{contents:?}");
+}
+
+#[test]
+fn word_text_effect_colors_are_reported() {
+    let look = "<w14:textFill><w14:solidFill><w14:srgbClr w14:val=\"FFFFFF\"/></w14:solidFill></w14:textFill>";
+    let body = format!("<w:p><w:r><w:rPr>{look}</w:rPr><w:t>Words</w:t></w:r></w:p>");
+    assert!(reply("docx", &word(&body)).unwrap().colors_unchecked);
 }

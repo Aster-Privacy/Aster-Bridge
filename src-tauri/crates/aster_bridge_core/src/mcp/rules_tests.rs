@@ -129,6 +129,8 @@ async fn an_account_without_rules_says_so() {
 #[tokio::test]
 async fn one_rule_comes_back_in_the_form_save_rule_takes() {
     let office = office_with_places().await;
+    office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.rule(
         "r1",
         "Invoices",
@@ -156,6 +158,8 @@ async fn one_rule_comes_back_in_the_form_save_rule_takes() {
 #[tokio::test]
 async fn a_sorting_rule_is_added_without_a_prompt() {
     let office = office_with_places().await;
+    office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     let text = office
         .ok(
             "save_rule",
@@ -180,6 +184,75 @@ async fn a_sorting_rule_is_added_without_a_prompt() {
             "run_on_existing": false,
         })]
     );
+}
+
+fn hiding_actions() -> [Value; 5] {
+    [
+        json!({"type": "move_to", "folder": "receipts"}),
+        json!({"type": "skip_inbox"}),
+        json!({"type": "snooze", "until": "2027-01-31T09:00:00Z"}),
+        json!({"type": "mark_as", "value": "read"}),
+        json!({"type": "categorize", "category": "social"}),
+    ]
+}
+
+#[tokio::test]
+async fn a_new_rule_that_keeps_mail_out_of_sight_asks_first() {
+    for action in hiding_actions() {
+        let office = office_with_places().await;
+        blocks::set_hides_codes(&office.db, false).unwrap();
+        let call = office.start("save_rule", json!({"name": "A", "conditions": invoices(), "actions": [action]}));
+        office.reply_to_question(false, false).await;
+        assert!(Office::finish(call).await.failed, "{action}");
+        assert!(office.asked_the_server("POST /mail/v1/mail-rules").is_empty(), "{action}");
+    }
+}
+
+#[tokio::test]
+async fn a_changed_rule_that_keeps_mail_out_of_sight_asks_first() {
+    let office = office().await;
+    blocks::set_hides_codes(&office.db, false).unwrap();
+    office.rule("r1", "Sort", invoices(), json!([{"type": "star"}]));
+    let call = office.start("save_rule", json!({"rule_id": "r1", "actions": marks_read()}));
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+    assert!(office.asked_the_server("PATCH /mail/v1/mail-rules/r1").is_empty());
+}
+
+#[tokio::test]
+async fn turning_on_a_rule_that_keeps_mail_out_of_sight_asks_first() {
+    let office = office().await;
+    blocks::set_hides_codes(&office.db, false).unwrap();
+    office.rule("r1", "Sort", invoices(), json!([{"type": "skip_inbox"}]));
+    office.ok("save_rule", json!({"rule_id": "r1", "on": false})).await;
+    let call = office.start("save_rule", json!({"rule_id": "r1", "on": true}));
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+}
+
+#[tokio::test]
+async fn widening_a_rule_that_keeps_mail_out_of_sight_asks_first() {
+    let office = office().await;
+    blocks::set_hides_codes(&office.db, false).unwrap();
+    office.rule("r1", "Sort", invoices(), json!([{"type": "skip_inbox"}]));
+    let call = office.start("save_rule", json!({"rule_id": "r1", "conditions": invoices()}));
+    office.reply_to_question(false, false).await;
+    assert!(Office::finish(call).await.failed);
+    assert!(office.asked_the_server("PATCH /mail/v1/mail-rules/r1").is_empty());
+}
+
+#[tokio::test]
+async fn a_rule_that_leaves_mail_in_sight_needs_no_prompt() {
+    let office = office_with_places().await;
+    let actions = json!([
+        {"type": "apply_labels", "labels": ["work"]},
+        {"type": "star"},
+        {"type": "pin"},
+        {"type": "notify", "value": false},
+        {"type": "mark_as", "value": "unread"},
+        {"type": "categorize", "category": "primary"},
+    ]);
+    office.ok("save_rule", json!({"name": "A", "conditions": invoices(), "actions": actions})).await;
 }
 
 #[tokio::test]
@@ -309,6 +382,7 @@ async fn replacing_what_a_rule_does_asks_first() {
 async fn new_conditions_replace_a_written_expression() {
     let office = office().await;
     office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.rule("r1", "Old", invoices(), marks_read());
     office.backend_rule_expression("subject:invoice");
     office
@@ -424,10 +498,9 @@ async fn any_rule_that_could_change_blocked_mail_asks_and_says_so() {
 async fn a_rule_that_could_change_hidden_codes_asks_and_says_so() {
     let office = office_with_places().await;
     office.mode(Mode::Automatic);
-    blocks::set_hides_codes(&office.db, true).unwrap();
     let call = office.start("save_rule", json!({"name": "Sort", "conditions": invoices(), "actions": marks_read()}));
     let shown = office.reply_to_question(false, false).await.to_string();
-    assert!(shown.contains("could also change mail that you blocked"), "{shown}");
+    assert!(shown.contains("could also change sign-in codes"), "{shown}");
     assert!(Office::finish(call).await.failed);
 }
 
@@ -493,6 +566,8 @@ async fn deeply_nested_conditions_are_refused() {
 #[tokio::test]
 async fn a_problem_that_the_server_finds_is_passed_on() {
     let office = office().await;
+    office.mode(Mode::Automatic);
+    blocks::set_hides_codes(&office.db, false).unwrap();
     office.server_refuses(400, json!({"error": "conditions[0]: invalid regex"}));
     let args = json!({"name": "A", "conditions": invoices(), "actions": marks_read()});
     let text = office.refused("save_rule", args.clone()).await;
