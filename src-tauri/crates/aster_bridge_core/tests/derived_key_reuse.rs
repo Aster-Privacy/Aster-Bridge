@@ -139,3 +139,18 @@ fn a_batch_still_running_after_sign_out_keeps_no_keys() {
     assert_eq!(read(&second, b"vault-pass").as_deref(), Some("second"));
     assert_eq!(kept_keys(), 0);
 }
+
+#[test]
+fn dropping_a_replaced_session_leaves_the_installed_one_keeping_keys() {
+    let _turn = empty_cache();
+    let replaced = signed_in();
+    let installed = signed_in();
+    let data = encrypt_pbkdf2_envelope("body", b"vault-pass").unwrap();
+
+    drop(replaced);
+
+    assert_eq!(read(&data, b"vault-pass").as_deref(), Some("body"));
+    assert_eq!(kept_keys(), 1);
+    drop(installed);
+    assert_eq!(kept_keys(), 0);
+}

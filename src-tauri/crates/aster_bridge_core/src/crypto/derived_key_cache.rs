@@ -54,6 +54,7 @@ struct KeyCache {
     capacity: usize,
     binding_key: Option<Zeroizing<[u8; 32]>>,
     open_for: Option<[u8; 32]>,
+    owner: usize,
     entries: Option<HashMap<Slot, Entry>>,
     order: BTreeMap<u64, Slot>,
     clock: u64,
@@ -66,6 +67,7 @@ impl KeyCache {
             capacity,
             binding_key: None,
             open_for: None,
+            owner: 0,
             entries: None,
             order: BTreeMap::new(),
             clock: 0,
@@ -94,6 +96,13 @@ impl KeyCache {
         if !self.is_open_for(passphrase) {
             self.clear();
             self.open_for = self.bind(OPEN_DOMAIN, Uuid::nil(), passphrase);
+        }
+        self.owner = passphrase.as_ptr() as usize;
+    }
+
+    fn close_owned_by(&mut self, passphrase: &[u8]) {
+        if self.open_for.is_some() && self.owner == passphrase.as_ptr() as usize {
+            self.clear();
         }
     }
 
@@ -151,6 +160,7 @@ impl KeyCache {
         self.generation += 1;
         self.binding_key = None;
         self.open_for = None;
+        self.owner = 0;
         self.entries = None;
         self.order.clear();
     }
@@ -179,15 +189,12 @@ pub(crate) fn keep(ticket: Ticket, key: &[u8; 32]) {
     cache().insert(ticket, key);
 }
 
-pub fn open(passphrase: &[u8]) {
+pub(crate) fn open(passphrase: &[u8]) {
     cache().open(passphrase);
 }
 
-pub(crate) fn close_for(passphrase: &[u8]) {
-    let mut cache = cache();
-    if cache.is_open_for(passphrase) {
-        cache.clear();
-    }
+pub(crate) fn close_owned_by(passphrase: &[u8]) {
+    cache().close_owned_by(passphrase);
 }
 
 pub fn clear() {
@@ -202,80 +209,105 @@ pub fn kept_keys() -> usize {
 mod tests {
     use super::*;
 
-    fn opened(capacity: usize) -> KeyCache {
+    type Salt = [u8; 16];
+
+    fn salt() -> Salt {
+        rand::random()
+    }
+
+    fn secret() -> Vec<u8> {
+        rand::random::<[u8; 32]>().to_vec()
+    }
+
+    fn opened(capacity: usize, passphrase: &[u8]) -> KeyCache {
         let mut cache = KeyCache::new(capacity);
-        cache.open(b"p");
+        cache.open(passphrase);
         cache
     }
 
-    fn ticket(cache: &mut KeyCache, salt: u8) -> Ticket {
-        cache.ticket(&[salt; 16], None, b"p").unwrap()
+    fn put(cache: &mut KeyCache, salt: &Salt, passphrase: &[u8]) {
+        let ticket = cache.ticket(salt, None, passphrase).unwrap();
+        cache.insert(ticket, &rand::random());
     }
 
-    fn put(cache: &mut KeyCache, salt: u8) {
-        let ticket = ticket(cache, salt);
-        cache.insert(ticket, &[salt; 32]);
-    }
-
-    fn holds(cache: &mut KeyCache, salt: u8) -> bool {
-        let ticket = ticket(cache, salt);
+    fn holds(cache: &mut KeyCache, salt: &Salt, passphrase: &[u8]) -> bool {
+        let ticket = cache.ticket(salt, None, passphrase).unwrap();
         cache.get(&ticket).is_some()
     }
 
     #[test]
     fn a_kept_key_is_returned_only_for_its_salt_passphrase_and_account() {
-        let mut cache = opened(8);
-        put(&mut cache, 1);
+        let (pass, first, second) = (secret(), salt(), salt());
+        let mut cache = opened(8, &pass);
+        put(&mut cache, &first, &pass);
 
-        assert!(holds(&mut cache, 1));
-        assert!(!holds(&mut cache, 2));
-        assert!(cache.ticket(&[1; 16], None, b"other").is_none());
-        let account = cache.ticket(&[1; 16], Some(Uuid::from_bytes([3; 16])), b"p").unwrap();
+        assert!(holds(&mut cache, &first, &pass));
+        assert!(!holds(&mut cache, &second, &pass));
+        assert!(cache.ticket(&first, None, &secret()).is_none());
+        let account = cache.ticket(&first, Some(Uuid::new_v4()), &pass).unwrap();
         assert!(cache.get(&account).is_none());
     }
 
     #[test]
     fn the_key_used_longest_ago_leaves_first() {
-        let mut cache = opened(2);
-        put(&mut cache, 1);
-        put(&mut cache, 2);
-        assert!(holds(&mut cache, 1));
-        put(&mut cache, 3);
+        let (pass, first, second, third) = (secret(), salt(), salt(), salt());
+        let mut cache = opened(2, &pass);
+        put(&mut cache, &first, &pass);
+        put(&mut cache, &second, &pass);
+        assert!(holds(&mut cache, &first, &pass));
+        put(&mut cache, &third, &pass);
 
         assert_eq!(cache.len(), 2);
-        assert!(holds(&mut cache, 1));
-        assert!(!holds(&mut cache, 2));
-        assert!(holds(&mut cache, 3));
+        assert!(holds(&mut cache, &first, &pass));
+        assert!(!holds(&mut cache, &second, &pass));
+        assert!(holds(&mut cache, &third, &pass));
     }
 
     #[test]
     fn a_key_derived_before_a_clear_is_not_kept() {
-        let mut cache = opened(2);
-        let before = ticket(&mut cache, 1);
+        let pass = secret();
+        let mut cache = opened(2, &pass);
+        let before = cache.ticket(&salt(), None, &pass).unwrap();
         cache.clear();
-        cache.open(b"p");
-        cache.insert(before, &[1; 32]);
+        cache.open(&pass);
+        cache.insert(before, &rand::random());
         assert_eq!(cache.len(), 0);
     }
 
     #[test]
     fn a_clear_changes_how_the_passphrase_is_bound() {
-        let mut cache = opened(2);
-        let before = ticket(&mut cache, 1).slot.binding;
+        let (pass, first) = (secret(), salt());
+        let mut cache = opened(2, &pass);
+        let before = cache.ticket(&first, None, &pass).unwrap().slot.binding;
         cache.clear();
-        assert!(cache.ticket(&[1; 16], None, b"p").is_none());
-        cache.open(b"p");
-        assert_ne!(ticket(&mut cache, 1).slot.binding, before);
+        assert!(cache.ticket(&first, None, &pass).is_none());
+        cache.open(&pass);
+        assert_ne!(cache.ticket(&first, None, &pass).unwrap().slot.binding, before);
     }
 
     #[test]
     fn opening_for_another_passphrase_drops_what_was_kept() {
-        let mut cache = opened(2);
-        put(&mut cache, 1);
-        cache.open(b"p");
+        let (pass, other, first) = (secret(), secret(), salt());
+        let mut cache = opened(2, &pass);
+        put(&mut cache, &first, &pass);
+        cache.open(&pass);
         assert_eq!(cache.len(), 1);
-        cache.open(b"other");
+        cache.open(&other);
         assert_eq!(cache.len(), 0);
-        assert!(cache.ticket(&[1; 16], None, b"p").is_none());
+        assert!(cache.ticket(&first, None, &pass).is_none());
+    }
+
+    #[test]
+    fn only_the_latest_owner_closes_the_cache() {
+        let pass = secret();
+        let (earlier, latest) = (pass.clone(), pass.clone());
+        let mut cache = opened(2, &earlier);
+        cache.open(&latest);
+        put(&mut cache, &salt(), &pass);
+
+        cache.close_owned_by(&earlier);
+        assert_eq!(cache.len(), 1);
+        cache.close_owned_by(&latest);
+        assert_eq!(cache.len(), 0);
     }
 }

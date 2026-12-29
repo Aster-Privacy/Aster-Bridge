@@ -1095,6 +1095,9 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
     aster_bridge_core::crypto::own_address::clear_all_learned();
     aster_bridge_core::crypto::sender_key_directory::invalidate_all();
     aster_bridge_core::crypto::derived_key_cache::clear();
+    if let Some(session) = guard.session.clone() {
+        session.read().await.keep_derived_keys();
+    }
     guard.db.clear_all_user_data().map_err(|e| e.to_string())?;
     forget_ai_app_keys(&guard.config.data_dir);
     guard.db.forget_openings().map_err(|e| e.to_string())?;
@@ -1102,11 +1105,7 @@ async fn reset_bridge_data(state: State<'_, AppState>) -> Result<(), String> {
         tracing::warn!("the saved record of account keys was not removed: {}", e);
     }
     if let Some(session) = guard.session.clone() {
-        let user_id = {
-            let session = session.read().await;
-            aster_bridge_core::crypto::derived_key_cache::open(&session.vault_passphrase);
-            session.user_id.to_string()
-        };
+        let user_id = session.read().await.user_id.to_string();
         if let Err(e) = guard.db.record_cache_owner(&user_id) {
             tracing::warn!("could not record whose data is stored: {}", e);
         }
