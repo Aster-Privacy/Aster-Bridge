@@ -4307,6 +4307,43 @@ fn repair_cached_bundles(db: &Database) -> Vec<String> {
     repaired
 }
 
+fn shows_the_envelope_sender(
+    shown: Option<&str>,
+    item: &MailItem,
+    ctx: &InternalDecryptContext<'_>,
+) -> bool {
+    let Ok(plaintext) = decrypt_envelope_with_previous_keys(
+        &item.encrypted_envelope,
+        Some(&item.envelope_nonce),
+        ctx.passphrase,
+        ctx.identity_key,
+        ctx.previous_keys,
+        ctx.inbound_keys,
+    ) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&plaintext) else {
+        return false;
+    };
+    let shown = crate::threading::addresses_in(shown.unwrap_or(""));
+    shown.len() == 1
+        && shown == crate::threading::addresses_in(extract_from_field(&parsed).as_deref().unwrap_or(""))
+        && shown[0] == envelope_sender_address(&parsed).to_ascii_lowercase()
+}
+
+fn store_reopened_message(
+    db: &Database,
+    cached: &CachedMessage,
+    item: &MailItem,
+    ctx: &InternalDecryptContext<'_>,
+    mut bundle: crate::crypto::ratchet_recovery::SubjectBundle,
+) -> bool {
+    if !shows_the_envelope_sender(cached.sender.as_deref(), item, ctx) {
+        bundle.sender_unverified = true;
+    }
+    store_unsealed_message(db, &cached.aster_id, &bundle)
+}
+
 async fn retry_sealed_messages(
     db: &Database,
     ctx: &InternalDecryptContext<'_>,
@@ -4345,7 +4382,7 @@ async fn retry_sealed_messages(
         let Ok(Some(cached)) = db.get_cached_message(&aster_id) else {
             continue;
         };
-        if !store_unsealed_message(db, &aster_id, &bundle) {
+        if !store_reopened_message(db, &cached, &item, ctx, bundle) {
             continue;
         }
         if cached.imap_uid > 0 {
@@ -5262,7 +5299,9 @@ async fn run_sync_pass(
                                 if let Some(bundle) =
                                     try_decrypt_internal_mail(item, &ratchet_ctx).await
                                 {
-                                    store_unsealed_message(db, &item.id, &bundle);
+                                    if let Ok(Some(cached)) = db.get_cached_message(&item.id) {
+                                        store_reopened_message(db, &cached, item, &ratchet_ctx, bundle);
+                                    }
                                 } else {
                                     note_sealed_retry(&item.id, std::time::Instant::now());
                                 }
@@ -8261,6 +8300,116 @@ mod tests {
             assert_eq!(bundle.body, "bound body");
             bundle.sender_unverified
         })
+    }
+
+    async fn reopened_from(first_from: &str, item_id: &str) -> (Option<String>, Option<String>, bool) {
+        use aes_gcm::aead::{Aead, Payload};
+        use aes_gcm::{Aes256Gcm, KeyInit, Nonce};
+        use axum::{extract::Path, routing::get, Json, Router};
+
+        let key = Zeroizing::new([9u8; 32]);
+        let nonce = [2u8; 12];
+        let dedupe = format!("{item_id}:BAli==:3");
+        let header = serde_json::json!({
+            "s": "bob@astermail.org",
+            "c": crate::crypto::ratchet_recovery::conversation_id("me@astermail.org", "bob@astermail.org"),
+        });
+        let sealed_copy = STANDARD.encode(
+            Aes256Gcm::new_from_slice(key.as_slice())
+                .unwrap()
+                .encrypt(
+                    Nonce::from_slice(&nonce),
+                    Payload {
+                        msg: format!("{header}\nbound body").as_bytes(),
+                        aad: &crate::crypto::ratchet_recovery::escrow_aad_v3(&dedupe),
+                    },
+                )
+                .unwrap(),
+        );
+        let recipient = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
+        let inbound_keys = [inbound_candidate(&recipient)];
+        let first = inbound_item(item_id, &ratchet_envelope(first_from, "BAli=="), &recipient);
+        let served = inbound_item(item_id, &ratchet_envelope("bob@astermail.org", "BAli=="), &recipient);
+        let stored = serde_json::json!({
+            "id": served.id,
+            "item_type": served.item_type,
+            "encrypted_envelope": served.encrypted_envelope,
+            "envelope_nonce": served.envelope_nonce,
+            "folder_token": served.folder_token,
+            "is_external": false,
+            "created_at": served.created_at,
+        });
+        let nonce_b64 = STANDARD.encode(nonce);
+        let app = Router::new()
+            .route(
+                "/crypto/v1/ratchet/plaintext/:key",
+                get(move |Path(k): Path<String>| {
+                    let entry = serde_json::json!({
+                        "message_id": k,
+                        "encrypted_plaintext": sealed_copy,
+                        "plaintext_nonce": nonce_b64,
+                    });
+                    async move { Json(entry) }
+                }),
+            )
+            .route(
+                "/bridge/v1/messages/:id",
+                get(move || {
+                    let stored = stored.clone();
+                    async move { Json(stored) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        let client = ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port));
+        let recovery = crate::crypto::ratchet_recovery::RecoveryMaterial::default();
+        let escrow_keys = vec![key];
+        let (_dir, db) = temp_db();
+        assert!(cache_mail_item(&db, "inbox", &first, b"pass", IK, &[], &inbound_keys).was_new);
+        let ctx = InternalDecryptContext {
+            aliases: &[],
+            our_email: "me@astermail.org",
+            passphrase: b"pass",
+            identity_key: IK,
+            previous_keys: &[],
+            ratchet_keys: &[],
+            inbound_keys: &inbound_keys,
+            recovery: &recovery,
+            sync_keys: &[],
+            escrow_keys: &escrow_keys,
+            client: &client,
+            access_token: "tok",
+            db: &db,
+            account_id: "account-1",
+        };
+        assert_eq!(retry_sealed_messages(&db, &ctx).await, vec![item_id.to_string()]);
+        let cached = db.get_cached_message(item_id).unwrap().unwrap();
+        let unverified = crate::message_render::sender_unverified(&cached_meta(&db, item_id));
+        (cached.sender, cached.body_text, unverified)
+    }
+
+    #[tokio::test]
+    async fn a_reopened_message_under_another_shown_sender_is_flagged() {
+        for (index, shown) in ["contact@astermail.org", "bob@astermail.org, contact@astermail.org"]
+            .into_iter()
+            .enumerate()
+        {
+            let (sender, body, unverified) = reopened_from(shown, &format!("shown-item-{index}")).await;
+            assert_eq!(body.as_deref(), Some("bound body"), "{shown}");
+            assert_eq!(sender.as_deref(), Some(shown));
+            assert!(unverified, "{shown}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_reopened_message_under_the_same_shown_sender_stays_clean() {
+        let (sender, body, unverified) = reopened_from("bob@astermail.org", "shown-item-same").await;
+        assert_eq!(body.as_deref(), Some("bound body"));
+        assert_eq!(sender.as_deref(), Some("bob@astermail.org"));
+        assert!(!unverified);
     }
 
     #[tokio::test]
