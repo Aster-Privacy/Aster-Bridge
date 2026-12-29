@@ -219,6 +219,8 @@ pub enum Command {
     RecipientKey(RecipientKeyCommand),
     #[command(subcommand, about = "Choose the labels that built-in email app tags sync to")]
     Tags(TagsCommand),
+    #[command(subcommand, about = "See your custom domains and check their DNS records")]
+    Domains(DomainsCommand),
     #[command(subcommand, about = "Run Aster Bridge in the background at sign-in")]
     Service(ServiceCommand),
     #[command(about = "Explain an error code")]
@@ -449,6 +451,22 @@ pub enum TagsCommand {
         label: Option<String>,
         #[arg(long, requires = "label", help = "Create the label if it doesn't exist")]
         create: bool,
+    },
+}
+
+#[derive(Subcommand, Debug)]
+pub enum DomainsCommand {
+    #[command(about = "List your custom domains")]
+    List,
+    #[command(about = "Show the DNS records a domain needs")]
+    Records {
+        #[arg(value_name = "DOMAIN", help = "A custom domain on your account, such as example.com")]
+        domain: String,
+    },
+    #[command(about = "Check a domain's DNS records now")]
+    Check {
+        #[arg(value_name = "DOMAIN", help = "A custom domain on your account, such as example.com")]
+        domain: String,
     },
 }
 

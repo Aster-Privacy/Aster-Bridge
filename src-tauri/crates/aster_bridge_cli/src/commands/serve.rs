@@ -967,6 +967,10 @@ impl Shared {
                 &self.passwords,
                 args.get("id").and_then(Value::as_str).unwrap_or_default(),
             ),
+            "domains_list" | "domains_records" | "domains_check" => {
+                let token = self.access_token().await;
+                super::domains::answer(&self.client, &token, op, &args).await
+            }
             "builtin_tags_list" => super::tags::list_on(&self.db),
             "builtin_tags_set" => {
                 let (slot, choice) = super::tags::TagChoice::from_args(&args)?;

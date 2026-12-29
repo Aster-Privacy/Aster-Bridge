@@ -44,6 +44,7 @@ const SUBCOMMANDS: &[&str] = &[
     "repair-threads",
     "recipient-key",
     "tags",
+    "domains",
     "service",
     "errors",
     "version",

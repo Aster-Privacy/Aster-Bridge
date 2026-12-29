@@ -44,6 +44,7 @@ pub const CODE_RECIPIENT_KEY_LOOKUP: &str = "recipient_key_lookup_failed";
 pub const CODE_RECIPIENT_KEY_MISMATCH: &str = "recipient_key_mismatch";
 pub const CODE_RECIPIENT_KEY_RETIRED: &str = "recipient_key_retired";
 pub const CODE_AI_APP_SETUP: &str = "ai_app_setup_failed";
+pub const CODE_DOMAIN: &str = "domain_request_failed";
 pub const CODE_OUTBOX_READ: &str = "outbox_read_failed";
 pub const CODE_OUTBOX_NOT_FOUND: &str = "outbox_message_not_found";
 pub const CODE_OUTBOX_RETRY: &str = "outbox_retry_failed";
@@ -329,6 +330,13 @@ pub const CATALOG: &[ErrorDoc] = &[
         exit_code: EXIT_ERROR,
         summary: "Aster Bridge couldn't change the settings of the AI app.",
         resolution: "Read the message to see which settings file has a problem. Fix the file or close the app that's using it, then run aster-bridge mcp connect again.",
+    },
+    ErrorDoc {
+        reference: "ASTER-1034",
+        code: CODE_DOMAIN,
+        exit_code: EXIT_ERROR,
+        summary: "Aster Bridge couldn't read or check your custom domains.",
+        resolution: "Wait a moment, then run the command again. You can also check the domain in Aster Mail, under Settings.",
     },
     ErrorDoc {
         reference: "ASTER-2000",

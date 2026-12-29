@@ -187,6 +187,17 @@ aster-bridge --secret-backend file login
 
 Set `ASTER_BRIDGE_SECRET_BACKEND=file` so every command uses the file. Under systemd, you can supply the key as a credential named `secret-key` instead. Keep the key somewhere safe, because the tool can't read your account without it.
 
+### Check your custom domains
+
+To see the custom domains on your account and which DNS records are missing, run `aster-bridge domains list`. To see the exact records a domain needs, or to check them again after you change your DNS, name the domain:
+
+```
+aster-bridge domains records example.com
+aster-bridge domains check example.com
+```
+
+Each record shows the host to enter at your DNS provider and a note when it could affect mail you already have. With `--json`, `ready` is `true` once every required record is found. To add or remove a domain, use Aster Mail.
+
 ### Colors
 
 Aster Bridge colors its output when your terminal supports color, and it matches those colors to your terminal background. To choose the background yourself, use `--theme`:
