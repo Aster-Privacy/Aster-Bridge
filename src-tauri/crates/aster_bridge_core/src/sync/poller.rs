@@ -4526,30 +4526,6 @@ fn drop_sender_recheck(db: &Database, aster_id: &str) {
     }
 }
 
-fn shows_the_envelope_sender(
-    shown: Option<&str>,
-    item: &MailItem,
-    ctx: &InternalDecryptContext<'_>,
-) -> bool {
-    let Ok(plaintext) = decrypt_envelope_with_previous_keys(
-        &item.encrypted_envelope,
-        Some(&item.envelope_nonce),
-        ctx.passphrase,
-        ctx.identity_key,
-        ctx.previous_keys,
-        ctx.inbound_keys,
-    ) else {
-        return false;
-    };
-    let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&plaintext) else {
-        return false;
-    };
-    let shown = crate::threading::addresses_in(shown.unwrap_or(""));
-    shown.len() == 1
-        && shown == crate::threading::addresses_in(extract_from_field(&parsed).as_deref().unwrap_or(""))
-        && shown[0] == envelope_sender_address(&parsed).to_ascii_lowercase()
-}
-
 async fn recheck_flagged_senders(
     db: &Database,
     ctx: &InternalDecryptContext<'_>,

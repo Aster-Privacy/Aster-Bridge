@@ -741,3 +741,28 @@ async fn a_refetched_envelope_from_another_sender_keeps_the_notice() {
         assert_eq!(cached.sender.as_deref(), Some(served));
     }
 }
+
+#[tokio::test]
+async fn a_reply_without_a_local_session_opens_and_still_opens_after_a_restart() {
+    let (sender, owner) = (party(0x11), party(0x12));
+    let (entry, row) = keyed_copy(&sender, &owner, "keyed body");
+    assert!(entry.get("ephemeral_key").is_none());
+    let (item, inbound) = message(&sender, entry);
+    let (client, _) = server(&owner, vec![row], &item, 0).await;
+    let (dir, db) = temp_db();
+    let inbound_keys = [inbound_candidate(&inbound)];
+    assert!(cache_mail_item(&db, "inbox", &item, b"pass", IK, &[], &inbound_keys).was_new);
+    let recovery = material(&owner);
+    clear_sealed_retry(&item.id);
+
+    let opened = retry_sealed_messages(&db, &context(&client, &db, &recovery, &inbound_keys)).await;
+
+    assert_eq!(opened, vec![item.id.clone()]);
+    drop(db);
+    let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+    let body = db.get_cached_message(&item.id).unwrap().unwrap().body_text;
+    assert_eq!(body.as_deref(), Some("keyed body"));
+    let recovery = material(&owner);
+    let again = try_decrypt_internal_mail(&item, &context(&client, &db, &recovery, &inbound_keys)).await;
+    assert_eq!(again.map(|bundle| bundle.body).as_deref(), Some("keyed body"));
+}
