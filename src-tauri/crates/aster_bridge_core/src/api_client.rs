@@ -273,6 +273,8 @@ pub struct ContactRecord {
     pub integrity_hash: Option<String>,
     #[serde(default)]
     pub data_version: Option<u32>,
+    #[serde(default)]
+    pub revision: Option<i64>,
     pub created_at: String,
     pub updated_at: String,
 }
@@ -308,6 +310,8 @@ pub struct CreateContactResponse {
 
 #[derive(Debug, Serialize)]
 pub struct UpdateContactRequest {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_revision: Option<i64>,
     pub encrypted_data: String,
     pub data_nonce: String,
     pub integrity_hash: String,

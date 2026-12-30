@@ -668,6 +668,294 @@ pub fn vcard_to_contact_update(text: &str, previous: Option<&str>) -> Map<String
     contact
 }
 
+pub fn vcard_to_contact_overlay(
+    text: &str,
+    previous_card: &str,
+    previous: &Value,
+) -> Map<String, Value> {
+    let Some(mut contact) = previous.as_object().cloned() else {
+        return vcard_to_contact_update(text, Some(previous_card));
+    };
+    let base = vcard_to_contact(previous_card);
+    let received = vcard_to_contact_update(text, Some(previous_card));
+    let carries = |name: &str| parse_properties(text).iter().any(|p| p.name == name);
+    let keys: std::collections::BTreeSet<&String> = base.keys().chain(received.keys()).collect();
+    for key in keys {
+        let (before, after) = (base.get(key), received.get(key));
+        if before == after || (key == "is_favorite" && !carries("X-ASTER-FAVORITE")) {
+            continue;
+        }
+        if !carries_optional(text, key) {
+            continue;
+        }
+        let Some(after) = after else {
+            contact.remove(key);
+            continue;
+        };
+        let value = overlay_entries(contact.get(key), before, after);
+        contact.insert(key.clone(), value);
+    }
+    overlay_work_copy(&mut contact, &base, &received, "email_entries", "work_email");
+    overlay_work_copy(&mut contact, &base, &received, "phone_entries", "work_phone");
+    overlay_primary_address(&mut contact, previous, &base, &received);
+    if !carries("X-ASTER-DATE") {
+        keep_custom_dates(&mut contact, previous);
+    }
+    drop_cleared_website(&mut contact, &base, &received);
+    contact
+}
+
+fn carries_optional(text: &str, key: &str) -> bool {
+    let names: &[&str] = match key {
+        "social_networks" => &["X-SOCIALPROFILE"],
+        "instant_messengers" => &["IMPP"],
+        "related_people" => &["RELATED", "X-ABRELATEDNAMES", "X-ASTER-RELATED"],
+        "groups" => &["CATEGORIES"],
+        "phonetic_first_name" => &["X-PHONETIC-FIRST-NAME"],
+        "phonetic_last_name" => &["X-PHONETIC-LAST-NAME"],
+        _ => return true,
+    };
+    parse_properties(text).iter().any(|property| {
+        names.contains(&property.name.as_str())
+            || (key == "related_people"
+                && property.name == "X-ANDROID-CUSTOM"
+                && property
+                    .value
+                    .starts_with("vnd.android.cursor.item/relation;"))
+    })
+}
+
+fn overlay_fields(kept: &Value, before: &Value, after: &Value) -> Value {
+    let (Some(kept), Some(before), Some(after)) =
+        (kept.as_object(), before.as_object(), after.as_object())
+    else {
+        return after.clone();
+    };
+    let mut merged = kept.clone();
+    let names: std::collections::BTreeSet<&String> = before.keys().chain(after.keys()).collect();
+    for name in names {
+        match (before.get(name), after.get(name)) {
+            (old, new) if old == new => {}
+            (_, Some(new)) => {
+                merged.insert(name.clone(), new.clone());
+            }
+            (_, None) => {
+                merged.remove(name);
+            }
+        }
+    }
+    Value::Object(merged)
+}
+
+fn listed<'a>(card: &'a Map<String, Value>, key: &str) -> &'a [Value] {
+    card.get(key)
+        .and_then(Value::as_array)
+        .map_or(&[], Vec::as_slice)
+}
+
+fn overlay_work_copy(
+    contact: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    received: &Map<String, Value>,
+    list: &str,
+    copy: &str,
+) {
+    let (before, after) = (listed(base, list), listed(received, list));
+    if before == after {
+        return;
+    }
+    let Some(saved) = contact.get(copy).and_then(Value::as_str) else {
+        return;
+    };
+    let saved = saved.trim().to_lowercase();
+    let holds = |entry: &Value| string_field(entry, "value").to_lowercase() == saved;
+    let work = |entry: &Value| string_field(entry, "type") == "work";
+    if !before.iter().any(holds) {
+        return;
+    }
+    let was_work = before.iter().any(|entry| holds(entry) && work(entry));
+    if after
+        .iter()
+        .any(|entry| holds(entry) && (work(entry) || !was_work))
+    {
+        return;
+    }
+    match after.iter().find(|entry| work(entry)) {
+        Some(entry) => {
+            let value = string_field(entry, "value").to_string();
+            contact.insert(copy.to_string(), Value::from(value));
+        }
+        None => {
+            contact.remove(copy);
+        }
+    }
+}
+
+fn overlay_primary_address(
+    contact: &mut Map<String, Value>,
+    previous: &Value,
+    base: &Map<String, Value>,
+    received: &Map<String, Value>,
+) {
+    let shown = listed(base, "address_entries");
+    if shown == listed(received, "address_entries") {
+        return;
+    }
+    let merged = listed(contact, "address_entries");
+    let primary = merged
+        .iter()
+        .find(|entry| string_field(entry, "type") == "home")
+        .or_else(|| merged.first())
+        .cloned();
+    let sole = merged.len() == 1 && entries(previous, "address_entries").is_empty();
+    let primary = primary.map(|primary| match (previous.get("address"), base.get("address")) {
+        (Some(saved), Some(before)) if sole && saved.is_object() => {
+            overlay_fields(saved, before, &primary)
+        }
+        _ => primary,
+    });
+    if !shown.is_empty() {
+        for (copy, field) in [
+            ("city", "city"),
+            ("region", "state"),
+            ("postal_code", "postal_code"),
+            ("country", "country"),
+        ] {
+            if !contact.contains_key(copy) {
+                continue;
+            }
+            let value = primary.as_ref().map_or("", |entry| string_field(entry, field));
+            if value.is_empty() {
+                contact.remove(copy);
+            } else {
+                let value = value.to_string();
+                contact.insert(copy.to_string(), Value::from(value));
+            }
+        }
+    }
+    match primary {
+        Some(primary) => {
+            contact.insert("address".to_string(), primary);
+        }
+        None if !shown.is_empty() => {
+            contact.remove("address");
+        }
+        None => {}
+    }
+}
+
+fn overlay_entries(previous: Option<&Value>, base: Option<&Value>, received: &Value) -> Value {
+    let (Some(previous), Some(base), Some(list)) = (
+        previous.and_then(Value::as_array),
+        base.and_then(Value::as_array),
+        received.as_array(),
+    ) else {
+        return received.clone();
+    };
+    let same_value =
+        |a: &Value, b: &Value| a.get("value").is_some() && a.get("value") == b.get("value");
+    let same_kind = |a: &Value, b: &Value| same_value(a, b) && a.get("type") == b.get("type");
+    let aligned = base.len() == previous.len();
+    let mut claimed = vec![false; base.len()];
+    let mut sources: Vec<Option<usize>> = Vec::with_capacity(list.len());
+    for entry in list {
+        let found = (0..base.len()).find(|&i| !claimed[i] && &base[i] == entry);
+        if let Some(index) = found {
+            claimed[index] = true;
+        }
+        sources.push(found);
+    }
+    for (entry, source) in list.iter().zip(sources.iter_mut()) {
+        if source.is_some() {
+            continue;
+        }
+        let found = (0..base.len()).find(|&i| !claimed[i] && same_value(&base[i], entry));
+        if let Some(index) = found {
+            claimed[index] = true;
+            *source = found;
+        }
+    }
+    let unmatched: Vec<usize> = (0..list.len()).filter(|&i| sources[i].is_none()).collect();
+    if let [position] = unmatched[..] {
+        if list.len() == base.len() && !claimed[position] {
+            sources[position] = Some(position);
+        }
+    }
+    let merged = list
+        .iter()
+        .zip(sources)
+        .map(|(entry, source)| match source {
+            Some(index) if aligned => overlay_fields(&previous[index], &base[index], entry),
+            Some(index) => previous
+                .iter()
+                .find(|p| same_kind(p, &base[index]))
+                .or_else(|| previous.iter().find(|p| same_value(p, &base[index])))
+                .map(|kept| overlay_fields(kept, &base[index], entry))
+                .unwrap_or_else(|| entry.clone()),
+            None => entry.clone(),
+        });
+    Value::Array(merged.collect())
+}
+
+fn keep_custom_dates(contact: &mut Map<String, Value>, previous: &Value) {
+    let custom = |entry: &&Value| string_field(entry, "type") != "anniversary";
+    let kept: Vec<Value> = entries(previous, "date_entries")
+        .iter()
+        .filter(custom)
+        .cloned()
+        .collect();
+    if kept.is_empty() {
+        return;
+    }
+    let mut dates: Vec<Value> = contact
+        .get("date_entries")
+        .and_then(Value::as_array)
+        .map(|list| {
+            list.iter()
+                .filter(|entry| !custom(entry))
+                .cloned()
+                .collect()
+        })
+        .unwrap_or_default();
+    dates.extend(kept);
+    contact.insert("date_entries".to_string(), Value::Array(dates));
+}
+
+fn drop_cleared_website(
+    contact: &mut Map<String, Value>,
+    base: &Map<String, Value>,
+    received: &Map<String, Value>,
+) {
+    let links = |card: &Map<String, Value>| -> Vec<String> {
+        card.get("websites")
+            .and_then(Value::as_array)
+            .map(|list| {
+                list.iter()
+                    .map(|e| string_field(e, "value").to_string())
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let (before, after) = (links(base), links(received));
+    let Some(social) = contact
+        .get_mut("social_links")
+        .and_then(Value::as_object_mut)
+    else {
+        return;
+    };
+    let Some(website) = social
+        .get("website")
+        .and_then(Value::as_str)
+        .map(|v| v.trim().to_string())
+    else {
+        return;
+    };
+    let removed = before.contains(&website) || (after.is_empty() && !before.is_empty());
+    if removed && !after.contains(&website) {
+        social.remove("website");
+    }
+}
+
 pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
     let mut contact = Map::new();
     let mut emails: Vec<Value> = Vec::new();

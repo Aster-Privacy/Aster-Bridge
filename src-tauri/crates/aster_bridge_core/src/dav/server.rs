@@ -952,6 +952,9 @@ async fn card_handler(
                 } else {
                     StatusCode::NO_CONTENT
                 };
+                if entry.vcard != body {
+                    return status.into_response();
+                }
                 (
                     status,
                     [(
@@ -998,6 +1001,7 @@ mod tests {
 
     fn sample_entry() -> ContactEntry {
         ContactEntry {
+            revision: None,
             binding: Vec::new(),
             uid: "abc-123".to_string(),
             contact_id: "server-id".to_string(),
@@ -1397,6 +1401,11 @@ mod e2e_tests {
                                     for (key, value) in body.as_object().unwrap() {
                                         target.insert(key.clone(), value.clone());
                                     }
+                                    if let Some(Value::Object(later)) =
+                                        target.remove("saved_elsewhere_next")
+                                    {
+                                        target.extend(later);
+                                    }
                                     StatusCode::OK
                                 }
                                 None => StatusCode::NOT_FOUND,
@@ -1508,7 +1517,71 @@ mod e2e_tests {
             .header(reqwest::header::AUTHORIZATION, auth)
     }
 
+    async fn tag_of(url: &str, auth: &str) -> String {
+        let fetched = dav_request("GET", url, auth).send().await.unwrap();
+        fetched.headers()["etag"].to_str().unwrap().to_string()
+    }
+
     const CARD: &str = "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:ada-1\r\nFN:Ada Lovelace\r\nN:Lovelace;Ada;;;\r\nEMAIL;TYPE=INTERNET,WORK:ada@example.com\r\nTEL;TYPE=CELL:+15550000\r\nEND:VCARD\r\n";
+
+    #[tokio::test]
+    async fn a_put_does_not_hand_out_the_tag_of_a_card_the_client_never_saw() {
+        let (base, auth, rows, _dir) = start_dav().await;
+        let url = format!("{}/addressbooks/user/contacts/ada-1.vcf", base);
+        let put = |card: String, tag: Option<reqwest::header::HeaderValue>| {
+            let request = dav_request("PUT", &url, &auth).header("content-type", "text/vcard");
+            match tag {
+                Some(tag) => request.header("if-match", tag),
+                None => request,
+            }
+            .body(card)
+            .send()
+        };
+        assert_eq!(put(CARD.to_string(), None).await.unwrap().status(), 201);
+        let opened = dav_request("GET", &url, &auth).send().await.unwrap();
+        let opened_tag = opened.headers()["etag"].clone();
+
+        let keys =
+            crate::crypto::contacts::ContactsKeys::from_data_kek_b64(&STANDARD.encode([5u8; 32]))
+                .unwrap();
+        let stored = || {
+            let row = rows.lock().unwrap().values().next().unwrap().clone();
+            keys.decrypt_data(
+                row["encrypted_data"].as_str().unwrap(),
+                row["data_nonce"].as_str().unwrap(),
+            )
+            .unwrap()
+        };
+        let mut elsewhere = stored();
+        elsewhere["notes"] = Value::from("added on another device");
+        elsewhere["company"] = Value::from("Acme");
+        let sealed = keys.encrypt_data(&elsewhere).unwrap();
+        rows.lock().unwrap().values_mut().next().unwrap()["saved_elsewhere_next"] = json!({
+            "encrypted_data": sealed.encrypted_data,
+            "data_nonce": sealed.data_nonce,
+            "integrity_hash": sealed.integrity_hash,
+        });
+
+        let first = CARD.replace("END:VCARD", "ORG:Acme\r\nEND:VCARD");
+        let saved = put(first.clone(), Some(opened_tag.clone())).await.unwrap();
+        assert_eq!(saved.status(), 204);
+        let next_tag = saved.headers().get("etag").cloned().unwrap_or(opened_tag);
+
+        let second = first.replace("END:VCARD", "TITLE:Countess\r\nEND:VCARD");
+        assert_eq!(put(second, Some(next_tag)).await.unwrap().status(), 412);
+        assert_eq!(stored()["notes"], Value::from("added on another device"));
+
+        let fresh = dav_request("GET", &url, &auth).send().await.unwrap();
+        let fresh_tag = fresh.headers()["etag"].clone();
+        let card = fresh
+            .text()
+            .await
+            .unwrap()
+            .replace("END:VCARD", "TITLE:Countess\r\nEND:VCARD");
+        assert_eq!(put(card, Some(fresh_tag)).await.unwrap().status(), 204);
+        assert_eq!(stored()["notes"], Value::from("added on another device"));
+        assert_eq!(stored()["job_title"], Value::from("Countess"));
+    }
 
     #[tokio::test]
     async fn well_known_redirects_to_the_service_root() {
@@ -1619,7 +1692,7 @@ mod e2e_tests {
             .await
             .unwrap();
         assert_eq!(created.status(), 201);
-        assert!(created.headers().contains_key("etag"));
+        assert!(!created.headers().contains_key("etag"));
         assert_eq!(rows.lock().unwrap().len(), 1);
 
         let stored = rows.lock().unwrap().values().next().unwrap().clone();
@@ -1780,7 +1853,7 @@ mod e2e_tests {
             .await
             .unwrap();
         assert_eq!(created.status(), 201);
-        let etag = created.headers()["etag"].to_str().unwrap().to_string();
+        let etag = tag_of(&card_url, &auth).await;
 
         let duplicate = dav_request("PUT", &card_url, &auth)
             .header("content-type", "text/vcard")
@@ -1822,7 +1895,7 @@ mod e2e_tests {
             .await
             .unwrap();
         assert_eq!(created.status(), 201);
-        let etag = created.headers()["etag"].to_str().unwrap().to_string();
+        let etag = tag_of(&card_url, &auth).await;
 
         for row in rows.lock().unwrap().values_mut() {
             row["updated_at"] = Value::from("2026-08-22T00:00:00Z");
@@ -1857,7 +1930,7 @@ mod e2e_tests {
             .send()
             .await
             .unwrap();
-        let etag = created.headers()["etag"].to_str().unwrap().to_string();
+        let etag = tag_of(&card_url, &auth).await;
 
         let send = |email: &str| {
             dav_request("PUT", &card_url, &auth)
@@ -1899,7 +1972,7 @@ mod e2e_tests {
             .send()
             .await
             .unwrap();
-        let etag = created.headers()["etag"].to_str().unwrap().to_string();
+        let etag = tag_of(&card_url, &auth).await;
 
         let refused = dav_request("PUT", &card_url, &auth)
             .header("content-type", "text/vcard")
@@ -1941,7 +2014,7 @@ mod e2e_tests {
             .await
             .unwrap();
         assert_eq!(updated.status(), 204);
-        let etag = updated.headers()["etag"].to_str().unwrap().to_string();
+        let etag = tag_of(&card_url, &auth).await;
 
         let conditional = dav_request("PUT", &card_url, &auth)
             .header("content-type", "text/vcard")
@@ -2188,7 +2261,7 @@ mod e2e_tests {
             .send()
             .await
             .unwrap();
-        let etag = created.headers()["etag"].to_str().unwrap().to_string();
+        let etag = tag_of(&card_url, &auth).await;
 
         let weak = dav_request("PUT", &card_url, &auth)
             .header("content-type", "text/vcard")
