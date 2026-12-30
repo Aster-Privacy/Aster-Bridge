@@ -3205,6 +3205,27 @@ async fn try_escrow(
     Some((plaintext, true, false))
 }
 
+async fn confirmed_copy(
+    ctx: &InternalDecryptContext<'_>,
+    item_id: &str,
+    entry: &serde_json::Value,
+    sender: &str,
+    conversation_ids: &[String],
+    plaintext: &str,
+) -> Option<bool> {
+    if ctx.escrow_keys.is_empty() || ctx.account_id.is_empty() {
+        return None;
+    }
+    let dedupe_key = crate::crypto::ratchet_recovery::escrow_dedupe_key(item_id, entry)?;
+    let BoundEscrowLookup::Opened(bound) = try_bound_escrow(ctx, &dedupe_key).await else {
+        return None;
+    };
+    if bound.unconfirmed() || bound.plaintext != plaintext || !bound.matches(sender, conversation_ids) {
+        return None;
+    }
+    Some(bound.exempts_floor())
+}
+
 fn escrow_conversations(our_email: &str, attempt_address: &str, sender_email: &str) -> Vec<String> {
     let mut ids = vec![crate::crypto::ratchet_recovery::conversation_id(attempt_address, sender_email)];
     let ours = crate::crypto::ratchet_recovery::conversation_id(our_email, sender_email);
@@ -3885,10 +3906,14 @@ async fn try_decrypt_internal_mail(
                     failed_steps.push("recovery_copy_history");
                     continue;
                 }
+                let conversations = escrow_conversations(ctx.our_email, &attempt.address, &sender_email);
+                let confirmed =
+                    confirmed_copy(ctx, &item.id, attempt.data, &sender_email, &conversations, &plaintext).await;
                 opened = Some(plaintext);
                 opened_uncommitted = uncommitted;
-                sender_unverified = true;
-                opened_with_account_keys = account_keys || derived_for_primary(ctx, &attempt.address);
+                sender_unverified = confirmed.is_none();
+                opened_with_account_keys =
+                    confirmed != Some(true) && (account_keys || derived_for_primary(ctx, &attempt.address));
                 break;
             }
             failed_steps.push("recovery_lane");
@@ -8952,6 +8977,7 @@ mod tests {
         escrow_mark: bool,
         bound_neighbor: Option<&'a str>,
         escrow_bound: bool,
+        lane_copy: Option<(&'a str, bool)>,
     }
 
     const FALLBACK_DEFAULTS: FallbackOptions<'static> = FallbackOptions {
@@ -8960,6 +8986,7 @@ mod tests {
         escrow_mark: false,
         bound_neighbor: None,
         escrow_bound: false,
+        lane_copy: None,
     };
 
     async fn open_through_fallback(
@@ -9040,7 +9067,25 @@ mod tests {
             BoundFallback::Escrow => {
                 std::collections::HashMap::from([(format!("v3:{}", dedupe), STANDARD.encode(sealed))])
             }
-            BoundFallback::RecoveryLane | BoundFallback::RepeatedLane => std::collections::HashMap::new(),
+            BoundFallback::RecoveryLane | BoundFallback::RepeatedLane => options
+                .lane_copy
+                .map(|(body, unconfirmed)| {
+                    let dedupe = format!("fallback-item:{}:5", STANDARD.encode([4u8; 65]));
+                    let mut aad = b"aster.escrow.v3\0".to_vec();
+                    aad.extend_from_slice(dedupe.as_bytes());
+                    let mut header = serde_json::json!({"s": "bob@astermail.org", "c": conversation});
+                    if unconfirmed {
+                        header["u"] = serde_json::json!(1);
+                    }
+                    let payload = format!("{}\n{}", header, body);
+                    let sealed = Aes256Gcm::new_from_slice(key.as_slice())
+                        .unwrap()
+                        .encrypt(Nonce::from_slice(&nonce), Payload { msg: payload.as_bytes(), aad: &aad })
+                        .unwrap();
+                    (format!("v3:{}", dedupe), STANDARD.encode(sealed))
+                })
+                .into_iter()
+                .collect(),
         };
         let client = escrow_entries_client(entries, STANDARD.encode(nonce)).await;
         let mut recovery = crate::crypto::ratchet_recovery::RecoveryMaterial::default();
@@ -9075,6 +9120,33 @@ mod tests {
             item.id = "another-item".to_string();
         }
         try_decrypt_internal_mail(&item, &ctx).await
+    }
+
+    #[tokio::test]
+    async fn a_recovery_copy_is_unmarked_only_when_a_confirmed_copy_holds_the_same_text() {
+        let keys = account_bound_keys();
+        let cases = [
+            (None, true),
+            (Some(("lane body", false)), false),
+            (Some(("lane body", true)), true),
+            (Some(("other body", false)), true),
+        ];
+        for (lane_copy, marked) in cases {
+            let (_dir, db) = temp_db();
+            let options = FallbackOptions { lane_copy, ..FALLBACK_DEFAULTS };
+            let opened = open_through_fallback_with(
+                &keys,
+                &keys.bob.fingerprint(),
+                BoundFallback::RecoveryLane,
+                None,
+                &db,
+                options,
+            )
+            .await
+            .unwrap();
+            assert_eq!(opened.body, "lane body");
+            assert_eq!(opened.sender_unverified, marked, "{lane_copy:?}");
+        }
     }
 
     #[tokio::test]
@@ -10491,7 +10563,7 @@ mod tests {
             BoundFallback::Escrow,
             x3dh_version,
             db,
-            FallbackOptions { address, created_at, escrow_mark: false, bound_neighbor: None, escrow_bound },
+            FallbackOptions { lane_copy: None, address, created_at, escrow_mark: false, bound_neighbor: None, escrow_bound },
         )
         .await
         .unwrap()
@@ -10554,7 +10626,7 @@ mod tests {
             BoundFallback::Escrow,
             None,
             &db,
-            FallbackOptions {
+            FallbackOptions { lane_copy: None,
                 address: "me@astermail.org",
                 created_at: BEFORE_FLOOR,
                 escrow_mark: true,
@@ -10698,7 +10770,7 @@ mod tests {
                 fallback,
                 bound,
                 &db,
-                FallbackOptions {
+                FallbackOptions { lane_copy: None,
                     address: "me@astermail.org",
                     created_at: BEFORE_FLOOR,
                     escrow_mark: false,
@@ -10724,7 +10796,7 @@ mod tests {
             BoundFallback::Escrow,
             None,
             db,
-            FallbackOptions { address: "me@astermail.org", created_at, escrow_mark, bound_neighbor: None, escrow_bound: false },
+            FallbackOptions { lane_copy: None, address: "me@astermail.org", created_at, escrow_mark, bound_neighbor: None, escrow_bound: false },
         )
         .await
         .unwrap()
@@ -10777,7 +10849,7 @@ mod tests {
             BoundFallback::Escrow,
             None,
             &db,
-            FallbackOptions {
+            FallbackOptions { lane_copy: None,
                 address: "alias@astermail.org",
                 created_at: BEFORE_FLOOR,
                 escrow_mark: false,
