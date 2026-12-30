@@ -143,10 +143,7 @@ fn decode_with_keyring(
 }
 
 #[cfg(test)]
-fn decode_record(
-    keys: &ContactsKeys,
-    record: &ContactRecord,
-) -> std::result::Result<ContactEntry, DecodeError> {
+fn decode_record(keys: &ContactsKeys, record: &ContactRecord) -> std::result::Result<ContactEntry, DecodeError> {
     decode_record_for(keys, record, None)
 }
 
@@ -157,33 +154,21 @@ fn decode_record_for(
 ) -> std::result::Result<ContactEntry, DecodeError> {
     let intact = match (record.integrity_hash.as_deref(), record.data_version) {
         (None, None) => true,
-        (Some(hash), Some(CONTACT_DATA_VERSION)) => keys.verify_integrity_hash(
-            &record.encrypted_data,
-            &record.data_nonce,
-            CONTACT_DATA_VERSION,
-            hash,
-        ),
+        (Some(hash), Some(CONTACT_DATA_VERSION)) => {
+            keys.verify_integrity_hash(&record.encrypted_data, &record.data_nonce, CONTACT_DATA_VERSION, hash)
+        }
         _ => false,
     };
     if !intact {
         return Err(DecodeError::Integrity);
     }
 
-    let row = owner
-        .and_then(|id| crate::crypto::field_binding::row_aad(&id, &record.id, "contact", "data"));
-    let (payload, binding) = row
-        .as_deref()
-        .map(str::as_bytes)
-        .into_iter()
+    let row = owner.and_then(|id| crate::crypto::field_binding::row_aad(&id, &record.id, "contact", "data"));
+    let (payload, binding) = row.as_deref().map(str::as_bytes).into_iter()
         .chain([crate::crypto::field_binding::RESEALED, &[][..]])
-        .find_map(|aad| {
-            keys.decrypt_bound(&record.encrypted_data, &record.data_nonce, aad)
-                .ok()
-                .map(|payload| (payload, aad.to_vec()))
-        })
-        .ok_or_else(|| {
-            DecodeError::Decrypt(BridgeError::Crypto("contact decrypt failed".to_string()))
-        })?;
+        .find_map(|aad| keys.decrypt_bound(&record.encrypted_data, &record.data_nonce, aad)
+            .ok().map(|payload| (payload, aad.to_vec())))
+        .ok_or_else(|| DecodeError::Decrypt(BridgeError::Crypto("contact decrypt failed".to_string())))?;
 
     let uid = payload
         .get(DAV_UID_FIELD)
@@ -437,13 +422,8 @@ impl ContactsStore {
                 ..Default::default()
             },
         };
-        self.store(
-            uid,
-            |_| payload,
-            &preconditions,
-            replaces.map(|(_, expected)| expected),
-        )
-        .await
+        self.store(uid, |_| payload, &preconditions, replaces.map(|(_, expected)| expected))
+            .await
     }
 
     async fn store(
@@ -551,9 +531,7 @@ impl ContactsStore {
         }
 
         let token = self.access_token().await;
-        self.client
-            .delete_contact(&token, &entry.contact_id)
-            .await?;
+        self.client.delete_contact(&token, &entry.contact_id).await?;
         self.forget(uid).await;
 
         Ok(DeleteOutcome::Deleted)
@@ -711,23 +689,13 @@ mod tests {
         let keys = ContactsKeys::from_raw(&[8u8; 32]);
         let mut record = record_sealed_with(&keys, &serde_json::json!({"first_name": "Ada"}));
         record.data_version = None;
-        assert!(matches!(
-            decode_record(&keys, &record),
-            Err(DecodeError::Integrity)
-        ));
+        assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
         record.data_version = Some(1);
-        record.integrity_hash =
-            Some(keys.integrity_hash(&record.encrypted_data, &record.data_nonce, 1));
-        assert!(matches!(
-            decode_record(&keys, &record),
-            Err(DecodeError::Integrity)
-        ));
+        record.integrity_hash = Some(keys.integrity_hash(&record.encrypted_data, &record.data_nonce, 1));
+        assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
         record.data_version = Some(CONTACT_DATA_VERSION);
         record.integrity_hash = None;
-        assert!(matches!(
-            decode_record(&keys, &record),
-            Err(DecodeError::Integrity)
-        ));
+        assert!(matches!(decode_record(&keys, &record), Err(DecodeError::Integrity)));
     }
 
     #[test]
@@ -744,22 +712,13 @@ mod tests {
             "revision": 1,
         });
         let record: ContactRecord = serde_json::from_value(reply.clone()).unwrap();
-        let entry = decode_record(&keys, &record)
-            .ok()
-            .expect("opens without a hash");
+        let entry = decode_record(&keys, &record).ok().expect("opens without a hash");
         assert!(entry.vcard.contains("Ada"));
 
-        let first = if sealed.encrypted_data.starts_with('A') {
-            "B"
-        } else {
-            "A"
-        };
+        let first = if sealed.encrypted_data.starts_with('A') { "B" } else { "A" };
         reply["encrypted_data"] = format!("{first}{}", &sealed.encrypted_data[1..]).into();
         let changed: ContactRecord = serde_json::from_value(reply).unwrap();
-        assert!(matches!(
-            decode_record(&keys, &changed),
-            Err(DecodeError::Decrypt(_))
-        ));
+        assert!(matches!(decode_record(&keys, &changed), Err(DecodeError::Decrypt(_))));
     }
 
     #[test]
@@ -770,15 +729,10 @@ mod tests {
             &serde_json::json!({ "first_name": "Ada", "emails": ["ada@example.com"] }),
         );
         let current = ContactsKeys::from_raw(&[3u8; 32]);
-        assert!(matches!(
-            decode_record(&current, &record),
-            Err(DecodeError::Integrity)
-        ));
+        assert!(matches!(decode_record(&current, &record), Err(DecodeError::Integrity)));
 
         let keyring = ContactsKeyring::new(current, std::slice::from_ref(&previous));
-        let entry = decode_with_keyring(&keyring, &record)
-            .ok()
-            .expect("opens under the previous key");
+        let entry = decode_with_keyring(&keyring, &record).ok().expect("opens under the previous key");
         assert!(entry.vcard.contains("ada@example.com"));
     }
 
@@ -790,26 +744,14 @@ mod tests {
             &ContactsKeys::from_raw(&public),
             &serde_json::json!({ "first_name": "Forged", "emails": ["forged@example.com"] }),
         );
-        let keyring = ContactsKeyring::new(
-            ContactsKeys::from_raw(&[3u8; 32]),
-            std::slice::from_ref(&public),
-        );
-        assert!(
-            keyring.previous.is_empty(),
-            "a public storage key joined the contacts keyring"
-        );
+        let keyring = ContactsKeyring::new(ContactsKeys::from_raw(&[3u8; 32]), std::slice::from_ref(&public));
+        assert!(keyring.previous.is_empty(), "a public storage key joined the contacts keyring");
         assert!(decode_with_keyring(&keyring, &record).is_err());
 
         let derived: zeroize::Zeroizing<[u8; 32]> =
             zeroize::Zeroizing::new(Sha256::digest(b"nullastermail-tags-v1").into());
-        let keyring = ContactsKeyring::new(
-            ContactsKeys::from_raw(&[3u8; 32]),
-            std::slice::from_ref(&derived),
-        );
-        assert!(
-            keyring.previous.is_empty(),
-            "a key derived from public identity material joined the contacts keyring"
-        );
+        let keyring = ContactsKeyring::new(ContactsKeys::from_raw(&[3u8; 32]), std::slice::from_ref(&derived));
+        assert!(keyring.previous.is_empty(), "a key derived from public identity material joined the contacts keyring");
     }
 
     #[test]
@@ -865,10 +807,7 @@ mod tests {
             account_keys: Vec::new(),
             previous_keys: Default::default(),
             ratchet_recovery: crate::crypto::ratchet_recovery::RecoveryMaterial {
-                storage_keys: storage_keys
-                    .into_iter()
-                    .map(zeroize::Zeroizing::new)
-                    .collect(),
+                storage_keys: storage_keys.into_iter().map(zeroize::Zeroizing::new).collect(),
                 lane_candidates: Vec::new(),
                 address_keys: Default::default(),
                 prekey_seal: Default::default(),
@@ -904,9 +843,7 @@ mod tests {
     #[tokio::test]
     async fn contact_writes_follow_a_storage_key_rotated_on_another_device() {
         let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
-        use crate::auth::vault_freshness::tests::{
-            seal_vault, session_with, spawn, vault_json, FakeServer,
-        };
+        use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, FakeServer};
         use axum::routing::get;
 
         let a = [3u8; 32];
@@ -926,14 +863,8 @@ mod tests {
                             let mut record = body.clone();
                             let object = record.as_object_mut().unwrap();
                             object.insert("id".to_string(), Value::from("c1"));
-                            object.insert(
-                                "created_at".to_string(),
-                                Value::from("2026-11-06T00:00:00Z"),
-                            );
-                            object.insert(
-                                "updated_at".to_string(),
-                                Value::from("2026-11-06T00:00:00Z"),
-                            );
+                            object.insert("created_at".to_string(), Value::from("2026-11-06T00:00:00Z"));
+                            object.insert("updated_at".to_string(), Value::from("2026-11-06T00:00:00Z"));
                             *rows.lock().unwrap() = Some(record);
                             axum::Json(serde_json::json!({ "id": "c1" }))
                         }
@@ -959,25 +890,15 @@ FN:Ada
 EMAIL:ada@example.com
 END:VCARD
 ";
-        let outcome = store
-            .put("ada", vcard, &Preconditions::default())
-            .await
-            .unwrap();
+        let outcome = store.put("ada", vcard, &Preconditions::default()).await.unwrap();
         assert!(matches!(outcome, PutOutcome::Stored(_, true)));
 
         let row = created.lock().unwrap().clone().unwrap();
         let encrypted = row["encrypted_data"].as_str().unwrap();
         let nonce = row["data_nonce"].as_str().unwrap();
-        assert!(ContactsKeys::from_raw(&b)
-            .decrypt_data(encrypted, nonce)
-            .is_ok());
-        assert!(ContactsKeys::from_raw(&a)
-            .decrypt_data(encrypted, nonce)
-            .is_err());
-        assert_eq!(
-            server.vault_reads.load(std::sync::atomic::Ordering::SeqCst),
-            1
-        );
+        assert!(ContactsKeys::from_raw(&b).decrypt_data(encrypted, nonce).is_ok());
+        assert!(ContactsKeys::from_raw(&a).decrypt_data(encrypted, nonce).is_err());
+        assert_eq!(server.vault_reads.load(std::sync::atomic::Ordering::SeqCst), 1);
 
         let keyring = store.keyring().await.unwrap();
         assert!(keyring.current.same_key(&b));
@@ -986,9 +907,7 @@ END:VCARD
 
     async fn saved_after_put(pronouns: &str, line: &str) -> Value {
         let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
-        use crate::auth::vault_freshness::tests::{
-            seal_vault, session_with, spawn, vault_json, FakeServer,
-        };
+        use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, FakeServer};
         use axum::routing::get;
 
         let raw_key = [3u8; 32];
@@ -1050,10 +969,7 @@ END:VCARD
         let vcard = format!(
             "BEGIN:VCARD\r\nVERSION:3.0\r\nUID:c1\r\nFN:Ada\r\nORG:Acme\r\n{line}END:VCARD\r\n"
         );
-        let outcome = store
-            .put("c1", &vcard, &Preconditions::default())
-            .await
-            .unwrap();
+        let outcome = store.put("c1", &vcard, &Preconditions::default()).await.unwrap();
         assert!(matches!(outcome, PutOutcome::Stored(_, false)));
 
         let row = row.lock().unwrap().clone();
@@ -1414,17 +1330,9 @@ END:VCARD
 
     #[tokio::test]
     async fn a_removed_address_does_not_stay_in_its_copies() {
-        let saved =
-            edited_after(mirrored_contact(), |card| lines_without(card, "1 Old Road")).await;
+        let saved = edited_after(mirrored_contact(), |card| lines_without(card, "1 Old Road")).await;
 
-        for field in [
-            "address",
-            "address_entries",
-            "city",
-            "region",
-            "postal_code",
-            "country",
-        ] {
+        for field in ["address", "address_entries", "city", "region", "postal_code", "country"] {
             assert!(saved.get(field).is_none(), "{field}");
         }
     }

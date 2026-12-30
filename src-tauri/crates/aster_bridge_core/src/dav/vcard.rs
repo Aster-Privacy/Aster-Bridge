@@ -439,12 +439,7 @@ pub fn contact_to_vcard(uid: &str, contact: &Value, revision: &str) -> String {
     let address_entries = entries(contact, "address_entries");
     if address_entries.is_empty() {
         if let Some(address) = contact.get("address") {
-            push_property(
-                &mut out,
-                "ADR",
-                &[("TYPE", "HOME")],
-                &address_value(address),
-            );
+            push_property(&mut out, "ADR", &[("TYPE", "HOME")], &address_value(address));
         }
     } else {
         for entry in address_entries {
@@ -479,12 +474,7 @@ pub fn contact_to_vcard(uid: &str, contact: &Value, revision: &str) -> String {
         if label == "ANNIVERSARY" {
             push_property(&mut out, "ANNIVERSARY", &[], &value);
         } else {
-            push_property(
-                &mut out,
-                "X-ASTER-DATE",
-                &[("TYPE", label.as_str())],
-                &value,
-            );
+            push_property(&mut out, "X-ASTER-DATE", &[("TYPE", label.as_str())], &value);
         }
     }
 
@@ -568,10 +558,7 @@ pub fn contact_to_vcard(uid: &str, contact: &Value, revision: &str) -> String {
 
     let related_people =
         vcard_links::normalize_related_people(entries(contact, "related_people").to_vec());
-    for relation in related_people
-        .iter()
-        .filter_map(vcard_links::decode_relation)
-    {
+    for relation in related_people.iter().filter_map(vcard_links::decode_relation) {
         group_counter += 1;
         let std_type = vcard_links::relation_vcard_type(&relation.kind).unwrap_or("");
         push_property(
@@ -708,20 +695,8 @@ pub fn vcard_to_contact_overlay(
         let value = overlay_entries(contact.get(key), before, after);
         contact.insert(key.clone(), value);
     }
-    overlay_work_copy(
-        &mut contact,
-        &base,
-        &received,
-        "email_entries",
-        "work_email",
-    );
-    overlay_work_copy(
-        &mut contact,
-        &base,
-        &received,
-        "phone_entries",
-        "work_phone",
-    );
+    overlay_work_copy(&mut contact, &base, &received, "email_entries", "work_email");
+    overlay_work_copy(&mut contact, &base, &received, "phone_entries", "work_phone");
     overlay_primary_address(&mut contact, previous, &base, &received);
     if !carries("X-ASTER-DATE") {
         keep_custom_dates(&mut contact, previous);
@@ -833,14 +808,12 @@ fn overlay_primary_address(
         .or_else(|| merged.first())
         .cloned();
     let sole = merged.len() == 1 && entries(previous, "address_entries").is_empty();
-    let primary = primary.map(
-        |primary| match (previous.get("address"), base.get("address")) {
-            (Some(saved), Some(before)) if sole && saved.is_object() => {
-                overlay_fields(saved, before, &primary)
-            }
-            _ => primary,
-        },
-    );
+    let primary = primary.map(|primary| match (previous.get("address"), base.get("address")) {
+        (Some(saved), Some(before)) if sole && saved.is_object() => {
+            overlay_fields(saved, before, &primary)
+        }
+        _ => primary,
+    });
     if !shown.is_empty() {
         for (copy, field) in [
             ("city", "city"),
@@ -851,9 +824,7 @@ fn overlay_primary_address(
             if !contact.contains_key(copy) {
                 continue;
             }
-            let value = primary
-                .as_ref()
-                .map_or("", |entry| string_field(entry, field));
+            let value = primary.as_ref().map_or("", |entry| string_field(entry, field));
             if value.is_empty() {
                 contact.remove(copy);
             } else {
@@ -1046,7 +1017,8 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
                 if address.is_empty() {
                     continue;
                 }
-                let entry_type = normalized_type(&property, &["home", "work", "other"], "other");
+                let entry_type =
+                    normalized_type(&property, &["home", "work", "other"], "other");
                 emails.push(Value::from(address.clone()));
                 email_entries.push(serde_json::json!({
                     "value": address,
@@ -1139,8 +1111,11 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
             "URL" => {
                 let link = value.trim().to_string();
                 if !link.is_empty() {
-                    let entry_type =
-                        normalized_type(&property, &["private", "work", "blog", "other"], "other");
+                    let entry_type = normalized_type(
+                        &property,
+                        &["private", "work", "blog", "other"],
+                        "other",
+                    );
                     websites.push(serde_json::json!({
                         "value": link,
                         "type": entry_type,
@@ -1164,7 +1139,8 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
                     let mut tokens: Vec<String> =
                         property.param("x-service-type").into_iter().collect();
                     tokens.extend(property.raw_types());
-                    let (entry_type, label) = vcard_links::social_from_tokens(&tokens, group_label);
+                    let (entry_type, label) =
+                        vcard_links::social_from_tokens(&tokens, group_label);
                     let mut entry = serde_json::json!({
                         "value": handle,
                         "type": entry_type,
@@ -1213,7 +1189,8 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
                     && !field(1).is_empty()
                 {
                     let type_int = field(2).parse::<i64>().unwrap_or(0);
-                    let (kind, label) = vcard_links::relation_from_android_type(type_int, field(3));
+                    let (kind, label) =
+                        vcard_links::relation_from_android_type(type_int, field(3));
                     related_people.push(vcard_links::encode_relation(&kind, &label, field(1)));
                 }
             }
@@ -1226,11 +1203,9 @@ pub fn vcard_to_contact(text: &str) -> Map<String, Value> {
                 }
             }
             "NOTE" => set_string(&mut contact, "notes", value),
-            "X-PHONETIC-FIRST-NAME" => set_string(
-                &mut contact,
-                "phonetic_first_name",
-                value.trim().to_string(),
-            ),
+            "X-PHONETIC-FIRST-NAME" => {
+                set_string(&mut contact, "phonetic_first_name", value.trim().to_string())
+            }
             "X-PHONETIC-LAST-NAME" => {
                 set_string(&mut contact, "phonetic_last_name", value.trim().to_string())
             }
@@ -1371,9 +1346,7 @@ mod tests {
         assert_eq!(emails, vec!["eve@example.com", "two@example.com"]);
         let tel = properties.iter().find(|p| p.name == "TEL").unwrap();
         assert_eq!(tel.value, "+15550000");
-        assert!(properties
-            .iter()
-            .all(|p| !p.params.iter().any(|(k, _)| k == "X-EVIL")));
+        assert!(properties.iter().all(|p| !p.params.iter().any(|(k, _)| k == "X-EVIL")));
     }
 
     #[test]
@@ -1452,11 +1425,7 @@ mod tests {
         let card = contact_to_vcard("uid", &contact, "rev");
 
         for line in card.split("\r\n") {
-            assert!(
-                line.len() <= FOLD_WIDTH + 1,
-                "line too long: {}",
-                line.len()
-            );
+            assert!(line.len() <= FOLD_WIDTH + 1, "line too long: {}", line.len());
         }
         assert_eq!(
             Value::Object(vcard_to_contact(&card))["notes"],
@@ -1511,8 +1480,7 @@ mod tests {
 
     #[test]
     fn empty_n_with_a_personal_formatted_name_still_fills_the_name() {
-        let card =
-            "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Grace Hopper\r\nN:;;;;\r\nORG:Navy\r\nEND:VCARD\r\n";
+        let card = "BEGIN:VCARD\r\nVERSION:3.0\r\nFN:Grace Hopper\r\nN:;;;;\r\nORG:Navy\r\nEND:VCARD\r\n";
         let parsed = vcard_to_contact(card);
         assert_eq!(parsed["first_name"], Value::from("Grace"));
         assert_eq!(parsed["last_name"], Value::from("Hopper"));
@@ -1583,18 +1551,8 @@ mod tests {
     #[test]
     fn relations_round_trip_every_kind_and_custom_label() {
         let kinds = [
-            "friend",
-            "manager",
-            "partner",
-            "assistant",
-            "spouse",
-            "relative",
-            "child",
-            "mother",
-            "father",
-            "brother",
-            "sister",
-            "custom",
+            "friend", "manager", "partner", "assistant", "spouse", "relative", "child", "mother",
+            "father", "brother", "sister", "custom",
         ];
         let related: Vec<Value> = kinds
             .iter()
@@ -1696,10 +1654,7 @@ mod tests {
 
         assert_eq!(
             decoded(&parsed),
-            vec![
-                rel("mother", "", "Ana Lima"),
-                rel("custom", "Godparent", "Rui")
-            ]
+            vec![rel("mother", "", "Ana Lima"), rel("custom", "Godparent", "Rui")]
         );
     }
 
@@ -1715,11 +1670,7 @@ mod tests {
 
         assert_eq!(
             decoded(&parsed),
-            vec![
-                rel("parent", "", "Bo"),
-                rel("custom", "", "Rui"),
-                rel("friend", "", "Sam")
-            ]
+            vec![rel("parent", "", "Bo"), rel("custom", "", "Rui"), rel("friend", "", "Sam")]
         );
     }
 
@@ -1737,9 +1688,7 @@ mod tests {
         });
         let card = contact_to_vcard("uid-s", &contact, "rev");
 
-        assert!(
-            card.contains("item1.X-SOCIALPROFILE;TYPE=Band-page:https://studio.example.net/a\r\n")
-        );
+        assert!(card.contains("item1.X-SOCIALPROFILE;TYPE=Band-page:https://studio.example.net/a\r\n"));
         assert!(card.contains("item1.X-ABLabel:Band page\r\n"));
         assert!(card.contains("X-SOCIALPROFILE;TYPE=GITHUB:ada\r\n"));
         let parsed = vcard_to_contact(&card);
@@ -1819,11 +1768,7 @@ mod tests {
         let previous = pronouns_card("they/them");
         for edited in ["PRONOUNS:she/her", "X-PRONOUNS:she/her"] {
             let card = card_with(&["X-ASTER-PRONOUNS:they/them", edited]);
-            assert_eq!(
-                vcard_to_contact(&card)["pronouns"],
-                Value::from("she/her"),
-                "{edited}"
-            );
+            assert_eq!(vcard_to_contact(&card)["pronouns"], Value::from("she/her"), "{edited}");
             let parsed = vcard_to_contact_update(&card, Some(&previous));
             assert_eq!(parsed["pronouns"], Value::from("she/her"), "{edited}");
         }
