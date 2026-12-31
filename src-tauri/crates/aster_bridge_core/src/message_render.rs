@@ -556,7 +556,7 @@ pub fn strip_legacy_note(body: &str) -> Option<String> {
     Some(trimmed)
 }
 
-fn has_html_marks(body: &str) -> bool {
+pub(crate) fn has_html_marks(body: &str) -> bool {
     body.contains("</")
         || body.contains("<html")
         || body.contains("<body")

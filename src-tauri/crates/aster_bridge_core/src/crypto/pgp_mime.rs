@@ -44,6 +44,8 @@ const SKIPPED_TYPES: [&str; 7] = [
 pub struct DecryptedMime {
     pub owner_signature_verified: bool,
     protected_sender: Option<String>,
+    names_no_sender: bool,
+    is_bare: bool,
     pub html: Option<String>,
     pub text: Option<String>,
     pub attachments: Vec<CachedAttachment>,
@@ -54,6 +56,18 @@ impl DecryptedMime {
         self.owner_signature_verified && self.protected_sender.as_deref().is_some_and(|sender| {
             !sender.is_empty() && sender.eq_ignore_ascii_case(outer_sender.trim())
         })
+    }
+
+    pub fn is_signed_by_owner_as(&self, is_own_address: impl Fn(&str) -> bool) -> bool {
+        self.owner_signature_verified
+            && match self.protected_sender.as_deref() {
+                Some(sender) => is_own_address(sender),
+                None => self.names_no_sender,
+            }
+    }
+
+    pub fn is_bare(&self) -> bool {
+        self.is_bare
     }
 
     pub fn body(&self) -> Option<(String, bool)> {
@@ -120,6 +134,8 @@ pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
     if !looks_like_mime(plain) {
         return DecryptedMime {
             text: Some(String::from_utf8_lossy(plain).into_owned()),
+            names_no_sender: true,
+            is_bare: true,
             ..DecryptedMime::default()
         };
     }
@@ -173,7 +189,22 @@ pub fn parse_decrypted(plain: &[u8]) -> DecryptedMime {
         });
     }
     let protected_sender = corroborated_sender(&parsed);
-    DecryptedMime { html, text, attachments, protected_sender, owner_signature_verified: false }
+    let names_no_sender = names_no_sender(&parsed);
+    DecryptedMime {
+        html,
+        text,
+        attachments,
+        protected_sender,
+        names_no_sender,
+        ..DecryptedMime::default()
+    }
+}
+
+fn names_no_sender(message: &mail_parser::Message<'_>) -> bool {
+    !message.parts.iter().any(|part| {
+        part_type(part) == "text/rfc822-headers"
+            || part.headers.iter().any(|h| h.name == mail_parser::HeaderName::From)
+    })
 }
 
 fn single_sender(message: &mail_parser::Message<'_>) -> Option<String> {
