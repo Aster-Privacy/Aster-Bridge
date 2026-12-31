@@ -13011,11 +13011,11 @@ mod tests {
 
     #[tokio::test]
     async fn a_cached_draft_is_removed_when_it_can_no_longer_be_confirmed() {
-        let (planted, planted_nonce) =
+        let (marked, marked_nonce) =
             crate::crypto::draft::encrypt_unconfirmed_draft_for_tests("test-ik");
         let cases = [
-            (planted.as_str(), planted_nonce.as_str(), 2, false),
-            (planted.as_str(), planted_nonce.as_str(), 1, false),
+            (marked.as_str(), marked_nonce.as_str(), 2, false),
+            (marked.as_str(), marked_nonce.as_str(), 1, false),
             ("bm90IGEgZHJhZnQ=", "AAAAAAAAAAAAAAAA", 2, true),
         ];
         for (encrypted, nonce, version, kept) in cases {

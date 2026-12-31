@@ -319,7 +319,7 @@ pub fn draft_content_hash(encrypted_b64: &str) -> String {
 pub(crate) fn encrypt_unconfirmed_draft_for_tests(identity_key: &str) -> (String, String) {
     let cipher = Aes256Gcm::new_from_slice(&derive_draft_key(identity_key)).unwrap();
     let nonce = [7u8; NONCE_LEN];
-    let plaintext = br#"{"subject":"planted","message":"x","legacy_unverified":true}"#;
+    let plaintext = br#"{"subject":"marked","message":"x","legacy_unverified":true}"#;
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
         .unwrap();
