@@ -135,7 +135,7 @@ pub fn decrypt_draft_content_with_keys(
     keys: &DraftKeys<'_>,
 ) -> Result<DraftContent> {
     let first = decrypt_draft_content(encrypted_b64, nonce_b64, keys.identity_key);
-    if first.is_ok() {
+    if opened(&first) {
         return first;
     }
     for previous_key in keys.previous_keys.iter().filter(|k| is_owner_draft_key(k)) {
@@ -143,20 +143,26 @@ pub fn decrypt_draft_content_with_keys(
             let mut key = derive_versioned_draft_key(previous_key, version);
             let result = decrypt_draft_content_with_key(encrypted_b64, nonce_b64, &key);
             key.zeroize();
-            if result.is_ok() {
+            if opened(&result) {
                 return result;
             }
         }
     }
     for key in context_keys(keys.account_keys, DRAFT_CONTEXT) {
-        if let Ok(content) = decrypt_draft_content_with_key(encrypted_b64, nonce_b64, &key) {
-            return Ok(content);
+        let result = decrypt_draft_content_with_key(encrypted_b64, nonce_b64, &key);
+        if opened(&result) {
+            return result;
         }
     }
-    if let Ok(content) = decrypt_draft_envelope(encrypted_b64, nonce_b64, keys) {
-        return Ok(content);
+    let result = decrypt_draft_envelope(encrypted_b64, nonce_b64, keys);
+    if opened(&result) {
+        return result;
     }
     first
+}
+
+fn opened(result: &Result<DraftContent>) -> bool {
+    matches!(result, Ok(_) | Err(BridgeError::DraftUnconfirmed))
 }
 
 fn decrypt_draft_envelope(
@@ -300,13 +306,24 @@ fn decrypt_draft_content_with_key(
 
 fn refuse_unconfirmed(value: &serde_json::Value) -> Result<()> {
     if value.get(UNCONFIRMED_FIELD).is_some() {
-        return Err(BridgeError::Crypto("draft cannot be confirmed".to_string()));
+        return Err(BridgeError::DraftUnconfirmed);
     }
     Ok(())
 }
 
 pub fn draft_content_hash(encrypted_b64: &str) -> String {
     STANDARD.encode(Sha256::digest(encrypted_b64.as_bytes()))
+}
+
+#[cfg(test)]
+pub(crate) fn encrypt_unconfirmed_draft_for_tests(identity_key: &str) -> (String, String) {
+    let cipher = Aes256Gcm::new_from_slice(&derive_draft_key(identity_key)).unwrap();
+    let nonce = [7u8; NONCE_LEN];
+    let plaintext = br#"{"subject":"planted","message":"x","legacy_unverified":true}"#;
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
+        .unwrap();
+    (STANDARD.encode(ciphertext), STANDARD.encode(nonce))
 }
 
 #[cfg(test)]
@@ -555,7 +572,15 @@ mod tests {
                 .replacen('{', r#"{"legacy_unverified":true,"#, 1)
                 .as_bytes(),
         );
-        assert!(decrypt_draft_content(&enc, &nonce, "test-identity-key").is_err());
+        assert!(matches!(
+            decrypt_draft_content(&enc, &nonce, "test-identity-key"),
+            Err(BridgeError::DraftUnconfirmed)
+        ));
+        let previous = vec!["test-identity-key".to_string()];
+        assert!(matches!(
+            decrypt_draft_content_with_keys(&enc, &nonce, &keys("newer-key", &previous)),
+            Err(BridgeError::DraftUnconfirmed)
+        ));
 
         let sealed = crate::crypto::envelope::encrypt_pbkdf2_envelope(
             r#"{"subject":"marked","legacy_unverified":true}"#,

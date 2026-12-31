@@ -2679,6 +2679,8 @@ fn draft_cached_attachments(content: &crate::crypto::draft::DraftContent) -> Vec
         .collect()
 }
 
+const DRAFT_RECHECK_KEY: &str = "drafts_confirm_recheck";
+
 fn cached_draft_versions(db: &Database) -> std::collections::HashMap<String, i64> {
     db.list_cached_message_meta("drafts")
         .unwrap_or_default()
@@ -5842,6 +5844,7 @@ async fn run_sync_pass(
     match identity_key.as_deref().filter(|_| !rate_limited) {
         Some(ik) => {
             let existing_versions = cached_draft_versions(db);
+            let recheck_cached = db.get_sync_state(DRAFT_RECHECK_KEY).ok().flatten().is_none();
             let mut drafts_listed = false;
             let mut cursor: Option<String> = None;
             let mut fetched = 0usize;
@@ -5854,7 +5857,8 @@ async fn run_sync_pass(
                                 continue;
                             }
                             seen_ids.insert(d.id.clone());
-                            if existing_versions.get(&d.id) == Some(&d.version) {
+                            let unchanged = existing_versions.get(&d.id) == Some(&d.version);
+                            if unchanged && !recheck_cached {
                                 continue;
                             }
                             let draft_keys = crate::crypto::draft::DraftKeys {
@@ -5869,11 +5873,25 @@ async fn run_sync_pass(
                                 &draft_keys,
                             ) {
                                 Ok(c) => c,
+                                Err(BridgeError::DraftUnconfirmed) => {
+                                    if existing_versions.contains_key(&d.id)
+                                        && db.unless_appended_since(&d.id, pass_started, || {
+                                            db.delete_message_by_aster_id(&d.id).is_ok()
+                                        }) == Some(true)
+                                    {
+                                        tracing::info!("sync: removed a draft that cannot be confirmed");
+                                        destroyed_ids.push(d.id.clone());
+                                    }
+                                    continue;
+                                }
                                 Err(_) => {
                                     tracing::debug!("web draft decrypt skipped");
                                     continue;
                                 }
                             };
+                            if unchanged {
+                                continue;
+                            }
                             let date = normalize_date_rfc3339(&d.updated_at);
                             let was_new =
                                 cache_web_draft(db, &d.id, &content, &our_email, &date, d.version, d.reply_to_id.as_deref());
@@ -5914,6 +5932,9 @@ async fn run_sync_pass(
                 let _ = db.jmap_record_sync_batch("Email", &id_refs);
             }
             if drafts_listed {
+                if let Err(e) = db.set_sync_state(DRAFT_RECHECK_KEY, "1") {
+                    tracing::warn!("draft recheck state not saved: {}", e);
+                }
                 unlisted_web_drafts = existing_versions
                     .into_keys()
                     .filter(|id| !seen_ids.contains(id))
@@ -12986,6 +13007,35 @@ mod tests {
             .unwrap();
         assert_eq!(db.count_cached_messages("drafts").unwrap(), 1);
         assert!(db.get_cached_message("web-draft-1").unwrap().is_some());
+    }
+
+    #[tokio::test]
+    async fn a_cached_draft_is_removed_when_it_can_no_longer_be_confirmed() {
+        let (planted, planted_nonce) =
+            crate::crypto::draft::encrypt_unconfirmed_draft_for_tests("test-ik");
+        let cases = [
+            (planted.as_str(), planted_nonce.as_str(), 2, false),
+            (planted.as_str(), planted_nonce.as_str(), 1, false),
+            ("bm90IGEgZHJhZnQ=", "AAAAAAAAAAAAAAAA", 2, true),
+        ];
+        for (encrypted, nonce, version, kept) in cases {
+            let (_dir, db) = temp_db();
+            let db = Arc::new(db);
+            cache_test_draft(&db, "web-draft-1");
+            let mut listed = listed_draft_json("web-draft-1");
+            listed["encrypted_content"] = serde_json::json!(encrypted);
+            listed["content_nonce"] = serde_json::json!(nonce);
+            listed["version"] = serde_json::json!(version);
+            let base = spawn_mock_server_with_drafts(vec![], vec![listed]).await;
+            let client = Arc::new(ApiClient::new_with_base_url(&base));
+            let session = mock_session_with_identity_key("test-ik");
+
+            run_sync_pass(&session, &client, &db, None, true)
+                .await
+                .unwrap();
+
+            assert_eq!(db.get_cached_message("web-draft-1").unwrap().is_some(), kept);
+        }
     }
 
     #[test]
