@@ -2,6 +2,19 @@
 
 All notable changes to Aster Bridge are recorded here. Earlier history lives in the git log.
 
+## 1.0.26 - 2026-12-31
+
+### What's new
+- You can connect AI apps that support the Model Context Protocol (MCP) from the new **AI apps** page. For each app, choose **Read only**, **Ask first**, or **Automatic**.
+- To check your custom domain's DNS records from a terminal, use `aster-bridge domains`.
+- If a recipient's key stops a message from being sent, your mail app shows what to do next.
+
+### Fixed
+- Text that follows an attachment or inline image is kept.
+- Older sent replies join their conversation.
+- If you lose your connection, changes such as read and starred marks are kept and sent when you reconnect.
+- When you edit a contact in another app, Aster Bridge keeps the details that the app doesn't show.
+
 ## 1.0.25 - 2026-12-25
 
 ### What's new
