@@ -36,6 +36,8 @@ pub mod folder;
 pub mod inbound;
 pub mod internal_send;
 pub mod key_commitment;
+pub mod lane_key;
+pub mod lane_replay;
 pub mod own_address;
 pub mod mail_legacy_retirement;
 pub mod one_time_prekeys;
@@ -44,6 +46,7 @@ pub mod pgp_mime;
 pub mod preferences;
 pub mod ratchet;
 pub mod ratchet_recovery;
+pub mod recovery_lane_bound;
 pub mod recipient_trust;
 #[cfg(test)]
 mod ecc_interop_tests;

@@ -35,6 +35,7 @@ pub(crate) use history::page_size_bytes;
 
 const KEYRING_DB_USER: &str = "db-encryption-key-v1";
 
+pub const SENDER_RECHECK_META_KEY: &str = "sender_recheck_due";
 pub const SENDER_HELD_META_KEY: &str = "sender_held";
 pub const ACCOUNT_UNBOUND_SENDERS_KEPT: usize = 512;
 
@@ -115,6 +116,9 @@ fn merged_raw_headers(
         hold_sender_meta(&mut meta);
     } else {
         meta.insert("sender_unverified".to_string(), serde_json::json!(true));
+        if let Some(since) = current.as_ref().and_then(|value| value.get(SENDER_RECHECK_META_KEY)) {
+            meta.entry(SENDER_RECHECK_META_KEY).or_insert_with(|| since.clone());
+        }
     }
     Ok(Some(serde_json::Value::Object(meta).to_string()))
 }
@@ -867,7 +871,7 @@ fn add_functions(conn: &Connection) -> rusqlite::Result<()> {
     })
 }
 
-fn strip_c0_controls(s: &str) -> String {
+pub(crate) fn strip_c0_controls(s: &str) -> String {
     s.chars()
         .filter(|c| !c.is_control() || matches!(c, '\t' | '\n' | '\r'))
         .collect()
@@ -1089,6 +1093,7 @@ const OPENING_RECORD_TABLES: &[&str] = &[
     "opening_record_settled",
     "opening_record_evicted",
     "opening_record_filter_key",
+    "lane_sender_record",
 ];
 const EVICTED_FILTER_BITS: usize = 1 << 21;
 const EVICTED_FILTER_BYTES: usize = EVICTED_FILTER_BITS / 8;
@@ -1636,6 +1641,12 @@ impl Database {
                 PRIMARY KEY (account_id, record_key)
              );
              CREATE INDEX IF NOT EXISTS recovery_copy_account ON opened_recovery_copy(account_id);
+             CREATE TABLE IF NOT EXISTS lane_sender_record (
+                account_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                record TEXT NOT NULL,
+                PRIMARY KEY (account_id, sender)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS opening_record_settled (
                 account_id TEXT PRIMARY KEY,
                 settled_at INTEGER NOT NULL
@@ -1683,11 +1694,12 @@ impl Database {
         ).map_err(|e| e.to_string())?;
 
         conn.execute_batch(&format!(
-            "CREATE INDEX IF NOT EXISTS idx_message_cache_sealed ON message_cache(created_at)
+            "DROP INDEX IF EXISTS idx_message_cache_sealed;
+             CREATE INDEX IF NOT EXISTS idx_message_cache_sealed_bodies ON message_cache(created_at)
               WHERE {};
              CREATE INDEX IF NOT EXISTS idx_message_cache_bundle ON message_cache(created_at)
               WHERE {};",
-            body_is_predicate(crate::sync::poller::RATCHET_PLACEHOLDER),
+            sealed_body_predicate(),
             body_starts_with_predicate(crate::crypto::ratchet_recovery::SUBJECT_BUNDLE_MARKER),
         )).map_err(|e| e.to_string())?;
 
@@ -3248,6 +3260,51 @@ impl Database {
         })
     }
 
+    pub fn list_sealed_ids(&self, limit: usize) -> Result<Vec<String>, String> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(&format!(
+                "SELECT aster_id FROM message_cache WHERE {} ORDER BY created_at DESC LIMIT ?1",
+                sealed_body_predicate(),
+            ))?;
+            let rows = stmt.query_map([limit], |row| row.get::<_, String>(0))?;
+            let ids = rows.collect::<rusqlite::Result<Vec<_>>>();
+            ids
+        })
+    }
+
+    pub fn list_ids_with_meta_key(&self, key: &str, limit: usize) -> Result<Vec<String>, String> {
+        let limit = i64::try_from(limit).unwrap_or(i64::MAX);
+        let needle = format!("\"{}\":", key);
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT aster_id FROM message_cache WHERE body_cached = 1 AND instr(raw_headers, ?1) > 0 ORDER BY created_at DESC LIMIT ?2",
+            )?;
+            let rows = stmt.query_map(rusqlite::params![needle, limit], |row| row.get::<_, String>(0))?;
+            let ids = rows.collect::<rusqlite::Result<Vec<_>>>();
+            ids
+        })
+    }
+
+    pub fn remove_meta_key(&self, aster_id: &str, key: &str) -> Result<(), String> {
+        self.with_conn(|conn| {
+            let raw: Option<String> = conn
+                .query_row("SELECT raw_headers FROM message_cache WHERE aster_id=?1", [aster_id], |r| r.get(0))
+                .optional()?
+                .flatten();
+            let Some(serde_json::Value::Object(mut meta)) = raw.and_then(|raw| serde_json::from_str(&raw).ok()) else {
+                return Ok(());
+            };
+            if meta.remove(key).is_some() {
+                conn.execute(
+                    "UPDATE message_cache SET raw_headers=?2 WHERE aster_id=?1",
+                    rusqlite::params![aster_id, serde_json::Value::Object(meta).to_string()],
+                )?;
+            }
+            Ok(())
+        })
+    }
+
     pub fn list_bodies_starting_with(
         &self,
         marker: &str,
@@ -4408,6 +4465,37 @@ impl Database {
         })
     }
 
+    pub(crate) fn claim_lane_sender(
+        &self,
+        account_id: &str,
+        claim: impl FnOnce(&mut crate::crypto::lane_replay::StoredRecords) -> crate::crypto::lane_replay::Freshness,
+    ) -> Result<crate::crypto::lane_replay::Freshness, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let before = tx
+                .prepare("SELECT sender, record FROM lane_sender_record WHERE account_id = ?1")?
+                .query_map([account_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<crate::crypto::lane_replay::StoredRecords>>()?;
+            let mut after = before.clone();
+            let freshness = claim(&mut after);
+            for sender in before.keys().filter(|sender| !after.contains_key(*sender)) {
+                tx.execute(
+                    "DELETE FROM lane_sender_record WHERE account_id = ?1 AND sender = ?2",
+                    rusqlite::params![account_id, sender],
+                )?;
+            }
+            for (sender, record) in after.iter().filter(|(sender, record)| before.get(*sender) != Some(*record)) {
+                tx.execute(
+                    "INSERT INTO lane_sender_record (account_id, sender, record) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(account_id, sender) DO UPDATE SET record = excluded.record",
+                    rusqlite::params![account_id, sender, record],
+                )?;
+            }
+            tx.commit()?;
+            Ok(freshness)
+        })
+    }
+
     pub(crate) fn claim_recovery_copy(
         &self,
         account_id: &str,
@@ -5401,6 +5489,14 @@ fn sql_text_literal(s: &str) -> String {
 
 fn body_is_predicate(body_text: &str) -> String {
     format!("body_cached = 1 AND body_text = {}", sql_text_literal(body_text))
+}
+
+fn sealed_body_predicate() -> String {
+    format!(
+        "body_cached = 1 AND body_text IN ({}, {})",
+        sql_text_literal(crate::sync::poller::RATCHET_PLACEHOLDER),
+        sql_text_literal(crate::sync::poller::EARLIER_RATCHET_PLACEHOLDER),
+    )
 }
 
 fn body_starts_with_predicate(marker: &str) -> String {
@@ -7745,7 +7841,7 @@ mod db_tests {
         let placeholder = crate::sync::poller::RATCHET_PLACEHOLDER;
         let marker = crate::crypto::ratchet_recovery::SUBJECT_BUNDLE_MARKER;
         for (index, predicate) in [
-            ("idx_message_cache_sealed", body_is_predicate(placeholder)),
+            ("idx_message_cache_sealed_bodies", sealed_body_predicate()),
             ("idx_message_cache_bundle", body_starts_with_predicate(marker)),
         ] {
             let plan: Vec<String> = db

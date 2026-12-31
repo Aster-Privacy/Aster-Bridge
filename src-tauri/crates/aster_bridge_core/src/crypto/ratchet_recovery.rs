@@ -73,6 +73,10 @@ const ESCROW_KEY_INFO: &[u8] = b"plaintext_escrow_key";
 const ESCROW_AAD_V2_PREFIX: &[u8] = b"aster.escrow.v2\0";
 const ESCROW_AAD_V3_PREFIX: &[u8] = b"aster.escrow.v3\0";
 const BOUND_ESCROW_KEY_PREFIX: &str = "v3:";
+const ESCROW_AAD_V4_PREFIX: &[u8] = b"aster.escrow.v4\0";
+const IDENTITY_ESCROW_KEY_PREFIX: &str = "v4:";
+const IDENTITY_ESCROW_KEY_SALT: &[u8] = b"aster.escrow.identity.v1";
+const P256_SCALAR_LEN: usize = 32;
 const MAX_BOUND_ESCROW_HEADER_BYTES: usize = 4096;
 pub const MAX_ESCROW_PLAINTEXT_BYTES: usize = 100 * 1024;
 const GCM_TAG_LEN: usize = 16;
@@ -96,6 +100,8 @@ pub struct RecoveryMaterial {
     pub address_keys: AddressKeyring,
     pub prekey_seal: PrekeySeal,
     pub opening_records: crate::crypto::opening_records::OpeningRecords,
+    pub lane_keys: std::sync::Arc<crate::crypto::lane_key::LaneKeyCache>,
+    pub lane_replay: crate::crypto::lane_replay::VaultReplay,
 }
 
 impl Drop for RecoveryMaterial {
@@ -118,6 +124,8 @@ impl RecoveryMaterial {
             address_keys: AddressKeyring::from_vault(vault),
             prekey_seal: PrekeySeal::from_vault(vault),
             opening_records: crate::crypto::opening_records::OpeningRecords::from_value(vault.bootstrap_replay.as_ref()),
+            lane_keys: Default::default(),
+            lane_replay: crate::crypto::lane_replay::VaultReplay::from_value(vault.lane_replay.as_ref()),
         }
     }
 
@@ -127,6 +135,13 @@ impl RecoveryMaterial {
 
     pub fn escrow_keys(&self) -> Vec<Zeroizing<[u8; 32]>> {
         derive_sub_keys(&self.storage_keys, ESCROW_KEY_SALT, ESCROW_KEY_INFO)
+    }
+
+    pub fn identity_escrow_keys(&self) -> Vec<Zeroizing<[u8; 32]>> {
+        self.lane_candidates
+            .iter()
+            .filter_map(|candidate| identity_escrow_key(&candidate.identity_secret_d))
+            .collect()
     }
 }
 
@@ -150,6 +165,15 @@ fn derive_sub_keys(bases: &[Zeroizing<[u8; 32]>], salt: &[u8], info: &[u8]) -> V
         .filter_map(|base| hkdf_sha256(base.as_slice(), salt, info, 32).ok())
         .filter_map(to_key)
         .collect()
+}
+
+fn identity_escrow_key(scalar: &[u8]) -> Option<Zeroizing<[u8; 32]>> {
+    if scalar.is_empty() || scalar.len() > P256_SCALAR_LEN {
+        return None;
+    }
+    let mut padded = Zeroizing::new([0u8; P256_SCALAR_LEN]);
+    padded[P256_SCALAR_LEN - scalar.len()..].copy_from_slice(scalar);
+    to_key(hkdf_sha256(padded.as_slice(), IDENTITY_ESCROW_KEY_SALT, ESCROW_KEY_INFO, 32).ok()?)
 }
 
 fn to_key(mut bytes: Vec<u8>) -> Option<Zeroizing<[u8; 32]>> {
@@ -330,7 +354,7 @@ pub(crate) fn lane_key(secrets: &[&[u8]], binding: &[u8; 32]) -> Option<Zeroizin
     to_key(hkdf_sha256(ikm.as_slice(), &salt, binding, 32).ok()?)
 }
 
-fn aes_gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
+pub(crate) fn aes_gcm_open(key: &[u8], nonce: &[u8], ciphertext: &[u8], aad: &[u8]) -> Option<Zeroizing<Vec<u8>>> {
     if nonce.len() != 12 {
         return None;
     }
@@ -381,19 +405,25 @@ pub fn open_recovery_lane_with(
     String::from_utf8(plaintext.to_vec()).ok().map(Zeroizing::new)
 }
 
+fn named_recipient_first<'a>(
+    lane: &'a Value,
+    candidates: &'a [LaneCandidate],
+) -> impl Iterator<Item = &'a LaneCandidate> {
+    let rid = json_str(lane, "rid").unwrap_or("");
+    candidates
+        .iter()
+        .filter(move |c| c.identity_public == rid)
+        .chain(candidates.iter().filter(move |c| c.identity_public != rid))
+}
+
 pub fn open_recovery_lane_with_every(
     lane: &Value,
     conversation_id: &str,
     sender_identity_public: &str,
     candidates: &[LaneCandidate],
 ) -> Result<Option<Zeroizing<String>>, crate::crypto::ratchet::AmbiguousOpening> {
-    let rid = json_str(lane, "rid").unwrap_or("");
-    let ordered = candidates
-        .iter()
-        .filter(|c| c.identity_public == rid)
-        .chain(candidates.iter().filter(|c| c.identity_public != rid));
     crate::crypto::ratchet::single_opening(
-        ordered,
+        named_recipient_first(lane, candidates),
         |candidate| Ok(open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate)),
         |first, next| first.as_str() == next.as_str(),
     )
@@ -470,7 +500,25 @@ pub fn decrypt_via_every_recovery_lane(
     let Some(lane) = recipient.get("recovery") else {
         return Ok(None);
     };
-    let message_key = open_recovery_lane_with_every(lane, conversation_id, sender_identity_public, candidates)?
+    let opened = crate::crypto::ratchet::single_opening(
+        named_recipient_first(lane, candidates),
+        |candidate| {
+            let proven = crate::crypto::recovery_lane_bound::open_sender_proof(
+                recipient,
+                conversation_id,
+                sender_identity_public,
+                candidate,
+            )?;
+            let unproven = open_recovery_lane_with(lane, conversation_id, sender_identity_public, candidate);
+            crate::crypto::ratchet::single_opening(
+                [proven, unproven],
+                Ok,
+                |first, next| first.as_str() == next.as_str(),
+            )
+        },
+        |first, next| first.as_str() == next.as_str(),
+    )?;
+    let message_key = opened
         .and_then(|encoded| b64_decode(encoded.as_str()).ok())
         .map(Zeroizing::new);
     Ok(message_key.and_then(|key| decrypt_with_message_key(recipient, &key)))
@@ -531,6 +579,16 @@ pub fn bound_escrow_key(dedupe_key: &str) -> String {
     format!("{}{}", BOUND_ESCROW_KEY_PREFIX, dedupe_key)
 }
 
+pub fn identity_escrow_aad(dedupe_key: &str) -> Vec<u8> {
+    let mut aad = ESCROW_AAD_V4_PREFIX.to_vec();
+    aad.extend_from_slice(dedupe_key.as_bytes());
+    aad
+}
+
+pub fn identity_escrow_row_id(dedupe_key: &str) -> String {
+    format!("{}{}", IDENTITY_ESCROW_KEY_PREFIX, dedupe_key)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BoundEscrow {
     pub sender: String,
@@ -582,15 +640,31 @@ pub fn open_bound_escrow_entry(
     encrypted_plaintext_b64: &str,
     nonce_b64: &str,
 ) -> Option<BoundEscrow> {
+    open_escrow_payload(escrow_keys, &escrow_aad_v3(dedupe_key), encrypted_plaintext_b64, nonce_b64)
+}
+
+pub fn open_identity_escrow_entry(
+    identity_keys: &[Zeroizing<[u8; 32]>],
+    dedupe_key: &str,
+    encrypted_plaintext_b64: &str,
+    nonce_b64: &str,
+) -> Option<BoundEscrow> {
+    open_escrow_payload(identity_keys, &identity_escrow_aad(dedupe_key), encrypted_plaintext_b64, nonce_b64)
+}
+
+fn open_escrow_payload(
+    keys: &[Zeroizing<[u8; 32]>],
+    aad: &[u8],
+    encrypted_plaintext_b64: &str,
+    nonce_b64: &str,
+) -> Option<BoundEscrow> {
     let ciphertext = b64_decode(encrypted_plaintext_b64).ok()?;
     let nonce = b64_decode(nonce_b64).ok()?;
     if ciphertext.len() > MAX_ESCROW_PLAINTEXT_BYTES + MAX_BOUND_ESCROW_HEADER_BYTES + GCM_TAG_LEN {
         return None;
     }
-    let aad = escrow_aad_v3(dedupe_key);
-    escrow_keys
-        .iter()
-        .find_map(|key| aes_gcm_open(key.as_slice(), &nonce, &ciphertext, &aad))
+    keys.iter()
+        .find_map(|key| aes_gcm_open(key.as_slice(), &nonce, &ciphertext, aad))
         .and_then(|plaintext| decode_bound_escrow(&plaintext))
 }
 
@@ -812,6 +886,7 @@ pub struct SubjectBundle {
     pub body: String,
     pub sender_unverified: bool,
     pub sender_held: bool,
+    pub sender_recheck_due: bool,
     pub attachment_manifest: Option<Vec<Value>>,
     pub details: Option<SealedMessageDetails>,
 }
@@ -838,6 +913,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
             body,
             sender_unverified: false,
             sender_held: false,
+            sender_recheck_due: false,
             attachment_manifest: bundle_payload(decrypted).map(|_| vec![Value::Null]),
             details: None,
         };
@@ -847,6 +923,7 @@ pub fn extract_subject_bundle(decrypted: &str) -> SubjectBundle {
         body,
         sender_unverified: false,
         sender_held: false,
+        sender_recheck_due: false,
         attachment_manifest,
         details,
     }
@@ -902,6 +979,28 @@ pub(crate) fn seal_lane_recipient_for_tests(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn identity_copy_vector_opens_with_either_scalar_form() {
+        let vector: serde_json::Value =
+            serde_json::from_str(include_str!("testdata/identity_copy_vector.json")).unwrap();
+        let text = |name: &str| vector[name].as_str().unwrap().to_string();
+        let dedupe_key = text("dedupe_key");
+        assert_eq!(super::identity_escrow_row_id(&dedupe_key), text("row_id"));
+        for form in ["jwk_d", "jwk_d_without_leading_zero"] {
+            let jwk = serde_json::json!({ "d": text(form) }).to_string();
+            let key = super::identity_escrow_key(&super::jwk_d_bytes(&jwk).unwrap()).unwrap();
+            let opened = super::aes_gcm_open(
+                key.as_slice(),
+                &super::b64_decode(&text("nonce")).unwrap(),
+                &super::b64_decode(&text("ciphertext")).unwrap(),
+                &super::identity_escrow_aad(&dedupe_key),
+            )
+            .expect(form);
+            assert_eq!(opened.as_slice(), text("payload").as_bytes(), "{form}");
+        }
+    }
+
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use super::*;
     use p256::elliptic_curve::sec1::ToSec1Point;
     use serde_json::json;
@@ -1002,6 +1101,39 @@ mod tests {
     fn lane_cases() -> Vec<Value> {
         let vectors: Value = serde_json::from_str(LANE_VECTORS).unwrap();
         vectors["cases"].as_array().cloned().unwrap_or_default()
+    }
+
+    #[test]
+    fn a_rotated_out_ratchet_key_still_opens_the_shared_hybrid_vector() {
+        let vectors: Value = serde_json::from_str(LANE_VECTORS).unwrap();
+        let case = vectors["cases"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|case| case["name"] == "hybrid_post_quantum")
+            .unwrap();
+        let newer = identity();
+        let vault = vault_from(json!({
+            "ratchet_identity_key": json!({ "kty": "EC", "crv": "P-256", "d": URL_SAFE_NO_PAD.encode(newer.secret.to_bytes()) }).to_string(),
+            "ratchet_identity_public": newer.public_b64,
+            "ratchet_previous_keys": [{
+                "ratchet_identity_key": case["recipient_identity_jwk"],
+                "ratchet_identity_public": case["recipient_identity_public"],
+                "ratchet_pq_identity_key": case["recipient_pq_identity_secret"],
+                "ratchet_pq_identity_public": case["recipient_pq_identity_public"],
+            }],
+        }));
+        let candidates = build_lane_candidates(&vault);
+
+        let opened = open_recovery_lane(
+            &case["lane"],
+            case["conversation_id"].as_str().unwrap(),
+            case["sender_identity_public"].as_str().unwrap(),
+            &candidates,
+        );
+
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(opened.expect("opens").as_str(), case["plaintext"].as_str().unwrap());
     }
 
     #[test]

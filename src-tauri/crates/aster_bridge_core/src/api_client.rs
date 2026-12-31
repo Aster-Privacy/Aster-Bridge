@@ -709,6 +709,17 @@ pub struct MailListResponse {
     pub next_cursor: Option<String>,
 }
 
+#[derive(Debug, Deserialize)]
+pub struct OwnLaneKey {
+    pub record: String,
+    pub sealed_private: String,
+}
+
+#[derive(Debug, Deserialize)]
+struct OwnLaneKeysResponse {
+    keys: Vec<OwnLaneKey>,
+}
+
 #[derive(Debug, Deserialize, Clone)]
 #[allow(dead_code)]
 pub struct MailItem {
@@ -2104,6 +2115,29 @@ impl ApiClient {
         }
 
         resp.json().await.map_err(BridgeError::from)
+    }
+
+    pub async fn list_own_lane_keys(
+        &self,
+        access_token: &str,
+        identity_public: &str,
+    ) -> Result<Vec<OwnLaneKey>> {
+        let resp = self.client
+            .get(format!("{}/crypto/v1/ratchet/lane-key/own", self.base_url))
+            .query(&[("identity", identity_public)])
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+
+        if resp.status() == reqwest::StatusCode::NOT_FOUND {
+            return Ok(Vec::new());
+        }
+        if !resp.status().is_success() {
+            return Err(map_response_error(resp).await);
+        }
+
+        let listed: OwnLaneKeysResponse = resp.json().await.map_err(BridgeError::from)?;
+        Ok(listed.keys)
     }
 
     pub async fn get_escrow_plaintext(
