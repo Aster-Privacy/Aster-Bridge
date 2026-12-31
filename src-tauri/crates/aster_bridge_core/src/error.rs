@@ -31,6 +31,9 @@ pub enum BridgeError {
     #[error("crypto error: {0}")]
     Crypto(String),
 
+    #[error("draft cannot be confirmed")]
+    DraftUnconfirmed,
+
     #[error("database error: {0}")]
     Database(String),
 

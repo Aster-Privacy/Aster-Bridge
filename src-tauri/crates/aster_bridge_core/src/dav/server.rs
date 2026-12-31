@@ -807,7 +807,7 @@ fn store_error_kind(error: &crate::error::BridgeError) -> &'static str {
     match error {
         BridgeError::Auth(_) => "auth",
         BridgeError::Api(_) => "api",
-        BridgeError::Crypto(_) => "crypto",
+        BridgeError::Crypto(_) | BridgeError::DraftUnconfirmed => "crypto",
         BridgeError::Database(_) => "database",
         BridgeError::Network(_) => "network",
         BridgeError::Io(_) => "io",
