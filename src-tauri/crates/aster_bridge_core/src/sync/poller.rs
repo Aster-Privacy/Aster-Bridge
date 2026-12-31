@@ -3131,8 +3131,37 @@ enum BoundEscrowLookup {
 }
 
 async fn try_bound_escrow(ctx: &InternalDecryptContext<'_>, dedupe_key: &str) -> BoundEscrowLookup {
-    let row_key = crate::crypto::ratchet_recovery::bound_escrow_key(dedupe_key);
-    let entry = match ctx.client.get_escrow_plaintext(ctx.access_token, &row_key).await {
+    use crate::crypto::ratchet_recovery as recovery;
+    if !ctx.escrow_keys.is_empty() {
+        let row_key = recovery::bound_escrow_key(dedupe_key);
+        let found = read_escrow_row(ctx, dedupe_key, &row_key, ctx.escrow_keys, recovery::open_bound_escrow_entry).await;
+        if !matches!(found, BoundEscrowLookup::Absent) {
+            return found;
+        }
+    }
+    let identity_keys = ctx.recovery.identity_escrow_keys();
+    if identity_keys.is_empty() {
+        return BoundEscrowLookup::Absent;
+    }
+    let row_key = recovery::identity_escrow_row_id(dedupe_key);
+    read_escrow_row(ctx, dedupe_key, &row_key, &identity_keys, recovery::open_identity_escrow_entry).await
+}
+
+fn has_no_copy_keys(ctx: &InternalDecryptContext<'_>) -> bool {
+    ctx.escrow_keys.is_empty() && ctx.recovery.identity_escrow_keys().is_empty()
+}
+
+type OpenEscrowRow =
+    fn(&[Zeroizing<[u8; 32]>], &str, &str, &str) -> Option<crate::crypto::ratchet_recovery::BoundEscrow>;
+
+async fn read_escrow_row(
+    ctx: &InternalDecryptContext<'_>,
+    dedupe_key: &str,
+    row_key: &str,
+    keys: &[Zeroizing<[u8; 32]>],
+    open: OpenEscrowRow,
+) -> BoundEscrowLookup {
+    let entry = match ctx.client.get_escrow_plaintext(ctx.access_token, row_key).await {
         Ok(Some(entry)) if entry.message_id == row_key => entry,
         Ok(Some(_)) => {
             tracing::warn!("bound ratchet escrow returned an entry for a different message; ignored");
@@ -3144,8 +3173,8 @@ async fn try_bound_escrow(ctx: &InternalDecryptContext<'_>, dedupe_key: &str) ->
             return BoundEscrowLookup::Failed;
         }
     };
-    match crate::crypto::ratchet_recovery::open_bound_escrow_entry(
-        ctx.escrow_keys,
+    match open(
+        keys,
         dedupe_key,
         &entry.encrypted_plaintext,
         &entry.plaintext_nonce,
@@ -3164,7 +3193,7 @@ async fn try_escrow(
     sender: &str,
     conversation_ids: &[String],
 ) -> Option<(String, bool, bool)> {
-    if ctx.escrow_keys.is_empty() {
+    if has_no_copy_keys(ctx) {
         return None;
     }
     use sha2::Digest;
@@ -3229,7 +3258,7 @@ async fn bound_copy_verdict(
 ) -> BoundCopy {
     use sha2::Digest;
     let item = dedupe_key.split(':').next().unwrap_or("");
-    if ctx.escrow_keys.is_empty()
+    if has_no_copy_keys(ctx)
         || ctx.account_id.is_empty()
         || !crate::crypto::ratchet_recovery::valid_escrow_message_id(item)
     {

@@ -485,6 +485,8 @@ enum Stored {
     OtherText,
     Unconfirmed,
     Unbound,
+    IdentityKeyed,
+    IdentityKeyedBesideBound,
     Absent,
     Down,
 }
@@ -500,6 +502,20 @@ fn escrow_entry(row_key: &str, aad_prefix: &[u8], dedupe_key: &str, payload: &st
         "plaintext_nonce": STANDARD.encode(nonce),
     });
     (row_key.to_string(), entry)
+}
+
+fn identity_entry(owner: &Party, dedupe_key: &str, payload: &str) -> (String, Value) {
+    let nonce = [6u8; 12];
+    let key = hkdf_sha256(&owner.secret.to_bytes(), b"aster.escrow.identity.v1", b"plaintext_escrow_key", 32).unwrap();
+    let mut aad = b"aster.escrow.v4\0".to_vec();
+    aad.extend_from_slice(dedupe_key.as_bytes());
+    let row_key = format!("v4:{dedupe_key}");
+    let entry = json!({
+        "message_id": row_key,
+        "encrypted_plaintext": STANDARD.encode(seal(&key, &nonce, payload.as_bytes(), &aad)),
+        "plaintext_nonce": STANDARD.encode(nonce),
+    });
+    (row_key, entry)
 }
 
 fn escrow_entries(state: Stored, item_id: &str, entry: &Value, text: &str) -> std::collections::HashMap<String, Value> {
@@ -518,7 +534,10 @@ fn escrow_entries(state: Stored, item_id: &str, entry: &Value, text: &str) -> st
         &dedupe_key,
         &format!("{header}\n{stored}"),
     );
+    let identity = identity_entry(&party(0x12), &dedupe_key, &format!("{header}\n{stored}"));
     match state {
+        Stored::IdentityKeyed => [identity].into(),
+        Stored::IdentityKeyedBesideBound => [bound, identity].into(),
         Stored::Confirmed | Stored::OtherText | Stored::Unconfirmed | Stored::Down => [bound].into(),
         Stored::Unbound => [escrow_entry(&dedupe_key, b"aster.escrow.v2\0", &dedupe_key, text)].into(),
         Stored::Absent => Default::default(),
@@ -578,6 +597,37 @@ async fn other_escrow_states_leave_the_opened_text_flagged() {
 async fn a_copy_already_read_under_another_message_stays_sealed() {
     for keyed in [true, false] {
         assert_eq!(open_beside_escrow(keyed, Stored::Confirmed, true).await, None, "keyed {keyed}");
+    }
+}
+
+#[tokio::test]
+async fn an_identity_keyed_copy_confirms_the_opened_text() {
+    for state in [Stored::IdentityKeyed, Stored::IdentityKeyedBesideBound] {
+        let opened = open_beside_escrow(true, state, false).await;
+        assert_eq!(opened, Some(("lane body".to_string(), false)), "{state:?}");
+    }
+}
+
+#[tokio::test]
+async fn an_identity_keyed_copy_opens_a_message_without_a_lane() {
+    let (sender, owner) = (party(0x11), party(0x12));
+    let (entry, _) = keyed_copy(&sender, &owner, "lane body");
+    let (item, inbound) = message(&sender, entry.clone());
+    let escrow = escrow_entries(Stored::IdentityKeyed, &item.id, &entry, "lane body");
+    let shelf = Arc::new(std::sync::Mutex::new((escrow, false)));
+    let (client, _) = escrow_server(&owner, Vec::new(), &item, 0, shelf).await;
+    for escrow_keys in [vec![Zeroizing::new(ESCROW_KEY)], Vec::new()] {
+        let (_dir, db) = temp_db();
+        let (recovery, inbound_keys) = (material(&owner), [inbound_candidate(&inbound)]);
+        let ctx = InternalDecryptContext {
+            escrow_keys: &escrow_keys,
+            ..context(&client, &db, &recovery, &inbound_keys)
+        };
+
+        let bundle = try_decrypt_internal_mail(&item, &ctx).await.expect("identity keyed copy opens");
+
+        assert_eq!(bundle.body, "lane body");
+        assert!(!bundle.sender_unverified);
     }
 }
 
