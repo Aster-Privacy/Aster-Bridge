@@ -66,22 +66,29 @@ impl PrekeySealKind {
 #[derive(Clone, Default)]
 pub struct PrekeySeal {
     key: Option<Zeroizing<Vec<u8>>>,
+    vault_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl PrekeySeal {
     pub fn from_vault(vault: &VaultContents) -> Self {
-        let key = vault
+        let vault_key = vault
             .prekey_seal_key
             .as_deref()
             .and_then(|encoded| b64_decode(encoded).ok())
             .map(Zeroizing::new)
-            .filter(|raw| raw.len() == PREKEY_SEAL_KEY_LEN)
+            .filter(|raw| raw.len() == PREKEY_SEAL_KEY_LEN);
+        let key = vault_key
+            .as_ref()
             .and_then(|raw| {
                 hkdf_sha256(raw.as_slice(), &[0u8; 32], PREKEY_SEAL_LABEL.as_bytes(), 32)
                     .ok()
                     .map(Zeroizing::new)
             });
-        Self { key }
+        Self { key, vault_key }
+    }
+
+    pub fn vault_key(&self) -> Option<&[u8]> {
+        self.vault_key.as_ref().map(|key| key.as_slice())
     }
 
     pub fn has_key(&self) -> bool {

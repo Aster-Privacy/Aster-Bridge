@@ -242,7 +242,7 @@ mod tests {
             record: string(&expected["record"]).to_string(),
             sealed_private: string(&expected["sealed_private"]).to_string(),
         };
-        let lane_key = open_lane_key(public, &secret, &row).expect("lane key opens");
+        let lane_key = open_lane_key(public, &secret, None, &row).expect("lane key opens");
         let candidate = LaneCandidate {
             identity_secret_d: secret,
             identity_public: public.to_string(),

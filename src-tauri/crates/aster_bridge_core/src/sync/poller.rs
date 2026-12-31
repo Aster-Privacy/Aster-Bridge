@@ -3805,9 +3805,10 @@ async fn open_keyed_copy(
             .map(|candidate| (candidate, account_keys))
     })?;
     let lane_key = crate::crypto::lane_key::own_lane_key(
-        &ctx.recovery.lane_keys,
+        ctx.recovery,
         ctx.client,
         ctx.access_token,
+        ctx.passphrase,
         &candidate.identity_public,
         &candidate.identity_secret_d,
         lane_key_id,
