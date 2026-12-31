@@ -3245,7 +3245,8 @@ async fn try_escrow(
 
 enum BoundCopy {
     Matches { unconfirmed: bool, account_bound: bool },
-    Missing,
+    Absent,
+    Unread,
     Unusable,
 }
 
@@ -3266,7 +3267,8 @@ async fn bound_copy_verdict(
     }
     let bound = match try_bound_escrow(ctx, dedupe_key).await {
         BoundEscrowLookup::Opened(bound) => bound,
-        BoundEscrowLookup::Absent | BoundEscrowLookup::Failed => return BoundCopy::Missing,
+        BoundEscrowLookup::Absent => return BoundCopy::Absent,
+        BoundEscrowLookup::Failed => return BoundCopy::Unread,
         BoundEscrowLookup::Refused => return BoundCopy::Unusable,
     };
     if !bound.matches(sender, conversation_ids) {
@@ -3826,6 +3828,124 @@ async fn open_keyed_copy(
         .map(|plaintext| (plaintext, account_keys))
 }
 
+struct LaneOpening<'a> {
+    item_id: &'a str,
+    recipient: &'a serde_json::Value,
+    conversation: &'a str,
+    sender_email: &'a str,
+    sender_identity: &'a str,
+}
+
+fn lane_proof_holds(
+    opening: &LaneOpening<'_>,
+    key_sets: [(&[crate::crypto::ratchet_recovery::LaneCandidate], bool); 2],
+) -> bool {
+    let recipient = opening.recipient;
+    let present = |pointer: &str| {
+        recipient.pointer(pointer).and_then(serde_json::Value::as_str).is_some_and(|text| !text.is_empty())
+    };
+    let header_bound = recipient
+        .pointer("/header/v")
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|version| version >= 2);
+    header_bound
+        && present("/kc")
+        && present("/recovery/kem_ct")
+        && (crate::crypto::recovery_lane_bound::is_keyed(recipient)
+            || key_sets.iter().flat_map(|(candidates, _)| candidates.iter()).any(|candidate| {
+                crate::crypto::recovery_lane_bound::has_transcript_proof(
+                    recipient,
+                    opening.conversation,
+                    opening.sender_identity,
+                    candidate,
+                )
+            }))
+}
+
+fn is_own_identity(ctx: &InternalDecryptContext<'_>, address: &str, sender_identity: &str) -> bool {
+    use base64::Engine as _;
+    let decode = |key: &str| base64::engine::general_purpose::STANDARD.decode(key).ok();
+    let Some(sender) = decode(sender_identity) else {
+        return true;
+    };
+    let mut derived: Vec<_> = [ctx.our_email, address]
+        .into_iter()
+        .chain(ctx.aliases.iter().copied())
+        .flat_map(|own| ctx.recovery.address_keys.lane_candidates(own))
+        .collect();
+    let own = ctx
+        .recovery
+        .lane_candidates
+        .iter()
+        .chain(derived.iter())
+        .any(|candidate| decode(&candidate.identity_public).as_ref() == Some(&sender));
+    for candidate in derived.iter_mut() {
+        candidate.zeroize();
+    }
+    own
+}
+
+fn claim_lane_sender(ctx: &InternalDecryptContext<'_>, opening: &LaneOpening<'_>, vouched: bool) -> bool {
+    use crate::crypto::lane_replay;
+
+    let recipient = opening.recipient;
+    let snonce = recipient.pointer("/recovery/snonce").and_then(serde_json::Value::as_str);
+    let sent_at = recipient.pointer("/recovery/t").and_then(serde_json::Value::as_u64);
+    let identity = crate::crypto::ratchet_recovery::escrow_dedupe_key(opening.item_id, recipient);
+    let (Some(snonce), Some(sent_at), Some(identity)) = (snonce, sent_at, identity) else {
+        return false;
+    };
+    let Some(key) = lane_replay::replay_key(opening.conversation, snonce) else {
+        return false;
+    };
+    let message = lane_replay::replay_message(&identity);
+    let sighting = lane_replay::Sighting {
+        sender: opening.sender_email,
+        key: &key,
+        message: &message,
+        sent_at,
+        vouched,
+    };
+    let now_ms = u64::try_from(chrono::Utc::now().timestamp_millis()).unwrap_or(0);
+    let claimed = ctx.db.claim_lane_sender(ctx.account_id, |stored| {
+        lane_replay::claim(stored, &ctx.recovery.lane_replay, &sighting, now_ms)
+    });
+    match claimed {
+        Ok(freshness) => freshness == lane_replay::Freshness::Fresh,
+        Err(e) => {
+            tracing::warn!("lane sender history could not be recorded: {}", e);
+            false
+        }
+    }
+}
+
+async fn lane_sender_confirmed(
+    ctx: &InternalDecryptContext<'_>,
+    opening: &LaneOpening<'_>,
+    received_at_us: Option<i64>,
+) -> bool {
+    let pinned = sender_pin(ctx, opening.sender_email).is_ok_and(|pin| {
+        crate::crypto::recipient_trust::pin_vouches_for_identity(pin.as_ref(), opening.sender_identity)
+    });
+    if !claim_lane_sender(ctx, opening, pinned) || !pinned {
+        return false;
+    }
+    let in_session = match opening.recipient.get("ephemeral_key") {
+        None | Some(serde_json::Value::Null) => true,
+        Some(value) => value.as_str() == Some(""),
+    };
+    in_session
+        && sender_key_standing(ctx, opening.sender_email, opening.sender_identity, received_at_us)
+            .await
+            .confirms()
+}
+
+fn has_seen_bound_copy(ctx: &InternalDecryptContext<'_>, item_id: &str) -> bool {
+    use sha2::Digest;
+    let digest: [u8; 32] = sha2::Sha256::digest(item_id.as_bytes()).into();
+    ctx.db.has_bound_copy(ctx.account_id, &digest).unwrap_or(true)
+}
+
 async fn try_decrypt_internal_mail(
     item: &MailItem,
     ctx: &InternalDecryptContext<'_>,
@@ -3875,7 +3995,8 @@ async fn try_decrypt_internal_mail(
         &attempts,
         &sender_email,
     );
-    if attempts.is_empty() {
+    let addressed_elsewhere = attempts.is_empty();
+    if addressed_elsewhere {
         std::mem::swap(&mut attempts, &mut remaining);
     }
     for attempt in &attempts {
@@ -3989,6 +4110,14 @@ async fn try_decrypt_internal_mail(
                     |first, next| first.0 == next.0,
                 )
             };
+            let opening = LaneOpening {
+                item_id: &item.id,
+                recipient: attempt.data,
+                conversation: &conversation,
+                sender_email: &sender_email,
+                sender_identity,
+            };
+            let proven = matches!(lane, Ok(Some(_))) && lane_proof_holds(&opening, key_sets);
             for candidate in derived.iter_mut() {
                 candidate.zeroize();
             }
@@ -4011,6 +4140,11 @@ async fn try_decrypt_internal_mail(
                     }
                     None => BoundCopy::Unusable,
                 };
+                let confirmed = proven
+                    && lane_sender_confirmed(ctx, &opening, received_at_us).await
+                    && !addressed_elsewhere
+                    && !further_address
+                    && !is_own_identity(ctx, &attempt.address, sender_identity);
                 opened = Some(plaintext);
                 opened_uncommitted = uncommitted;
                 match verdict {
@@ -4018,8 +4152,11 @@ async fn try_decrypt_internal_mail(
                         sender_unverified = unconfirmed;
                         opened_unbound_escrow = !account_bound;
                     }
+                    BoundCopy::Absent if confirmed && !has_seen_bound_copy(ctx, &item.id) => {
+                        opened_unbound_escrow = true;
+                    }
                     missing => {
-                        recheck_due = matches!(missing, BoundCopy::Missing);
+                        recheck_due = matches!(missing, BoundCopy::Absent | BoundCopy::Unread);
                         sender_unverified = true;
                         opened_with_account_keys =
                             account_keys || derived_for_primary(ctx, &attempt.address);
@@ -8244,6 +8381,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
@@ -8347,6 +8485,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
@@ -8423,6 +8562,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         let escrow_keys = vec![key.clone()];
         let mut outcomes = Vec::new();
@@ -8535,6 +8675,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         let escrow_keys = vec![key];
         let (_pin_dir, pin_db) = temp_db();
@@ -9220,6 +9361,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         if case.pinned_owner.is_some() || trust != SenderTrust::Untrusted {
             let (owner_fingerprint, flagged) = case.pinned_owner.unwrap_or_default();
@@ -9726,6 +9868,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -9852,6 +9995,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: crate::crypto::opening_records::OpeningRecords::from_value(shared.as_ref()),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -10231,6 +10375,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         db.recipient_pin_put(
             &crate::crypto::recipient_trust::pin_id("account-1", "bob@astermail.org"),
@@ -10568,6 +10713,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
         let ctx = |our_email: &'static str| InternalDecryptContext {
             aliases: &["alias@astermail.org", "bound@astermail.org"],
@@ -11755,6 +11901,7 @@ mod tests {
             prekey_seal: Default::default(),
             opening_records: Default::default(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
         };
 
         let other_since = |first: &str| history_entry(&other_b64, Some(first), Some("2026-06-20T00:00:00+00:00"));

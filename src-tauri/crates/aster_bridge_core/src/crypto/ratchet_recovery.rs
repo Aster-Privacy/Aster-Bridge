@@ -101,6 +101,7 @@ pub struct RecoveryMaterial {
     pub prekey_seal: PrekeySeal,
     pub opening_records: crate::crypto::opening_records::OpeningRecords,
     pub lane_keys: std::sync::Arc<crate::crypto::lane_key::LaneKeyCache>,
+    pub lane_replay: crate::crypto::lane_replay::VaultReplay,
 }
 
 impl Drop for RecoveryMaterial {
@@ -124,6 +125,7 @@ impl RecoveryMaterial {
             prekey_seal: PrekeySeal::from_vault(vault),
             opening_records: crate::crypto::opening_records::OpeningRecords::from_value(vault.bootstrap_replay.as_ref()),
             lane_keys: Default::default(),
+            lane_replay: crate::crypto::lane_replay::VaultReplay::from_value(vault.lane_replay.as_ref()),
         }
     }
 

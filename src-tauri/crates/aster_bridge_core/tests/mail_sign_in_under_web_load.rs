@@ -50,6 +50,7 @@ fn test_session() -> Session {
             storage_keys: Vec::new(),
             lane_candidates: Vec::new(),
             lane_keys: Default::default(),
+            lane_replay: Default::default(),
             address_keys: Default::default(),
             prekey_seal: Default::default(),
             opening_records: Default::default(),

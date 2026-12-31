@@ -167,6 +167,9 @@ pub struct VaultContents {
     #[serde(default)]
     #[zeroize(skip)]
     pub bootstrap_replay: Option<serde_json::Value>,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub lane_replay: Option<serde_json::Value>,
     #[serde(skip)]
     #[zeroize(skip)]
     pub vault_bound: bool,

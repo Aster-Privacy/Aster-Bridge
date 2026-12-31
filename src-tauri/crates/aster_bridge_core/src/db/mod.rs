@@ -1093,6 +1093,7 @@ const OPENING_RECORD_TABLES: &[&str] = &[
     "opening_record_settled",
     "opening_record_evicted",
     "opening_record_filter_key",
+    "lane_sender_record",
 ];
 const EVICTED_FILTER_BITS: usize = 1 << 21;
 const EVICTED_FILTER_BYTES: usize = EVICTED_FILTER_BITS / 8;
@@ -1640,6 +1641,12 @@ impl Database {
                 PRIMARY KEY (account_id, record_key)
              );
              CREATE INDEX IF NOT EXISTS recovery_copy_account ON opened_recovery_copy(account_id);
+             CREATE TABLE IF NOT EXISTS lane_sender_record (
+                account_id TEXT NOT NULL,
+                sender TEXT NOT NULL,
+                record TEXT NOT NULL,
+                PRIMARY KEY (account_id, sender)
+             ) WITHOUT ROWID;
              CREATE TABLE IF NOT EXISTS opening_record_settled (
                 account_id TEXT PRIMARY KEY,
                 settled_at INTEGER NOT NULL
@@ -4455,6 +4462,37 @@ impl Database {
                 rusqlite::params![account_id, &item[..]],
                 |row| row.get(0),
             )
+        })
+    }
+
+    pub(crate) fn claim_lane_sender(
+        &self,
+        account_id: &str,
+        claim: impl FnOnce(&mut crate::crypto::lane_replay::StoredRecords) -> crate::crypto::lane_replay::Freshness,
+    ) -> Result<crate::crypto::lane_replay::Freshness, String> {
+        self.with_conn(|conn| {
+            let tx = conn.unchecked_transaction()?;
+            let before = tx
+                .prepare("SELECT sender, record FROM lane_sender_record WHERE account_id = ?1")?
+                .query_map([account_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+                .collect::<rusqlite::Result<crate::crypto::lane_replay::StoredRecords>>()?;
+            let mut after = before.clone();
+            let freshness = claim(&mut after);
+            for sender in before.keys().filter(|sender| !after.contains_key(*sender)) {
+                tx.execute(
+                    "DELETE FROM lane_sender_record WHERE account_id = ?1 AND sender = ?2",
+                    rusqlite::params![account_id, sender],
+                )?;
+            }
+            for (sender, record) in after.iter().filter(|(sender, record)| before.get(*sender) != Some(*record)) {
+                tx.execute(
+                    "INSERT INTO lane_sender_record (account_id, sender, record) VALUES (?1, ?2, ?3) \
+                     ON CONFLICT(account_id, sender) DO UPDATE SET record = excluded.record",
+                    rusqlite::params![account_id, sender, record],
+                )?;
+            }
+            tx.commit()?;
+            Ok(freshness)
         })
     }
 

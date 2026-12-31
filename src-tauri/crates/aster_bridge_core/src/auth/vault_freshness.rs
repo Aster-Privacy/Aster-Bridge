@@ -402,6 +402,7 @@ pub(crate) mod tests {
                 prekey_seal: Default::default(),
                 opening_records: Default::default(),
                 lane_keys: Default::default(),
+                lane_replay: Default::default(),
             },
             external_pgp_key: None,
         }

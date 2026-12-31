@@ -258,7 +258,28 @@ async fn escrow_server(
         "is_external": false,
         "created_at": item.created_at,
     });
+    let published = party(0x11).public;
+    let current = json!({"user_id": "u", "kem_identity_key": published, "signed_prekey": "spk"});
+    let history = json!({
+        "user_id": "u",
+        "entries": [history_entry(&published, Some("2020-01-01T00:00:00Z"), None)],
+        "history_complete": true,
+    });
     let app = Router::new()
+        .route(
+            "/crypto/v1/ratchet/identity/:username",
+            get(move || {
+                let current = current.clone();
+                async move { Json(current) }
+            }),
+        )
+        .route(
+            "/crypto/v1/ratchet/prekey-bundle/:username/history",
+            get(move || {
+                let history = history.clone();
+                async move { Json(history) }
+            }),
+        )
         .route(
             "/crypto/v1/ratchet/lane-key/own",
             get(move |Query(query): Query<std::collections::HashMap<String, String>>| {
@@ -629,6 +650,110 @@ async fn an_identity_keyed_copy_opens_a_message_without_a_lane() {
         assert_eq!(bundle.body, "lane body");
         assert!(!bundle.sender_unverified);
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Change {
+    Nothing,
+    EmptyStartKey,
+    StartKey,
+    NoPin,
+    PinForAnotherKey,
+    FlaggedPin,
+    UnpublishedSender,
+    NoCommitment,
+    SeenElsewhere,
+    UnreadableHistory,
+}
+
+async fn open_with_pinned_sender(change: Change, stored: Stored) -> (bool, bool) {
+    let owner = party(0x12);
+    let sender = party(if change == Change::UnpublishedSender { 0x13 } else { 0x11 });
+    let (mut entry, row) = keyed_copy(&sender, &owner, "lane body");
+    match change {
+        Change::EmptyStartKey => entry["ephemeral_key"] = json!(""),
+        Change::StartKey => entry["ephemeral_key"] = json!(party(0x34).public),
+        Change::NoCommitment => {
+            entry.as_object_mut().unwrap().remove("kc");
+        }
+        _ => {}
+    }
+    let (item, inbound) = message(&sender, entry.clone());
+    let escrow = escrow_entries(stored, &item.id, &entry, "lane body");
+    let shelf = Arc::new(std::sync::Mutex::new((escrow, stored == Stored::Down)));
+    let (client, _) = escrow_server(&owner, vec![row], &item, 0, shelf).await;
+    let (_dir, db) = temp_db();
+    if change != Change::NoPin {
+        let pinned = if change == Change::PinForAnotherKey { party(0x14).public } else { sender.public.clone() };
+        let mut pin = confirmed_pin(&pinned);
+        pin.flagged = change == Change::FlaggedPin;
+        db.recipient_pin_put(&crate::crypto::recipient_trust::pin_id("account-1", SENDER), &pin).unwrap();
+    }
+    let mut recovery = material(&owner);
+    let conversation = crate::crypto::ratchet_recovery::conversation_id(OWNER, SENDER);
+    let snonce = entry["recovery"]["snonce"].as_str().unwrap().to_string();
+    let history = match change {
+        Change::SeenElsewhere => Some(json!({ SENDER: { "f": 0, "e": [{
+            "k": crate::crypto::lane_replay::replay_key(&conversation, &snonce).unwrap(),
+            "m": "another message",
+            "t": 1,
+        }] } })),
+        Change::UnreadableHistory => Some(json!("unreadable")),
+        _ => None,
+    };
+    recovery.lane_replay = crate::crypto::lane_replay::VaultReplay::from_value(history.as_ref());
+    let inbound_keys = [inbound_candidate(&inbound)];
+    let escrow_keys = [Zeroizing::new(ESCROW_KEY)];
+    let ctx = InternalDecryptContext {
+        escrow_keys: &escrow_keys,
+        ..context(&client, &db, &recovery, &inbound_keys)
+    };
+    let first = try_decrypt_internal_mail(&item, &ctx).await.expect("copy opens");
+    let again = try_decrypt_internal_mail(&item, &ctx).await.expect("copy opens again");
+    assert_eq!(first.body, "lane body");
+    (first.sender_unverified, again.sender_unverified)
+}
+
+#[tokio::test]
+async fn a_pinned_and_published_sender_in_session_keeps_no_notice() {
+    for change in [Change::Nothing, Change::EmptyStartKey] {
+        assert_eq!(open_with_pinned_sender(change, Stored::Absent).await, (false, false), "{change:?}");
+    }
+}
+
+#[tokio::test]
+async fn any_missing_condition_keeps_the_notice() {
+    for change in [
+        Change::StartKey,
+        Change::NoPin,
+        Change::PinForAnotherKey,
+        Change::FlaggedPin,
+        Change::UnpublishedSender,
+        Change::NoCommitment,
+        Change::SeenElsewhere,
+        Change::UnreadableHistory,
+    ] {
+        assert_eq!(open_with_pinned_sender(change, Stored::Absent).await, (true, true), "{change:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_saved_copy_that_does_not_confirm_outweighs_the_pin() {
+    for stored in [Stored::Unconfirmed, Stored::OtherText, Stored::Down] {
+        assert_eq!(open_with_pinned_sender(Change::Nothing, stored).await, (true, true), "{stored:?}");
+    }
+}
+
+#[test]
+fn an_own_identity_key_is_recognized() {
+    let (owner, other) = (party(0x12), party(0x11));
+    let (_dir, db) = temp_db();
+    let client = ApiClient::new_with_base_url("http://127.0.0.1:1");
+    let recovery = material(&owner);
+    let ctx = context(&client, &db, &recovery, &[]);
+
+    assert!(is_own_identity(&ctx, OWNER, &owner.public));
+    assert!(!is_own_identity(&ctx, OWNER, &other.public));
 }
 
 struct Flagged {

@@ -138,6 +138,18 @@ pub fn open_sender_proof(
     )
 }
 
+pub fn has_transcript_proof(
+    recipient: &Value,
+    conversation_id: &str,
+    sender_identity_public: &str,
+    candidate: &LaneCandidate,
+) -> bool {
+    let (Some(lane), Some(transcript)) = (recipient.get("recovery"), transcript(recipient)) else {
+        return false;
+    };
+    open_sender_proof_with(lane, conversation_id, sender_identity_public, candidate, Some(&transcript)).is_some()
+}
+
 pub fn is_keyed(recipient: &Value) -> bool {
     recipient.pointer("/recovery/v").and_then(Value::as_u64) == Some(RECOVERY_LANE_VERSION_KEYED)
 }
@@ -245,6 +257,38 @@ mod tests {
 
         assert_eq!(opened.expect("opens").as_str(), string(&inputs["plaintext"]));
         assert!(open_keyed(&recipient, "another", sender, &candidate, &lane_key).is_none());
+    }
+
+    #[test]
+    fn only_transcript_bound_vectors_count_as_transcript_proof() {
+        let vectors: Value = serde_json::from_str(LANE_VECTORS).unwrap();
+        for (group, bound) in [("sender_bound_cases", true), ("legacy_sender_bound_cases", false)] {
+            for case in vectors[group].as_array().unwrap() {
+                let field = |key: &str| case[key].as_str().filter(|s| !s.is_empty());
+                let candidate = LaneCandidate {
+                    identity_secret_d: jwk_d_bytes(field("recipient_identity_jwk").unwrap()).unwrap(),
+                    identity_public: field("recipient_identity_public").unwrap().to_string(),
+                    pq_decap_key: decode_pq_decap_key(
+                        field("recipient_pq_identity_secret"),
+                        field("recipient_pq_identity_seed"),
+                    ),
+                    pq_identity_public: field("recipient_pq_identity_public").unwrap_or("").to_string(),
+                };
+                let recipient = match case.get("transcript") {
+                    Some(transcript) => entry(&case["lane"], transcript),
+                    None => json!({ "recovery": case["lane"] }),
+                };
+
+                let proven = has_transcript_proof(
+                    &recipient,
+                    field("conversation_id").unwrap(),
+                    field("sender_identity_public").unwrap(),
+                    &candidate,
+                );
+
+                assert_eq!(proven, bound, "{group}");
+            }
+        }
     }
 
     #[test]
