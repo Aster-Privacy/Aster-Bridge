@@ -68,6 +68,8 @@ pub struct DraftKeys<'a> {
     pub passphrase: &'a [u8],
 }
 
+const UNCONFIRMED_FIELD: &str = "legacy_unverified";
+
 fn is_owner_draft_key(identity_key: &str) -> bool {
     !crate::crypto::mail_legacy_retirement::is_public_identity_material(identity_key)
 }
@@ -214,6 +216,7 @@ fn draft_content_from_json(plaintext: &str) -> Result<DraftContent> {
     if !value.is_object() {
         return Err(BridgeError::Crypto("draft envelope is not an object".to_string()));
     }
+    refuse_unconfirmed(&value)?;
     Ok(draft_content_from_value(&value))
 }
 
@@ -288,8 +291,18 @@ fn decrypt_draft_content_with_key(
     let plaintext = super::field_binding::open_generic(&cipher, &nonce_bytes, &ciphertext)
         .ok_or_else(|| BridgeError::Crypto("draft decrypt failed".to_string()))?;
 
-    serde_json::from_slice(&plaintext)
+    let value: serde_json::Value = serde_json::from_slice(&plaintext)
+        .map_err(|e| BridgeError::Crypto(format!("draft json parse: {}", e)))?;
+    refuse_unconfirmed(&value)?;
+    serde_json::from_value(value)
         .map_err(|e| BridgeError::Crypto(format!("draft json parse: {}", e)))
+}
+
+fn refuse_unconfirmed(value: &serde_json::Value) -> Result<()> {
+    if value.get(UNCONFIRMED_FIELD).is_some() {
+        return Err(BridgeError::Crypto("draft cannot be confirmed".to_string()));
+    }
+    Ok(())
 }
 
 pub fn draft_content_hash(encrypted_b64: &str) -> String {
@@ -530,6 +543,27 @@ mod tests {
         assert!(decrypt_draft_content_with_keys(&enc, "", &keys("ik", &[])).is_err());
         let enc = STANDARD.encode(br#""just a string""#);
         assert!(decrypt_draft_content_with_keys(&enc, "", &keys("ik", &[])).is_err());
+    }
+
+    #[test]
+    fn drafts_marked_as_unconfirmed_are_refused() {
+        let key = derive_draft_key("test-identity-key");
+        let (enc, nonce) = encrypt_with(
+            &key,
+            serde_json::to_string(&sample_content())
+                .unwrap()
+                .replacen('{', r#"{"legacy_unverified":true,"#, 1)
+                .as_bytes(),
+        );
+        assert!(decrypt_draft_content(&enc, &nonce, "test-identity-key").is_err());
+
+        let sealed = crate::crypto::envelope::encrypt_pbkdf2_envelope(
+            r#"{"subject":"marked","legacy_unverified":true}"#,
+            PASS.as_bytes(),
+        )
+        .unwrap();
+        let marker = crate::crypto::envelope::pbkdf2_envelope_nonce_marker();
+        assert!(decrypt_draft_content_with_keys(&sealed, &marker, &keys("ik", &[])).is_err());
     }
 
     #[test]
