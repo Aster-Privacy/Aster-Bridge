@@ -31,6 +31,7 @@ use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::inbound::decode_pq_decap_key;
+use crate::crypto::lane_storage::LaneStorageSecrets;
 use crate::crypto::ratchet::{hkdf_sha256, jwk_d_bytes, RatchetReceiverKeys};
 use crate::crypto::ratchet_recovery::LaneCandidate;
 use crate::crypto::vault::VaultContents;
@@ -164,7 +165,11 @@ fn account_pq_secret(pq_key: Option<&str>, pq_seed: Option<&str>) -> Option<Zero
 
 fn derive_pq_identity(source: &AddressKeySource, form: &str) -> Option<DerivedPq> {
     let account_secret = account_pq_secret(source.pq_identity_key.as_deref(), source.pq_identity_seed.as_deref())?;
-    let seed = Zeroizing::new(hkdf_sha256(&account_secret, ADDRESS_PQ_IDENTITY_SALT, form.as_bytes(), PQ_SEED_LEN).ok()?);
+    derive_address_pq(&account_secret, form)
+}
+
+pub fn derive_address_pq(account_secret: &[u8], form: &str) -> Option<DerivedPq> {
+    let seed = Zeroizing::new(hkdf_sha256(account_secret, ADDRESS_PQ_IDENTITY_SALT, form.as_bytes(), PQ_SEED_LEN).ok()?);
     let d = ml_kem::array::Array::try_from(&seed[..32]).ok()?;
     let z = ml_kem::array::Array::try_from(&seed[32..]).ok()?;
     let (dk, ek) = MlKem768::generate_deterministic(&d, &z);
@@ -208,6 +213,7 @@ fn complete_source(
 }
 
 pub struct AddressKeySet {
+    pub form: String,
     pub identity: DerivedKey,
     pub signed_prekey: DerivedKey,
     pub pq: Option<DerivedPq>,
@@ -228,6 +234,7 @@ impl AddressKeySet {
             identity_public: self.identity.public_b64.clone(),
             pq_decap_key: self.pq.as_ref().map(|pq| pq.secret.to_vec()),
             pq_identity_public: self.pq.as_ref().map(|pq| pq.public_b64.clone()).unwrap_or_default(),
+            address_form: Some(self.form.clone()),
         }
     }
 }
@@ -241,6 +248,7 @@ pub fn derive_address_key_set(source: &AddressKeySource, address_form: &str) -> 
     let signed_prekey = derive_address_key(&source.signed_prekey_jwk, &form, ADDRESS_SIGNED_PREKEY_SALT)?;
     let pq = derive_pq_identity(source, &form);
     Some(AddressKeySet {
+        form,
         identity,
         signed_prekey,
         pq,
@@ -254,6 +262,7 @@ pub struct AddressKeyring {
     account_identity_jwks: Vec<Zeroizing<String>>,
     held_addresses: Zeroizing<Vec<String>>,
     previous_identity_jwks: Vec<Zeroizing<String>>,
+    lane_storage: LaneStorageSecrets,
 }
 
 impl AddressKeyring {
@@ -306,7 +315,12 @@ impl AddressKeyring {
             held_addresses,
             account_identity_jwks,
             previous_identity_jwks,
+            lane_storage: LaneStorageSecrets::from_vault(vault),
         }
+    }
+
+    pub fn lane_storage(&self) -> &LaneStorageSecrets {
+        &self.lane_storage
     }
 
     pub fn is_empty(&self) -> bool {

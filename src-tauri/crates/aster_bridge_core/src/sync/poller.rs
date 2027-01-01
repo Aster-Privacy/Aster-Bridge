@@ -3870,8 +3870,7 @@ async fn open_keyed_copy(
         ctx.client,
         ctx.access_token,
         ctx.passphrase,
-        &candidate.identity_public,
-        &candidate.identity_secret_d,
+        candidate,
         lane_key_id,
     )
     .await?;
@@ -6121,21 +6120,26 @@ async fn report_envelope_capability(session: &Arc<RwLock<Session>>, client: &Arc
     let Ok(data_dir) = crate::config::data_dir() else {
         return;
     };
-    let (access_token, user_id, identity_public, one_time_keys_readable) = {
+    let (access_token, user_id, identity_public, one_time_keys_readable, recovery, passphrase) = {
         let guard = session.read().await;
         (
             guard.access_token.to_string(),
             guard.user_id.to_string(),
             guard.ratchet_identity_public.clone(),
             !guard.ratchet_keys.is_empty() && !guard.ratchet_recovery.sync_keys().is_empty(),
+            guard.ratchet_recovery.clone(),
+            zeroize::Zeroizing::new(guard.vault_passphrase.clone()),
         )
     };
+    let recovery_lane_version =
+        crate::crypto::lane_key::readable_lane_version(&recovery, client, &access_token, &passphrase).await;
     crate::crypto::envelope_capability::report_if_due(
         client,
         &access_token,
         &user_id,
         identity_public.as_deref(),
         one_time_keys_readable,
+        recovery_lane_version,
         &data_dir,
     )
     .await;
@@ -9725,6 +9729,7 @@ mod tests {
             identity_public: lane_public,
             pq_decap_key: None,
             pq_identity_public: String::new(),
+            address_form: None,
         }];
         let escrow_keys = vec![key];
         let ctx = InternalDecryptContext {

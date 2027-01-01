@@ -248,6 +248,7 @@ mod tests {
             identity_public: public.to_string(),
             pq_decap_key: None,
             pq_identity_public: String::new(),
+            address_form: None,
         };
         let recipient = entry(&expected["lane"], &inputs["transcript"]);
         let conversation = string(&inputs["conversation_id"]);
@@ -273,6 +274,7 @@ mod tests {
                         field("recipient_pq_identity_seed"),
                     ),
                     pq_identity_public: field("recipient_pq_identity_public").unwrap_or("").to_string(),
+                    address_form: None,
                 };
                 let recipient = match case.get("transcript") {
                     Some(transcript) => entry(&case["lane"], transcript),
@@ -307,6 +309,7 @@ mod tests {
                         field("recipient_pq_identity_seed"),
                     ),
                     pq_identity_public: field("recipient_pq_identity_public").unwrap_or("").to_string(),
+                    address_form: None,
                 };
                 let recipient = match case.get("transcript") {
                     Some(transcript) => entry(&case["lane"], transcript),

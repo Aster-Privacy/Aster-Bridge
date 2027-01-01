@@ -62,6 +62,8 @@ pub struct CapabilityState {
     pub last_reported_x3dh_max_version: HashMap<String, i16>,
     #[serde(default)]
     pub last_reported_stored_field_version: HashMap<String, i16>,
+    #[serde(default)]
+    pub last_reported_recovery_lane_version: HashMap<String, i16>,
 }
 
 pub fn reported_x3dh_max_version(one_time_keys_readable: bool) -> i16 {
@@ -143,7 +145,11 @@ pub fn is_report_due_for(
     }
 }
 
-pub fn reported_capabilities_are_stale(state: &CapabilityState, user_id: &str) -> bool {
+pub fn reported_capabilities_are_stale(
+    state: &CapabilityState,
+    user_id: &str,
+    recovery_lane_version: i16,
+) -> bool {
     state.last_reported_pgp_external_version.get(user_id).copied() != Some(PGP_EXTERNAL_VERSION)
         || state.last_reported_bound_envelope_version.get(user_id).copied()
             != Some(BOUND_ENVELOPE_VERSION)
@@ -151,6 +157,8 @@ pub fn reported_capabilities_are_stale(state: &CapabilityState, user_id: &str) -
             != Some(ADDRESS_IDENTITY_VERSION)
         || state.last_reported_stored_field_version.get(user_id).copied()
             != Some(STORED_FIELD_VERSION)
+        || state.last_reported_recovery_lane_version.get(user_id).copied()
+            != Some(recovery_lane_version)
 }
 
 pub fn ensure_client_id(state: &mut CapabilityState) -> String {
@@ -173,6 +181,7 @@ pub async fn report_if_due(
     user_id: &str,
     identity_public_b64: Option<&str>,
     one_time_keys_readable: bool,
+    recovery_lane_version: i16,
     data_dir: &Path,
 ) {
     if user_id.trim().is_empty() {
@@ -186,7 +195,7 @@ pub async fn report_if_due(
     let fingerprint = identity_fingerprint(identity_public_b64);
 
     if !is_report_due_for(&state, user_id, fingerprint.as_deref(), now)
-        && !reported_capabilities_are_stale(&state, user_id)
+        && !reported_capabilities_are_stale(&state, user_id, recovery_lane_version)
         && !reported_x3dh_version_is_stale(&state, user_id, x3dh_max_version)
     {
         return;
@@ -203,6 +212,7 @@ pub async fn report_if_due(
         bound_envelope_version: BOUND_ENVELOPE_VERSION,
         address_identity_version: ADDRESS_IDENTITY_VERSION,
         stored_field_version: STORED_FIELD_VERSION,
+        recovery_lane_version,
     };
 
     match client.report_envelope_capability(access_token, &body).await {
@@ -223,6 +233,9 @@ pub async fn report_if_due(
             state
                 .last_reported_stored_field_version
                 .insert(user_id.to_string(), STORED_FIELD_VERSION);
+            state
+                .last_reported_recovery_lane_version
+                .insert(user_id.to_string(), recovery_lane_version);
             match fingerprint.as_deref() {
                 Some(current) => {
                     state
@@ -279,6 +292,7 @@ mod tests {
             bound_envelope_version: BOUND_ENVELOPE_VERSION,
             address_identity_version: ADDRESS_IDENTITY_VERSION,
             stored_field_version: STORED_FIELD_VERSION,
+            recovery_lane_version: 3,
         };
         let value = serde_json::to_value(&body).unwrap();
 
@@ -287,6 +301,7 @@ mod tests {
         assert_eq!(value["bound_envelope_version"], 2);
         assert_eq!(value["address_identity_version"], 1);
         assert_eq!(value["stored_field_version"], 1);
+        assert_eq!(value["recovery_lane_version"], 3);
     }
 
     #[test]
@@ -305,6 +320,7 @@ mod tests {
             bound_envelope_version: BOUND_ENVELOPE_VERSION,
             address_identity_version: ADDRESS_IDENTITY_VERSION,
             stored_field_version: STORED_FIELD_VERSION,
+            recovery_lane_version: 3,
         };
         assert_eq!(serde_json::to_value(&body).unwrap()["x3dh_max_version"], 4);
     }
@@ -344,12 +360,15 @@ mod tests {
         state
             .last_reported_stored_field_version
             .insert("user".to_string(), STORED_FIELD_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        state
+            .last_reported_recovery_lane_version
+            .insert("user".to_string(), 3);
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_bound_envelope_version
             .insert("user".to_string(), BOUND_ENVELOPE_VERSION);
-        assert!(!reported_capabilities_are_stale(&state, "user"));
+        assert!(!reported_capabilities_are_stale(&state, "user", 3));
     }
 
     #[test]
@@ -357,27 +376,33 @@ mod tests {
         let mut state = CapabilityState::default();
         state.last_reported_at.insert("user".to_string(), 1_000_000);
         assert!(!is_report_due_for(&state, "user", None, 1_000_000 + 60));
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_pgp_external_version
             .insert("user".to_string(), PGP_EXTERNAL_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_bound_envelope_version
             .insert("user".to_string(), BOUND_ENVELOPE_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_address_identity_version
             .insert("user".to_string(), ADDRESS_IDENTITY_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_stored_field_version
             .insert("user".to_string(), STORED_FIELD_VERSION);
-        assert!(!reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
+
+        state
+            .last_reported_recovery_lane_version
+            .insert("user".to_string(), 3);
+        assert!(!reported_capabilities_are_stale(&state, "user", 3));
+        assert!(reported_capabilities_are_stale(&state, "user", 2));
     }
 
     #[test]

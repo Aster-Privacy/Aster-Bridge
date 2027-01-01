@@ -229,6 +229,25 @@ fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
     out
 }
 
+pub(crate) fn ml_kem_secret_is_valid(secret: &[u8]) -> bool {
+    use ml_kem::EncapsulateDeterministic;
+    use rand_core::RngCore;
+
+    let Some(public) = ml_kem_public_from_secret(secret) else {
+        return false;
+    };
+    let Ok(encoded) = ml_kem::Encoded::<<MlKem768 as KemCore>::EncapsulationKey>::try_from(public) else {
+        return false;
+    };
+    let mut message = Array::default();
+    rand_core::OsRng.fill_bytes(&mut message);
+    <MlKem768 as KemCore>::EncapsulationKey::from_bytes(&encoded)
+        .encapsulate_deterministic(&message)
+        .is_ok_and(|(ciphertext, shared)| {
+            ml_kem768_decapsulate(&ciphertext, secret).is_ok_and(|opened| opened[..] == shared[..])
+        })
+}
+
 pub(crate) fn ml_kem_public_from_secret(secret: &[u8]) -> Option<&[u8]> {
     (secret.len() == ML_KEM_768_DK_LEN)
         .then(|| &secret[ML_KEM_768_DK_PKE_LEN..ML_KEM_768_DK_PKE_LEN + ML_KEM_768_EK_LEN])
