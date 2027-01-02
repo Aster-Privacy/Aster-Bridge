@@ -38,7 +38,7 @@ use crate::crypto::sealed_details::{
 };
 use crate::crypto::recipient_trust::{
     account_key_standing, classify_scoped_entry, evaluate_address_entry, evaluate_recipient, is_address_scoped,
-    key_fingerprint, needs_root_review, read_recipient_pin, review_legacy_root, verify_bundle, AccountKeyStanding, BundleVerdict,
+    canonical_pin_address, key_fingerprint, needs_root_review, read_recipient_pin, review_legacy_root, verify_bundle, AccountKeyStanding, BundleVerdict,
     DirectoryTrust, Evaluation, PinRead, PinWrite, RatchetTarget, RecipientPin, SendRoute,
 };
 use crate::crypto::address_directory::{AddressEntryDirectory, AddressEntryState, EntryOwner, ADDRESS_ENTRIES};
@@ -477,10 +477,7 @@ struct RoutedRecipient {
     route: SendRoute,
     account_key: Option<String>,
     is_unconfirmed: bool,
-    names_files_in_body: bool,
 }
-
-const LISTED_FILE_RECORD: &str = "{}";
 
 fn has_files(payload: &Value) -> bool {
     payload
@@ -489,28 +486,59 @@ fn has_files(payload: &Value) -> bool {
         .is_some_and(|list| !list.is_empty())
 }
 
-fn names_files_in_body(
-    address: &str,
-    route: &SendRoute,
-    standing: AccountKeyStanding,
+fn account_key_unavailable(address: &str) -> BridgeError {
+    BridgeError::RecipientLookupUnavailable(format!(
+        "Aster Bridge couldn't get the account key of {} now, so the message was not sent. Try again later.",
+        address
+    ))
+}
+
+fn files_need_accept(
+    existing: Option<&RecipientPin>,
     owner_public_key: Option<&str>,
-) -> Result<bool> {
-    if standing != AccountKeyStanding::Unconfirmed {
-        return Ok(false);
+    has_written_first: bool,
+) -> bool {
+    match account_key_standing(existing, owner_public_key) {
+        AccountKeyStanding::FirstUse => has_written_first,
+        AccountKeyStanding::Known => existing.is_some_and(|pin| pin.key_from_reply),
+        AccountKeyStanding::Unconfirmed => true,
     }
-    if key_fingerprint(owner_public_key).is_none() {
-        return Err(BridgeError::RecipientLookupUnavailable(format!(
-            "Aster Bridge couldn't get the account key of {} now, so the message was not sent. Try again later.",
-            address
-        )));
-    }
-    match route {
-        SendRoute::Ratchet(target) if target.x3dh_version() >= X3DH_VERSION_KEY_BOUND => Ok(true),
-        _ => Err(BridgeError::RecipientKey(format!(
+}
+
+fn files_wait_for_accept(addresses: &[String]) -> BridgeError {
+    let limit = crate::outbox::NOTICE_REASON_MAX_CHARS;
+    if let [address] = addresses {
+        let text = format!(
             "This message has files, and you haven't accepted the account key of {}, so it was not sent. In Aster Bridge, go to Settings > Advanced, click Accept key, and compare the fingerprint with the recipient. Then send the message again.",
             address
-        ))),
+        );
+        if text.chars().count() <= limit {
+            return BridgeError::RecipientKey(text);
+        }
     }
+    let steps = "This message has files and was not sent. In Aster Bridge, go to Settings > Advanced, click Accept key for each address, and compare the fingerprint with the recipient. Then send the message again. Addresses: ";
+    let text = (0..=addresses.len())
+        .rev()
+        .map(|shown| {
+            let left = addresses.len() - shown;
+            let mut named = addresses[..shown].join(", ");
+            if left > 0 {
+                named.push_str(&if shown == 0 { left.to_string() } else { format!(" and {} more", left) });
+            }
+            format!("{}{}", steps, named)
+        })
+        .find(|text| text.chars().count() <= limit)
+        .unwrap_or_else(|| steps.to_string());
+    BridgeError::RecipientKey(text)
+}
+
+fn has_written_first(db: &Database, address: &str) -> Result<bool> {
+    let canonical = canonical_pin_address(address);
+    let Some((_, domain)) = canonical.rsplit_once('@') else {
+        return Ok(false);
+    };
+    let senders = db.received_senders_at_domain(domain).map_err(|_| unreadable_pin_error(address))?;
+    Ok(senders.iter().any(|sender| canonical_pin_address(bare_address(sender)) == canonical))
 }
 
 fn seal_for_recipient(
@@ -1335,6 +1363,7 @@ async fn seal_prepared_body(
             .cloned()
             .collect()
     };
+    let mut waiting_for_accept: Vec<String> = Vec::new();
     for address in &split.internal {
         if own_forms.iter().any(|own| own.eq_ignore_ascii_case(address)) {
             continue;
@@ -1361,6 +1390,10 @@ async fn seal_prepared_body(
         let pin_key = pin_read.id;
         let from_legacy = pin_read.from_legacy;
         let existing = pin_read.pin;
+        let is_unreadable_key = owner_public_key.is_some() && key_fingerprint(owner_public_key.as_deref()).is_none();
+        if is_unreadable_key && existing.as_ref().is_some_and(|pin| !pin.owner_fingerprint.is_empty()) {
+            return Err(account_key_unavailable(address));
+        }
         let evaluation = resolve_recipient_route(
             client,
             access_token,
@@ -1381,19 +1414,27 @@ async fn seal_prepared_body(
             }
         };
         let standing = account_key_standing(existing.as_ref(), owner_public_key.as_deref());
-        let names_files_in_body = has_files
-            && names_files_in_body(
-                address,
-                &route,
-                standing,
-                owner_public_key.as_deref(),
-            )?;
+        let is_key_readable = key_fingerprint(owner_public_key.as_deref()).is_some();
+        if has_files && standing == AccountKeyStanding::Unconfirmed && !is_key_readable {
+            return Err(account_key_unavailable(address));
+        }
+        let is_reply = standing == AccountKeyStanding::FirstUse
+            && is_key_readable
+            && has_written_first(db, address)?;
+        let waits_for_accept = has_files && files_need_accept(existing.as_ref(), owner_public_key.as_deref(), is_reply);
         let hosted_now = is_hosted && !lookup.hosted.routed_like_external(address);
         let pin = match pin_to_save(evaluation.pin, existing.as_ref(), hosted_now) {
             Some(pin) => Some(pin),
             None if from_legacy => existing.clone(),
             None => None,
         };
+        let pin = pin.map(|pin| RecipientPin { key_from_reply: pin.key_from_reply || is_reply, ..pin });
+        if waits_for_accept {
+            waiting_for_accept.push(address.clone());
+            if let Some(pin) = pin.as_ref().filter(|_| is_reply) {
+                let _ = db.recipient_pin_swap(&pin_key, stored.as_ref(), pin);
+            }
+        }
         pending_pins.push(PinWrite {
             id: pin_key,
             expected: stored,
@@ -1404,17 +1445,14 @@ async fn seal_prepared_body(
             route,
             account_key: owner_public_key,
             is_unconfirmed: standing == AccountKeyStanding::Unconfirmed,
-            names_files_in_body,
         });
     }
 
+    if !waiting_for_accept.is_empty() {
+        return Err(files_wait_for_accept(&waiting_for_accept));
+    }
     enforce_post_quantum(&routed, require_post_quantum)?;
     enforce_attachment_protection(payload, &routed, require_post_quantum)?;
-    if routed.iter().any(|recipient| recipient.names_files_in_body)
-        && crate::crypto::attachment::send_attachment_manifest(payload).is_none()
-    {
-        return Err(unprepared_attachment());
-    }
     let own_recipients = own_copy_recipients(session, &own_forms).await?;
     if split.has_external {
         let everyone: Vec<&RoutedRecipient> = routed.iter().chain(own_recipients.iter()).collect();
@@ -1422,11 +1460,10 @@ async fn seal_prepared_body(
     } else {
         let (private, shared): (Vec<&RoutedRecipient>, Vec<&RoutedRecipient>) =
             routed.iter().chain(own_recipients.iter()).partition(|recipient| {
-                recipient.names_files_in_body
-                    || split
-                        .hidden
-                        .iter()
-                        .any(|address| address.eq_ignore_ascii_case(&recipient.address))
+                split
+                    .hidden
+                    .iter()
+                    .any(|address| address.eq_ignore_ascii_case(&recipient.address))
             });
         seal_attachment_metas(payload, &sender, &private, Some(&shared))?;
     }
@@ -1498,7 +1535,6 @@ async fn own_copy_recipients(
             route: SendRoute::AccountKey,
             account_key: Some(account_key.clone()),
             is_unconfirmed: false,
-            names_files_in_body: false,
         })
         .collect())
 }
@@ -1562,14 +1598,9 @@ fn seal_attachment_metas(
         if !private.is_empty() {
             let mut metas = serde_json::Map::new();
             for recipient in private {
-                let record = if recipient.names_files_in_body {
-                    LISTED_FILE_RECORD
-                } else {
-                    meta
-                };
                 let sealed = seal_for_account_keys(
                     sender,
-                    record,
+                    meta,
                     &[recipient_account_key(recipient)?],
                     NO_ACCOUNT_KEY_FOR_ATTACHMENTS,
                 )?;
@@ -2115,7 +2146,6 @@ pub(crate) mod tests {
             route,
             account_key: Some(account.public_key.clone()),
             is_unconfirmed: false,
-            names_files_in_body: false,
         }
     }
 
@@ -2161,7 +2191,6 @@ pub(crate) mod tests {
             },
             account_key: None,
             is_unconfirmed: false,
-            names_files_in_body: false,
         };
         let account_key_only = routed("pgp@astermail.org", None, &account);
         assert_eq!(account_key_only.route, SendRoute::AccountKey);
@@ -2190,7 +2219,6 @@ pub(crate) mod tests {
             route: SendRoute::AccountKey,
             account_key: None,
             is_unconfirmed: false,
-            names_files_in_body: false,
         };
         let others = std::slice::from_ref(&recipient);
         let with_file = json!({ "attachments": [{ "recipient_encrypted_meta": "" }] });
@@ -2724,8 +2752,8 @@ pub(crate) mod tests {
         let raised = sent.pin.unwrap();
         assert_eq!(raised.root_evidence, ROOT_EVIDENCE_SIGNED_BUNDLE);
         assert!(matches!(&route, SendRoute::Ratchet(target) if target.x3dh_version() < X3DH_VERSION_KEY_BOUND));
-        let check = |pin: &RecipientPin| names_files_in_body(address, &route, account_key_standing(Some(pin), key), key);
-        assert!(matches!(check(&raised), Err(BridgeError::RecipientKey(_))));
+        let waits = |pin: &RecipientPin| files_need_accept(Some(pin), key, false);
+        assert!(waits(&raised));
 
         let dir = tempfile::tempdir().unwrap();
         let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
@@ -2736,7 +2764,7 @@ pub(crate) mod tests {
             Ok(KeyAcceptance::Accepted { .. })
         ));
         let accepted = db.recipient_pin_get(&pin_id("a", address)).unwrap().unwrap();
-        assert!(!check(&accepted).unwrap());
+        assert!(!waits(&accepted));
     }
 
     #[test]
@@ -2815,12 +2843,8 @@ pub(crate) mod tests {
         assert!(crate::smtp::server::is_transient_send_error(&seal(true).await.unwrap_err()));
 
         directory.set_key(address, key(&second));
-        let sent = seal(true).await.unwrap();
-        assert!(sent["body"].as_str().unwrap().contains("double_ratchet"));
-        assert!(shared_key(&sent, &second).is_none() && shared_key(&sent, &first).is_none());
-        assert!(shared_key(&sent, &me).is_some());
-        let own_copy = &sent["attachments"][0]["recipient_metas"][address];
-        assert_eq!(opened_meta(own_copy, &second, &me).unwrap(), json!({}));
+        assert!(matches!(seal(true).await, Err(BridgeError::RecipientKey(text)) if text.contains("Accept key")));
+        assert!(seal(false).await.unwrap()["body"].as_str().unwrap().contains("double_ratchet"));
 
         listed(2);
         let fingerprint = crate::crypto::recipient_trust::key_fingerprint(Some(&second.public_key)).unwrap();
@@ -2833,15 +2857,20 @@ pub(crate) mod tests {
         assert!(seal(true).await.is_err());
     }
 
+    fn has_any_account_key(pin: Option<&RecipientPin>) -> bool {
+        pin.is_some_and(|pin| !pin.owner_fingerprint.is_empty() || !pin.first_account_key.is_empty())
+    }
+
     #[tokio::test]
-    async fn a_contact_saved_without_an_account_key_gets_an_empty_second_copy() {
+    async fn files_for_a_contact_saved_without_an_account_key_wait_for_one_accept() {
         use crate::crypto::address_identity::tests::fixed_keyring;
+        use crate::crypto::recipient_trust::{accept_recipient_key, KeyAcceptance};
         use crate::crypto::recipient_trust::tests::owner;
 
         let (base, directory) = start_directory().await;
         let client = ApiClient::new_with_base_url(&base);
         let me = owner("sender");
-        let offered = owner("offered");
+        let (offered, other) = (owner("offered"), owner("other"));
         let address = "amy.alias@astermail.org";
         let key = json!({"public_key": offered.public_key, "internal": true});
         let entry = entry_json(&fixed_keyring().sign_entry(address).unwrap(), 3);
@@ -2891,16 +2920,411 @@ pub(crate) mod tests {
                 assert!(seal(false).await.unwrap()["body"].as_str().unwrap().contains("double_ratchet"));
             }
             directory.set_key(address, Some(key.clone()));
+            assert!(seal(false).await.unwrap()["body"].as_str().unwrap().contains("double_ratchet"));
+            let waiting = saved();
+            assert!(!has_any_account_key(waiting.as_ref()));
             for _ in 0..2 {
+                assert!(matches!(seal(true).await, Err(BridgeError::RecipientKey(text)) if text.contains(address) && text.contains("Accept key")));
                 assert!(seal(false).await.unwrap()["body"].as_str().unwrap().contains("double_ratchet"));
+                assert_eq!(saved(), waiting);
+            }
+            let shown = key_fingerprint(Some(&offered.public_key)).unwrap();
+            let outcome = accept_recipient_key(&db, &account_id, address, Some(&offered.public_key), &shown);
+            assert!(matches!(outcome, Ok(KeyAcceptance::Accepted { .. })));
+            seal(false).await.unwrap();
+            for _ in 0..2 {
                 let sent = seal(true).await.unwrap();
                 let attachment = &sent["attachments"][0];
-                assert!(opened_meta(&attachment["recipient_encrypted_meta"], &offered, &me).is_none());
-                assert_eq!(opened_meta(&attachment["recipient_metas"][address], &offered, &me).unwrap(), json!({}));
-                let pin = saved().unwrap();
-                assert!(pin.owner_fingerprint.is_empty() && pin.first_account_key.is_empty());
+                let sealed = STANDARD.decode(attachment["recipient_encrypted_meta"].as_str().unwrap()).unwrap();
+                assert!(sealed.starts_with(b"-----BEGIN PGP MESSAGE-----"));
+                let meta = opened_meta(&attachment["recipient_encrypted_meta"], &offered, &me).unwrap();
+                assert_eq!((meta["filename"].as_str(), meta["content_type"].as_str()), (Some("plan.pdf"), Some("application/pdf")));
+                assert_eq!(STANDARD.decode(meta["session_key"].as_str().unwrap()).unwrap().len(), 32);
+                assert!(attachment.get("recipient_metas").is_none());
+                let row = crate::api_client::AttachmentResponse {
+                    encrypted_meta: attachment["recipient_encrypted_meta"].as_str().unwrap().to_string(),
+                    ..crate::crypto::attachment::tests::recipient_row(0, attachment, &json!({}))
+                };
+                let reader_key = offered.keypair.to_armored().unwrap();
+                let opened = crate::crypto::attachment::decrypt_attachment(&row, None, b"", Some(&reader_key), &[]).unwrap();
+                assert_eq!((opened.filename.as_str(), opened.data.as_slice()), ("plan.pdf", &b"plan"[..]));
+                assert!(saved().unwrap().owner_fingerprint.eq_ignore_ascii_case(&shown));
+                assert_eq!(read_recipient_pin(&db, &account_id, "amy@astermail.org").unwrap().pin, None);
+            }
+            directory.set_key(address, Some(json!({"public_key": other.public_key, "internal": true})));
+            if !is_listed {
+                sign_v2(&mut keys.bundle, &other);
+                directory.set_bundle(address, Some(bundle_json(&keys.bundle)));
+            }
+            assert!(matches!(seal(true).await, Err(BridgeError::RecipientKey(_))));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_account_key_is_accepted_once() {
+        use crate::crypto::address_identity::tests::fixed_keyring;
+        use crate::crypto::recipient_trust::tests::{owner, Owner};
+        use crate::crypto::recipient_trust::{accept_recipient_key, KeyAcceptance};
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let me = owner("sender");
+        let session = sending_session(&me);
+        let account_id = session.read().await.user_id.to_string();
+        let (first, second) = (owner("first"), owner("second"));
+        let address = "amy.alias@astermail.org";
+        let entry = fixed_keyring().sign_entry(address).unwrap();
+        directory.set_scoped(address, Some(entry_json(&entry, 3)));
+        let publish = |account: &Owner| {
+            directory.set_key(address, Some(json!({"public_key": account.public_key, "internal": true})));
+        };
+        let seal = |db: Database, with_file: bool| {
+            let (session, client) = (&session, &client);
+            async move {
+                let mut payload = if with_file { payload_with_attachment(vec![address]) } else { payload_with(vec![address]) };
+                seal_internal_body_with(&mut payload, session, client, &db, "token", false, &AddressEntryDirectory::new())
+                    .await
+                    .map(|_| payload)
+            }
+        };
+        let open = || Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+
+        publish(&first);
+        seal(open(), true).await.unwrap();
+        publish(&second);
+        for _ in 0..2 {
+            assert!(matches!(seal(open(), true).await, Err(BridgeError::RecipientKey(text)) if text.contains("Accept key")));
+            seal(open(), false).await.unwrap();
+        }
+        let shown = key_fingerprint(Some(&second.public_key)).unwrap();
+        let outcome = accept_recipient_key(&open(), &account_id, "amyalias+news@astermail.org", Some(&second.public_key), &shown);
+        assert!(matches!(outcome, Ok(KeyAcceptance::Accepted { .. })));
+        for _ in 0..3 {
+            let sent = seal(open(), true).await.unwrap();
+            assert!(opened_meta(&sent["attachments"][0]["recipient_encrypted_meta"], &second, &me).is_some());
+        }
+        for spelling in ["amyalias@astermail.org", "Amy.Alias+files@astermail.org"] {
+            let pin = read_recipient_pin(&open(), &account_id, spelling).unwrap().pin;
+            assert_eq!(account_key_standing(pin.as_ref(), Some(&second.public_key)), AccountKeyStanding::Known);
+        }
+
+        let before = read_recipient_pin(&open(), &account_id, address).unwrap().pin;
+        for unreadable in [json!(UNAVAILABLE), json!({"public_key": "not a key", "internal": true})] {
+            directory.set_key(address, Some(unreadable));
+            let failed = seal(open(), true).await.unwrap_err();
+            assert!(!matches!(failed, BridgeError::RecipientKey(_)), "{failed:?}");
+            assert_eq!(read_recipient_pin(&open(), &account_id, address).unwrap().pin, before);
+        }
+        publish(&second);
+        seal(open(), true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_unreadable_account_key_is_not_a_changed_one() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account_id = session.read().await.user_id.to_string();
+        let olga = owner("olga");
+        let address = "olga@astermail.org";
+        let mut keys = recipient();
+        keys.bundle.x3dh_max_version = Some(i16::from(X3DH_VERSION_KEY_BOUND));
+        sign_v2(&mut keys.bundle, &olga);
+        directory.set_bundle(address, Some(bundle_json(&keys.bundle)));
+        let seal = |with_file: bool| {
+            let (session, client, db) = (&session, &client, &db);
+            async move {
+                let mut payload = if with_file { payload_with_attachment(vec![address]) } else { payload_with(vec![address]) };
+                seal_internal_body_with(&mut payload, session, client, db, "token", false, &AddressEntryDirectory::new()).await
+            }
+        };
+        let saved = || read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap();
+        directory.set_key(address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        seal(true).await.unwrap();
+        let before = saved();
+        assert!(!before.owner_fingerprint.is_empty() && !before.flagged);
+        directory.set_key(address, Some(json!({"public_key": "not a key", "internal": true})));
+        for with_file in [false, true] {
+            assert!(matches!(seal(with_file).await, Err(BridgeError::RecipientLookupUnavailable(_))));
+            assert_eq!(saved(), before);
+        }
+        directory.set_key(address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        seal(true).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn only_a_first_contact_saves_its_account_key() {
+        use crate::crypto::recipient_trust::tests::owner;
+        use sha2::{Digest, Sha256};
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let me = owner("sender");
+        let olga = owner("olga");
+        let address = "olga@astermail.org";
+        let mut keys = recipient();
+        keys.bundle.x3dh_max_version = Some(i16::from(X3DH_VERSION_KEY_BOUND));
+        sign_v2(&mut keys.bundle, &olga);
+        directory.set_bundle(address, Some(bundle_json(&keys.bundle)));
+        directory.set_key(address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        let identity_fingerprint: String = Sha256::digest(STANDARD.decode(&keys.bundle.kem_identity_key).unwrap())
+            .iter()
+            .map(|byte| format!("{:02x}", byte))
+            .collect();
+        let known = RecipientPin { identity_fingerprint, root_evidence: 1, ..RecipientPin::default() };
+        let held = [
+            RecipientPin { flagged: true, ..known.clone() },
+            RecipientPin { retired_fingerprints: vec![key_fingerprint(Some(&olga.public_key)).unwrap()], ..known.clone() },
+            RecipientPin { identity_fingerprint: "ab".repeat(32), ..known.clone() },
+        ];
+        for (pin, is_sent) in held.into_iter().map(|pin| (pin, false)).chain([(known, true)]) {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            let session = sending_session(&me);
+            let account_id = session.read().await.user_id.to_string();
+            db.recipient_pin_put(&pin_id(&account_id, address), &pin).unwrap();
+            for mut payload in [payload_with(vec![address]), payload_with_attachment(vec![address])] {
+                let sent =
+                    seal_internal_body_with(&mut payload, &session, &client, &db, "token", false, &AddressEntryDirectory::new())
+                        .await;
+                assert_eq!(sent.is_ok(), is_sent && !has_files(&payload), "{pin:?}");
+                assert!(!has_any_account_key(read_recipient_pin(&db, &account_id, address).unwrap().pin.as_ref()));
             }
         }
+    }
+
+    #[tokio::test]
+    async fn one_accept_covers_text_and_files_without_session_keys() {
+        use crate::crypto::recipient_trust::tests::owner;
+        use crate::crypto::recipient_trust::{accept_recipient_key, KeyAcceptance};
+        use sha2::{Digest, Sha256};
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let olga = owner("olga");
+        let address = "olga@astermail.org";
+        let mut keys = recipient();
+        keys.bundle.x3dh_max_version = Some(i16::from(X3DH_VERSION_KEY_BOUND));
+        keys.bundle.pq_kem_public_key = None;
+        let text = format!("aster-ratchet-prekey-v1:{}.{}", keys.bundle.kem_identity_key, keys.bundle.signed_prekey);
+        crate::crypto::recipient_trust::tests::sign(&mut keys.bundle, &olga, &text);
+        let bundle = bundle_json(&keys.bundle);
+        directory.set_key(address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        let identity_fingerprint: String = Sha256::digest(STANDARD.decode(&keys.bundle.kem_identity_key).unwrap())
+            .iter()
+            .map(|byte| format!("{:02x}", byte))
+            .collect();
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let session = sending_session(&owner("sender"));
+        let account_id = session.read().await.user_id.to_string();
+        let id = pin_id(&account_id, address);
+        db.recipient_pin_put(&id, &RecipientPin { identity_fingerprint, root_evidence: 1, ..RecipientPin::default() })
+            .unwrap();
+        let seal = |with_file: bool| {
+            let (session, client, db) = (&session, &client, &db);
+            async move {
+                let mut payload = if with_file { payload_with_attachment(vec![address]) } else { payload_with(vec![address]) };
+                seal_internal_body_with(&mut payload, session, client, db, "token", false, &AddressEntryDirectory::new()).await
+            }
+        };
+
+        for is_published in [false, true, false] {
+            directory.set_bundle(address, is_published.then(|| bundle.clone()));
+            for with_file in [false, true] {
+                let sent = seal(with_file).await;
+                if is_published && !with_file {
+                    sent.unwrap();
+                } else {
+                    assert!(matches!(sent, Err(BridgeError::RecipientKey(text)) if text.contains("Accept key")));
+                }
+            }
+            assert!(!db.recipient_pin_get(&id).unwrap().unwrap().pq_seen);
+        }
+
+        let shown = key_fingerprint(Some(&olga.public_key)).unwrap();
+        let outcome = accept_recipient_key(&db, &account_id, address, Some(&olga.public_key), &shown);
+        assert!(matches!(outcome, Ok(KeyAcceptance::Accepted { .. })));
+        for is_published in [false, true] {
+            directory.set_bundle(address, is_published.then(|| bundle.clone()));
+            for with_file in [false, true] {
+                seal(with_file).await.unwrap();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn contacts_saved_by_an_earlier_version_keep_sending_files() {
+        use crate::crypto::address_identity::tests::fixed_keyring;
+        use crate::crypto::recipient_trust::tests::owner;
+        use crate::crypto::recipient_trust::{accept_recipient_key, KeyAcceptance};
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let session = sending_session(&owner("sender"));
+        let account_id = session.read().await.user_id.to_string();
+        let (olga, amy) = (owner("olga"), owner("amy"));
+        let (main_address, alias) = ("olga@astermail.org", "amy.alias@astermail.org");
+        let mut keys = recipient();
+        keys.bundle.x3dh_max_version = Some(i16::from(X3DH_VERSION_KEY_BOUND));
+        sign_v2(&mut keys.bundle, &olga);
+        directory.set_bundle(main_address, Some(bundle_json(&keys.bundle)));
+        directory.set_key(main_address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        directory.set_scoped(alias, Some(entry_json(&fixed_keyring().sign_entry(alias).unwrap(), 3)));
+        directory.set_key(alias, Some(json!({"public_key": amy.public_key, "internal": true})));
+        let open = || Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let seal = |address: &'static str, with_file: bool| {
+            let (session, client, db) = (&session, &client, open());
+            async move {
+                let mut payload = if with_file { payload_with_attachment(vec![address]) } else { payload_with(vec![address]) };
+                seal_internal_body_with(&mut payload, session, client, &db, "token", false, &AddressEntryDirectory::new()).await
+            }
+        };
+        for address in [main_address, alias] {
+            seal(address, false).await.unwrap();
+        }
+        open()
+            .with_conn(|conn| conn.execute_batch("ALTER TABLE recipient_key_pin DROP COLUMN first_account_key;"))
+            .unwrap();
+        let saved = |address: &str| read_recipient_pin(&open(), &account_id, address).unwrap().pin.unwrap();
+        assert!(!saved(main_address).owner_fingerprint.is_empty());
+        assert!(!saved(alias).identity_fingerprint.is_empty() && !has_any_account_key(Some(&saved(alias))));
+
+        for with_file in [true, false, true] {
+            seal(main_address, with_file).await.unwrap();
+        }
+        seal(alias, false).await.unwrap();
+        assert!(matches!(seal(alias, true).await, Err(BridgeError::RecipientKey(text)) if text.contains(alias)));
+        let shown = key_fingerprint(Some(&amy.public_key)).unwrap();
+        let outcome = accept_recipient_key(&open(), &account_id, alias, Some(&amy.public_key), &shown);
+        assert!(matches!(outcome, Ok(KeyAcceptance::Accepted { .. })));
+        for with_file in [true, false, true] {
+            seal(alias, with_file).await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_key_saved_by_a_reply_waits_for_one_accept_before_files() {
+        use crate::crypto::address_identity::tests::fixed_keyring;
+        use crate::crypto::recipient_trust::tests::owner;
+        use crate::crypto::recipient_trust::{accept_recipient_key, KeyAcceptance};
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let session = sending_session(&owner("sender"));
+        let account_id = session.read().await.user_id.to_string();
+        let (olga, amy) = (owner("olga"), owner("amy"));
+        let (main_address, alias) = ("olga@astermail.org", "amy.alias@astermail.org");
+        let mut keys = recipient();
+        keys.bundle.x3dh_max_version = Some(i16::from(X3DH_VERSION_KEY_BOUND));
+        sign_v2(&mut keys.bundle, &olga);
+        directory.set_bundle(main_address, Some(bundle_json(&keys.bundle)));
+        directory.set_key(main_address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        directory.set_scoped(alias, Some(entry_json(&fixed_keyring().sign_entry(alias).unwrap(), 3)));
+        directory.set_key(alias, Some(json!({"public_key": amy.public_key, "internal": true})));
+        let new_db = |folder: &str, senders: [&str; 2]| {
+            let dir = tempfile::tempdir().unwrap();
+            let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            for (index, sender) in senders.iter().enumerate() {
+                db.upsert_cached_message(&format!("m{index}"), folder, None, Some(sender), None, None, 0, None, None).unwrap();
+            }
+            (dir, db)
+        };
+        let seal = |db: Database, to: Vec<&'static str>, with_file: bool| {
+            let (session, client) = (&session, &client);
+            async move {
+                let mut payload = if with_file { payload_with_attachment(to) } else { payload_with(to) };
+                seal_internal_body_with(&mut payload, session, client, &db, "token", false, &AddressEntryDirectory::new()).await
+            }
+        };
+        let both = || vec![main_address, alias];
+        let wrote = ["Olga <Olga@astermail.org>", "amyalias+work@astermail.org"];
+        let strangers = ["Olga <olga@example.org>", "\"olga@astermail.org\" <bob@astermail.org>"];
+
+        for (folder, senders, is_reply) in [("inbox", wrote, true), ("sent", wrote, false), ("inbox", strangers, false)] {
+            let (dir, db) = new_db(folder, senders);
+            drop(db);
+            let open = || Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            for _ in 0..2 {
+                seal(open(), both(), false).await.unwrap();
+            }
+            for address in both() {
+                let pin = read_recipient_pin(&open(), &account_id, address).unwrap().pin.unwrap();
+                assert_eq!(pin.key_from_reply, is_reply);
+            }
+            if !is_reply {
+                seal(open(), both(), true).await.unwrap();
+                continue;
+            }
+            let refused = seal(open(), both(), true).await.unwrap_err();
+            assert!(!crate::smtp::server::is_transient_send_error(&refused));
+            assert!(
+                matches!(&refused, BridgeError::RecipientKey(text) if both().iter().all(|address| text.contains(address)) && text.contains("Accept key")),
+                "{refused:?}"
+            );
+            for (address, account, waiting) in [(main_address, &olga, Some(alias)), (alias, &amy, None)] {
+                let shown = key_fingerprint(Some(&account.public_key)).unwrap();
+                let outcome = accept_recipient_key(&open(), &account_id, address, Some(&account.public_key), &shown);
+                assert!(matches!(outcome, Ok(KeyAcceptance::Accepted { .. })));
+                let sent = seal(open(), both(), true).await;
+                match waiting {
+                    Some(waiting) => assert!(
+                        matches!(&sent, Err(BridgeError::RecipientKey(text)) if text.contains(waiting) && !text.contains(address)),
+                        "{sent:?}"
+                    ),
+                    None => sent.unwrap(),
+                }
+            }
+            seal(open(), both(), false).await.unwrap();
+            seal(open(), both(), true).await.unwrap();
+        }
+
+        let (dir, db) = new_db("inbox", wrote);
+        drop(db);
+        let open = || Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        for _ in 0..2 {
+            let refused = seal(open(), both(), true).await;
+            assert!(
+                matches!(&refused, Err(BridgeError::RecipientKey(text)) if both().iter().all(|address| text.contains(address))),
+                "{refused:?}"
+            );
+        }
+        for (address, account) in [(main_address, &olga), (alias, &amy)] {
+            let shown = key_fingerprint(Some(&account.public_key)).unwrap();
+            let outcome = accept_recipient_key(&open(), &account_id, address, Some(&account.public_key), &shown);
+            assert!(matches!(outcome, Ok(KeyAcceptance::Accepted { .. })));
+        }
+        for with_file in [true, false, true] {
+            seal(open(), both(), with_file).await.unwrap();
+        }
+    }
+
+    #[test]
+    fn the_steps_to_accept_a_key_are_never_cut() {
+        let limit = crate::outbox::NOTICE_REASON_MAX_CHARS;
+        let text = |addresses: &[String]| match files_wait_for_accept(addresses) {
+            BridgeError::RecipientKey(text) => text,
+            other => panic!("{other:?}"),
+        };
+        let listed = |count: usize| (0..count).map(|index| format!("person{index}@example.org")).collect::<Vec<_>>();
+        assert!(text(&listed(1)).contains("person0@example.org"));
+        assert!(text(&listed(2)).ends_with("person0@example.org, person1@example.org"));
+        assert!(text(&listed(40)).ends_with(" more"));
+        let long = format!("{}@{}.org", "a".repeat(64), "b".repeat(180));
+        assert!(text(std::slice::from_ref(&long)).ends_with("Addresses: 1"));
+        for addresses in [listed(1), listed(2), listed(40), vec![long.clone()], vec![long; 3]] {
+            let text = text(&addresses);
+            assert!(text.chars().count() <= limit, "{text}");
+            assert!(text.contains("click Accept key") && text.contains("Then send the message again."));
+        }
+        let named = text(&listed(40)).matches('@').count();
+        assert!(named > 1 && text(&listed(40)).ends_with(&format!(" and {} more", 40 - named)));
     }
 
     #[tokio::test]
@@ -2967,26 +3391,6 @@ pub(crate) mod tests {
             assert!(matches!(outcome, Ok(KeyAcceptance::Mismatch { .. })));
             assert!(seal(true).await.is_err());
         }
-    }
-
-    #[test]
-    fn an_alias_with_only_listed_recipients_keeps_a_shared_copy_for_the_sender() {
-        use crate::crypto::recipient_trust::tests::owner;
-
-        let me = owner("sender");
-        let account = owner("user");
-        let mut payload = payload_with_attachment(vec!["user@astermail.org"]);
-        let mut user = routed("user@astermail.org", None, &account);
-        user.names_files_in_body = true;
-        seal_attachment_metas(&mut payload, &alias_sender(&me), &[&user], Some(&[])).unwrap();
-        let attachment = &payload["attachments"][0];
-        let open = |encoded: &Value, reader: &crate::crypto::recipient_trust::tests::Owner| {
-            let armored = STANDARD.decode(encoded.as_str().unwrap()).unwrap();
-            aster_crypto::decrypt_message(&armored, &[&reader.keypair]).ok()
-        };
-        assert_eq!(open(&attachment["recipient_metas"]["user@astermail.org"], &account).unwrap(), b"{}");
-        assert!(open(&attachment["recipient_encrypted_meta"], &account).is_none());
-        assert!(open(&attachment["recipient_encrypted_meta"], &me).is_some());
     }
 
     #[test]

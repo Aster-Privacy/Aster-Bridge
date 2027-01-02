@@ -81,6 +81,7 @@ pub struct RecipientPin {
     pub retired_fingerprints: Vec<String>,
     pub pending_identity: String,
     pub first_account_key: String,
+    pub key_from_reply: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -751,6 +752,7 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
             x3dh_floor,
             root_evidence: ROOT_EVIDENCE_USER_CONFIRMED,
             first_account_key: String::new(),
+            key_from_reply: false,
             ..existing
         };
     }
@@ -790,6 +792,7 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
         root_evidence,
         retired_fingerprints,
         first_account_key: String::new(),
+        key_from_reply: false,
         ..existing
     }
 }
@@ -1365,6 +1368,7 @@ pub fn evaluate_recipient_with_floor(
                 base.pending_identity.clone()
             },
             first_account_key: base.first_account_key.clone(),
+            key_from_reply: base.key_from_reply,
         };
         return Evaluation {
             one_time_withheld: one_time_verdict == OneTimePrekeyVerdict::Withheld,
@@ -1702,6 +1706,7 @@ pub fn evaluate_address_entry_with_floor(
         } else {
             owner_fingerprint.unwrap_or_default()
         },
+        key_from_reply: base.key_from_reply,
     };
     Evaluation {
         one_time_withheld: one_time_verdict == OneTimePrekeyVerdict::Withheld,
@@ -4086,6 +4091,7 @@ X1OEWHpsCOAO
             root_evidence: ROOT_EVIDENCE_SIGNED_BUNDLE,
             unverified_notice: UNVERIFIED_NOTICE_SHOWN,
             first_account_key: "account".to_string(),
+            key_from_reply: true,
             opk_seen: true,
             opk_grace_at: 5,
             retired_fingerprints: Vec::new(),
@@ -4097,6 +4103,7 @@ X1OEWHpsCOAO
                 signature_level: 0,
                 flagged: false,
                 first_account_key: String::new(),
+                key_from_reply: false,
                 ..loose.clone()
             }
         );
@@ -4111,6 +4118,7 @@ X1OEWHpsCOAO
                 x3dh_floor: 0,
                 retired_fingerprints: vec!["old".to_string()],
                 first_account_key: String::new(),
+                key_from_reply: false,
                 ..loose
             }
         );

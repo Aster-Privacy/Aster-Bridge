@@ -201,7 +201,7 @@ async fn try_send_row(
     }
 }
 
-const NOTICE_REASON_MAX_CHARS: usize = 300;
+pub(crate) const NOTICE_REASON_MAX_CHARS: usize = 300;
 
 fn failure_reason(err: &BridgeError) -> String {
     let reason = match err {
