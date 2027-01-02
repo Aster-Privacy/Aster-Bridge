@@ -102,6 +102,8 @@ pub enum Action {
     ReadCalendar,
     ChangeEvent(Edit),
     TrashEvent,
+    ChangeTask(Edit),
+    TrashTask,
     ReadRules,
     ChangeRule(RuleEffect),
     DeleteRule,
@@ -144,6 +146,7 @@ pub enum AskReason {
     Send,
     PermanentDelete,
     Replaces,
+    Trashes,
     NewRecipient,
     LeavesAccount,
     OpensBlocked,
@@ -241,6 +244,8 @@ impl Action {
             Action::ReadCalendar => "read_calendar",
             Action::ChangeEvent(_) => "change_event",
             Action::TrashEvent => "trash_event",
+            Action::ChangeTask(_) => "change_task",
+            Action::TrashTask => "trash_task",
             Action::ReadRules => "read_rules",
             Action::ChangeRule(_) => "change_rule",
             Action::DeleteRule => "delete_rule",
@@ -298,7 +303,9 @@ impl Action {
             | Action::DeleteContact
             | Action::ReadCalendar
             | Action::ChangeEvent(_)
-            | Action::TrashEvent => Ability::People,
+            | Action::TrashEvent
+            | Action::ChangeTask(_)
+            | Action::TrashTask => Ability::People,
             Action::ReadRules
             | Action::ChangeRule(_)
             | Action::DeleteRule
@@ -341,6 +348,7 @@ impl Action {
                 | Action::ScheduleMail(..)
                 | Action::ChangeContact(_)
                 | Action::ChangeEvent(_)
+                | Action::ChangeTask(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeAlias(_)
                 | Action::DeleteAlias
@@ -365,6 +373,7 @@ impl Action {
             | Action::DeleteContact
             | Action::ChangeContact(Edit::Removes)
             | Action::ChangeEvent(Edit::Removes)
+            | Action::ChangeTask(Edit::Removes)
             | Action::DeleteRule
             | Action::DeleteAlias
             | Action::DeleteFolder => Some(AskReason::PermanentDelete),
@@ -403,10 +412,14 @@ pub fn decide(access: &Access, action: Action, pace: Pace) -> Decision {
             action,
             Action::ChangeContact(Edit::Replaces)
                 | Action::ChangeEvent(Edit::Replaces)
+                | Action::ChangeTask(Edit::Replaces)
                 | Action::ChangeRule(RuleEffect::Replaces)
                 | Action::ChangeAlias(AliasEffect::Replaces)
         ) {
         return Decision::Ask(AskReason::Replaces);
+    }
+    if access.mode == Mode::AskFirst && matches!(action, Action::TrashEvent | Action::TrashTask) {
+        return Decision::Ask(AskReason::Trashes);
     }
     if access.mode == Mode::AskFirst && matches!(
             action,

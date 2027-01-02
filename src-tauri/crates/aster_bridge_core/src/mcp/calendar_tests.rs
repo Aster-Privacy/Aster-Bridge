@@ -648,7 +648,7 @@ async fn removing_the_following_dates_keeps_the_earlier_ones() {
     assert_eq!(rule["by_weekday"], json!([1]));
     assert_eq!(diary.dates("Yoga").await, nine(&["2025-12-22", "2025-12-30", "2026-01-05"]));
     assert_eq!(diary.live().len(), 2);
-    let text = diary.ok("trash_event", args("2025-12-22")).await;
+    let text = diary.agreed("trash_event", args("2025-12-22")).await;
     assert!(text.contains("to the trash"), "{text}");
     assert!(diary.live().is_empty());
 }
@@ -750,7 +750,7 @@ async fn every_date_of_a_repeating_event_goes_to_the_trash() {
     diary.add("Yoga", "2025-12-22", series("Yoga"));
     diary.add("Yoga", "2025-12-30", changed_date("2025-12-29", json!({})));
     let id = diary.id_of("Yoga").await;
-    diary.ok("trash_event", json!({"event_id": id, "applies_to": "every_date"})).await;
+    diary.agreed("trash_event", json!({"event_id": id, "applies_to": "every_date"})).await;
     assert!(diary.live().is_empty());
 }
 
@@ -1002,13 +1002,14 @@ async fn trashing_an_event_with_guests_says_they_were_not_told() {
     let diary = diary().await;
     diary.add("Lunch", "2025-12-22", json!({"attendees": [{"email": "lee@else.test", "display_name": "Lee"}]}));
     let id = diary.id_of("Lunch").await;
-    let text = diary.ok("trash_event", json!({"event_id": id})).await;
+    let text = diary.agreed("trash_event", json!({"event_id": id})).await;
     assert!(text.contains("Aster didn't tell the other people on this event."), "{text}");
 }
 
 #[tokio::test]
-async fn an_event_goes_to_the_trash_without_a_prompt() {
+async fn an_automatic_app_moves_an_event_to_the_trash_without_a_prompt() {
     let diary = diary().await;
+    diary.mode(Mode::Automatic);
     diary.add("Dentist", "2025-12-22", json!({}));
     let id = diary.id_of("Dentist").await;
     let text = diary.ok("trash_event", json!({"event_id": id})).await;
@@ -1720,4 +1721,154 @@ async fn one_date_is_refused_early_when_two_events_share_a_name() {
         }
     }
     assert_eq!(refused, 1);
+}
+
+fn task(extra: Value) -> Value {
+    let mut task = json!({"event_kind": "task", "is_completed": false});
+    for (name, value) in extra.as_object().unwrap() {
+        task[name] = value.clone();
+    }
+    task
+}
+
+impl Diary {
+    async fn task_id(&self, title: &str) -> String {
+        let text = self.ok("find_tasks", json!({"query": title, "include_done": true})).await;
+        let start = text.find('[').unwrap() + 1;
+        let end = start + text[start..].find(']').unwrap();
+        text[start..end].to_string()
+    }
+}
+
+#[tokio::test]
+async fn trashing_an_event_asks_first_and_names_it() {
+    let diary = diary().await;
+    diary.add("Dentist", "2025-12-23", json!({}));
+    let id = diary.id_of("Dentist").await;
+    let call = diary.start("trash_event", json!({"event_id": id}));
+    let fields = diary.reply_to_question(false, false).await["fields"].to_string();
+    assert!(fields.contains("Dentist") && fields.contains("2025-12-23 09:00"), "{fields}");
+    assert!(Office::finish(call).await.failed);
+    assert_eq!(diary.live().len(), 1);
+    diary.mode(Mode::Automatic);
+    diary.ok("trash_event", json!({"event_id": id})).await;
+    assert!(diary.live().is_empty());
+}
+
+#[tokio::test]
+async fn open_tasks_are_listed_apart_from_events() {
+    let diary = diary().await;
+    diary.add("Standup", "2025-12-19", json!({}));
+    diary.add("Pay rent", "2025-12-22", task(json!({"description": "From the joint account"})));
+    diary.add("Renew passport", "2025-11-03", task(json!({})));
+    diary.add("Old chore", "2025-12-20", task(json!({"is_completed": true})));
+    diary.add("Someday", "2025-12-21", task(json!({"task_meta": {"has_date": false, "list_id": "home"}})));
+    let text = diary.ok("find_tasks", json!({})).await;
+    let place = |title: &str| text.find(title).unwrap_or_else(|| panic!("{title}: {text}"));
+    assert!(place("Renew passport") < place("Pay rent") && place("Pay rent") < place("No date  Someday"), "{text}");
+    assert!(!text.contains("Standup") && !text.contains("Old chore"), "{text}");
+    let text = diary.ok("find_tasks", json!({"include_done": true})).await;
+    assert!(text.contains("Old chore (done)"), "{text}");
+    let text = diary.ok("find_tasks", json!({"from": "2025-12-22", "to": "2025-12-22"})).await;
+    assert!(text.contains("Pay rent") && !text.contains("passport") && !text.contains("Someday"), "{text}");
+    let text = diary.ok("find_tasks", json!({"query": "JOINT"})).await;
+    assert!(text.contains("Pay rent") && !text.contains("passport"), "{text}");
+    let id = diary.task_id("Pay rent").await;
+    let text = diary.ok("find_tasks", json!({"task_id": id})).await;
+    assert!(text.contains("From the joint account") && text.contains("Done: no"), "{text}");
+    let text = diary.ok("find_events", json!({})).await;
+    assert!(text.contains("Standup") && !text.contains("Pay rent"), "{text}");
+}
+
+#[tokio::test]
+async fn a_new_task_is_stored_as_a_task() {
+    let diary = diary().await;
+    let args = json!({"title": "Call Rosa", "start": "2025-12-22T10:00", "notes": "About the trip"});
+    let text = diary.ok("save_task", args).await;
+    assert!(text.contains("Added Call Rosa"), "{text}");
+    let saved = diary.named("Call Rosa");
+    assert_eq!((&saved["event_kind"], &saved["is_completed"]), (&json!("task"), &json!(false)));
+    assert_eq!((&saved["starts_at"], &saved["description"]), (&json!("2025-12-22T10:00:00.000Z"), &json!("About the trip")));
+    let id = diary.task_id("Call Rosa").await;
+    assert!(text.contains(&id), "{text}");
+    diary.refused("find_events", json!({"event_id": id})).await;
+}
+
+#[tokio::test]
+async fn a_task_can_be_finished_and_opened_again() {
+    let diary = diary().await;
+    let meta = json!({"has_date": true, "list_id": "home", "starred": true});
+    diary.add("Pay rent", "2025-12-22", task(json!({"task_meta": meta, "later_field": 7})));
+    let id = diary.task_id("Pay rent").await;
+    diary.ok("save_task", json!({"task_id": id, "done": true})).await;
+    let saved = diary.named("Pay rent");
+    assert_eq!((&saved["is_completed"], &saved["task_meta"], &saved["later_field"]), (&json!(true), &meta, &json!(7)));
+    let text = diary.ok("save_task", json!({"task_id": id, "done": true})).await;
+    assert!(text.contains("nothing changed"), "{text}");
+    diary.ok("save_task", json!({"task_id": id, "done": false})).await;
+    assert_eq!(diary.named("Pay rent")["is_completed"], json!(false));
+}
+
+#[tokio::test]
+async fn changing_a_task_asks_before_it_replaces_details() {
+    let diary = diary().await;
+    diary.add("Pay rent", "2025-12-22", task(json!({})));
+    let id = diary.task_id("Pay rent").await;
+    diary.agreed("save_task", json!({"task_id": id, "title": "Pay the rent", "start": "2025-12-23T12:00"})).await;
+    let saved = diary.named("Pay the rent");
+    assert_eq!((&saved["starts_at"], &saved["event_kind"]), (&json!("2025-12-23T12:00:00.000Z"), &json!("task")));
+}
+
+#[tokio::test]
+async fn a_task_without_a_date_gets_one() {
+    let diary = diary().await;
+    diary.add("Someday", "2025-12-21", task(json!({"task_meta": {"has_date": false, "list_id": "home"}})));
+    let id = diary.task_id("Someday").await;
+    diary.ok("save_task", json!({"task_id": id, "start": "2025-12-24"})).await;
+    let saved = diary.named("Someday");
+    assert_eq!(saved["task_meta"], json!({"has_date": true, "list_id": "home"}));
+    assert_eq!(saved["is_all_day"], json!(true));
+}
+
+#[tokio::test]
+async fn one_date_of_a_repeating_task_is_finished_alone() {
+    let diary = diary().await;
+    diary.add("Water plants", "2025-12-22", task(series("Water plants")));
+    let id = diary.task_id("Water plants").await;
+    let text = diary.refused("save_task", json!({"task_id": id, "done": true})).await;
+    assert!(text.contains("\"date\""), "{text}");
+    diary.ok("save_task", json!({"task_id": id, "done": true, "date": "2025-12-29"})).await;
+    let rows = diary.live();
+    assert_eq!(rows.len(), 2);
+    let finished = rows.iter().find(|row| row["is_completed"] == json!(true)).unwrap();
+    let rest = rows.iter().find(|row| row["is_completed"] == json!(false)).unwrap();
+    assert_eq!(finished["starts_at"], "2025-12-29T09:00:00.000Z");
+    assert!(finished["recurrence"].is_null() && finished["event_kind"] == "task");
+    assert_eq!(rest["recurrence_exceptions"], json!(["2025-12-29T09:00:00.000Z"]));
+}
+
+#[tokio::test]
+async fn trashing_a_task_asks_first() {
+    let diary = diary().await;
+    diary.add("Pay rent", "2025-12-22", task(json!({})));
+    let id = diary.task_id("Pay rent").await;
+    let call = diary.start("trash_task", json!({"task_id": id}));
+    let fields = diary.reply_to_question(false, false).await["fields"].to_string();
+    assert!(fields.contains("Pay rent"), "{fields}");
+    assert!(Office::finish(call).await.failed);
+    assert_eq!(diary.live().len(), 1);
+    diary.agreed("trash_task", json!({"task_id": id})).await;
+    assert!(diary.live().is_empty());
+    diary.refused("save_task", json!({"task_id": id, "done": true})).await;
+}
+
+#[tokio::test]
+async fn a_read_only_app_cannot_change_tasks() {
+    let diary = diary().await;
+    diary.add("Pay rent", "2025-12-22", task(json!({})));
+    let id = diary.task_id("Pay rent").await;
+    diary.mode(Mode::ReadOnly);
+    diary.refused("save_task", json!({"task_id": id, "done": true})).await;
+    diary.refused("trash_task", json!({"task_id": id})).await;
+    assert_eq!(diary.named("Pay rent")["is_completed"], json!(false));
 }

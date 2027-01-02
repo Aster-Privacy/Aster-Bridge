@@ -152,6 +152,20 @@ const CODE_PHRASES: &[&str] = &[
     "確認コード",
 ];
 
+const PHRASES_ABOUT_A_CODE: &[&str] = &[
+    "verification code",
+    "security code",
+    "login code",
+    "log-in code",
+    "sign-in code",
+    "sign in code",
+    "authentication code",
+    "confirmation code",
+    "access code",
+];
+const LONG_TEXT: usize = 1500;
+const PHRASE_REACH: usize = 400;
+
 const LONGEST_DOMAIN: usize = 253;
 const LONGEST_WRITTEN_DOMAIN: usize = 1024;
 
@@ -604,15 +618,36 @@ fn is_asked_for(chars: &[char], words: &[(usize, usize)], number: usize) -> bool
     is_told && PURPOSES.iter().any(|purpose| after.contains(purpose))
 }
 
+fn gives_a_code(chars: &[char], numbers: &[usize], start: usize, length: usize) -> bool {
+    let end = (start + length).min(chars.len());
+    let after: String = chars[end..].iter().take(NEAR_CHARS).collect();
+    let words: Vec<&str> = after.split(|ch: char| !ch.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    after.trim_start().starts_with(':')
+        || words.iter().take(3).any(|word| matches!(*word, "is" | "below" | "following"))
+        || numbers.iter().any(|number| *number + PHRASE_REACH >= start && *number <= end + PHRASE_REACH)
+}
+
 fn holds_code(text: &str) -> bool {
     let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
     let text: String = text.chars().filter_map(plain_character).collect();
-    if CODE_PHRASES.iter().any(|phrase| text.contains(phrase)) {
+    let chars: Vec<char> = text.chars().collect();
+    let is_long = chars.len() > LONG_TEXT;
+    let needs_a_code = |phrase: &&str| is_long && PHRASES_ABOUT_A_CODE.contains(phrase);
+    if CODE_PHRASES.iter().filter(|phrase| !needs_a_code(phrase)).any(|phrase| text.contains(phrase)) {
         return true;
     }
-    let chars: Vec<char> = text.chars().collect();
     let mut numbers = number_starts(&chars);
     numbers.extend(mixed_starts(&chars));
+    let offsets: Vec<usize> = text.char_indices().map(|(at, _)| at).collect();
+    let is_given = PHRASES_ABOUT_A_CODE.iter().filter(|_| is_long).any(|phrase| {
+        text.match_indices(phrase).any(|(at, _)| {
+            let start = offsets.partition_point(|offset| *offset < at);
+            gives_a_code(&chars, &numbers, start, phrase.chars().count())
+        })
+    });
+    if is_given {
+        return true;
+    }
     if numbers.is_empty() {
         return false;
     }
@@ -627,6 +662,10 @@ fn holds_code(text: &str) -> bool {
 }
 
 pub fn looks_like_code(subject: &str, body: &str) -> bool {
+    has_code(subject, "") || has_code(subject, body)
+}
+
+fn has_code(subject: &str, body: &str) -> bool {
     let raw = format!("{subject}\n{body}");
     let text = seen_text(&raw);
     let in_words = |text: &str| ["", " "].iter().any(|gap| holds_code(&without_tags(text, gap)));

@@ -88,7 +88,7 @@ Aster Bridge sets up Claude Desktop, Claude Code, ChatGPT and Codex, Cursor, VS 
 | Mode | What it means |
 |---|---|
 | Read only | The app can search and read. It can't change anything. |
-| Ask first | The app also drafts and organizes on its own. It asks before it sends mail or makes a change that's hard to undo. This is the default. |
+| Ask first | The app also drafts and organizes on its own. It asks before it sends mail, moves an event or task to the trash, or makes a change that's hard to undo. This is the default. |
 | Automatic | The app also emails people you know on its own. It still asks before it writes to someone new, sends your files, forwards mail outside your account, deletes or erases anything forever, or turns off an alias. |
 
 When an app needs a yes, you see exactly what it wants to do. The question appears in the AI app if the app can show it, and otherwise in Aster Bridge. In a terminal, run `aster-bridge mcp approve`. You can answer in either place, and the first answer counts.

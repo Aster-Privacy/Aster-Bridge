@@ -1590,6 +1590,9 @@ async fn tools_say_what_they_change() {
     assert_eq!(hints("find_events"), (true, false));
     assert_eq!(hints("save_event"), (false, true));
     assert_eq!(hints("trash_event"), (false, true));
+    assert_eq!(hints("find_tasks"), (true, false));
+    assert_eq!(hints("save_task"), (false, true));
+    assert_eq!(hints("trash_task"), (false, true));
     for name in ["respond_to_invitation", "cancel_invitation", "change_folder", "change_label"] {
         assert_eq!(hints(name), (false, true), "{name}");
     }
@@ -1612,6 +1615,7 @@ async fn tools_say_what_they_change() {
             "save_attachment",
             "save_contact",
             "save_event",
+            "save_task",
             "respond_to_invitation",
             "send_invitation",
             "cancel_invitation",

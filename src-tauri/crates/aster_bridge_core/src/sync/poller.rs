@@ -1965,6 +1965,12 @@ pub(crate) const RATCHET_PLACEHOLDER: &str = "[Aster Bridge can't open this end-
 pub(crate) const EARLIER_RATCHET_PLACEHOLDER: &str = "[This message is end-to-end encrypted with Aster's double-ratchet protocol. \
      Open it in the Aster web or mobile app to decrypt.]";
 
+pub(crate) const NEWEST_KEPT: usize = SYSTEM_FOLDER_MAX_ITEMS;
+
+pub(crate) fn keeps_all_mail(db: &Database) -> bool {
+    history::is_enabled(db)
+}
+
 pub(crate) fn is_ratchet_placeholder(body: &str) -> bool {
     body == RATCHET_PLACEHOLDER || body == EARLIER_RATCHET_PLACEHOLDER
 }

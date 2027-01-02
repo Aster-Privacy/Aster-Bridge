@@ -29,7 +29,7 @@ use sha2::{Digest, Sha256};
 
 use super::aliases::{self, Alias, SavedAlias};
 use super::args::Args;
-use super::calendar::{self, Diary, Mailing, RevisedEvent, SavedEvent, TrashedEvent};
+use super::calendar::{self, Diary, Mailing, RevisedEvent, SavedEvent, TaskChange, TrashedEvent};
 use super::blocks::{self, BlockSet};
 use super::compose::{self, Attached, Letter};
 use super::contacts::{self, Kept, Saved};
@@ -90,6 +90,7 @@ pub(super) enum Job {
     SaveEvent(SavedEvent),
     TrashEvent(TrashedEvent),
     ReviseEvent(RevisedEvent),
+    SaveTask(TaskChange),
     Invite(Mailing),
     SaveRule(SavedRule),
     DeleteRule { id: String, name: String },
@@ -1033,6 +1034,7 @@ pub(super) async fn carry_out_within(
         Job::SaveEvent(event) => calendar::save(events, event).await,
         Job::TrashEvent(event) => calendar::trash(events, event).await,
         Job::ReviseEvent(event) => calendar::revise(events, event).await,
+        Job::SaveTask(change) => calendar::save_tasks(events, change).await,
         Job::Invite(mailing) => calendar::deliver(ctx, events, mailing, may_go_on).await,
         Job::SaveRule(rule) => rules::save(ctx, rule, may_go_on).await,
         Job::DeleteRule { id, name } => rules::delete(ctx, id, name).await,

@@ -39,12 +39,14 @@ mod dates;
 mod free_time;
 mod invitations;
 mod repeats;
+mod tasks;
 mod told;
 
 pub(super) use dates::{revise, RevisedEvent};
 pub(super) use free_time::find_free_time;
 pub(super) use invitations::{respond_to_invitation, cancel_invitation, deliver, send_invitation, Mailing};
 use repeats::repeat_line;
+pub(super) use tasks::{carry_out as save_tasks, find_tasks, save_task, trash_task, TaskChange};
 
 const DEFAULT_EVENTS: usize = 25;
 const MOST_EVENTS: usize = 100;
@@ -71,6 +73,7 @@ type Event = Map<String, Value>;
 pub(super) struct Diary {
     calendars: Vec<CalendarView>,
     events: Vec<Entry>,
+    tasks: Vec<Entry>,
     lost_some: bool,
     skipped_some: bool,
 }
@@ -144,6 +147,7 @@ impl Diary {
             let ring = store.ready().await?;
             let calendars = store.calendars(&ring).await;
             let mut events = Vec::new();
+            let mut tasks = Vec::new();
             let mut lost_some = false;
             let mut skipped_some = calendars.iter().any(|calendar| !calendar.readable);
             for calendar in calendars.iter().filter(|calendar| calendar.readable) {
@@ -155,8 +159,15 @@ impl Diary {
                     id: event_id(calendar.id, &resource.href),
                     resource,
                 }));
+                let (resources, missing) = store.open_tasks(&ring, calendar.id).await?;
+                lost_some |= missing;
+                tasks.extend(resources.into_iter().map(|resource| Entry {
+                    calendar: calendar.id,
+                    id: event_id(calendar.id, &resource.href),
+                    resource,
+                }));
             }
-            Ok(Self { calendars, events, lost_some, skipped_some })
+            Ok(Self { calendars, events, tasks, lost_some, skipped_some })
         };
         opened.await.map_err(|error: StoreError| match error {
             StoreError::Unavailable => {
@@ -718,65 +729,79 @@ fn repeat_rule(args: &mut Args, when: When, zone: Tz) -> Result<Option<String>, 
     Ok(Some(format!("RRULE:FREQ={frequency};UNTIL={last}")))
 }
 
-fn add_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop> {
-    let title = written(&mut args, "title", TITLE_CHARS)?.unwrap_or_default();
-    if title.is_empty() {
-        return explain("\"title\" is missing.");
-    }
-    let Some(start) = moment(&mut args, "start")? else {
-        return explain("\"start\" is missing.");
-    };
-    let end = moment(&mut args, "end")?;
-    let home = ics::host_tz();
-    let zone = chosen_zone(&mut args)?.unwrap_or(home);
-    let when = new_when(start, end, zone, None)?;
-    let place = written(&mut args, "place", TITLE_CHARS)?.unwrap_or_default();
-    let notes = written(&mut args, "notes", NOTES_CHARS)?.unwrap_or_default();
-    let rule = repeat_rule(&mut args, when, zone)?;
-    if rule.is_some() {
-        not_in_the_second_pass(when, &ics::Zone::Named(zone))?;
-    }
-    let calendar = match args.text("calendar").map_err(Stop::Explain)? {
-        Some(name) => chosen_calendar(desk, &name)?,
-        None => match desk.calendar.calendars.iter().find(|calendar| calendar.readable && calendar.writable) {
-            Some(calendar) => calendar.id,
-            None => return explain("There is no calendar that Aster can add events to."),
-        },
-    };
-    finished(args)?;
-    ensure_writable(desk, calendar)?;
+struct NewEvent {
+    calendar: Uuid,
+    uid: String,
+    title: String,
+    when: When,
+    body: String,
+}
 
-    let mut lines = when_lines(when, zone, zone).to_vec();
-    lines.push(format!("SUMMARY:{}", escaped(&title)));
-    if !place.is_empty() {
-        lines.push(format!("LOCATION:{}", escaped(&place)));
+impl NewEvent {
+    fn read(desk: &Desk<'_>, mut args: Args) -> Result<Self, Stop> {
+        let title = written(&mut args, "title", TITLE_CHARS)?.unwrap_or_default();
+        if title.is_empty() {
+            return explain("\"title\" is missing.");
+        }
+        let Some(start) = moment(&mut args, "start")? else {
+            return explain("\"start\" is missing.");
+        };
+        let end = moment(&mut args, "end")?;
+        let zone = chosen_zone(&mut args)?.unwrap_or_else(ics::host_tz);
+        let when = new_when(start, end, zone, None)?;
+        let place = written(&mut args, "place", TITLE_CHARS)?.unwrap_or_default();
+        let notes = written(&mut args, "notes", NOTES_CHARS)?.unwrap_or_default();
+        let rule = repeat_rule(&mut args, when, zone)?;
+        if rule.is_some() {
+            not_in_the_second_pass(when, &ics::Zone::Named(zone))?;
+        }
+        let calendar = match args.text("calendar").map_err(Stop::Explain)? {
+            Some(name) => chosen_calendar(desk, &name)?,
+            None => match desk.calendar.calendars.iter().find(|calendar| calendar.readable && calendar.writable) {
+                Some(calendar) => calendar.id,
+                None => return explain("There is no calendar that Aster can add events to."),
+            },
+        };
+        finished(args)?;
+        ensure_writable(desk, calendar)?;
+
+        let mut lines = when_lines(when, zone, zone).to_vec();
+        lines.push(format!("SUMMARY:{}", escaped(&title)));
+        if !place.is_empty() {
+            lines.push(format!("LOCATION:{}", escaped(&place)));
+        }
+        if !notes.is_empty() {
+            lines.push(format!("DESCRIPTION:{}", escaped(&notes)));
+        }
+        lines.extend(rule);
+        let uid = Uuid::new_v4().to_string();
+        let body = calendar_file(&uid, desk.now, &lines);
+        if ics::parse_resource(body.as_bytes()).is_err() {
+            return not_saved();
+        }
+        Ok(Self { calendar, uid, title, when, body })
     }
-    if !notes.is_empty() {
-        lines.push(format!("DESCRIPTION:{}", escaped(&notes)));
+
+    fn said(&self, desk: &Desk<'_>, id: &str) -> String {
+        let home = ics::host_tz();
+        let place = match shown_name(desk, self.calendar) {
+            name if name.is_empty() => String::new(),
+            name => format!("Calendar: {name}\n"),
+        };
+        format!("Added {}.\nWhen: {} ({})\n{place}ID: {id}", self.title, self.when.shown(home), home.name())
     }
-    lines.extend(rule);
-    let uid = Uuid::new_v4().to_string();
-    let body = calendar_file(&uid, desk.now, &lines);
-    if ics::parse_resource(body.as_bytes()).is_err() {
-        return not_saved();
-    }
-    let name = format!("{uid}.ics");
-    let place = match shown_name(desk, calendar) {
-        name if name.is_empty() => String::new(),
-        name => format!("Calendar: {name}\n"),
-    };
-    let said = format!(
-        "Added {title}.\nWhen: {} ({})\n{place}ID: {}",
-        when.shown(home),
-        home.name(),
-        event_id(calendar, &name)
-    );
+}
+
+fn add_event(desk: &Desk<'_>, args: Args) -> Result<Plan, Stop> {
+    let new = NewEvent::read(desk, args)?;
+    let name = format!("{}.ics", new.uid);
+    let said = new.said(desk, &event_id(new.calendar, &name));
     let report = Report { said, ..Default::default() };
     Ok(Plan {
         action: Action::ChangeEvent(Edit::Adds),
         items: 1,
         preview: quiet("Add an event".to_string()),
-        job: Job::SaveEvent(SavedEvent { calendar, name, body, etag: None, report }),
+        job: Job::SaveEvent(SavedEvent { calendar: new.calendar, name, body: new.body, etag: None, report }),
     })
 }
 
@@ -1032,10 +1057,15 @@ pub(super) fn trash_event(desk: &Desk<'_>, mut args: Args) -> Result<Plan, Stop>
 }
 
 fn trash_whole(entry: &Entry) -> Plan {
+    let when = When::of_event(entry.base()).map(|when| when.shown(ics::host_tz())).unwrap_or_default();
+    let mut fields = vec![("Event".to_string(), title_of(entry.base())), ("When".to_string(), when)];
+    if entry.repeats() {
+        fields.push(("Applies to".to_string(), "Every date".to_string()));
+    }
     Plan {
         action: Action::TrashEvent,
         items: 1,
-        preview: quiet("Move an event to the trash".to_string()),
+        preview: Preview { fields, ..quiet("Move an event to the trash".to_string()) },
         job: Job::TrashEvent(TrashedEvent {
             calendar: entry.calendar,
             name: entry.resource.href.clone(),

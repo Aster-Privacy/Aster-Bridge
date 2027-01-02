@@ -56,10 +56,10 @@ pub(super) struct Dates {
 }
 
 #[derive(Clone, Copy)]
-struct Date {
-    original: i64,
+pub(super) struct Date {
+    pub(super) original: i64,
     changed: Option<usize>,
-    when: When,
+    pub(super) when: When,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,7 +187,7 @@ fn is_master(event: &Event) -> bool {
     field(event, "recurrence_id").is_empty()
 }
 
-fn find_date(entry: &Entry, wanted: Moment) -> Result<Date, Stop> {
+pub(super) fn find_date(entry: &Entry, wanted: Moment) -> Result<Date, Stop> {
     let zone = ics::host_tz();
     let members = entry.members();
     let day = match wanted {
@@ -220,7 +220,7 @@ fn find_date(entry: &Entry, wanted: Moment) -> Result<Date, Stop> {
             explain(format!("Bridge couldn't work out every date of this event, so nothing was done. {OPEN_THE_APP}"))
         }
         [] => explain(format!(
-            "This event has no date on {}. To see its dates, use find_events.",
+            "This event has no date on {}. To see its dates, look it up in a range of dates.",
             day.format("%Y-%m-%d")
         )),
         _ => explain("This event is on that day more than once. Give \"date\" with its time, as YYYY-MM-DDTHH:MM."),
@@ -235,7 +235,7 @@ fn iso_ms(value: &Value) -> Option<i64> {
     value.as_str().and_then(ics::iso_to_ms)
 }
 
-fn without_date(mut master: Event, original: i64) -> Result<Event, Stop> {
+pub(super) fn without_date(mut master: Event, original: i64) -> Result<Event, Stop> {
     let mut removed = isos(&master, "recurrence_exceptions");
     if !removed.iter().any(|one| iso_ms(one) == Some(original)) {
         if removed.len() >= MOST_REMOVED_DATES {
@@ -268,7 +268,7 @@ fn placed(master: &Event, original: i64) -> Option<Event> {
     Some(event)
 }
 
-fn own_date(master: &Event, original: i64) -> Option<Event> {
+pub(super) fn own_date(master: &Event, original: i64) -> Option<Event> {
     let mut event = placed(master, original)?;
     event.insert("recurrence".to_string(), Value::Null);
     event.insert("recurrence_exceptions".to_string(), json!([]));
