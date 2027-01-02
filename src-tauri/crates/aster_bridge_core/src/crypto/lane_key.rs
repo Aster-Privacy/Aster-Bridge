@@ -1030,6 +1030,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_vault_read_by_the_periodic_check_is_used_for_the_version() {
+        let (_serial, _dir) = crate::auth::vault_floor::tests::isolated_root();
         let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
         let (app, counts) = counted(routes(&case, Some(&with_other_identity(&case.vault))));
         let client = ApiClient::new_with_base_url(&spawn(app).await);
