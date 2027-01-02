@@ -45,6 +45,7 @@ const GCM_TAG_LEN: usize = 16;
 const VAULT_KEYED_LEN: usize = 1 + GCM_NONCE_LEN + P256_SCALAR_LEN + ML_KEM_SECRET_LEN + GCM_TAG_LEN;
 const VAULT_REREAD_AFTER: Duration = Duration::from_secs(5 * 60);
 const VAULT_RETRY_AFTER: Duration = Duration::from_secs(30);
+const VERSION_RECHECK_AFTER: Duration = Duration::from_secs(60 * 60);
 const P256_POINT_LEN: usize = 65;
 const P256_SCALAR_LEN: usize = 32;
 const ML_KEM_PUBLIC_LEN: usize = 1184;
@@ -77,36 +78,70 @@ struct CacheState {
     secrets: Vec<Arc<LaneKeySecret>>,
     listed: HashMap<String, (Instant, Arc<Vec<OwnLaneKey>>)>,
     unopened: HashSet<[u8; 32]>,
+    checked: Option<(Instant, i16)>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum VaultAnswer {
+    Read,
+    Unreadable,
+    Unknown,
 }
 
 #[derive(Clone)]
-enum VaultAnswer {
-    Read(LaneStorageSecrets),
-    Unreadable,
-    Unreachable,
-}
-
 struct VaultReread {
-    at: Instant,
+    due: Instant,
     digest: Option<[u8; 32]>,
     answer: VaultAnswer,
+    secrets: Option<LaneStorageSecrets>,
 }
 
 impl VaultReread {
-    fn new(digest: Option<[u8; 32]>, answer: VaultAnswer) -> Self {
+    fn read(digest: Option<[u8; 32]>, secrets: LaneStorageSecrets) -> Self {
         Self {
-            at: Instant::now(),
+            due: Instant::now() + VAULT_REREAD_AFTER,
             digest,
-            answer,
+            answer: VaultAnswer::Read,
+            secrets: Some(secrets),
+        }
+    }
+
+    fn unreadable(digest: Option<[u8; 32]>) -> Self {
+        Self {
+            due: Instant::now() + VAULT_RETRY_AFTER,
+            digest,
+            answer: VaultAnswer::Unreadable,
+            secrets: None,
+        }
+    }
+
+    fn unknown(last: Option<&Self>) -> Self {
+        let held = last.filter(|last| last.secrets.is_some());
+        Self {
+            due: Instant::now() + VAULT_RETRY_AFTER,
+            digest: held.and_then(|last| last.digest),
+            answer: VaultAnswer::Unknown,
+            secrets: held.and_then(|last| last.secrets.clone()),
+        }
+    }
+
+    fn decrypted(
+        digest: [u8; 32],
+        outcome: Result<Option<LaneStorageSecrets>, tokio::task::JoinError>,
+        last: Option<&Self>,
+    ) -> Self {
+        match outcome {
+            Ok(Some(secrets)) => Self::read(Some(digest), secrets),
+            Ok(None) => Self::unreadable(Some(digest)),
+            Err(e) => {
+                tracing::debug!("the vault decrypt task stopped: {}", e);
+                Self::unknown(last)
+            }
         }
     }
 
     fn is_current(&self) -> bool {
-        let keep = match self.answer {
-            VaultAnswer::Read(_) => VAULT_REREAD_AFTER,
-            VaultAnswer::Unreadable | VaultAnswer::Unreachable => VAULT_RETRY_AFTER,
-        };
-        self.at.elapsed() < keep
+        Instant::now() < self.due
     }
 }
 
@@ -178,15 +213,40 @@ impl LaneKeyCache {
         opened
     }
 
-    async fn reread_vault(&self, client: &ApiClient, access_token: &str, passphrase: &[u8]) -> VaultAnswer {
+    async fn reread_vault(&self, client: &ApiClient, access_token: &str, passphrase: &[u8]) -> VaultReread {
         let mut reread = self.reread.lock().await;
         if let Some(last) = reread.as_ref().filter(|last| last.is_current()) {
-            return last.answer.clone();
+            return last.clone();
         }
-        let next = fetch_vault(client, access_token, passphrase, reread.take()).await;
-        let answer = next.answer.clone();
-        *reread = Some(next);
-        answer
+        let next = fetch_vault(client, access_token, passphrase, reread.as_ref()).await;
+        *reread = Some(next.clone());
+        next
+    }
+
+    pub async fn note_vault(&self, secrets: &LaneStorageSecrets) {
+        let mut reread = self.reread.lock().await;
+        let held = reread.as_ref().and_then(|last| last.secrets.as_ref());
+        if held.map(LaneStorageSecrets::digest) != Some(secrets.digest()) {
+            self.forget_checked_version();
+        }
+        *reread = Some(VaultReread::read(None, secrets.clone()));
+    }
+
+    fn checked_version(&self) -> Option<i16> {
+        let (due, version) = self.state.lock().ok()?.checked?;
+        (Instant::now() < due).then_some(version)
+    }
+
+    fn remember_checked_version(&self, version: i16) {
+        if let Ok(mut state) = self.state.lock() {
+            state.checked = Some((Instant::now() + VERSION_RECHECK_AFTER, version));
+        }
+    }
+
+    fn forget_checked_version(&self) {
+        if let Ok(mut state) = self.state.lock() {
+            state.checked = None;
+        }
     }
 }
 
@@ -194,25 +254,28 @@ async fn fetch_vault(
     client: &ApiClient,
     access_token: &str,
     passphrase: &[u8],
-    last: Option<VaultReread>,
+    last: Option<&VaultReread>,
 ) -> VaultReread {
     let vault = match client.get_vault(access_token).await {
         Ok(Some(vault)) => vault,
-        Ok(None) => return VaultReread::new(None, VaultAnswer::Unreadable),
+        Ok(None) => return VaultReread::unreadable(None),
         Err(e) => {
             tracing::debug!("rereading the vault failed: {}", e);
-            return VaultReread::new(None, VaultAnswer::Unreachable);
+            return VaultReread::unknown(last);
         }
     };
     let mut hasher = Sha256::new();
     hash_part(&mut hasher, vault.encrypted_vault.as_bytes());
     hash_part(&mut hasher, vault.vault_nonce.as_bytes());
-    let digest = Some(<[u8; 32]>::from(hasher.finalize()));
-    if let Some(last) = last.filter(|last| last.digest == digest) {
-        return VaultReread::new(digest, last.answer);
+    let digest: [u8; 32] = hasher.finalize().into();
+    if let Some(last) = last.filter(|last| last.digest == Some(digest)) {
+        return match &last.secrets {
+            Some(secrets) => VaultReread::read(Some(digest), secrets.clone()),
+            None => VaultReread::unreadable(Some(digest)),
+        };
     }
     let passphrase = Zeroizing::new(passphrase.to_vec());
-    let secrets = tokio::task::spawn_blocking(move || {
+    let outcome = tokio::task::spawn_blocking(move || {
         crate::crypto::vault::decrypt_vault_with_iterations(
             &vault.encrypted_vault,
             &vault.vault_nonce,
@@ -222,10 +285,8 @@ async fn fetch_vault(
         .ok()
         .map(|contents| LaneStorageSecrets::from_vault(&contents))
     })
-    .await
-    .ok()
-    .flatten();
-    VaultReread::new(digest, secrets.map_or(VaultAnswer::Unreadable, VaultAnswer::Read))
+    .await;
+    VaultReread::decrypted(digest, outcome, last)
 }
 
 fn unix_now() -> u64 {
@@ -293,13 +354,26 @@ async fn open_sealed_row(
     if let Some(secret) = cache.open_sealed(candidate, recovery.address_keys.lane_storage(), row) {
         return Some(secret);
     }
-    match cache.reread_vault(client, access_token, passphrase).await {
-        VaultAnswer::Read(secrets) => cache.open_sealed(candidate, &secrets, row),
-        VaultAnswer::Unreadable | VaultAnswer::Unreachable => None,
-    }
+    let secrets = cache.reread_vault(client, access_token, passphrase).await.secrets?;
+    cache.open_sealed(candidate, &secrets, row)
 }
 
 pub async fn readable_lane_version(
+    recovery: &RecoveryMaterial,
+    client: &ApiClient,
+    access_token: &str,
+    passphrase: &[u8],
+) -> Option<i16> {
+    let cache: &LaneKeyCache = &recovery.lane_keys;
+    if let Some(version) = cache.checked_version() {
+        return Some(version);
+    }
+    let version = check_lane_version(recovery, client, access_token, passphrase).await?;
+    cache.remember_checked_version(version);
+    Some(version)
+}
+
+async fn check_lane_version(
     recovery: &RecoveryMaterial,
     client: &ApiClient,
     access_token: &str,
@@ -309,10 +383,12 @@ pub async fn readable_lane_version(
     let Some(candidate) = recovery.address_keys.lane_storage().sealed_row_reader() else {
         return lower;
     };
-    match recovery.lane_keys.reread_vault(client, access_token, passphrase).await {
-        VaultAnswer::Read(current) if current.holds_identity_of(&candidate) => {}
-        VaultAnswer::Read(_) | VaultAnswer::Unreadable => return lower,
-        VaultAnswer::Unreachable => return None,
+    let current = recovery.lane_keys.reread_vault(client, access_token, passphrase).await;
+    if current.answer == VaultAnswer::Unknown {
+        return None;
+    }
+    if !current.secrets.is_some_and(|secrets| secrets.holds_identity_of(&candidate)) {
+        return lower;
     }
     let rows = list_rows(&recovery.lane_keys, client, access_token, &candidate.identity_public).await?;
     for row in rows.iter().filter(|row| is_vault_keyed(row)) {
@@ -459,7 +535,7 @@ pub fn open_lane_key(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::auth::vault_freshness::tests::{seal_vault, spawn, vault_json, PASSPHRASE};
+    use crate::auth::vault_freshness::tests::{seal_vault, session_with, spawn, vault_json, PASSPHRASE};
     use crate::crypto::ratchet::jwk_d_bytes;
     use serde_json::{json, Value};
 
@@ -777,16 +853,19 @@ mod tests {
         )
     }
 
-    async fn server(case: &SealCase, vault: Option<&Value>) -> ApiClient {
+    fn routes(case: &SealCase, vault: Option<&Value>) -> axum::Router {
         let row = current_row(case);
-        let app = vault_route(vault).route(
+        vault_route(vault).route(
             "/crypto/v1/ratchet/lane-key/own",
             axum::routing::get(move || {
                 let row = row.clone();
                 async move { axum::Json(json!({ "keys": [row] })) }
             }),
-        );
-        ApiClient::new_with_base_url(&spawn(app).await)
+        )
+    }
+
+    async fn server(case: &SealCase, vault: Option<&Value>) -> ApiClient {
+        ApiClient::new_with_base_url(&spawn(routes(case, vault)).await)
     }
 
     async fn lookup(
@@ -890,7 +969,115 @@ mod tests {
         let before = server(&case, Some(&case.vault)).await;
         assert_eq!(readable_lane_version(&recovery, &before, "stub", PASSPHRASE).await, Some(3));
         *recovery.lane_keys.reread.lock().await = None;
+        recovery.lane_keys.forget_checked_version();
         assert_eq!(readable_lane_version(&recovery, &rotated, "stub", PASSPHRASE).await, Some(2));
+    }
+
+    fn counted(app: axum::Router) -> (axum::Router, Arc<Mutex<HashMap<String, usize>>>) {
+        let counts: Arc<Mutex<HashMap<String, usize>>> = Arc::default();
+        let seen = counts.clone();
+        let app = app.layer(axum::middleware::from_fn(
+            move |request: axum::extract::Request, next: axum::middleware::Next| {
+                let seen = seen.clone();
+                async move {
+                    let path = request.uri().path().to_string();
+                    *seen.lock().unwrap().entry(path).or_default() += 1;
+                    next.run(request).await
+                }
+            },
+        ));
+        (app, counts)
+    }
+
+    fn requests(counts: &Arc<Mutex<HashMap<String, usize>>>) -> (usize, usize) {
+        let counts = counts.lock().unwrap();
+        let of = |path: &str| counts.get(path).copied().unwrap_or(0);
+        (of("/crypto/v1/keys/vault"), of("/crypto/v1/ratchet/lane-key/own"))
+    }
+
+    #[tokio::test]
+    async fn the_version_is_checked_once_an_hour_or_when_the_vault_changes() {
+        let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
+        let (app, counts) = counted(routes(&case, Some(&case.vault)));
+        let client = ApiClient::new_with_base_url(&spawn(app).await);
+        let recovery = material(&case.vault);
+        let check = || readable_lane_version(&recovery, &client, "stub", PASSPHRASE);
+
+        for _ in 0..12 {
+            assert_eq!(check().await, Some(3));
+            recovery.lane_keys.state.lock().unwrap().listed.clear();
+            recovery.lane_keys.reread.lock().await.as_mut().unwrap().due = Instant::now();
+        }
+        assert_eq!(requests(&counts), (1, 1));
+        let (due, _) = recovery.lane_keys.state.lock().unwrap().checked.unwrap();
+        let wait = due - Instant::now();
+        assert!(wait > Duration::from_secs(59 * 60) && wait <= Duration::from_secs(60 * 60));
+
+        recovery.lane_keys.note_vault(&secrets_of(&case.vault)).await;
+        assert_eq!(check().await, Some(3));
+        assert_eq!(requests(&counts), (1, 1));
+
+        recovery.lane_keys.note_vault(&secrets_of(&with_other_identity(&case.vault))).await;
+        assert_eq!(check().await, Some(2));
+        assert_eq!(check().await, Some(2));
+        assert_eq!(requests(&counts), (1, 1));
+
+        recovery.lane_keys.state.lock().unwrap().checked = Some((Instant::now(), 2));
+        recovery.lane_keys.reread.lock().await.as_mut().unwrap().due = Instant::now();
+        assert_eq!(check().await, Some(3));
+        assert_eq!(requests(&counts).0, 2);
+    }
+
+    #[tokio::test]
+    async fn a_vault_read_by_the_periodic_check_is_used_for_the_version() {
+        let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
+        let (app, counts) = counted(routes(&case, Some(&with_other_identity(&case.vault))));
+        let client = ApiClient::new_with_base_url(&spawn(app).await);
+        let mut session = session_with(None, None);
+        session.ratchet_recovery = material(&case.vault);
+        let recovery = session.ratchet_recovery.clone();
+        recovery.lane_keys.remember_checked_version(3);
+        let session = tokio::sync::RwLock::new(session);
+
+        crate::auth::vault_freshness::VaultFreshness::new().ensure_fresh(&client, &session).await;
+
+        assert_eq!(readable_lane_version(&recovery, &client, "stub", PASSPHRASE).await, Some(2));
+        assert_eq!(requests(&counts).0, 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_request_keeps_the_last_good_vault_secrets() {
+        let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
+        let recovery = material(&with_other_pair(&case.vault, Vec::new()));
+        let online = server(&case, Some(&case.vault)).await;
+        let offline = server(&case, None).await;
+        let digest = recovery.lane_keys.reread_vault(&online, "stub", PASSPHRASE).await.digest;
+        recovery.lane_keys.reread.lock().await.as_mut().unwrap().due = Instant::now();
+
+        assert!(lookup(&case, &recovery, &offline).await.is_some());
+
+        let kept = recovery.lane_keys.reread.lock().await.clone().unwrap();
+        assert!(kept.answer == VaultAnswer::Unknown);
+        assert!(digest.is_some() && kept.digest == digest);
+        assert_eq!(readable_lane_version(&recovery, &offline, "stub", PASSPHRASE).await, None);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_decrypt_task_says_nothing_about_the_vault() {
+        let case = seal_cases().into_iter().next().unwrap();
+        let stopped = || async {
+            let task = tokio::spawn(std::future::pending::<Option<LaneStorageSecrets>>());
+            task.abort();
+            task.await
+        };
+        let held = VaultReread::read(Some([1; 32]), secrets_of(&case.vault));
+
+        let first = VaultReread::decrypted([2; 32], stopped().await, None);
+        assert!(first.answer == VaultAnswer::Unknown && first.secrets.is_none() && first.digest.is_none());
+
+        let later = VaultReread::decrypted([2; 32], stopped().await, Some(&held));
+        assert!(later.answer == VaultAnswer::Unknown && later.secrets.is_some());
+        assert_eq!(later.digest, Some([1; 32]));
     }
 
     #[tokio::test]

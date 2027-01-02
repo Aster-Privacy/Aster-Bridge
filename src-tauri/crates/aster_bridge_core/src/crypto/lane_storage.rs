@@ -166,6 +166,12 @@ impl LaneStorageSecrets {
             })
     }
 
+    pub fn digest(&self) -> [u8; 32] {
+        let mut hasher = Sha256::new();
+        self.digest_into(&mut hasher);
+        hasher.finalize().into()
+    }
+
     pub fn digest_into(&self, hasher: &mut Sha256) {
         for source in &self.sources {
             for part in [
