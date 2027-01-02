@@ -118,6 +118,10 @@ fn holds_recipient_key(pin: &RecipientPin) -> bool {
         .any(|value| !value.is_empty())
 }
 
+pub fn has_account_key(pin: &RecipientPin) -> bool {
+    !pin.owner_fingerprint.is_empty() || !pin.first_account_key.is_empty()
+}
+
 fn is_saved_account_key(pin: &RecipientPin, offered: &str) -> bool {
     let saved = if pin.owner_fingerprint.is_empty() {
         &pin.first_account_key
@@ -1056,8 +1060,7 @@ fn changed_pin(existing: Option<&RecipientPin>, pin: RecipientPin) -> Option<Rec
 }
 
 fn evidence_from_unchanged_identity(base: &RecipientPin) -> i64 {
-    let has_account_key = !base.owner_fingerprint.is_empty() || !base.first_account_key.is_empty();
-    if base.identity_fingerprint.is_empty() || has_account_key {
+    if base.identity_fingerprint.is_empty() || has_account_key(base) {
         return base.root_evidence;
     }
     base.root_evidence.max(ROOT_EVIDENCE_SIGNED_BUNDLE)

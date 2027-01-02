@@ -748,7 +748,7 @@ pub fn seal_send_attachments_with_own_key(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use rand_core::{OsRng, RngCore};
 
@@ -2046,7 +2046,7 @@ mod tests {
         }
     }
 
-    fn recipient_row(seq: i16, value: &serde_json::Value, meta: &serde_json::Value) -> AttachmentResponse {
+    pub(crate) fn recipient_row(seq: i16, value: &serde_json::Value, meta: &serde_json::Value) -> AttachmentResponse {
         AttachmentResponse {
             encrypted_meta: STANDARD.encode(meta.to_string().as_bytes()),
             ..row(
