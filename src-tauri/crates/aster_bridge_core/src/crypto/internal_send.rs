@@ -471,10 +471,12 @@ struct SenderKeys {
     signs_with_account_key: bool,
 }
 
+#[derive(Clone)]
 struct RoutedRecipient {
     address: String,
     route: SendRoute,
     account_key: Option<String>,
+    is_unconfirmed: bool,
     names_files_in_body: bool,
 }
 
@@ -1378,11 +1380,12 @@ async fn seal_prepared_body(
                 return Err(error);
             }
         };
+        let standing = account_key_standing(existing.as_ref(), owner_public_key.as_deref());
         let names_files_in_body = has_files
             && names_files_in_body(
                 address,
                 &route,
-                account_key_standing(existing.as_ref(), owner_public_key.as_deref()),
+                standing,
                 owner_public_key.as_deref(),
             )?;
         let hosted_now = is_hosted && !lookup.hosted.routed_like_external(address);
@@ -1400,6 +1403,7 @@ async fn seal_prepared_body(
             address: address.clone(),
             route,
             account_key: owner_public_key,
+            is_unconfirmed: standing == AccountKeyStanding::Unconfirmed,
             names_files_in_body,
         });
     }
@@ -1444,7 +1448,9 @@ async fn seal_prepared_body(
             .filter(|address| !own_forms.iter().any(|own| own.eq_ignore_ascii_case(address)))
             .cloned()
             .collect();
-        seal_shared_and_hidden(&sender, routed, &hidden_others, &plaintext)?
+        let own_bytes = own_body.as_ref().map_or(0, |body| json_bytes(body) * own_forms.len());
+        let other_bytes = bytes_besides_sealed_body(payload, split.has_external) + own_bytes;
+        seal_within_limits(&sender, &routed, &hidden_others, &plaintext, other_bytes)?
     };
     if let Some(body) = &own_body {
         for own in &own_forms {
@@ -1491,6 +1497,7 @@ async fn own_copy_recipients(
             address: address.clone(),
             route: SendRoute::AccountKey,
             account_key: Some(account_key.clone()),
+            is_unconfirmed: false,
             names_files_in_body: false,
         })
         .collect())
@@ -1594,22 +1601,99 @@ fn recipient_account_key<'a>(recipient: &'a RoutedRecipient) -> Result<&'a str> 
     })
 }
 
-fn seal_shared_and_hidden(
+const MAX_RECIPIENT_BODY_BYTES: usize = 10 * 1024 * 1024;
+const MAX_SEND_REQUEST_BYTES: usize = 100 * 1024 * 1024;
+const SEND_REQUEST_MARGIN_BYTES: usize = 64 * 1024;
+const MESSAGE_TEXT_TOO_LARGE: &str = "The text of this message is too large to send to all of its Aster recipients at once. Shorten the text, or send the message to fewer people at a time.";
+
+type SealedBodies = (String, Vec<(String, String)>);
+
+struct ByteCount(usize);
+
+impl std::io::Write for ByteCount {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0 += bytes.len();
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+fn json_bytes<T: serde::Serialize + ?Sized>(value: &T) -> usize {
+    let mut count = ByteCount(0);
+    match serde_json::to_writer(&mut count, value) {
+        Ok(()) => count.0,
+        Err(_) => usize::MAX / 4,
+    }
+}
+
+fn bytes_besides_sealed_body(payload: &Value, has_external: bool) -> usize {
+    let replaced = if has_external {
+        0
+    } else {
+        ["body", "body_html"]
+            .iter()
+            .filter_map(|field| payload.get(field))
+            .map(json_bytes)
+            .sum()
+    };
+    json_bytes(payload).saturating_sub(replaced)
+}
+
+fn fits_send_request(sealed: &SealedBodies, other_bytes: usize) -> bool {
+    let (shared, bodies) = sealed;
+    bodies.iter().all(|(_, body)| body.len() <= MAX_RECIPIENT_BODY_BYTES)
+        && bodies
+            .iter()
+            .map(|(address, body)| json_bytes(address) + json_bytes(body) + 2)
+            .sum::<usize>()
+            + json_bytes(shared)
+            + other_bytes
+            <= MAX_SEND_REQUEST_BYTES - SEND_REQUEST_MARGIN_BYTES
+}
+
+fn is_listed(addresses: &[String], recipient: &RoutedRecipient) -> bool {
+    addresses
+        .iter()
+        .any(|address| address.eq_ignore_ascii_case(&recipient.address))
+}
+
+fn seal_within_limits(
     sender: &SenderKeys,
-    routed: Vec<RoutedRecipient>,
+    routed: &[RoutedRecipient],
     hidden: &[String],
     plaintext: &str,
-) -> Result<(String, Vec<(String, String)>)> {
-    let is_hidden = |recipient: &RoutedRecipient| {
-        hidden
+    other_bytes: usize,
+) -> Result<SealedBodies> {
+    let sealed = seal_shared_and_hidden(sender, routed, hidden, plaintext, true)?;
+    let visible = || routed.iter().filter(|recipient| !is_listed(hidden, recipient));
+    let is_mixed = visible().any(|recipient| recipient.route == SendRoute::AccountKey)
+        && visible().any(|recipient| recipient.route != SendRoute::AccountKey);
+    if !is_mixed || fits_send_request(&sealed, other_bytes) {
+        return Ok(sealed);
+    }
+    if visible().any(|recipient| recipient.is_unconfirmed || recipient.account_key.is_none()) {
+        return Err(BridgeError::MessageTooLarge(MESSAGE_TEXT_TOO_LARGE.to_string()));
+    }
+    seal_shared_and_hidden(sender, routed, hidden, plaintext, false)
+}
+
+fn seal_shared_and_hidden(
+    sender: &SenderKeys,
+    routed: &[RoutedRecipient],
+    hidden: &[String],
+    plaintext: &str,
+    separates_ratchet_readers: bool,
+) -> Result<SealedBodies> {
+    let is_hidden = |recipient: &RoutedRecipient| is_listed(hidden, recipient);
+    let shares_account_body = separates_ratchet_readers
+        && routed
             .iter()
-            .any(|address| address.eq_ignore_ascii_case(&recipient.address))
-    };
-    let shares_account_body = routed
-        .iter()
-        .any(|recipient| recipient.route == SendRoute::AccountKey && !is_hidden(recipient));
+            .any(|recipient| recipient.route == SendRoute::AccountKey && !is_hidden(recipient));
     let (hidden_routed, shared_routed): (Vec<RoutedRecipient>, Vec<RoutedRecipient>) =
-        routed.into_iter().partition(|recipient| {
+        routed.iter().cloned().partition(|recipient| {
             is_hidden(recipient) || (shares_account_body && recipient.route != SendRoute::AccountKey)
         });
     let shared = seal_routed(sender, &shared_routed, plaintext)?;
@@ -2030,6 +2114,7 @@ pub(crate) mod tests {
             address: address.to_string(),
             route,
             account_key: Some(account.public_key.clone()),
+            is_unconfirmed: false,
             names_files_in_body: false,
         }
     }
@@ -2075,6 +2160,7 @@ pub(crate) mod tests {
                 other => other,
             },
             account_key: None,
+            is_unconfirmed: false,
             names_files_in_body: false,
         };
         let account_key_only = routed("pgp@astermail.org", None, &account);
@@ -2103,6 +2189,7 @@ pub(crate) mod tests {
             address: "amy@astermail.org".to_string(),
             route: SendRoute::AccountKey,
             account_key: None,
+            is_unconfirmed: false,
             names_files_in_body: false,
         };
         let others = std::slice::from_ref(&recipient);
@@ -2433,12 +2520,13 @@ pub(crate) mod tests {
 
         let (shared, own_bodies) = seal_shared_and_hidden(
             &sender(&me),
-            vec![
+            &[
                 routed("verified@astermail.org", Some(&verified.bundle), &verified_account),
                 routed("legacy@astermail.org", Some(&legacy.bundle), &legacy_account),
             ],
             &[],
             "everyone",
+            true,
         )
         .expect("sealed");
 
@@ -2565,15 +2653,62 @@ pub(crate) mod tests {
         let size = |(shared, bodies): &(String, Vec<(String, String)>)| {
             shared.len() + bodies.iter().map(|(_, body)| body.len()).sum::<usize>()
         };
-        let all_ratchet = seal_shared_and_hidden(&sender(&me), list(0), &[], &text).unwrap();
+        let all_ratchet = seal_shared_and_hidden(&sender(&me), &list(0), &[], &text, true).unwrap();
         assert!(all_ratchet.1.is_empty());
         for plain in [1, 25, 49] {
-            let mixed = seal_shared_and_hidden(&sender(&me), list(plain), &[], &text).unwrap();
+            let mixed = seal_shared_and_hidden(&sender(&me), &list(plain), &[], &text, true).unwrap();
             assert_eq!(mixed.1.len(), 50 - plain);
             assert!(size(&mixed) < size(&all_ratchet) + 60_000);
         }
-        let all_plain = seal_shared_and_hidden(&sender(&me), list(50), &[], &text).unwrap();
+        let all_plain = seal_shared_and_hidden(&sender(&me), &list(50), &[], &text, true).unwrap();
         assert!(all_plain.1.is_empty());
+    }
+
+    #[test]
+    fn separate_bodies_give_way_to_one_shared_body_at_the_size_limits() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let me = owner("sender");
+        let accounts = [owner("ratchet"), owner("plain")];
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &accounts[0]);
+        let list = |is_unconfirmed: bool| {
+            let mut first = routed("ratchet@astermail.org", Some(&keys.bundle), &accounts[0]);
+            first.is_unconfirmed = is_unconfirmed;
+            [first, routed("plain@astermail.org", None, &accounts[1])]
+        };
+        let check = |text: &str, other_bytes: usize, fits: bool| {
+            let (shared, bodies) = seal_within_limits(&sender(&me), &list(false), &[], text, other_bytes).unwrap();
+            assert_eq!(open_with_account_key(&shared, &accounts[1], &me), text);
+            assert_eq!(bodies.len(), usize::from(fits));
+            assert_eq!(opened_by(&shared, &accounts[0]), !fits);
+            let unconfirmed = seal_within_limits(&sender(&me), &list(true), &[], text, other_bytes);
+            match unconfirmed {
+                Ok((shared, bodies)) => assert!(fits && bodies.len() == 1 && !opened_by(&shared, &accounts[0])),
+                Err(error) => assert!(!fits && matches!(error, BridgeError::MessageTooLarge(_))),
+            }
+        };
+        let text = "x".repeat(20_000);
+        let sealed = seal_shared_and_hidden(&sender(&me), &list(false), &[], &text, true).unwrap();
+        let room = (0..MAX_SEND_REQUEST_BYTES)
+            .step_by(4096)
+            .rev()
+            .find(|other| fits_send_request(&sealed, *other))
+            .unwrap();
+        check(&text, room - 8192, true);
+        check(&text, room + 8192, false);
+
+        let per_body = MAX_RECIPIENT_BODY_BYTES / 4 * 3;
+        check(&"x".repeat(per_body - 16 * 1024), 0, true);
+        check(&"x".repeat(per_body + 1024), 0, false);
+    }
+
+    #[test]
+    fn the_request_size_counts_everything_but_the_replaced_body() {
+        let payload = json!({ "to": ["a@astermail.org"], "body": "x".repeat(5000), "body_html": "y".repeat(7000) });
+        assert_eq!(json_bytes(&payload), serde_json::to_string(&payload).unwrap().len());
+        assert!(bytes_besides_sealed_body(&payload, false) < 100);
+        assert_eq!(bytes_besides_sealed_body(&payload, true), json_bytes(&payload));
     }
 
     fn entry_json(entry: &SignedAddressEntry, x3dh_max_version: i16) -> Value {
@@ -2726,12 +2861,13 @@ pub(crate) mod tests {
 
         let (shared, hidden_bodies) = seal_shared_and_hidden(
             &sender(&me),
-            vec![
+            &[
                 routed("visible@astermail.org", None, &visible_account),
                 routed("hidden@astermail.org", None, &hidden_account),
             ],
             &["hidden@astermail.org".to_string()],
             "for everyone",
+            true,
         )
         .expect("sealed");
 
@@ -2771,12 +2907,13 @@ pub(crate) mod tests {
 
         let (shared, hidden_bodies) = seal_shared_and_hidden(
             &sender(&me),
-            vec![
+            &[
                 routed("visible@astermail.org", Some(&visible.bundle), &visible_account),
                 routed("hidden@astermail.org", Some(&hidden.bundle), &hidden_account),
             ],
             &["hidden@astermail.org".to_string()],
             "ratchet",
+            true,
         )
         .expect("sealed");
 
@@ -2809,9 +2946,10 @@ pub(crate) mod tests {
 
         let (shared, hidden_bodies) = seal_shared_and_hidden(
             &sender(&me),
-            vec![routed("hidden@astermail.org", None, &hidden_account)],
+            &[routed("hidden@astermail.org", None, &hidden_account)],
             &["hidden@astermail.org".to_string()],
             "bcc only",
+            true,
         )
         .expect("sealed");
 
@@ -4251,7 +4389,25 @@ secret body
         assert!(!stored.address_rooted);
         assert_eq!(stored.root_evidence, crate::crypto::recipient_trust::ROOT_EVIDENCE_FIRST_CONTACT);
 
+        let saved_pin = || {
+            crate::crypto::recipient_trust::read_recipient_pin(&db, &account_id, address)
+                .unwrap()
+                .pin
+                .unwrap()
+        };
+        directory.set_scoped(address, Some(json!(UNAVAILABLE)));
+        let failed = seal().await.unwrap_err();
+        assert!(crate::smtp::server::is_transient_send_error(&failed), "{failed:?}");
+        assert_eq!(saved_pin(), stored);
         directory.set_scoped(address, None);
+        directory.set_bundle(address, Some(json!(UNAVAILABLE)));
+        let failed = seal().await.unwrap_err();
+        assert!(crate::smtp::server::is_transient_send_error(&failed), "{failed:?}");
+        assert_eq!(saved_pin(), stored);
+        directory.set_bundle(address, Some(bundle_json(&amy_keys.bundle)));
+        assert!(matches!(seal().await, Err(BridgeError::RecipientKey(text)) if text.contains("Accept key")));
+        let shown = key_fingerprint(Some(&amy.public_key)).unwrap();
+        crate::crypto::recipient_trust::accept_recipient_key(&db, &account_id, address, Some(&amy.public_key), &shown).unwrap();
         let fallback = seal().await.unwrap();
         assert_eq!(fallback["is_e2e_encrypted"], json!(true));
         let stored = crate::crypto::recipient_trust::read_recipient_pin(&db, &account_id, address)
