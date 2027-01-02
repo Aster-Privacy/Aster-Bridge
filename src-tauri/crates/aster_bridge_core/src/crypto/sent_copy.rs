@@ -56,6 +56,57 @@ pub fn seal_sent_envelope(envelope: &str, identity_key: &str, passphrase: &[u8])
     Some(STANDARD.encode(armored))
 }
 
+pub const SENT_COPY_SIGNATURE_CONTEXT: &str = "aster-sent-copy-v1\n";
+
+pub fn with_own_signature(envelope: String, identity_key: &str, passphrase: &[u8]) -> String {
+    let carries_signature = serde_json::from_str::<serde_json::Value>(&envelope)
+        .ok()
+        .and_then(|value| {
+            value
+                .as_object()
+                .map(|object| object.contains_key("own_signature"))
+        })
+        .unwrap_or(true);
+    if carries_signature || envelope.len() < 3 || !envelope.ends_with('}') {
+        return envelope;
+    }
+    let signed_bytes = format!("{}{}", SENT_COPY_SIGNATURE_CONTEXT, envelope);
+    let Some(signature) = detached_signature(signed_bytes.as_bytes(), identity_key, passphrase)
+    else {
+        return envelope;
+    };
+    let Ok(quoted) = serde_json::to_string(&signature) else {
+        return envelope;
+    };
+    format!(
+        "{},\"own_signature\":{}}}",
+        &envelope[..envelope.len() - 1],
+        quoted
+    )
+}
+
+fn detached_signature(data: &[u8], identity_key: &str, passphrase: &[u8]) -> Option<String> {
+    use pgp::crypto::hash::HashAlgorithm;
+    use pgp::{Deserializable, Message, SignedSecretKey, StandaloneSignature};
+
+    let passphrase = Zeroizing::new(std::str::from_utf8(passphrase).ok()?.to_string());
+    let (key, _) = SignedSecretKey::from_string(identity_key).ok()?;
+    let signed = Message::new_literal_bytes("", data)
+        .sign(
+            &mut rand::rngs::OsRng,
+            &key,
+            || passphrase.to_string(),
+            HashAlgorithm::SHA2_512,
+        )
+        .ok()?;
+    let Message::Signed { signature, .. } = signed else {
+        return None;
+    };
+    StandaloneSignature::new(signature)
+        .to_armored_string(Default::default())
+        .ok()
+}
+
 pub fn parse_format_writes(body: &[u8]) -> bool {
     serde_json::from_slice::<serde_json::Value>(body)
         .ok()
@@ -129,6 +180,48 @@ mod tests {
 
     fn armored_key() -> String {
         protected_keypair(PASSPHRASE).to_armored().unwrap()
+    }
+
+    fn signature_verifies(signed: &str, identity_key: &str) -> bool {
+        use pgp::{Deserializable, SignedSecretKey, StandaloneSignature};
+
+        let value: serde_json::Value = serde_json::from_str(signed).unwrap();
+        let armored = value["own_signature"].as_str().unwrap();
+        let cut = signed.rfind(",\"own_signature\":\"").unwrap();
+        let content = format!("{}{}}}", SENT_COPY_SIGNATURE_CONTEXT, &signed[..cut]);
+        let (signature, _) = StandaloneSignature::from_string(armored).unwrap();
+        let (key, _) = SignedSecretKey::from_string(identity_key).unwrap();
+        let public: pgp::SignedPublicKey = key.into();
+        signature.verify(&public, content.as_bytes()).is_ok()
+    }
+
+    #[test]
+    fn own_signature_is_the_last_member_and_signs_the_bytes_before_it() {
+        let key = armored_key();
+        let signed = with_own_signature(ENVELOPE.to_string(), &key, PASSPHRASE.as_bytes());
+
+        assert!(signed.starts_with(&ENVELOPE[..ENVELOPE.len() - 1]));
+        assert!(signed.ends_with("\"}"));
+        assert!(signature_verifies(&signed, &key));
+    }
+
+    #[test]
+    fn envelope_is_unchanged_when_signing_is_not_possible() {
+        let key = armored_key();
+        let carries = r#"{"version":1,"own_signature":"old"}"#.to_string();
+
+        assert_eq!(
+            with_own_signature(ENVELOPE.to_string(), &key, b"wrong"),
+            ENVELOPE
+        );
+        assert_eq!(
+            with_own_signature(ENVELOPE.to_string(), "not a key", PASSPHRASE.as_bytes()),
+            ENVELOPE
+        );
+        assert_eq!(
+            with_own_signature(carries.clone(), &key, PASSPHRASE.as_bytes()),
+            carries
+        );
     }
 
     #[test]
