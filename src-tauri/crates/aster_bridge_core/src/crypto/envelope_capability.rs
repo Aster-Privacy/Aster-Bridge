@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api_client::{ApiClient, ReportEnvelopeCapability};
 use crate::crypto::inbound::{BOUND_ENVELOPE_VERSION, INBOUND_PQ_HYBRID_MARKER};
+use crate::crypto::lane_key::IDENTITY_KEYED_VERSION;
 use crate::crypto::ratchet::{X3DH_VERSION_KEY_BOUND, X3DH_VERSION_ONE_TIME_BOUND};
 
 pub const MAX_ENVELOPE_MARKER: i16 = INBOUND_PQ_HYBRID_MARKER as i16;
@@ -161,6 +162,22 @@ pub fn reported_capabilities_are_stale(
             != Some(recovery_lane_version)
 }
 
+pub fn known_recovery_lane_version(
+    state: &CapabilityState,
+    user_id: &str,
+    fingerprint: Option<&str>,
+    checked: Option<i16>,
+) -> i16 {
+    let is_same_identity = fingerprint.is_some()
+        && state.last_reported_fingerprint.get(user_id).map(String::as_str) == fingerprint;
+    checked
+        .or_else(|| {
+            let last = state.last_reported_recovery_lane_version.get(user_id).copied();
+            last.filter(|_| is_same_identity)
+        })
+        .unwrap_or(i16::from(IDENTITY_KEYED_VERSION))
+}
+
 pub fn ensure_client_id(state: &mut CapabilityState) -> String {
     if state.client_id.trim().is_empty() {
         state.client_id = uuid::Uuid::new_v4().to_string();
@@ -181,7 +198,7 @@ pub async fn report_if_due(
     user_id: &str,
     identity_public_b64: Option<&str>,
     one_time_keys_readable: bool,
-    recovery_lane_version: i16,
+    checked_recovery_lane_version: Option<i16>,
     data_dir: &Path,
 ) {
     if user_id.trim().is_empty() {
@@ -193,6 +210,8 @@ pub async fn report_if_due(
     let mut state = load_state(&path);
     let now = unix_now();
     let fingerprint = identity_fingerprint(identity_public_b64);
+    let recovery_lane_version =
+        known_recovery_lane_version(&state, user_id, fingerprint.as_deref(), checked_recovery_lane_version);
 
     if !is_report_due_for(&state, user_id, fingerprint.as_deref(), now)
         && !reported_capabilities_are_stale(&state, user_id, recovery_lane_version)
@@ -278,6 +297,25 @@ mod tests {
     fn bridge_reports_the_pq_hybrid_marker() {
         assert_eq!(MAX_ENVELOPE_MARKER, 4);
         assert_eq!(MAX_ENVELOPE_MARKER, INBOUND_PQ_HYBRID_MARKER as i16);
+    }
+
+    #[test]
+    fn the_last_reported_version_stands_while_the_current_one_is_unknown() {
+        let mut state = CapabilityState::default();
+        let known = |state: &CapabilityState, fingerprint, checked| {
+            known_recovery_lane_version(state, "user", fingerprint, checked)
+        };
+        assert_eq!(known(&state, Some("a"), None), 2);
+
+        state.last_reported_recovery_lane_version.insert("user".into(), 3);
+        assert_eq!(known(&state, Some("a"), None), 2);
+
+        state.last_reported_fingerprint.insert("user".into(), "a".into());
+        assert_eq!(known(&state, Some("a"), None), 3);
+        assert_eq!(known(&state, Some("a"), Some(2)), 2);
+        assert_eq!(known(&state, Some("b"), None), 2);
+        assert_eq!(known(&state, None, None), 2);
+        assert_eq!(known(&state, Some("b"), Some(3)), 3);
     }
 
     #[test]

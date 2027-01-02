@@ -128,6 +128,14 @@ impl LaneStorageSecrets {
         })
     }
 
+    pub fn holds_identity_of(&self, candidate: &LaneCandidate) -> bool {
+        self.sources.first().is_some_and(|current| {
+            current.identity_public == candidate.identity_public
+                && jwk_d_bytes(&current.identity_jwk)
+                    .is_ok_and(|secret| secret.as_slice() == candidate.identity_secret_d.as_slice())
+        })
+    }
+
     pub fn pq_secrets<'a>(
         &'a self,
         identity_public: &str,

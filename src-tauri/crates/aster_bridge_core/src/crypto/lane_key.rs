@@ -79,14 +79,33 @@ struct CacheState {
     unopened: HashSet<[u8; 32]>,
 }
 
+#[derive(Clone)]
+enum VaultAnswer {
+    Read(LaneStorageSecrets),
+    Unreadable,
+    Unreachable,
+}
+
 struct VaultReread {
     at: Instant,
-    secrets: Option<LaneStorageSecrets>,
+    digest: Option<[u8; 32]>,
+    answer: VaultAnswer,
 }
 
 impl VaultReread {
+    fn new(digest: Option<[u8; 32]>, answer: VaultAnswer) -> Self {
+        Self {
+            at: Instant::now(),
+            digest,
+            answer,
+        }
+    }
+
     fn is_current(&self) -> bool {
-        let keep = if self.secrets.is_some() { VAULT_REREAD_AFTER } else { VAULT_RETRY_AFTER };
+        let keep = match self.answer {
+            VaultAnswer::Read(_) => VAULT_REREAD_AFTER,
+            VaultAnswer::Unreadable | VaultAnswer::Unreachable => VAULT_RETRY_AFTER,
+        };
         self.at.elapsed() < keep
     }
 }
@@ -159,26 +178,41 @@ impl LaneKeyCache {
         opened
     }
 
-    async fn reread_secrets(
-        &self,
-        client: &ApiClient,
-        access_token: &str,
-        passphrase: &[u8],
-    ) -> Option<LaneStorageSecrets> {
+    async fn reread_vault(&self, client: &ApiClient, access_token: &str, passphrase: &[u8]) -> VaultAnswer {
         let mut reread = self.reread.lock().await;
         if let Some(last) = reread.as_ref().filter(|last| last.is_current()) {
-            return last.secrets.clone();
+            return last.answer.clone();
         }
-        let secrets = fetch_secrets(client, access_token, passphrase).await;
-        *reread = Some(VaultReread { at: Instant::now(), secrets: secrets.clone() });
-        secrets
+        let next = fetch_vault(client, access_token, passphrase, reread.take()).await;
+        let answer = next.answer.clone();
+        *reread = Some(next);
+        answer
     }
 }
 
-async fn fetch_secrets(client: &ApiClient, access_token: &str, passphrase: &[u8]) -> Option<LaneStorageSecrets> {
-    let vault = client.get_vault(access_token).await.ok()??;
+async fn fetch_vault(
+    client: &ApiClient,
+    access_token: &str,
+    passphrase: &[u8],
+    last: Option<VaultReread>,
+) -> VaultReread {
+    let vault = match client.get_vault(access_token).await {
+        Ok(Some(vault)) => vault,
+        Ok(None) => return VaultReread::new(None, VaultAnswer::Unreadable),
+        Err(e) => {
+            tracing::debug!("rereading the vault failed: {}", e);
+            return VaultReread::new(None, VaultAnswer::Unreachable);
+        }
+    };
+    let mut hasher = Sha256::new();
+    hash_part(&mut hasher, vault.encrypted_vault.as_bytes());
+    hash_part(&mut hasher, vault.vault_nonce.as_bytes());
+    let digest = Some(<[u8; 32]>::from(hasher.finalize()));
+    if let Some(last) = last.filter(|last| last.digest == digest) {
+        return VaultReread::new(digest, last.answer);
+    }
     let passphrase = Zeroizing::new(passphrase.to_vec());
-    tokio::task::spawn_blocking(move || {
+    let secrets = tokio::task::spawn_blocking(move || {
         crate::crypto::vault::decrypt_vault_with_iterations(
             &vault.encrypted_vault,
             &vault.vault_nonce,
@@ -189,7 +223,9 @@ async fn fetch_secrets(client: &ApiClient, access_token: &str, passphrase: &[u8]
         .map(|contents| LaneStorageSecrets::from_vault(&contents))
     })
     .await
-    .ok()?
+    .ok()
+    .flatten();
+    VaultReread::new(digest, secrets.map_or(VaultAnswer::Unreadable, VaultAnswer::Read))
 }
 
 fn unix_now() -> u64 {
@@ -257,8 +293,10 @@ async fn open_sealed_row(
     if let Some(secret) = cache.open_sealed(candidate, recovery.address_keys.lane_storage(), row) {
         return Some(secret);
     }
-    let secrets = cache.reread_secrets(client, access_token, passphrase).await?;
-    cache.open_sealed(candidate, &secrets, row)
+    match cache.reread_vault(client, access_token, passphrase).await {
+        VaultAnswer::Read(secrets) => cache.open_sealed(candidate, &secrets, row),
+        VaultAnswer::Unreadable | VaultAnswer::Unreachable => None,
+    }
 }
 
 pub async fn readable_lane_version(
@@ -266,20 +304,23 @@ pub async fn readable_lane_version(
     client: &ApiClient,
     access_token: &str,
     passphrase: &[u8],
-) -> i16 {
-    let lower = i16::from(IDENTITY_KEYED_VERSION);
+) -> Option<i16> {
+    let lower = Some(i16::from(IDENTITY_KEYED_VERSION));
     let Some(candidate) = recovery.address_keys.lane_storage().sealed_row_reader() else {
         return lower;
     };
-    let Some(rows) = list_rows(&recovery.lane_keys, client, access_token, &candidate.identity_public).await else {
-        return lower;
-    };
+    match recovery.lane_keys.reread_vault(client, access_token, passphrase).await {
+        VaultAnswer::Read(current) if current.holds_identity_of(&candidate) => {}
+        VaultAnswer::Read(_) | VaultAnswer::Unreadable => return lower,
+        VaultAnswer::Unreachable => return None,
+    }
+    let rows = list_rows(&recovery.lane_keys, client, access_token, &candidate.identity_public).await?;
     for row in rows.iter().filter(|row| is_vault_keyed(row)) {
         if open_sealed_row(recovery, client, access_token, passphrase, &candidate, row).await.is_none() {
             return lower;
         }
     }
-    i16::from(VAULT_KEYED_VERSION)
+    Some(i16::from(VAULT_KEYED_VERSION))
 }
 
 fn attempt_id(candidate: &LaneCandidate, secrets: &LaneStorageSecrets, row: &OwnLaneKey) -> [u8; 32] {
@@ -718,34 +759,33 @@ mod tests {
         json!({ "record": STANDARD.encode(record), "sealed_private": STANDARD.encode(sealed) })
     }
 
-    async fn server(case: &SealCase, vault: Option<&Value>) -> ApiClient {
+    fn vault_route(vault: Option<&Value>) -> axum::Router {
         use axum::http::StatusCode;
-        use axum::routing::get;
-        use axum::{Json, Router};
 
-        let row = current_row(case);
         let sealed_vault = vault.map(|vault| seal_vault(&full_vault(vault)));
-        let app = Router::new()
-            .route(
-                "/crypto/v1/ratchet/lane-key/own",
-                get(move || {
-                    let row = row.clone();
-                    async move { Json(json!({ "keys": [row] })) }
-                }),
-            )
-            .route(
-                "/crypto/v1/keys/vault",
-                get(move || {
-                    let sealed_vault = sealed_vault.clone();
-                    async move {
-                        let (encrypted_vault, vault_nonce) =
-                            sealed_vault.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-                        Ok::<_, StatusCode>(Json(
-                            json!({ "encrypted_vault": encrypted_vault, "vault_nonce": vault_nonce }),
-                        ))
-                    }
-                }),
-            );
+        axum::Router::new().route(
+            "/crypto/v1/keys/vault",
+            axum::routing::get(move || {
+                let sealed_vault = sealed_vault.clone();
+                async move {
+                    let (encrypted_vault, vault_nonce) = sealed_vault.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+                    Ok::<_, StatusCode>(axum::Json(
+                        json!({ "encrypted_vault": encrypted_vault, "vault_nonce": vault_nonce }),
+                    ))
+                }
+            }),
+        )
+    }
+
+    async fn server(case: &SealCase, vault: Option<&Value>) -> ApiClient {
+        let row = current_row(case);
+        let app = vault_route(vault).route(
+            "/crypto/v1/ratchet/lane-key/own",
+            axum::routing::get(move || {
+                let row = row.clone();
+                async move { axum::Json(json!({ "keys": [row] })) }
+            }),
+        );
         ApiClient::new_with_base_url(&spawn(app).await)
     }
 
@@ -805,7 +845,7 @@ mod tests {
         changed
     }
 
-    async fn reported(vault: &Value, client: &ApiClient) -> i16 {
+    async fn reported(vault: &Value, client: &ApiClient) -> Option<i16> {
         readable_lane_version(&material(vault), client, "stub", PASSPHRASE).await
     }
 
@@ -813,19 +853,78 @@ mod tests {
     async fn the_newer_version_is_reported_only_when_every_own_row_opens() {
         let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
         let other = with_other_pair(&case.vault, Vec::new());
-        let client = server(&case, None).await;
+        let client = server(&case, Some(&case.vault)).await;
 
-        assert_eq!(reported(&case.vault, &client).await, 3);
-        assert_eq!(reported(&expanded_only(&case.vault), &client).await, 3);
-        assert_eq!(reported(&other, &client).await, 2);
-        assert_eq!(reported(&other, &server(&case, Some(&case.vault)).await).await, 3);
+        assert_eq!(reported(&case.vault, &client).await, Some(3));
+        assert_eq!(reported(&expanded_only(&case.vault), &client).await, Some(3));
+        assert_eq!(reported(&other, &client).await, Some(3));
+        assert_eq!(reported(&other, &server(&case, Some(&other)).await).await, Some(2));
+    }
+
+    fn with_other_identity(vault: &Value) -> Value {
+        let secret = p256::SecretKey::from_slice(&[11u8; 32]).unwrap();
+        let point = secret.public_key().to_sec1_point(false);
+        let encode = |bytes: &[u8]| base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+        let mut changed = vault.clone();
+        changed["ratchet_identity_key"] = json!(json!({
+            "kty": "EC",
+            "crv": "P-256",
+            "d": encode(&[11u8; 32]),
+            "x": encode(&point.as_bytes()[1..33]),
+            "y": encode(&point.as_bytes()[33..]),
+        })
+        .to_string());
+        changed["ratchet_identity_public"] = json!(STANDARD.encode(point.as_bytes()));
+        changed["ratchet_previous_keys"] = json!([history_entry(vault)]);
+        changed
+    }
+
+    #[tokio::test]
+    async fn the_lower_version_is_reported_after_the_account_identity_changes() {
+        let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
+        let rotated = server(&case, Some(&with_other_identity(&case.vault))).await;
+        let recovery = material(&case.vault);
+
+        assert_eq!(reported(&case.vault, &rotated).await, Some(2));
+
+        let before = server(&case, Some(&case.vault)).await;
+        assert_eq!(readable_lane_version(&recovery, &before, "stub", PASSPHRASE).await, Some(3));
+        *recovery.lane_keys.reread.lock().await = None;
+        assert_eq!(readable_lane_version(&recovery, &rotated, "stub", PASSPHRASE).await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn no_version_is_given_while_the_server_does_not_answer() {
+        let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
+        let without_vault = server(&case, None).await;
+        let without_rows = ApiClient::new_with_base_url(
+            &spawn(vault_route(Some(&case.vault)).route(
+                "/crypto/v1/ratchet/lane-key/own",
+                axum::routing::get(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+            ))
+            .await,
+        );
+        let offline = ApiClient::new_with_base_url("http://127.0.0.1:1");
+
+        assert_eq!(reported(&case.vault, &without_vault).await, None);
+        assert_eq!(reported(&case.vault, &without_rows).await, None);
+        assert_eq!(reported(&case.vault, &offline).await, None);
+    }
+
+    #[tokio::test]
+    async fn the_lower_version_is_reported_when_the_vault_does_not_open() {
+        let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
+        let client = server(&case, Some(&case.vault)).await;
+        let recovery = material(&case.vault);
+
+        assert_eq!(readable_lane_version(&recovery, &client, "stub", b"another passphrase").await, Some(2));
     }
 
     #[tokio::test]
     async fn the_newer_version_is_reported_only_with_a_valid_secret() {
         let case = seal_cases().into_iter().find(|case| case.candidate.address_form.is_none()).unwrap();
         let empty = ApiClient::new_with_base_url(
-            &spawn(axum::Router::new().route(
+            &spawn(vault_route(Some(&case.vault)).route(
                 "/crypto/v1/ratchet/lane-key/own",
                 axum::routing::get(|| async { axum::Json(json!({ "keys": [] })) }),
             ))
@@ -835,9 +934,8 @@ mod tests {
         without["ratchet_pq_identity_key"] = Value::Null;
         without["ratchet_pq_identity_seed"] = Value::Null;
 
-        assert_eq!(reported(&case.vault, &empty).await, 3);
-        assert_eq!(reported(&damaged(&case.vault), &empty).await, 2);
-        assert_eq!(reported(&without, &empty).await, 2);
-        assert_eq!(reported(&case.vault, &ApiClient::new_with_base_url("http://127.0.0.1:1")).await, 2);
+        assert_eq!(reported(&case.vault, &empty).await, Some(3));
+        assert_eq!(reported(&damaged(&case.vault), &empty).await, Some(2));
+        assert_eq!(reported(&without, &empty).await, Some(2));
     }
 }
