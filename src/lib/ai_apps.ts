@@ -13,7 +13,7 @@ export const ABILITIES: readonly AiAbility[] = ["read", "write", "organize", "at
 const ACTIONS: ReadonlySet<string> = new Set([
   "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
   "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment", "read_contacts",
-  "change_contact", "delete_contact", "read_calendar", "change_event", "trash_event", "read_rules", "change_rule", "delete_rule", "read_aliases",
+  "change_contact", "delete_contact", "read_calendar", "change_event", "trash_event", "change_task", "trash_task", "read_rules", "change_rule", "delete_rule", "read_aliases",
   "change_alias", "delete_alias",
   "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender", "unblock_sender", "unsubscribe", "whats_new",
   "schedule_mail", "list_scheduled", "cancel_scheduled",

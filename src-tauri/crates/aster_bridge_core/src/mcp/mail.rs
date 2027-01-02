@@ -36,7 +36,7 @@ use crate::folders::is_custom_label;
 use crate::ics;
 use crate::list_unsubscribe::UnsubscribeHeaders;
 use crate::message_render::{detect_html, sender_unverified, shown_pictures};
-use crate::sync::poller::is_ratchet_placeholder;
+use crate::sync::poller::{is_ratchet_placeholder, keeps_all_mail, NEWEST_KEPT};
 
 pub(super) const DEFAULT_HITS: usize = 20;
 pub(super) const MAX_HITS: usize = 50;
@@ -65,6 +65,9 @@ const HAS_ATTACHMENT: &str = "(CASE
     ELSE (SELECT NOT shows_every_picture(COALESCE(m.body_text, ''), json_group_array(a.content_id))
         FROM message_attachment a WHERE a.aster_id = m.aster_id) END)";
 const SENT_AT: &str = "COALESCE(julianday(m.date), 0.0)";
+
+pub(super) const HIDES_CODE_MAIL: &str = "\nMail that seems to hold a sign-in code or a password reset is hidden from AI apps. \
+    To show it, the user can turn off \"Hide sign-in codes\" in Aster Bridge.";
 
 pub(super) struct Answer {
     pub text: String,
@@ -271,11 +274,32 @@ pub(super) fn list_folders(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answ
         ));
     } else {
         text.push_str(&label_line(mailbox)?);
+        text.push_str(&left_out(mailbox)?);
     }
     Ok(Answer {
         text,
         items: lines.len(),
     })
+}
+
+fn left_out(mailbox: &Mailbox<'_>) -> Result<String, Stop> {
+    let mut text = String::new();
+    if mailbox.blocks.hides_codes() {
+        text.push_str(HIDES_CODE_MAIL);
+    }
+    if !keeps_all_mail(mailbox.db) {
+        let is_full = mailbox.db.with_conn(|conn| {
+            conn.prepare("SELECT 1 FROM message_cache GROUP BY folder HAVING COUNT(*) >= ?1 LIMIT 1")?
+                .exists([NEWEST_KEPT as i64])
+        })?;
+        if is_full {
+            text.push_str(&format!(
+                "\nAster Bridge keeps only the newest {NEWEST_KEPT} messages of each folder, so older mail isn't \
+                 here. To get it, the user can turn on \"Sync all mail\" in Aster Bridge."
+            ));
+        }
+    }
+    Ok(text)
 }
 
 fn label_line(mailbox: &Mailbox<'_>) -> Result<String, Stop> {
@@ -496,7 +520,7 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
     let (hits, shown) = listed(mailbox, &ids)?;
     if shown == 0 {
         return Ok(Answer {
-            text: "No messages match.".to_string(),
+            text: format!("No messages match.{}", left_out(mailbox)?),
             items: 0,
         });
     }
@@ -506,6 +530,8 @@ pub(super) fn search(mailbox: &Mailbox<'_>, mut args: Args) -> Result<Answer, St
         text.push_str(&format!(
             "\nMore messages match. To see them, repeat the search with cursor \"{cursor}\"."
         ));
+    } else {
+        text.push_str(&left_out(mailbox)?);
     }
     Ok(Answer { text, items: shown })
 }

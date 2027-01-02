@@ -844,7 +844,11 @@ impl Gateway {
     async fn calendar_for(&self, change: &Change, decided: bool) -> Result<Diary, String> {
         let needed = matches!(
             change.action,
-            Action::ReadCalendar | Action::ChangeEvent(_) | Action::TrashEvent
+            Action::ReadCalendar
+                | Action::ChangeEvent(_)
+                | Action::TrashEvent
+                | Action::ChangeTask(_)
+                | Action::TrashTask
         ) || change.with_calendar;
         if !needed || refusal(&change.app, change.action).is_some() {
             return Ok(Diary::default());
@@ -1168,8 +1172,10 @@ fn changes(
                 | Action::DeleteAlias
                 | Action::DeleteFolder
                 | Action::TrashEvent
+                | Action::TrashTask
                 | Action::ChangeContact(_)
                 | Action::ChangeEvent(_)
+                | Action::ChangeTask(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeAlias(_)
                 | Action::CancelScheduled
@@ -1186,6 +1192,7 @@ fn changes(
                 | Action::SaveAttachment
                 | Action::ChangeContact(_)
                 | Action::ChangeEvent(_)
+                | Action::ChangeTask(_)
                 | Action::ChangeRule(_)
                 | Action::ChangeFolder
                 | Action::ChangeLabel
@@ -1561,7 +1568,7 @@ fn offers() -> Vec<Offer> {
             "find_events",
             "Find events",
             "Lists events in the next 30 days, or between two dates. Also finds events by words in the title, \
-             place, notes, or people.",
+             place, notes, or people. For tasks, use find_tasks.",
             fields(
                 json!({
                     "from": {"type": "string", "description": "YYYY-MM-DD"},
@@ -1636,6 +1643,65 @@ fn offers() -> Vec<Offer> {
                     "date": {"type": "string", "description": "As in find_events"},
                 }),
                 &["event_id"],
+            ),
+        ),
+        changes(
+            Action::ReadCalendar,
+            calendar::find_tasks,
+            "find_tasks",
+            "Find tasks",
+            "Lists the user's open calendar tasks, overdue ones first. Also finds tasks by words or dates.",
+            fields(
+                json!({
+                    "query": {"type": "string", "description": "Words to find"},
+                    "from": {"type": "string", "description": "YYYY-MM-DD"},
+                    "to": {"type": "string", "description": "YYYY-MM-DD"},
+                    "include_done": {"type": "boolean", "description": "Finished tasks too"},
+                    "task_id": {"type": "string", "description": "One task in full"},
+                    "calendar": {"type": "string", "description": "Name"},
+                    "limit": {"type": "integer", "description": "50 by default"},
+                    "start": {"type": "integer", "description": "Skip this many"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::ChangeTask(Edit::Adds),
+            calendar::save_task,
+            "save_task",
+            "Save a task",
+            "Adds a task, or changes only the given fields of \"task_id\". Also marks a task as done or not done.",
+            fields(
+                json!({
+                    "task_id": {"type": "string", "description": "From find_tasks"},
+                    "title": {"type": "string", "description": "Title"},
+                    "start": {"type": "string", "description": "YYYY-MM-DDTHH:MM, or YYYY-MM-DD for all day. Needed for a new task"},
+                    "end": {"type": "string", "description": "Like start"},
+                    "time_zone": {"type": "string", "description": "Such as Europe/Berlin"},
+                    "place": {"type": "string", "description": "Place"},
+                    "notes": {"type": "string", "description": "Notes"},
+                    "done": {"type": "boolean", "description": "For a task that exists"},
+                    "date": {"type": "string", "description": "Which date of a repeating task is done"},
+                    "calendar": {"type": "string", "description": "For a new task"},
+                    "repeat": {
+                        "type": "string",
+                        "enum": ["daily", "weekly", "monthly", "yearly"],
+                        "description": "For a new task"
+                    },
+                    "repeat_until": {"type": "string", "description": "YYYY-MM-DD"},
+                }),
+                &[],
+            ),
+        ),
+        changes(
+            Action::TrashTask,
+            calendar::trash_task,
+            "trash_task",
+            "Move a task to the trash",
+            "Moves a task to the trash. A repeating task goes with every date.",
+            fields(
+                json!({"task_id": {"type": "string", "description": "From find_tasks"}}),
+                &["task_id"],
             ),
         ),
         invites(changes(

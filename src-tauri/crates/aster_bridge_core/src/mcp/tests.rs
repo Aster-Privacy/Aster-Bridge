@@ -88,7 +88,7 @@ const UNDOABLE_CHANGES: [Action; 18] = [
     Action::SaveAttachment,
     Action::ChangeContact(Edit::Adds),
     Action::ChangeEvent(Edit::Adds),
-    Action::TrashEvent,
+    Action::ChangeTask(Edit::Adds),
     Action::ChangeRule(RuleEffect::SortsMail),
     Action::ChangeAlias(AliasEffect::Adjusts),
     Action::ChangeFolder,
@@ -181,6 +181,7 @@ fn every_change() -> Vec<Action> {
     let mut list = UNDOABLE_CHANGES.to_vec();
     list.extend(SENDS_TO_KNOWN);
     list.extend(SENDS_TO_ALLOWED);
+    list.extend([Action::TrashEvent, Action::TrashTask]);
     list.push(Action::ChangeRule(RuleEffect::Hides));
     list.push(Action::BlockSender(BlockEffect::Stranger));
     list.extend(RISKY_CHANGES.iter().map(|(a, _)| *a));
@@ -313,10 +314,21 @@ fn a_new_app_starts_with_every_ability() {
 }
 
 #[test]
+fn moving_events_and_tasks_to_the_trash_asks_only_in_ask_first() {
+    for action in [Action::TrashEvent, Action::TrashTask] {
+        let decided = |mode| decide(&all_abilities(mode), action, Pace::Usual);
+        assert_eq!(decided(Mode::ReadOnly), Decision::Refuse(RefuseReason::ReadOnly));
+        assert_eq!(decided(Mode::AskFirst), Decision::Ask(AskReason::Trashes));
+        assert_eq!(decided(Mode::Automatic), Decision::Allow);
+    }
+}
+
+#[test]
 fn replacing_what_was_there_asks_only_in_ask_first() {
     for replace in [
         Action::ChangeContact(Edit::Replaces),
         Action::ChangeEvent(Edit::Replaces),
+        Action::ChangeTask(Edit::Replaces),
         Action::ChangeRule(RuleEffect::Replaces),
         Action::ChangeAlias(AliasEffect::Replaces),
     ] {
@@ -1012,6 +1024,32 @@ fn codes_are_recognized_in_many_languages() {
         "सत्यापन कोड: ४८२९१३",
     ] {
         assert!(blocks::looks_like_code("Hello", text), "{text}");
+    }
+}
+
+#[test]
+fn a_long_email_that_only_mentions_a_code_is_shown() {
+    let filler = "The team wrote about gardens, music, and the weather this month. ".repeat(40);
+    for mention in [
+        "We never ask for your access code or your card.",
+        "Keep the security code of your card private.",
+        "Print the confirmation code at the desk when you arrive.",
+    ] {
+        let body = format!("{filler}{mention} {filler}");
+        assert!(!blocks::looks_like_code("Monthly news", &body), "{mention}");
+        assert!(blocks::looks_like_code("Monthly news", mention), "{mention}");
+    }
+    for given in [
+        "Your security code: 482913",
+        "Your access code is hunter-blue-fox",
+        "Use the verification code below to go on",
+        "Here is the login code you asked for. Type it on the page that is still open: 7KQ2X9",
+        "To choose a new one, reset your password here",
+        "Save your backup codes",
+    ] {
+        let body = format!("{filler}{given} {filler}");
+        assert!(blocks::looks_like_code("Monthly news", &body), "{given}");
+        assert!(blocks::looks_like_code("Your security code", &filler), "{given}");
     }
 }
 

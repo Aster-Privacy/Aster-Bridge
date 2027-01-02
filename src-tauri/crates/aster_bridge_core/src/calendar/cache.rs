@@ -771,6 +771,15 @@ impl CalendarCache {
         self.index.get(calendar_id)?.groups.get(href)
     }
 
+    pub fn task_rows(&self, calendar_id: &Uuid) -> Vec<CachedRow> {
+        self.rows
+            .values()
+            .filter(|row| row.calendar_id == *calendar_id)
+            .filter(|row| row.entry().is_some_and(|entry| entry.is_task && !entry.trashed))
+            .cloned()
+            .collect()
+    }
+
     pub fn uid_reserved(&self, calendar_id: &Uuid, uid: &str) -> bool {
         self.index
             .get(calendar_id)

@@ -112,6 +112,13 @@ pub struct Revision {
     pub after: Option<BlobMap>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TaskWrite {
+    Add { id: Uuid, blob: BlobMap },
+    Change { id: Uuid, version: i64, blob: BlobMap },
+    Trash { id: Uuid, version: i64 },
+}
+
 struct Pending {
     op: BatchOp,
     row: Option<CachedRow>,
@@ -734,6 +741,111 @@ impl CalendarStore {
         Ok((out, lost_some))
     }
 
+    pub async fn open_tasks(
+        &self,
+        ring: &Arc<CalendarKeyring>,
+        calendar_id: Uuid,
+    ) -> Result<(Vec<OpenedResource>, bool), StoreError> {
+        let tasks: Vec<SealedResource> = self
+            .sync
+            .cache
+            .read()
+            .await
+            .task_rows(&calendar_id)
+            .into_iter()
+            .map(|row| SealedResource {
+                href: row.id.to_string(),
+                etag: row.version.to_string(),
+                uid_override: None,
+                rows: vec![row],
+            })
+            .collect();
+        if tasks.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+        let busy = || StoreError::Retry {
+            retry_after: Some(UNREADABLE_RETRY_SECS),
+        };
+        let ring = ring.clone();
+        let lane = match_lanes().clone().acquire_owned().await.map_err(|_| busy())?;
+        tokio::task::spawn_blocking(move || {
+            let _lane = lane;
+            open_chunk(&ring, tasks)
+        })
+        .await
+        .map_err(|_| busy())
+    }
+
+    async fn plan_tasks(
+        &self,
+        ring: &CalendarKeyring,
+        calendar_id: Uuid,
+        writes: &[TaskWrite],
+    ) -> Result<Vec<Pending>, StoreError> {
+        let now = now_ms();
+        let stamp = trash_stamp();
+        let cache = self.sync.cache.read().await;
+        let current = |id: &Uuid, version: i64| {
+            let row = cache.row(id).filter(|row| row.calendar_id == calendar_id).ok_or(StoreError::NotFound)?;
+            let is_same = row.version == version && row.entry().is_some_and(|entry| entry.is_task && !entry.trashed);
+            if !is_same {
+                return Err(StoreError::Precondition);
+            }
+            let blob = row.open(ring).map_err(|_| StoreError::Retry {
+                retry_after: Some(UNREADABLE_RETRY_SECS),
+            })?;
+            Ok((row, blob))
+        };
+        writes
+            .iter()
+            .map(|write| match write {
+                TaskWrite::Add { id, blob } => {
+                    let mut blob = SecretBlob::new(blob.clone());
+                    stamp_revision(&mut blob, now, 0);
+                    Self::create_op_as(ring, calendar_id, *id, &blob)
+                }
+                TaskWrite::Change { id, version, blob } => {
+                    let (row, before) = current(id, *version)?;
+                    let mut blob = SecretBlob::new(blob.clone());
+                    stamp_revision(&mut blob, now, blob_revision(&before));
+                    Self::update_op(ring, row, &blob)
+                }
+                TaskWrite::Trash { id, version } => {
+                    let (row, before) = current(id, *version)?;
+                    Self::trash_op(ring, row, &before, &stamp, now)
+                }
+            })
+            .collect()
+    }
+
+    pub async fn write_tasks(&self, calendar_id: Uuid, writes: &[TaskWrite]) -> Result<(), StoreError> {
+        let mut ring = self.ready().await?;
+        if !self.sync.cache.read().await.calendar(&calendar_id).is_some_and(|c| c.readable) {
+            return Err(StoreError::NotFound);
+        }
+        if !ring.can_write() {
+            return Err(StoreError::NoWriteKey);
+        }
+        let lock = self.lock_for(calendar_id);
+        let _guard = lock.lock().await;
+        self.refresh(&ring).await?;
+        ring = self.floored(ring).await?;
+        let pending = self.plan_tasks(&ring, calendar_id, writes).await?;
+        let ops: Vec<BatchOp> = pending.iter().map(|p| p.op.clone()).collect();
+        match self.send(&ops).await {
+            Ok(results) => {
+                tracing::debug!(kind = "calendar_tasks", operations = ops.len(), "calendar tasks written");
+                self.write_through(&ring, pending, results).await;
+                Ok(())
+            }
+            Err(StoreError::Conflict) => {
+                self.resync(&ring).await;
+                Err(StoreError::Precondition)
+            }
+            Err(error) => Err(self.not_confirmed(error).await),
+        }
+    }
+
     pub async fn changes(&self, calendar_id: Uuid, token: Option<&str>, limit: Option<usize>) -> Result<SyncChanges, StoreError> {
         let limit = limit.map(|limit| limit.max(1));
         let cache = self.sync.cache.read().await;
@@ -863,7 +975,10 @@ impl CalendarStore {
     }
 
     fn create_op(ring: &CalendarKeyring, calendar_id: Uuid, blob: &BlobMap) -> Result<Pending, StoreError> {
-        let id = Uuid::new_v4();
+        Self::create_op_as(ring, calendar_id, Uuid::new_v4(), blob)
+    }
+
+    fn create_op_as(ring: &CalendarKeyring, calendar_id: Uuid, id: Uuid, blob: &BlobMap) -> Result<Pending, StoreError> {
         let sealed = seal(ring, blob, &Binding::event(calendar_id, id), None)?;
         let row = CachedRow {
             id,

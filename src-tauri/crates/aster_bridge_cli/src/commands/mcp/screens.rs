@@ -68,7 +68,7 @@ pub fn mode_name(mode: Mode) -> &'static str {
 pub fn mode_line(mode: Mode) -> &'static str {
     match mode {
         Mode::ReadOnly => "Finds and reads mail, and never changes anything.",
-        Mode::AskFirst => "Asks you before it sends mail or makes a change that's hard to undo.",
+        Mode::AskFirst => "Asks you before it sends mail, moves an event or task to the trash, or makes a change that's hard to undo.",
         Mode::Automatic => "Sends to people you know on its own, and asks about anyone new.",
     }
 }
@@ -375,6 +375,10 @@ fn action_name(event: &Value) -> &'static str {
         "change_event" => "Change an event",
         "trash_event" if happened => "Moved an event to trash",
         "trash_event" => "Move an event to trash",
+        "change_task" if happened => "Changed a task",
+        "change_task" => "Change a task",
+        "trash_task" if happened => "Moved a task to trash",
+        "trash_task" => "Move a task to trash",
         "read_rules" => "Read your mail rules",
         "change_rule" if happened => "Changed a mail rule",
         "change_rule" => "Change a mail rule",
@@ -780,11 +784,11 @@ mod tests {
     use crate::cli::{ColorChoice, ThemeChoice};
     use serde_json::json;
 
-    const ACTIONS: [&str; 40] = [
+    const ACTIONS: [&str; 42] = [
         "list_folders", "search_mail", "read_message", "read_conversation", "save_draft", "send_mail", "move_mail",
         "label_mail", "mark_mail", "trash_mail", "delete_forever", "read_attachment", "save_attachment",
         "read_contacts", "change_contact", "delete_contact", "delete_rule", "read_calendar", "change_event",
-        "trash_event", "read_rules", "change_rule", "read_aliases", "change_alias", "delete_alias",
+        "trash_event", "change_task", "trash_task", "read_rules", "change_rule", "read_aliases", "change_alias", "delete_alias",
         "change_folder", "delete_folder", "change_label", "report_spam", "not_spam", "block_sender",
         "unblock_sender", "unsubscribe",
         "whats_new",

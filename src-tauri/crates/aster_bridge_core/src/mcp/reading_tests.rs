@@ -28,6 +28,7 @@ use super::activity::{self, Outcome};
 use super::apps;
 use super::blocks::{self, Target};
 use super::gateway::{Gateway, Reply, SignedIn};
+use super::mail::HIDES_CODE_MAIL;
 use super::policy::{Ability, Access, Mode};
 use crate::auth::session::Session;
 use crate::calendar::codec_ics::IcsCodec;
@@ -392,6 +393,31 @@ async fn pages_cover_every_visible_message_once() {
     assert_eq!(seen, expected);
 }
 
+fn nothing_found() -> String {
+    format!("No messages match.{HIDES_CODE_MAIL}")
+}
+
+#[tokio::test]
+async fn the_sign_in_code_note_is_the_same_with_and_without_hidden_mail() {
+    let desk = desk();
+    blocks::set_hides_codes(&desk.db, true).unwrap();
+    desk.put(LETTER);
+    let without = desk.ok("search_mail", json!({"text": "verification"})).await;
+    desk.put(Letter {
+        id: "code-1",
+        subject: "Your verification code",
+        body: "Your verification code is 481293",
+        ..LETTER
+    });
+    let with = desk.ok("search_mail", json!({"text": "verification"})).await;
+    assert_eq!(without, nothing_found());
+    assert_eq!(with, without);
+
+    blocks::set_hides_codes(&desk.db, false).unwrap();
+    let shown = desk.ok("search_mail", json!({"text": "verification"})).await;
+    assert!(shown.contains("code-1") && !shown.contains(HIDES_CODE_MAIL), "{shown}");
+}
+
 #[tokio::test]
 async fn blocked_mail_leaves_no_hint_anywhere() {
     let desk = desk();
@@ -411,6 +437,7 @@ async fn blocked_mail_leaves_no_hint_anywhere() {
         .ok("read_conversation", json!({"message_id": "m1"}))
         .await;
     let folders = desk.ok("list_folders", json!({})).await;
+    let search = search.replace(HIDES_CODE_MAIL, "");
     for text in [&search, &talk] {
         for hint in [
             "secret-1",
@@ -497,7 +524,7 @@ async fn assert_quote_is_hidden(desk: &Desk) {
         assert!(!text.contains("diagnosis") && !text.contains("clinic"), "{text}");
     }
     for text in ["diagnosis", "clinic"] {
-        assert_eq!(desk.ok("search_mail", json!({"text": text})).await, "No messages match.", "{text}");
+        assert_eq!(desk.ok("search_mail", json!({"text": text})).await, nothing_found(), "{text}");
     }
 }
 
@@ -586,7 +613,7 @@ async fn a_search_does_not_reveal_a_hidden_quote() {
     desk.block_sender("clinic.test");
     for text in ["diagnosis", "clinic", "lunch diagnosis"] {
         let found = desk.ok("search_mail", json!({"text": text})).await;
-        assert_eq!(found, "No messages match.", "{text}");
+        assert_eq!(found, nothing_found(), "{text}");
     }
     let found = desk
         .ok("search_mail", json!({"text": "lunch", "from": "rosa", "subject": "friday"}))
@@ -607,7 +634,7 @@ async fn a_disguised_sign_in_code_is_hidden_too() {
         json!({"is_html": true}),
     );
     let text = desk.ok("search_mail", json!({})).await;
-    assert_eq!(text, "No messages match.");
+    assert_eq!(text, nothing_found());
     desk.refused("read_message", json!({"message_id": "m1"})).await;
 }
 
@@ -978,6 +1005,9 @@ async fn every_tool_describes_itself() {
             "find_free_time",
             "save_event",
             "trash_event",
+            "find_tasks",
+            "save_task",
+            "trash_task",
             "respond_to_invitation",
             "send_invitation",
             "cancel_invitation",
