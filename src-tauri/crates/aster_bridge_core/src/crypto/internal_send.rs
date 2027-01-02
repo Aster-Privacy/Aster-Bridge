@@ -2704,6 +2704,42 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn files_below_version_three_ask_once_after_a_signed_bundle() {
+        use crate::crypto::recipient_trust::tests::owner;
+        use crate::crypto::recipient_trust::{accept_recipient_key, pin_id, KeyAcceptance, ROOT_EVIDENCE_SIGNED_BUNDLE};
+
+        let account = owner("account");
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &account);
+        let address = "amy@astermail.org";
+        let key = Some(account.public_key.as_str());
+        let first = evaluate_recipient(address, Some(&keys.bundle), key, None).pin.unwrap();
+        let older = RecipientPin {
+            owner_fingerprint: String::new(),
+            root_evidence: 1,
+            ..first
+        };
+        let sent = evaluate_recipient(address, Some(&keys.bundle), key, Some(&older));
+        let route = sent.outcome.unwrap();
+        let raised = sent.pin.unwrap();
+        assert_eq!(raised.root_evidence, ROOT_EVIDENCE_SIGNED_BUNDLE);
+        assert!(matches!(&route, SendRoute::Ratchet(target) if target.x3dh_version() < X3DH_VERSION_KEY_BOUND));
+        let check = |pin: &RecipientPin| names_files_in_body(address, &route, account_key_standing(Some(pin), key), key);
+        assert!(matches!(check(&raised), Err(BridgeError::RecipientKey(_))));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        db.recipient_pin_put(&pin_id("a", address), &raised).unwrap();
+        let shown = key_fingerprint(key).unwrap();
+        assert!(matches!(
+            accept_recipient_key(&db, "a", address, key, &shown),
+            Ok(KeyAcceptance::Accepted { .. })
+        ));
+        let accepted = db.recipient_pin_get(&pin_id("a", address)).unwrap().unwrap();
+        assert!(!check(&accepted).unwrap());
+    }
+
+    #[test]
     fn the_request_size_counts_everything_but_the_replaced_body() {
         let payload = json!({ "to": ["a@astermail.org"], "body": "x".repeat(5000), "body_html": "y".repeat(7000) });
         assert_eq!(json_bytes(&payload), serde_json::to_string(&payload).unwrap().len());
