@@ -29,6 +29,7 @@ use sha2::{Digest, Sha256};
 
 use crate::api_client::{ApiClient, ReportEnvelopeCapability};
 use crate::crypto::inbound::{BOUND_ENVELOPE_VERSION, INBOUND_PQ_HYBRID_MARKER};
+use crate::crypto::lane_key::IDENTITY_KEYED_VERSION;
 use crate::crypto::ratchet::{X3DH_VERSION_KEY_BOUND, X3DH_VERSION_ONE_TIME_BOUND};
 
 pub const MAX_ENVELOPE_MARKER: i16 = INBOUND_PQ_HYBRID_MARKER as i16;
@@ -62,6 +63,8 @@ pub struct CapabilityState {
     pub last_reported_x3dh_max_version: HashMap<String, i16>,
     #[serde(default)]
     pub last_reported_stored_field_version: HashMap<String, i16>,
+    #[serde(default)]
+    pub last_reported_recovery_lane_version: HashMap<String, i16>,
 }
 
 pub fn reported_x3dh_max_version(one_time_keys_readable: bool) -> i16 {
@@ -143,7 +146,11 @@ pub fn is_report_due_for(
     }
 }
 
-pub fn reported_capabilities_are_stale(state: &CapabilityState, user_id: &str) -> bool {
+pub fn reported_capabilities_are_stale(
+    state: &CapabilityState,
+    user_id: &str,
+    recovery_lane_version: i16,
+) -> bool {
     state.last_reported_pgp_external_version.get(user_id).copied() != Some(PGP_EXTERNAL_VERSION)
         || state.last_reported_bound_envelope_version.get(user_id).copied()
             != Some(BOUND_ENVELOPE_VERSION)
@@ -151,6 +158,24 @@ pub fn reported_capabilities_are_stale(state: &CapabilityState, user_id: &str) -
             != Some(ADDRESS_IDENTITY_VERSION)
         || state.last_reported_stored_field_version.get(user_id).copied()
             != Some(STORED_FIELD_VERSION)
+        || state.last_reported_recovery_lane_version.get(user_id).copied()
+            != Some(recovery_lane_version)
+}
+
+pub fn known_recovery_lane_version(
+    state: &CapabilityState,
+    user_id: &str,
+    fingerprint: Option<&str>,
+    checked: Option<i16>,
+) -> i16 {
+    let is_same_identity = fingerprint.is_some()
+        && state.last_reported_fingerprint.get(user_id).map(String::as_str) == fingerprint;
+    checked
+        .or_else(|| {
+            let last = state.last_reported_recovery_lane_version.get(user_id).copied();
+            last.filter(|_| is_same_identity)
+        })
+        .unwrap_or(i16::from(IDENTITY_KEYED_VERSION))
 }
 
 pub fn ensure_client_id(state: &mut CapabilityState) -> String {
@@ -173,6 +198,7 @@ pub async fn report_if_due(
     user_id: &str,
     identity_public_b64: Option<&str>,
     one_time_keys_readable: bool,
+    checked_recovery_lane_version: Option<i16>,
     data_dir: &Path,
 ) {
     if user_id.trim().is_empty() {
@@ -184,9 +210,11 @@ pub async fn report_if_due(
     let mut state = load_state(&path);
     let now = unix_now();
     let fingerprint = identity_fingerprint(identity_public_b64);
+    let recovery_lane_version =
+        known_recovery_lane_version(&state, user_id, fingerprint.as_deref(), checked_recovery_lane_version);
 
     if !is_report_due_for(&state, user_id, fingerprint.as_deref(), now)
-        && !reported_capabilities_are_stale(&state, user_id)
+        && !reported_capabilities_are_stale(&state, user_id, recovery_lane_version)
         && !reported_x3dh_version_is_stale(&state, user_id, x3dh_max_version)
     {
         return;
@@ -203,6 +231,7 @@ pub async fn report_if_due(
         bound_envelope_version: BOUND_ENVELOPE_VERSION,
         address_identity_version: ADDRESS_IDENTITY_VERSION,
         stored_field_version: STORED_FIELD_VERSION,
+        recovery_lane_version,
     };
 
     match client.report_envelope_capability(access_token, &body).await {
@@ -223,6 +252,9 @@ pub async fn report_if_due(
             state
                 .last_reported_stored_field_version
                 .insert(user_id.to_string(), STORED_FIELD_VERSION);
+            state
+                .last_reported_recovery_lane_version
+                .insert(user_id.to_string(), recovery_lane_version);
             match fingerprint.as_deref() {
                 Some(current) => {
                     state
@@ -268,6 +300,25 @@ mod tests {
     }
 
     #[test]
+    fn the_last_reported_version_stands_while_the_current_one_is_unknown() {
+        let mut state = CapabilityState::default();
+        let known = |state: &CapabilityState, fingerprint, checked| {
+            known_recovery_lane_version(state, "user", fingerprint, checked)
+        };
+        assert_eq!(known(&state, Some("a"), None), 2);
+
+        state.last_reported_recovery_lane_version.insert("user".into(), 3);
+        assert_eq!(known(&state, Some("a"), None), 2);
+
+        state.last_reported_fingerprint.insert("user".into(), "a".into());
+        assert_eq!(known(&state, Some("a"), None), 3);
+        assert_eq!(known(&state, Some("a"), Some(2)), 2);
+        assert_eq!(known(&state, Some("b"), None), 2);
+        assert_eq!(known(&state, None, None), 2);
+        assert_eq!(known(&state, Some("b"), Some(3)), 3);
+    }
+
+    #[test]
     fn bridge_reports_key_bound_key_agreement() {
         let body = ReportEnvelopeCapability {
             client_id: "client",
@@ -279,6 +330,7 @@ mod tests {
             bound_envelope_version: BOUND_ENVELOPE_VERSION,
             address_identity_version: ADDRESS_IDENTITY_VERSION,
             stored_field_version: STORED_FIELD_VERSION,
+            recovery_lane_version: 3,
         };
         let value = serde_json::to_value(&body).unwrap();
 
@@ -287,6 +339,7 @@ mod tests {
         assert_eq!(value["bound_envelope_version"], 2);
         assert_eq!(value["address_identity_version"], 1);
         assert_eq!(value["stored_field_version"], 1);
+        assert_eq!(value["recovery_lane_version"], 3);
     }
 
     #[test]
@@ -305,6 +358,7 @@ mod tests {
             bound_envelope_version: BOUND_ENVELOPE_VERSION,
             address_identity_version: ADDRESS_IDENTITY_VERSION,
             stored_field_version: STORED_FIELD_VERSION,
+            recovery_lane_version: 3,
         };
         assert_eq!(serde_json::to_value(&body).unwrap()["x3dh_max_version"], 4);
     }
@@ -344,12 +398,15 @@ mod tests {
         state
             .last_reported_stored_field_version
             .insert("user".to_string(), STORED_FIELD_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        state
+            .last_reported_recovery_lane_version
+            .insert("user".to_string(), 3);
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_bound_envelope_version
             .insert("user".to_string(), BOUND_ENVELOPE_VERSION);
-        assert!(!reported_capabilities_are_stale(&state, "user"));
+        assert!(!reported_capabilities_are_stale(&state, "user", 3));
     }
 
     #[test]
@@ -357,27 +414,33 @@ mod tests {
         let mut state = CapabilityState::default();
         state.last_reported_at.insert("user".to_string(), 1_000_000);
         assert!(!is_report_due_for(&state, "user", None, 1_000_000 + 60));
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_pgp_external_version
             .insert("user".to_string(), PGP_EXTERNAL_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_bound_envelope_version
             .insert("user".to_string(), BOUND_ENVELOPE_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_address_identity_version
             .insert("user".to_string(), ADDRESS_IDENTITY_VERSION);
-        assert!(reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
 
         state
             .last_reported_stored_field_version
             .insert("user".to_string(), STORED_FIELD_VERSION);
-        assert!(!reported_capabilities_are_stale(&state, "user"));
+        assert!(reported_capabilities_are_stale(&state, "user", 3));
+
+        state
+            .last_reported_recovery_lane_version
+            .insert("user".to_string(), 3);
+        assert!(!reported_capabilities_are_stale(&state, "user", 3));
+        assert!(reported_capabilities_are_stale(&state, "user", 2));
     }
 
     #[test]

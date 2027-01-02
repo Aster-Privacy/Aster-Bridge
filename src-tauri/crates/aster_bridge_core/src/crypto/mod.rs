@@ -37,6 +37,7 @@ pub mod inbound;
 pub mod internal_send;
 pub mod key_commitment;
 pub mod lane_key;
+pub mod lane_storage;
 pub mod lane_replay;
 pub mod own_address;
 pub mod mail_legacy_retirement;

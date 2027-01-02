@@ -224,6 +224,7 @@ fn material(owner: &Party) -> RecoveryMaterial {
         identity_public: owner.public.clone(),
         pq_decap_key: None,
         pq_identity_public: String::new(),
+        address_form: None,
     }];
     recovery
 }

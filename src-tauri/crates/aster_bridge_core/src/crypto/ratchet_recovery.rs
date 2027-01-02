@@ -91,6 +91,7 @@ pub struct LaneCandidate {
     pub identity_public: String,
     pub pq_decap_key: Option<Vec<u8>>,
     pub pq_identity_public: String,
+    pub address_form: Option<String>,
 }
 
 #[derive(Clone, Default)]
@@ -293,6 +294,7 @@ fn push_lane_candidate(
         identity_public: public.to_string(),
         pq_decap_key: decode_pq_decap_key(pq_expanded, pq_seed),
         pq_identity_public: pq_public.unwrap_or("").to_string(),
+        address_form: None,
     });
 }
 
@@ -1028,6 +1030,7 @@ mod tests {
             identity_public: entry["recipient_identity_public"].as_str().unwrap().to_string(),
             pq_decap_key: decode_pq_decap_key(pq_secret, pq_seed),
             pq_identity_public: entry["recipient_pq_identity_public"].as_str().unwrap_or("").to_string(),
+            address_form: None,
         }
     }
 
@@ -1055,6 +1058,7 @@ mod tests {
             identity_public: id.public_b64.clone(),
             pq_decap_key: None,
             pq_identity_public: String::new(),
+            address_form: None,
         }
     }
 

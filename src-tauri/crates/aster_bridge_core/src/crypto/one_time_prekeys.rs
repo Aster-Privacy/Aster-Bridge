@@ -66,7 +66,6 @@ impl PrekeySealKind {
 #[derive(Clone, Default)]
 pub struct PrekeySeal {
     key: Option<Zeroizing<Vec<u8>>>,
-    vault_key: Option<Zeroizing<Vec<u8>>>,
 }
 
 impl PrekeySeal {
@@ -84,11 +83,7 @@ impl PrekeySeal {
                     .ok()
                     .map(Zeroizing::new)
             });
-        Self { key, vault_key }
-    }
-
-    pub fn vault_key(&self) -> Option<&[u8]> {
-        self.vault_key.as_ref().map(|key| key.as_slice())
+        Self { key }
     }
 
     pub fn has_key(&self) -> bool {

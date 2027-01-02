@@ -206,6 +206,11 @@ async fn refresh(
     .map_err(BridgeError::Crypto)?;
     state.vault_sha = Some(sha);
 
+    let lane_keys = session.read().await.ratchet_recovery.lane_keys.clone();
+    lane_keys
+        .note_vault(material.ratchet_recovery.address_keys.lane_storage())
+        .await;
+
     let mut s = session.write().await;
     let updated = apply_storage_keys(
         &mut s,
