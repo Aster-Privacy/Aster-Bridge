@@ -2984,6 +2984,8 @@ X1OEWHpsCOAO
             RecipientPin {
                 flagged: false,
                 signature_level: 0,
+                owner_origin: OWNER_ORIGIN_USER_CONFIRMED,
+                owner_saved_at: accepted.owner_saved_at,
                 ..pin.clone()
             }
         );
@@ -2996,6 +2998,60 @@ X1OEWHpsCOAO
         let mut unsigned_version = signed_v3_bundle(&alice, 2, 9);
         unsigned_version.x3dh_max_version = Some(1);
         assert!(ratchet(evaluate_recipient(BOB, Some(&unsigned_version), Some(&alice.public_key), Some(&accepted))).transcript_bound);
+    }
+
+    #[test]
+    fn a_held_account_key_is_the_one_shown_for_acceptance() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let alice = owner("alice");
+        let id = pin_id("account", BOB);
+        let account_key = key_fingerprint(Some(&alice.public_key)).unwrap();
+        let pending = "ab".repeat(32);
+        for (origin, shown) in [
+            (OWNER_ORIGIN_USER_CONFIRMED, normalize_fingerprint(&pending)),
+            (OWNER_ORIGIN_CONTRADICTED, normalize_fingerprint(&account_key)),
+        ] {
+            let pin = RecipientPin {
+                owner_fingerprint: account_key.clone(),
+                identity_fingerprint: "cd".repeat(32),
+                pending_identity: pending.clone(),
+                owner_origin: origin,
+                ..RecipientPin::default()
+            };
+            db.recipient_pin_put(&id, &pin).unwrap();
+            let KeyToConfirm::Fingerprint(offered) =
+                recipient_key_to_confirm(&db, "account", BOB, Some(&alice.public_key)).unwrap()
+            else {
+                panic!("no key offered");
+            };
+            assert_eq!(normalize_fingerprint(&offered), shown);
+        }
+    }
+
+    #[test]
+    fn only_the_saved_identity_can_speak_for_its_account_key() {
+        let identity = STANDARD.encode([4u8; 65]);
+        let other_identity = STANDARD.encode([5u8; 65]);
+        let pin = RecipientPin {
+            owner_fingerprint: "aa".repeat(20),
+            identity_fingerprint: key_fingerprint_hex(&identity).unwrap(),
+            owner_saved_at: 1_000,
+            ..RecipientPin::default()
+        };
+        let claimed = "bb".repeat(20);
+        assert!(names_another_account_key(&pin, &identity, &claimed));
+        assert!(!names_another_account_key(&pin, &other_identity, &claimed));
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        db.recipient_pin_put(&pin_id("account", BOB), &pin).unwrap();
+        let saved = pin.owner_fingerprint.clone();
+        let (sent_at, now) = (100_000, 100_000);
+        assert!(!note_other_account_key(&db, "account", BOB, &other_identity, &claimed, sent_at, now).unwrap());
+        assert!(!note_same_account_key(&db, "account", BOB, &other_identity, &saved).unwrap());
+        assert!(note_same_account_key(&db, "account", BOB, &identity, &saved).unwrap());
+        assert!(note_other_account_key(&db, "account", BOB, &identity, &claimed, sent_at, now).unwrap());
     }
 
     #[test]

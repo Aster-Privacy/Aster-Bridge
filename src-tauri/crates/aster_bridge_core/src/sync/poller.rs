@@ -9554,6 +9554,7 @@ mod tests {
             NeverOpensWithPq,
             Opens,
             OpensWithHeldKey,
+            OpensWithHeldKeyOnly,
             SavedKeysUnavailable,
         }
 
@@ -9568,6 +9569,7 @@ mod tests {
             (Case::NeverOpensWithPq, [1, 1]),
             (Case::Opens, [1, 0]),
             (Case::OpensWithHeldKey, [0, 0]),
+            (Case::OpensWithHeldKeyOnly, [0, 0]),
             (Case::SavedKeysUnavailable, [0, 0]),
         ] {
             let account = format!("check-{case:?}@astermail.org").to_lowercase();
@@ -9603,15 +9605,16 @@ mod tests {
                 vec![(account.clone(), crate::crypto::internal_send::recipient_entry(&message))],
             );
             let ratchet_obj: serde_json::Value = serde_json::from_str(&envelope).unwrap();
-            let seal_key = (case != Case::SavedKeysUnavailable).then_some(PREKEY_SEAL_TEST_KEY);
-            let recovery = prekey_seal_recovery(seal_key, false);
+            let has_saved_keys = !matches!(case, Case::SavedKeysUnavailable | Case::OpensWithHeldKeyOnly);
+            let recovery = prekey_seal_recovery(has_saved_keys.then_some(PREKEY_SEAL_TEST_KEY), false);
             let (client, counts) = counted_key_server(
                 seal_under_vault_key("ec", 51, one_time.to_bytes().as_slice()),
                 seal_under_vault_key("pq", 61, &[6u8; 64]),
             )
             .await;
-            if case == Case::OpensWithHeldKey {
-                let held = load_one_time_secret(&client, "tok", &account, &recovery.prekey_seal, &[], 51).await;
+            if matches!(case, Case::OpensWithHeldKey | Case::OpensWithHeldKeyOnly) {
+                let loading = prekey_seal_recovery(Some(PREKEY_SEAL_TEST_KEY), false);
+                let held = load_one_time_secret(&client, "tok", &account, &loading.prekey_seal, &[], 51).await;
                 assert!(held.is_some());
                 counts[0].store(0, Ordering::SeqCst);
             }
@@ -9652,7 +9655,7 @@ mod tests {
                 assert_eq!([0, 1].map(|slot| counts[slot].load(Ordering::SeqCst)), requests, "{case:?} retry {retry}");
                 forget_held_secrets_for_tests(&account);
             }
-            assert_eq!(noted, matches!(case, Case::Opens | Case::OpensWithHeldKey), "{case:?}");
+            assert_eq!(noted, matches!(case, Case::Opens | Case::OpensWithHeldKey | Case::OpensWithHeldKeyOnly), "{case:?}");
         }
     }
 
