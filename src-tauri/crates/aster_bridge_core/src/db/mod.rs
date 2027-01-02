@@ -972,7 +972,7 @@ fn read_pin_row(
                 pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
                 hosted, address_rooted, signature_level, x3dh_floor,
                 root_evidence, unverified_notice, opk_seen, opk_grace_at,
-                retired_fingerprints, pending_identity, first_account_key
+                retired_fingerprints, pending_identity, first_account_key, key_from_reply
          FROM recipient_key_pin WHERE pin_id = ?1",
         [pin_id],
         |r| {
@@ -1001,6 +1001,7 @@ fn read_pin_row(
                     .collect(),
                 pending_identity: r.get(17)?,
                 first_account_key: r.get(18)?,
+                key_from_reply: r.get::<_, i64>(19)? != 0,
             })
         },
     )
@@ -1018,8 +1019,9 @@ fn write_pin_row(
             (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
              pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
              address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
-             opk_seen, opk_grace_at, retired_fingerprints, pending_identity, first_account_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             opk_seen, opk_grace_at, retired_fingerprints, pending_identity, first_account_key,
+             key_from_reply)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
          ON CONFLICT(pin_id) DO UPDATE SET
             identity_fingerprint = excluded.identity_fingerprint,
             owner_fingerprint = excluded.owner_fingerprint,
@@ -1040,7 +1042,8 @@ fn write_pin_row(
             opk_grace_at = excluded.opk_grace_at,
             retired_fingerprints = excluded.retired_fingerprints,
             pending_identity = excluded.pending_identity,
-            first_account_key = excluded.first_account_key",
+            first_account_key = excluded.first_account_key,
+            key_from_reply = excluded.key_from_reply",
         rusqlite::params![
             pin_id,
             pin.identity_fingerprint,
@@ -1062,7 +1065,8 @@ fn write_pin_row(
             pin.opk_grace_at,
             pin.retired_fingerprints.join(","),
             pin.pending_identity,
-            pin.first_account_key
+            pin.first_account_key,
+            pin.key_from_reply as i64
         ],
     )?;
     Ok(())
@@ -1578,6 +1582,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE recipient_key_pin ADD COLUMN first_account_key TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN key_from_reply INTEGER NOT NULL DEFAULT 0",
             [],
         );
 
@@ -3137,6 +3145,17 @@ impl Database {
             upsert_cached_message_on(
                 conn, aster_id, folder, subject, sender, recipients, date, size, body_text, raw_headers,
             )
+        })
+    }
+
+    pub fn received_senders_at_domain(&self, domain: &str) -> Result<Vec<String>, String> {
+        self.with_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT DISTINCT sender FROM message_cache
+                 WHERE folder NOT IN ('sent', 'drafts') AND instr(lower(sender), '@' || lower(?1)) > 0",
+            )?;
+            let senders = stmt.query_map([domain], |row| row.get(0))?.collect();
+            senders
         })
     }
 
@@ -9433,6 +9452,7 @@ mod db_tests {
             root_evidence: 0,
             unverified_notice: 0,
             first_account_key: "account".to_string(),
+            key_from_reply: true,
             opk_seen: false,
             opk_grace_at: 0,
             retired_fingerprints: Vec::new(),
