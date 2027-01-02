@@ -80,6 +80,53 @@ pub struct RecipientPin {
     pub opk_grace_at: i64,
     pub retired_fingerprints: Vec<String>,
     pub pending_identity: String,
+    pub first_account_key: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AccountKeyStanding {
+    FirstUse,
+    Known,
+    Unconfirmed,
+}
+
+pub fn account_key_standing(existing: Option<&RecipientPin>, owner_public_key: Option<&str>) -> AccountKeyStanding {
+    let Some(pin) = existing.filter(|pin| holds_recipient_key(pin)) else {
+        return AccountKeyStanding::FirstUse;
+    };
+    let Some(offered) = key_fingerprint(owner_public_key) else {
+        return AccountKeyStanding::Unconfirmed;
+    };
+    if is_saved_account_key(pin, &offered) {
+        AccountKeyStanding::Known
+    } else {
+        AccountKeyStanding::Unconfirmed
+    }
+}
+
+fn holds_recipient_key(pin: &RecipientPin) -> bool {
+    pin.flagged
+        || pin.address_rooted
+        || !pin.retired_fingerprints.is_empty()
+        || [
+            &pin.identity_fingerprint,
+            &pin.owner_fingerprint,
+            &pin.pending_identity,
+            &pin.first_account_key,
+        ]
+        .iter()
+        .any(|value| !value.is_empty())
+}
+
+fn is_saved_account_key(pin: &RecipientPin, offered: &str) -> bool {
+    let saved = if pin.owner_fingerprint.is_empty() {
+        &pin.first_account_key
+    } else {
+        &pin.owner_fingerprint
+    };
+    !saved.is_empty()
+        && !is_retired_key(pin, offered)
+        && normalize_fingerprint(saved) == normalize_fingerprint(offered)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -640,9 +687,20 @@ pub fn accept_recipient_key(
             return Ok(KeyAcceptance::Mismatch { fingerprint: Some(shown) });
         }
         let mut pin = if shown == current && !existing.address_rooted {
+            let pending_identity = existing.pending_identity.clone();
+            let identity_moved = existing.owner_fingerprint.is_empty()
+                && !pending_identity.is_empty()
+                && !existing.identity_fingerprint.is_empty()
+                && !existing.identity_fingerprint.eq_ignore_ascii_case(&pending_identity);
+            let accepted = accepted_pin(RecipientPin { pending_identity: String::new(), ..existing }, &current);
             RecipientPin {
-                pending_identity: existing.pending_identity.clone(),
-                ..accepted_pin(RecipientPin { pending_identity: String::new(), ..existing }, &current)
+                pending_identity,
+                root_evidence: if identity_moved {
+                    accepted.root_evidence.min(ROOT_EVIDENCE_FIRST_CONTACT)
+                } else {
+                    accepted.root_evidence
+                },
+                ..accepted
             }
         } else {
             accepted_pin(existing, &current)
@@ -659,7 +717,10 @@ pub fn accept_recipient_key(
 fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
     let owner_changed = !existing.owner_fingerprint.is_empty()
         && !existing.owner_fingerprint.eq_ignore_ascii_case(fingerprint);
-    let (binding_epoch, binding_fingerprint) = if owner_changed {
+    let replaces_first_key = existing.owner_fingerprint.is_empty()
+        && !existing.first_account_key.is_empty()
+        && !existing.first_account_key.eq_ignore_ascii_case(fingerprint);
+    let (binding_epoch, binding_fingerprint) = if owner_changed || replaces_first_key {
         (0, String::new())
     } else {
         (existing.binding_epoch, existing.binding_fingerprint.clone())
@@ -689,6 +750,7 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
             address_rooted: false,
             x3dh_floor,
             root_evidence: ROOT_EVIDENCE_USER_CONFIRMED,
+            first_account_key: String::new(),
             ..existing
         };
     }
@@ -727,6 +789,7 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
         x3dh_floor,
         root_evidence,
         retired_fingerprints,
+        first_account_key: String::new(),
         ..existing
     }
 }
@@ -992,6 +1055,22 @@ fn changed_pin(existing: Option<&RecipientPin>, pin: RecipientPin) -> Option<Rec
     }
 }
 
+fn evidence_from_unchanged_identity(base: &RecipientPin) -> i64 {
+    let has_account_key = !base.owner_fingerprint.is_empty() || !base.first_account_key.is_empty();
+    if base.identity_fingerprint.is_empty() || has_account_key {
+        return base.root_evidence;
+    }
+    base.root_evidence.max(ROOT_EVIDENCE_SIGNED_BUNDLE)
+}
+
+fn unconfirmed_account_key(address: &str, owner_fingerprint: &str) -> Evaluation {
+    Evaluation {
+        one_time_withheld: false,
+        pin: None,
+        outcome: Err(untrusted(address, Some(owner_fingerprint))),
+    }
+}
+
 pub fn evaluate_recipient(
     address: &str,
     bundle: Option<&PrekeyBundle>,
@@ -1091,6 +1170,8 @@ pub fn evaluate_recipient_with_floor(
             outcome: Err(no_published_key(address)),
         };
     };
+    let is_unconfirmed = account_key_standing(existing, owner_public_key) == AccountKeyStanding::Unconfirmed;
+    let is_unproven = !base.identity_fingerprint.is_empty() && base.owner_fingerprint.is_empty();
 
     if let (
         Some(bundle),
@@ -1101,7 +1182,7 @@ pub fn evaluate_recipient_with_floor(
         }),
     ) = (bundle, verdict)
     {
-        if binding_is_stale(&base, signed.as_ref()) {
+        if !is_unconfirmed && binding_is_stale(&base, signed.as_ref()) {
             return Evaluation {
                 one_time_withheld: false,
                 pin: None,
@@ -1147,6 +1228,18 @@ pub fn evaluate_recipient_with_floor(
         }
         let identity_moved = !base.identity_fingerprint.is_empty()
             && !base.identity_fingerprint.eq_ignore_ascii_case(&identity_fingerprint);
+        if identity_moved && is_unproven {
+            return Evaluation {
+                pin: changed_pin(
+                    existing,
+                    RecipientPin {
+                        pending_identity: identity_fingerprint,
+                        ..base
+                    },
+                ),
+                ..unconfirmed_account_key(address, &owner_fingerprint)
+            };
+        }
         let newer_binding = signed
             .as_ref()
             .is_some_and(|signed| signed.epoch > base.binding_epoch);
@@ -1225,6 +1318,25 @@ pub fn evaluate_recipient_with_floor(
             .filter(|pq| pq.signed)
             .map(|pq| hex(&Sha256::digest(&pq.public_key)))
             .unwrap_or_default();
+        let settles_pending =
+            newer_binding || base.pending_identity.eq_ignore_ascii_case(&identity_fingerprint);
+        let owner_fingerprint = if is_unproven { String::new() } else { owner_fingerprint };
+        let (root_evidence, signature_level, binding_epoch, binding_fingerprint) =
+            if is_unconfirmed {
+                (
+                    evidence_from_unchanged_identity(&base),
+                    base.signature_level,
+                    base.binding_epoch,
+                    base.binding_fingerprint.clone(),
+                )
+            } else {
+                (
+                    base.root_evidence.max(ROOT_EVIDENCE_SIGNED_BUNDLE),
+                    base.signature_level.max(level),
+                    binding_epoch,
+                    binding_fingerprint,
+                )
+            };
         let pin = RecipientPin {
             identity_fingerprint,
             owner_fingerprint,
@@ -1236,9 +1348,9 @@ pub fn evaluate_recipient_with_floor(
             hosted: base.hosted,
             flagged: false,
             address_rooted: base.address_rooted,
-            signature_level: base.signature_level.max(level),
+            signature_level,
             x3dh_floor,
-            root_evidence: base.root_evidence.max(ROOT_EVIDENCE_SIGNED_BUNDLE),
+            root_evidence,
             unverified_notice: if weaker_form {
                 notice_after_weaker_form(base.unverified_notice)
             } else {
@@ -1247,11 +1359,12 @@ pub fn evaluate_recipient_with_floor(
             opk_seen,
             opk_grace_at,
             retired_fingerprints,
-            pending_identity: if newer_binding {
+            pending_identity: if settles_pending {
                 String::new()
             } else {
                 base.pending_identity.clone()
             },
+            first_account_key: base.first_account_key.clone(),
         };
         return Evaluation {
             one_time_withheld: one_time_verdict == OneTimePrekeyVerdict::Withheld,
@@ -1260,7 +1373,7 @@ pub fn evaluate_recipient_with_floor(
         };
     }
 
-    if base.binding_epoch > 0 {
+    if base.binding_epoch > 0 && !is_unconfirmed {
         return Evaluation {
             one_time_withheld: false,
             pin: None,
@@ -1281,13 +1394,16 @@ pub fn evaluate_recipient_with_floor(
             outcome: Err(downgraded(address)),
         };
     }
+    if is_unconfirmed {
+        return unconfirmed_account_key(address, &owner_fingerprint);
+    }
 
     Evaluation {
         one_time_withheld: false,
         pin: changed_pin(
             existing,
             RecipientPin {
-                owner_fingerprint,
+                owner_fingerprint: if is_unproven { String::new() } else { owner_fingerprint },
                 unverified_notice,
                 ..base
             },
@@ -1581,6 +1697,11 @@ pub fn evaluate_address_entry_with_floor(
         opk_seen,
         opk_grace_at,
         pending_identity: base.pending_identity.clone(),
+        first_account_key: if existing.is_some_and(holds_recipient_key) {
+            base.first_account_key.clone()
+        } else {
+            owner_fingerprint.unwrap_or_default()
+        },
     };
     Evaluation {
         one_time_withheld: one_time_verdict == OneTimePrekeyVerdict::Withheld,
@@ -3415,6 +3536,217 @@ X1OEWHpsCOAO
     }
 
     #[test]
+    fn an_account_key_is_known_after_first_use_or_acceptance_only() {
+        let bundle = scoped_entry(ALIAS);
+        let (first, other) = (owner("first"), owner("other"));
+        let standing = |pin: &RecipientPin, owner: &Owner| account_key_standing(Some(pin), Some(&owner.public_key));
+        assert_eq!(account_key_standing(None, Some(&other.public_key)), AccountKeyStanding::FirstUse);
+        let hosted = RecipientPin { hosted: true, ..Default::default() };
+        assert_eq!(standing(&hosted, &other), AccountKeyStanding::FirstUse);
+
+        let pin = evaluate_address_entry(ALIAS, &bundle, DirectoryTrust::Unverified, None, Some(&first.public_key))
+            .pin
+            .unwrap();
+        assert!(pin.owner_fingerprint.is_empty());
+        assert_eq!(standing(&pin, &first), AccountKeyStanding::Known);
+        assert_eq!(standing(&pin, &other), AccountKeyStanding::Unconfirmed);
+        assert_eq!(account_key_standing(Some(&pin), None), AccountKeyStanding::Unconfirmed);
+
+        let older = RecipientPin { first_account_key: String::new(), ..pin.clone() };
+        let later = evaluate_address_entry(ALIAS, &bundle, DirectoryTrust::Entry, Some(&older), Some(&other.public_key));
+        assert!(later.outcome.is_ok() && later.pin.is_none());
+        assert_eq!(standing(&older, &other), AccountKeyStanding::Unconfirmed);
+
+        for pin in [&pin, &older] {
+            let named = account_bundle_with_identity(&other, &bundle.kem_identity_key);
+            let sent = evaluate_recipient(ALIAS, Some(&named), Some(&other.public_key), Some(pin));
+            assert!(sent.outcome.is_ok());
+            let after = sent.pin.unwrap();
+            assert!(after.owner_fingerprint.is_empty());
+            let expected = if pin.first_account_key.is_empty() {
+                ROOT_EVIDENCE_SIGNED_BUNDLE
+            } else {
+                ROOT_EVIDENCE_FIRST_CONTACT
+            };
+            assert_eq!(after.root_evidence, expected);
+            assert_eq!(pin_vouches_for_identity(Some(&after), &bundle.kem_identity_key), pin.first_account_key.is_empty());
+            assert_eq!(after.first_account_key, pin.first_account_key);
+            assert_eq!(standing(&after, &other), AccountKeyStanding::Unconfirmed);
+
+            let (_dir, db) = pin_db();
+            db.recipient_pin_put(&pin_id("a", ALIAS), &after).unwrap();
+            assert_eq!(db.recipient_pin_get(&pin_id("a", ALIAS)).unwrap().as_ref(), Some(&after));
+            let shown = key_fingerprint(Some(&other.public_key)).unwrap();
+            assert_eq!(
+                accept_recipient_key(&db, "a", ALIAS, Some(&other.public_key), &shown),
+                Ok(KeyAcceptance::Accepted { fingerprint: shown.clone() })
+            );
+            let accepted = db.recipient_pin_get(&pin_id("a", ALIAS)).unwrap().unwrap();
+            assert_eq!(standing(&accepted, &other), AccountKeyStanding::Known);
+            assert_eq!(standing(&accepted, &first), AccountKeyStanding::Unconfirmed);
+        }
+
+        let named = account_bundle_with_identity(&first, &bundle.kem_identity_key);
+        let same = evaluate_recipient(ALIAS, Some(&named), Some(&first.public_key), Some(&pin)).pin.unwrap();
+        assert!(same.owner_fingerprint.is_empty());
+        assert_eq!(standing(&same, &first), AccountKeyStanding::Known);
+        assert_eq!(same.root_evidence, ROOT_EVIDENCE_SIGNED_BUNDLE);
+    }
+
+    fn pins_saved_from_an_entry(first: &Owner) -> Vec<(RecipientPin, bool)> {
+        let bundle = scoped_entry(ALIAS);
+        let pin = evaluate_address_entry(ALIAS, &bundle, DirectoryTrust::Unverified, None, Some(&first.public_key))
+            .pin
+            .unwrap();
+        let older = RecipientPin { first_account_key: String::new(), ..pin.clone() };
+        vec![(pin, true), (older, false)]
+    }
+
+    fn assert_accept_settles(pin: &RecipientPin, offered: &Owner, bundle: Option<&PrekeyBundle>) -> RecipientPin {
+        let refused = evaluate_recipient(ALIAS, bundle, Some(&offered.public_key), Some(pin));
+        let shown = key_fingerprint(Some(&offered.public_key)).unwrap();
+        let pin = refused.pin.as_ref().unwrap_or(pin);
+        let Err(BridgeError::RecipientKey(text)) = refused.outcome else {
+            panic!("the message was not refused");
+        };
+        assert!(text.contains(ALIAS) && text.contains("Accept key") && text.contains(&format_fingerprint(&shown)));
+        let (_dir, db) = pin_db();
+        db.recipient_pin_put(&pin_id("a", ALIAS), pin).unwrap();
+        assert_eq!(
+            accept_recipient_key(&db, "a", ALIAS, Some(&offered.public_key), &shown),
+            Ok(KeyAcceptance::Accepted { fingerprint: shown.clone() })
+        );
+        let accepted = db.recipient_pin_get(&pin_id("a", ALIAS)).unwrap().unwrap();
+        let sent = evaluate_recipient(ALIAS, bundle, Some(&offered.public_key), Some(&accepted));
+        assert!(sent.outcome.is_ok());
+        let after = sent.pin.unwrap_or(accepted);
+        assert!(after.pending_identity.is_empty());
+        assert!(evaluate_recipient(ALIAS, bundle, Some(&offered.public_key), Some(&after)).outcome.is_ok());
+        after
+    }
+
+    #[test]
+    fn a_new_identity_from_an_account_key_you_dont_know_waits_for_acceptance() {
+        let (first, other) = (owner("first"), owner("other"));
+        let identity = scoped_entry(ALIAS).kem_identity_key;
+        for (pin, _) in pins_saved_from_an_entry(&first) {
+            let named = account_bundle_with_identity(&first, &identity);
+            let raised = evaluate_recipient(ALIAS, Some(&named), Some(&first.public_key), Some(&pin)).pin.unwrap_or(pin.clone());
+            for pin in [&pin, &raised] {
+                for offered in [&first, &other] {
+                    for bundle in [signed_v2_bundle(offered), signed_v3_bundle(offered, 3, 9)] {
+                        let after = assert_accept_settles(pin, offered, Some(&bundle));
+                        assert!(pin_vouches_for_identity(Some(&after), &bundle.kem_identity_key));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_new_identity_signed_by_an_accepted_account_key_sends_without_a_question() {
+        let first = owner("first");
+        for (pin, _) in pins_saved_from_an_entry(&first) {
+            let confirmed = assert_accept_settles(&pin, &first, Some(&signed_v2_bundle(&first)));
+            assert!(!confirmed.owner_fingerprint.is_empty());
+            let next = signed_v3_bundle(&first, 3, 9);
+            let sent = evaluate_recipient(ALIAS, Some(&next), Some(&first.public_key), Some(&confirmed));
+            assert!(matches!(sent.outcome, Ok(SendRoute::Ratchet(_))));
+        }
+    }
+
+    #[test]
+    fn a_first_key_that_signed_a_binding_gives_way_to_the_key_you_accept() {
+        let (first, other) = (owner("first"), owner("other"));
+        let (pin, _) = pins_saved_from_an_entry(&first).remove(0);
+        let bound = RecipientPin { binding_epoch: 20, binding_fingerprint: "bound".to_string(), ..pin };
+        assert_accept_settles(&bound, &other, Some(&signed_v3_bundle(&other, 3, 9)));
+    }
+
+    #[test]
+    fn accepting_a_key_for_an_unchanged_identity_keeps_its_evidence() {
+        let first = owner("first");
+        let identity = scoped_entry(ALIAS).kem_identity_key;
+        for (pin, _) in pins_saved_from_an_entry(&first) {
+            let pin = RecipientPin { root_evidence: ROOT_EVIDENCE_SIGNED_BUNDLE, ..pin };
+            let (_dir, db) = pin_db();
+            db.recipient_pin_put(&pin_id("a", ALIAS), &pin).unwrap();
+            let shown = key_fingerprint(Some(&first.public_key)).unwrap();
+            accept_recipient_key(&db, "a", ALIAS, Some(&first.public_key), &shown).unwrap();
+            let accepted = db.recipient_pin_get(&pin_id("a", ALIAS)).unwrap().unwrap();
+            assert_eq!(Some(accepted.owner_fingerprint.clone()), key_fingerprint(Some(&first.public_key)));
+            assert!(pin_vouches_for_identity(Some(&accepted), &identity));
+        }
+    }
+
+    #[test]
+    fn a_text_send_without_a_bundle_needs_a_known_account_key() {
+        let (first, other) = (owner("first"), owner("other"));
+        for (pin, knows_first) in pins_saved_from_an_entry(&first) {
+            let pin = RecipientPin { pq_seen: false, pq_fingerprint: String::new(), ..pin };
+            assert_accept_settles(&pin, &other, None);
+            let sent = evaluate_recipient(ALIAS, None, Some(&first.public_key), Some(&pin));
+            assert_eq!(sent.outcome.is_ok(), knows_first);
+        }
+        let hosted = RecipientPin { hosted: true, ..Default::default() };
+        for existing in [None, Some(&hosted)] {
+            let sent = evaluate_recipient(ALIAS, None, Some(&other.public_key), existing);
+            assert_eq!(sent.outcome.unwrap(), SendRoute::AccountKey);
+        }
+    }
+
+    #[test]
+    fn unchanged_keys_from_before_the_account_key_was_saved_still_send() {
+        let first = owner("first");
+        for (pin, _) in pins_saved_from_an_entry(&first) {
+            let entry = scoped_entry(ALIAS);
+            let trust = classify_scoped_entry(ALIAS, &entry, Some(&pin));
+            assert_eq!(trust, DirectoryTrust::Entry);
+            assert!(evaluate_address_entry(ALIAS, &entry, trust, Some(&pin), Some(&first.public_key)).outcome.is_ok());
+            let named = account_bundle_with_identity(&first, &entry.kem_identity_key);
+            let sent = evaluate_recipient(ALIAS, Some(&named), Some(&first.public_key), Some(&pin));
+            assert!(matches!(sent.outcome, Ok(SendRoute::Ratchet(_))));
+            let after = sent.pin.unwrap();
+            assert!(evaluate_recipient(ALIAS, Some(&named), Some(&first.public_key), Some(&after)).outcome.is_ok());
+        }
+    }
+
+    #[test]
+    fn a_signed_bundle_for_an_unchanged_identity_says_nothing_about_the_account_key() {
+        let (first, other) = (owner("first"), owner("other"));
+        let identity = scoped_entry(ALIAS).kem_identity_key;
+        let older = pins_saved_from_an_entry(&first).pop().unwrap().0;
+        for signer in [&first, &other] {
+            let named = account_bundle_with_identity(signer, &identity);
+            let sent = evaluate_recipient(ALIAS, Some(&named), Some(&signer.public_key), Some(&older));
+            assert!(sent.outcome.is_ok());
+            let raised = sent.pin.unwrap();
+            assert!(pin_vouches_for_identity(Some(&raised), &identity));
+            assert!(raised.owner_fingerprint.is_empty() && raised.first_account_key.is_empty());
+            let (_dir, db) = pin_db();
+            db.recipient_pin_put(&pin_id("a", ALIAS), &raised).unwrap();
+            let raised = db.recipient_pin_get(&pin_id("a", ALIAS)).unwrap().unwrap();
+            for offered in [&first, &other] {
+                assert_eq!(
+                    account_key_standing(Some(&raised), Some(&offered.public_key)),
+                    AccountKeyStanding::Unconfirmed
+                );
+                for moved in [signed_v2_bundle(offered), signed_v3_bundle(offered, 3, 9)] {
+                    assert_accept_settles(&raised, offered, Some(&moved));
+                }
+                let without_pq = RecipientPin { pq_seen: false, pq_fingerprint: String::new(), ..raised.clone() };
+                assert_accept_settles(&without_pq, offered, None);
+            }
+        }
+        let invalid = PrekeyBundle {
+            signed_prekey_signature: None,
+            ..account_bundle_with_identity(&first, &identity)
+        };
+        let sent = evaluate_recipient(ALIAS, Some(&invalid), Some(&first.public_key), Some(&older));
+        assert!(sent.outcome.is_err() && sent.pin.is_none_or(|pin| pin.root_evidence == ROOT_EVIDENCE_FIRST_CONTACT));
+    }
+
+    #[test]
     fn a_first_contact_entry_is_reported_to_the_user_as_unverified() {
         let bundle = scoped_entry(ALIAS);
         let pin = evaluate_address_entry(ALIAS, &bundle, DirectoryTrust::Unverified, None, None)
@@ -3448,9 +3780,9 @@ X1OEWHpsCOAO
         };
         assert_eq!(classify_scoped_entry(ALIAS, &bundle, Some(&moved)), DirectoryTrust::Account);
         let account = owner("alias");
-        let next = evaluate_recipient(ALIAS, Some(&signed_v2_bundle(&account)), Some(&account.public_key), Some(&pin));
-        assert!(matches!(next.outcome, Ok(SendRoute::Ratchet(_))));
-        assert_eq!(next.pin.unwrap().root_evidence, ROOT_EVIDENCE_SIGNED_BUNDLE);
+        let saved = evaluate_address_entry(ALIAS, &bundle, trust, None, Some(&account.public_key)).pin.unwrap();
+        let after = assert_accept_settles(&saved, &account, Some(&signed_v2_bundle(&account)));
+        assert_eq!(after.root_evidence, ROOT_EVIDENCE_SIGNED_BUNDLE);
     }
 
     #[test]
@@ -3753,6 +4085,7 @@ X1OEWHpsCOAO
             x3dh_floor: 3,
             root_evidence: ROOT_EVIDENCE_SIGNED_BUNDLE,
             unverified_notice: UNVERIFIED_NOTICE_SHOWN,
+            first_account_key: "account".to_string(),
             opk_seen: true,
             opk_grace_at: 5,
             retired_fingerprints: Vec::new(),
@@ -3763,6 +4096,7 @@ X1OEWHpsCOAO
             RecipientPin {
                 signature_level: 0,
                 flagged: false,
+                first_account_key: String::new(),
                 ..loose.clone()
             }
         );
@@ -3776,6 +4110,7 @@ X1OEWHpsCOAO
                 flagged: false,
                 x3dh_floor: 0,
                 retired_fingerprints: vec!["old".to_string()],
+                first_account_key: String::new(),
                 ..loose
             }
         );

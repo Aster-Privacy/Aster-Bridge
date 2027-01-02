@@ -972,7 +972,7 @@ fn read_pin_row(
                 pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
                 hosted, address_rooted, signature_level, x3dh_floor,
                 root_evidence, unverified_notice, opk_seen, opk_grace_at,
-                retired_fingerprints, pending_identity
+                retired_fingerprints, pending_identity, first_account_key
          FROM recipient_key_pin WHERE pin_id = ?1",
         [pin_id],
         |r| {
@@ -1000,6 +1000,7 @@ fn read_pin_row(
                     .map(str::to_string)
                     .collect(),
                 pending_identity: r.get(17)?,
+                first_account_key: r.get(18)?,
             })
         },
     )
@@ -1017,8 +1018,8 @@ fn write_pin_row(
             (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
              pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
              address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
-             opk_seen, opk_grace_at, retired_fingerprints, pending_identity)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)
+             opk_seen, opk_grace_at, retired_fingerprints, pending_identity, first_account_key)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
          ON CONFLICT(pin_id) DO UPDATE SET
             identity_fingerprint = excluded.identity_fingerprint,
             owner_fingerprint = excluded.owner_fingerprint,
@@ -1038,7 +1039,8 @@ fn write_pin_row(
             opk_seen = excluded.opk_seen,
             opk_grace_at = excluded.opk_grace_at,
             retired_fingerprints = excluded.retired_fingerprints,
-            pending_identity = excluded.pending_identity",
+            pending_identity = excluded.pending_identity,
+            first_account_key = excluded.first_account_key",
         rusqlite::params![
             pin_id,
             pin.identity_fingerprint,
@@ -1059,7 +1061,8 @@ fn write_pin_row(
             pin.opk_seen as i64,
             pin.opk_grace_at,
             pin.retired_fingerprints.join(","),
-            pin.pending_identity
+            pin.pending_identity,
+            pin.first_account_key
         ],
     )?;
     Ok(())
@@ -1571,6 +1574,10 @@ impl Database {
         );
         let _ = conn.execute(
             "ALTER TABLE recipient_key_pin ADD COLUMN pending_identity TEXT NOT NULL DEFAULT ''",
+            [],
+        );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN first_account_key TEXT NOT NULL DEFAULT ''",
             [],
         );
 
@@ -9425,6 +9432,7 @@ mod db_tests {
             x3dh_floor: 0,
             root_evidence: 0,
             unverified_notice: 0,
+            first_account_key: "account".to_string(),
             opk_seen: false,
             opk_grace_at: 0,
             retired_fingerprints: Vec::new(),

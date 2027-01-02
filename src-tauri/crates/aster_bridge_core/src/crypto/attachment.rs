@@ -1415,6 +1415,39 @@ mod tests {
     }
 
     #[test]
+    fn a_listed_file_opens_when_the_row_record_is_empty() {
+        let owner = crate::crypto::account_key::tests::protected_keypair("vault pass");
+        let owner_armored = owner.to_armored().unwrap();
+        let other = crate::crypto::account_key::tests::protected_keypair("vault pass");
+        let list = seal_send_attachments(
+            &[
+                outgoing("plan.pdf", "application/pdf", None, b"first file"),
+                outgoing("logo.png", "image/png", Some("cid-1"), b"second file"),
+            ],
+            b"pass",
+        )
+        .unwrap();
+        let manifest = send_attachment_manifest(&serde_json::json!({ "attachments": list })).unwrap();
+        for reader in [&owner, &other] {
+            let record = aster_crypto::encrypt_message(b"{}", &[&reader.public_key()]).unwrap();
+            for (seq, (name, data)) in [("plan.pdf", &b"first file"[..]), ("logo.png", &b"second file"[..])]
+                .into_iter()
+                .enumerate()
+            {
+                let sealed = AttachmentResponse {
+                    encrypted_meta: STANDARD.encode(&record),
+                    ..recipient_row(seq as i16, &list[seq], &serde_json::json!({}))
+                };
+                let entry = manifest_key_entry(&manifest[seq]);
+                let out = decrypt_attachment(&sealed, Some(&entry), b"vault pass", Some(&owner_armored), &[]).unwrap();
+                assert_eq!(out.filename, name);
+                assert_eq!(out.data, data);
+                assert!(decrypt_attachment(&sealed, None, b"vault pass", Some(&owner_armored), &[]).is_err());
+            }
+        }
+    }
+
+    #[test]
     fn pgp_meta_to_the_external_key_opens_only_with_that_key() {
         let owner = crate::crypto::account_key::tests::protected_keypair("vault pass");
         let owner_armored = owner.to_armored().unwrap();
