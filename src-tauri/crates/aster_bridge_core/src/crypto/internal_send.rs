@@ -1600,14 +1600,17 @@ fn seal_shared_and_hidden(
     hidden: &[String],
     plaintext: &str,
 ) -> Result<(String, Vec<(String, String)>)> {
-    if hidden.is_empty() {
-        return Ok((seal_routed(sender, &routed, plaintext)?, Vec::new()));
-    }
+    let is_hidden = |recipient: &RoutedRecipient| {
+        hidden
+            .iter()
+            .any(|address| address.eq_ignore_ascii_case(&recipient.address))
+    };
+    let shares_account_body = routed
+        .iter()
+        .any(|recipient| recipient.route == SendRoute::AccountKey && !is_hidden(recipient));
     let (hidden_routed, shared_routed): (Vec<RoutedRecipient>, Vec<RoutedRecipient>) =
         routed.into_iter().partition(|recipient| {
-            hidden
-                .iter()
-                .any(|address| address.eq_ignore_ascii_case(&recipient.address))
+            is_hidden(recipient) || (shares_account_body && recipient.route != SendRoute::AccountKey)
         });
     let shared = seal_routed(sender, &shared_routed, plaintext)?;
     let mut hidden_bodies = Vec::with_capacity(hidden_routed.len());
@@ -2418,7 +2421,7 @@ pub(crate) mod tests {
     }
 
     #[test]
-    fn one_recipient_without_a_verified_bundle_moves_the_whole_message_to_account_keys() {
+    fn one_recipient_without_a_verified_bundle_keeps_the_others_on_the_ratchet() {
         use crate::crypto::recipient_trust::tests::owner;
 
         let verified_account = owner("verified");
@@ -2428,19 +2431,149 @@ pub(crate) mod tests {
         sign_v2(&mut verified.bundle, &verified_account);
         let legacy = recipient();
 
-        let sealed = seal_routed(
+        let (shared, own_bodies) = seal_shared_and_hidden(
             &sender(&me),
-            &[
+            vec![
                 routed("verified@astermail.org", Some(&verified.bundle), &verified_account),
                 routed("legacy@astermail.org", Some(&legacy.bundle), &legacy_account),
             ],
+            &[],
             "everyone",
         )
         .expect("sealed");
 
-        assert!(sealed.starts_with("-----BEGIN PGP MESSAGE-----"));
-        assert_eq!(open_with_account_key(&sealed, &verified_account, &me), "everyone");
-        assert_eq!(open_with_account_key(&sealed, &legacy_account, &me), "everyone");
+        assert!(shared.starts_with("-----BEGIN PGP MESSAGE-----"));
+        assert_eq!(open_with_account_key(&shared, &legacy_account, &me), "everyone");
+        assert!(!opened_by(&shared, &verified_account));
+        assert_eq!(own_bodies.len(), 1);
+        assert_eq!(own_bodies[0].0, "verified@astermail.org");
+        assert_eq!(opened_by_ratchet(&own_bodies[0].1, "verified@astermail.org", &verified), "everyone");
+    }
+
+    fn opened_by_ratchet(envelope: &str, address: &str, reader: &Recipient) -> String {
+        let parsed: Value = serde_json::from_str(envelope).expect("envelope");
+        assert_eq!(parsed["recipients"].as_object().unwrap().keys().collect::<Vec<_>>(), vec![address]);
+        let mut message = parse_recipient_message(&parsed, address).expect("parsed");
+        message.pq_secret = Some(reader.pq_secret.clone());
+        let keys = RatchetReceiverKeys {
+            identity_secret_d: reader.identity.to_bytes().to_vec(),
+            signed_prekey_secret_d: reader.prekey.to_bytes().to_vec(),
+            signed_prekey_public: reader.prekey_public.clone(),
+        };
+        decrypt_bootstrap(&keys, &message).expect("decrypted")
+    }
+
+    #[tokio::test]
+    async fn every_kind_of_recipient_opens_its_copy_of_a_mixed_send() {
+        use crate::crypto::address_identity::tests::fixed_keyring;
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let me = owner("sender");
+        let session = sending_session(&me);
+        let publish = |address: &str, account: &crate::crypto::recipient_trust::tests::Owner, keys: Option<&Recipient>| {
+            directory.set_key(address, Some(json!({"public_key": account.public_key, "internal": true})));
+            directory.set_bundle(address, keys.map(|keys| bundle_json(&keys.bundle)));
+        };
+        let accounts: Vec<_> = ["to", "cc", "bcc", "plain", "plain2", "quiet"].iter().map(|name| owner(name)).collect();
+        let mut keys: Vec<Recipient> = (0..3).map(|_| recipient()).collect();
+        for (keys, account) in keys.iter_mut().zip(&accounts) {
+            sign_v2(&mut keys.bundle, account);
+        }
+        let ratchet = ["to@astermail.org", "cc@astermail.org", "bcc@astermail.org"];
+        for ((address, account), keys) in ratchet.iter().zip(&accounts).zip(&keys) {
+            publish(address, account, Some(keys));
+        }
+        for (address, account) in ["plain@astermail.org", "plain2@astermail.org", "quiet@astermail.org"].iter().zip(&accounts[3..]) {
+            publish(address, account, None);
+        }
+        let alias = "amy.alias@astermail.org";
+        let amy = owner("amy");
+        publish(alias, &amy, None);
+        directory.set_scoped(alias, Some(entry_json(&fixed_keyring().sign_entry(alias).unwrap(), 3)));
+
+        for outside in [false, true] {
+            let mut payload = payload_with_attachment(vec!["to@astermail.org", "plain@astermail.org", "sender@astermail.org"]);
+            payload["cc"] = json!(["cc@astermail.org", "plain2@astermail.org", alias]);
+            payload["bcc"] = json!(["bcc@astermail.org", "quiet@astermail.org"]);
+            if outside {
+                payload["to"].as_array_mut().unwrap().push(json!("out@example.com"));
+            }
+            payload["in_reply_to"] = json!("<first@astermail.org>");
+            payload["references"] = json!("<first@astermail.org>");
+            let before = payload.clone();
+            seal_internal_body_with(&mut payload, &session, &client, &db, "token", false, &AddressEntryDirectory::new())
+                .await
+                .unwrap();
+            for field in ["to", "cc", "bcc", "in_reply_to", "references"] {
+                assert_eq!(payload[field], before[field], "{field}");
+            }
+
+            let shared = payload[if outside { "internal_encrypted_body" } else { "body" }].as_str().unwrap();
+            let text = open_with_account_key(shared, &me, &me);
+            assert!(text.contains("plan.pdf"));
+            assert!(!text.contains("bcc@astermail.org") && !text.contains("quiet@astermail.org"));
+            for reader in [&accounts[3], &accounts[4]] {
+                assert_eq!(open_with_account_key(shared, reader, &me), text);
+            }
+            for other in [&accounts[0], &accounts[1], &accounts[2], &accounts[5], &amy] {
+                assert!(!opened_by(shared, other));
+            }
+
+            let bodies = payload["recipient_bodies"].as_object().unwrap();
+            let mut names: Vec<&str> = bodies.keys().map(String::as_str).collect();
+            names.sort();
+            assert_eq!(
+                names,
+                vec![alias, "bcc@astermail.org", "cc@astermail.org", "quiet@astermail.org", "sender@astermail.org", "to@astermail.org"]
+            );
+            for (address, keys) in ratchet.iter().zip(&keys) {
+                assert_eq!(opened_by_ratchet(bodies[*address].as_str().unwrap(), address, keys), text);
+            }
+            assert_eq!(open_with_account_key(bodies["quiet@astermail.org"].as_str().unwrap(), &accounts[5], &me), text);
+            assert_eq!(open_with_account_key(bodies["sender@astermail.org"].as_str().unwrap(), &me, &me), text);
+            assert!(bodies[alias].as_str().unwrap().contains("double_ratchet"));
+            for (address, body) in bodies {
+                for hidden in ["bcc@astermail.org", "quiet@astermail.org"] {
+                    assert!(address == hidden || !body.as_str().unwrap().contains(hidden));
+                }
+            }
+            assert!(!shared.contains("bcc@astermail.org") && !shared.contains("quiet@astermail.org"));
+        }
+    }
+
+    #[test]
+    fn a_mixed_send_to_fifty_recipients_keeps_one_copy_for_each_ratchet_reader() {
+        use crate::crypto::recipient_trust::tests::owner;
+
+        let account = owner("account");
+        let me = owner("sender");
+        let text = "x".repeat(20_000);
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &account);
+        let list = |plain: usize| -> Vec<RoutedRecipient> {
+            (0..50)
+                .map(|n| {
+                    let bundle = (n >= plain).then_some(&keys.bundle);
+                    routed(&format!("user{n}@astermail.org"), bundle, &account)
+                })
+                .collect()
+        };
+        let size = |(shared, bodies): &(String, Vec<(String, String)>)| {
+            shared.len() + bodies.iter().map(|(_, body)| body.len()).sum::<usize>()
+        };
+        let all_ratchet = seal_shared_and_hidden(&sender(&me), list(0), &[], &text).unwrap();
+        assert!(all_ratchet.1.is_empty());
+        for plain in [1, 25, 49] {
+            let mixed = seal_shared_and_hidden(&sender(&me), list(plain), &[], &text).unwrap();
+            assert_eq!(mixed.1.len(), 50 - plain);
+            assert!(size(&mixed) < size(&all_ratchet) + 60_000);
+        }
+        let all_plain = seal_shared_and_hidden(&sender(&me), list(50), &[], &text).unwrap();
+        assert!(all_plain.1.is_empty());
     }
 
     fn entry_json(entry: &SignedAddressEntry, x3dh_max_version: i16) -> Value {
