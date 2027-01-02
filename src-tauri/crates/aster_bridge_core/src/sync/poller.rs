@@ -3022,9 +3022,18 @@ async fn open_account_bound(
     if claimed != initiator {
         return BootstrapOutcome::SenderKeyUnverified;
     }
+    open_bound_to_sender(ctx, msg, address, &initiator).await
+}
+
+async fn open_bound_to_sender(
+    ctx: &InternalDecryptContext<'_>,
+    msg: &mut crate::crypto::ratchet::RatchetMessage,
+    address: &str,
+    initiator: &[u8],
+) -> BootstrapOutcome {
     let responders = own_owner_fingerprints(ctx);
     let pq_identities = own_pq_identities(ctx, address).await;
-    let bindings = account_bound_candidates(&initiator, &responders, &pq_identities);
+    let bindings = account_bound_candidates(initiator, &responders, &pq_identities);
     let pq_secrets = bootstrap_pq_secrets(ctx, msg.pq_key_id, address).await;
     let opened = crate::crypto::ratchet::single_opening(
         bindings,
@@ -3559,6 +3568,99 @@ fn claims_account_bound(recipient: &serde_json::Value) -> bool {
         .is_some_and(|version| version >= u64::from(crate::crypto::ratchet::X3DH_VERSION_ACCOUNT_BOUND))
 }
 
+fn may_request_keys_for_check(ctx: &InternalDecryptContext<'_>, aster_id: &str) -> bool {
+    if !ctx.recovery.prekey_seal.has_key() && ctx.sync_keys.is_empty() {
+        return false;
+    }
+    ctx.db.claim_sender_key_check(ctx.account_id, aster_id).unwrap_or_else(|e| {
+        tracing::warn!("sender key check could not be recorded: {}", e);
+        false
+    })
+}
+
+async fn note_other_sender_owner(
+    ctx: &InternalDecryptContext<'_>,
+    aster_id: &str,
+    ratchet_obj: &serde_json::Value,
+    attempt: &crate::crypto::ratchet_recovery::RecipientAttempt<'_>,
+    sender_email: &str,
+    sender_identity: &str,
+) {
+    use crate::crypto::recipient_trust::{names_another_account_key, note_other_account_key};
+
+    let Ok(Some(pin)) = sender_pin(ctx, sender_email) else {
+        return;
+    };
+    let Some(claimed) = attempt.data.get("ifp").and_then(serde_json::Value::as_str) else {
+        return;
+    };
+    if !is_bootstrap_entry(attempt.data) || !names_another_account_key(&pin, sender_identity, claimed) {
+        return;
+    }
+    let (Some(mut msg), Some(initiator)) =
+        (crate::crypto::ratchet::parse_recipient_entry(ratchet_obj, attempt.data), fingerprint_bytes(claimed))
+    else {
+        return;
+    };
+    if msg.x3dh_version != Some(crate::crypto::ratchet::X3DH_VERSION_ACCOUNT_BOUND) {
+        return;
+    }
+    let held = msg
+        .opk_id
+        .and_then(|key_id| crate::crypto::one_time_prekeys::held_one_time_secret(ctx.our_email, key_id));
+    let needs_request = (msg.opk_id.is_some() && held.is_none())
+        || msg.pq_key_id.is_some_and(|key_id| key_id != crate::crypto::ratchet::PQ_IDENTITY_KEY_ID);
+    if needs_request && !may_request_keys_for_check(ctx, aster_id) {
+        return;
+    }
+    if let Some(one_time_key_id) = msg.opk_id {
+        let secret = match held {
+            Some(secret) => Some(secret),
+            None => {
+                crate::crypto::one_time_prekeys::load_one_time_secret(
+                    ctx.client,
+                    ctx.access_token,
+                    ctx.our_email,
+                    &ctx.recovery.prekey_seal,
+                    ctx.sync_keys,
+                    one_time_key_id,
+                )
+                .await
+            }
+        };
+        let Some(secret) = secret else {
+            return;
+        };
+        msg.opk_secret = Some(secret.to_vec());
+    }
+    let outcome = open_bound_to_sender(ctx, &mut msg, &attempt.address, &initiator).await;
+    if let Some(mut secret) = msg.opk_secret.take() {
+        secret.zeroize();
+    }
+    let BootstrapOutcome::Opened(mut opened) = outcome else {
+        return;
+    };
+    let sent_at = crate::crypto::ratchet_recovery::extract_subject_bundle(&opened.plaintext)
+        .details
+        .and_then(|details| chrono::DateTime::parse_from_rfc3339(&details.sent_at).ok())
+        .map(|sent_at| sent_at.timestamp());
+    opened.plaintext.zeroize();
+    let Some(sent_at) = sent_at else {
+        return;
+    };
+    if let Err(e) = note_other_account_key(
+        ctx.db,
+        ctx.account_id,
+        sender_email,
+        sender_identity,
+        claimed,
+        sent_at,
+        chrono::Utc::now().timestamp(),
+    ) {
+        tracing::warn!("sender account key change could not be saved: {}", e);
+    }
+}
+
 async fn account_bound_sender_owner(
     ctx: &InternalDecryptContext<'_>,
     recipient: &serde_json::Value,
@@ -4043,6 +4145,7 @@ async fn try_decrypt_internal_mail(
     let mut opened_with_account_keys = false;
     let mut opened_unbound_escrow = false;
     let mut trusted_bound_opening = false;
+    let mut opened_for_owner: Option<&str> = None;
     let mut opened_uncommitted = false;
     let received_at_us = item_received_at_us(item);
     let mut failed_steps: Vec<&str> = Vec::new();
@@ -4072,6 +4175,7 @@ async fn try_decrypt_internal_mail(
                     "ratchet message {} is account bound and its sender account key could not be verified",
                     item.id
                 );
+                note_other_sender_owner(ctx, &item.id, &ratchet_obj, attempt, &sender_email, sender_identity).await;
                 return None;
             }
         }
@@ -4128,6 +4232,7 @@ async fn try_decrypt_internal_mail(
                     sender_unverified = opening != OpeningStanding::Trusted || pin_unverified;
                     opened_account_bound = bootstrap.account_bound && account_bound;
                     trusted_bound_opening = opened_account_bound && !retired_sender_key && !sender_unverified;
+                    opened_for_owner = attempt.data.get("ifp").and_then(serde_json::Value::as_str);
                     opened = Some(bootstrap.plaintext);
                     opened_uncommitted = uncommitted;
                     break;
@@ -4265,6 +4370,17 @@ async fn try_decrypt_internal_mail(
         if opened_account_bound {
             if trusted_bound_opening {
                 remember_account_bound_sender(ctx, &sender_email, received_at_us);
+                if let Some(Err(e)) = opened_for_owner.map(|owner| {
+                    crate::crypto::recipient_trust::note_same_account_key(
+                        ctx.db,
+                        ctx.account_id,
+                        &sender_email,
+                        sender_identity,
+                        owner,
+                    )
+                }) {
+                    tracing::warn!("sender account key could not be saved: {}", e);
+                }
             }
         } else if opened_with_account_keys || opened_unbound_escrow {
             if opened_after_account_bound_floor(ctx, &sender_email, received_at_us) {
@@ -9319,6 +9435,246 @@ mod tests {
         }
     }
 
+    struct BoundMail {
+        text: String,
+        claimed: Option<String>,
+        owner_saved_at: i64,
+    }
+
+    thread_local! {
+        static BOUND_MAIL: std::cell::RefCell<Option<BoundMail>> = const { std::cell::RefCell::new(None) };
+    }
+
+    fn text_sent_at(sent_at: Option<i64>) -> String {
+        let details = sent_at.map(|sent_at| crate::crypto::sealed_details::SealedMessageDetails {
+            from_name: "Bob".to_string(),
+            to: Vec::new(),
+            cc: Vec::new(),
+            sent_at: crate::crypto::sealed_details::format_sent_at(chrono::DateTime::from_timestamp(sent_at, 0).unwrap()),
+        });
+        crate::crypto::ratchet_recovery::wrap_subject_bundle_with_details("s", "hello", None, details.as_ref())
+    }
+
+    #[tokio::test]
+    async fn a_saved_account_key_waits_for_acceptance_after_mail_that_names_another_one() {
+        use crate::crypto::recipient_trust::{
+            accept_recipient_key, account_key_standing, read_recipient_pin, AccountKeyStanding, KeyAcceptance,
+            OWNER_ORIGIN_CONTRADICTED, OWNER_ORIGIN_UNRECORDED, OWNER_ORIGIN_USER_CONFIRMED,
+        };
+
+        let keys = account_bound_keys();
+        let other = keys.mallory.public_key_armored().unwrap();
+        let now = chrono::Utc::now().timestamp();
+        let day = 24 * 60 * 60;
+        let cases = [
+            ("sent after the key was saved", Some(now), None, SenderTrust::Pinned, false, true),
+            ("sent before the key was saved", Some(now - 2 * day), None, SenderTrust::Pinned, false, false),
+            ("sent within the clock margin", Some(now - day + 60), None, SenderTrust::Pinned, false, false),
+            ("sent in the future", Some(now + day), None, SenderTrust::Pinned, false, false),
+            ("no sent time", None, None, SenderTrust::Pinned, false, false),
+            ("does not open", Some(now), Some(keys.own.fingerprint()), SenderTrust::Pinned, false, false),
+            ("another identity", Some(now), None, SenderTrust::Untrusted, false, false),
+            ("already flagged", Some(now), None, SenderTrust::Pinned, true, false),
+        ];
+        for (name, sent_at, claimed, trust, flagged, expected) in cases {
+            let (_dir, db) = temp_db();
+            BOUND_MAIL.with(|mail| {
+                *mail.borrow_mut() = Some(BoundMail { text: text_sent_at(sent_at), claimed, owner_saved_at: now - day });
+            });
+            let case = AccountBoundCase {
+                published_owner: Some(other.clone()),
+                pinned_owner: Some((keys.mallory.fingerprint(), flagged)),
+            };
+            let opened = open_account_bound_mail_at(&keys, case, &db, false, false, None, None, trust, &[]).await;
+            assert!(opened.is_none(), "{name}");
+
+            let pin = read_recipient_pin(&db, "account-1", "bob@astermail.org").unwrap().pin.unwrap();
+            assert_eq!(pin.owner_origin == OWNER_ORIGIN_CONTRADICTED, expected, "{name}");
+            assert!(pin.owner_fingerprint.eq_ignore_ascii_case(&keys.mallory.fingerprint()), "{name}");
+            assert_eq!(pin.owner_saved_at, now - day, "{name}");
+            assert!(pin.pending_identity.is_empty(), "{name}");
+            if !expected {
+                assert_eq!(pin.owner_origin, OWNER_ORIGIN_UNRECORDED, "{name}");
+                continue;
+            }
+            assert_eq!(account_key_standing(Some(&pin), Some(&other)), AccountKeyStanding::Unconfirmed);
+            let accepted = accept_recipient_key(&db, "account-1", "bob@astermail.org", Some(&other), &keys.mallory.fingerprint());
+            assert!(matches!(accepted, Ok(KeyAcceptance::Accepted { .. })));
+            let pin = read_recipient_pin(&db, "account-1", "bob@astermail.org").unwrap().pin.unwrap();
+            assert_eq!(pin.owner_origin, OWNER_ORIGIN_USER_CONFIRMED);
+            assert!(pin.owner_saved_at >= now);
+        }
+        BOUND_MAIL.with(|mail| *mail.borrow_mut() = None);
+    }
+
+    async fn counted_key_server(
+        ec_row: (String, String),
+        pq_row: (String, String),
+    ) -> (ApiClient, std::sync::Arc<[std::sync::atomic::AtomicUsize; 2]>) {
+        use axum::extract::Path;
+        use axum::{routing::get, Json, Router};
+        use std::sync::atomic::Ordering;
+
+        let counts = std::sync::Arc::new([const { std::sync::atomic::AtomicUsize::new(0) }; 2]);
+        let answer = |slot: usize, row: (String, String)| {
+            let counts = counts.clone();
+            get(move |Path(key_id): Path<i32>| {
+                counts[slot].fetch_add(1, Ordering::SeqCst);
+                let (encrypted_secret, secret_nonce) = row.clone();
+                async move {
+                    Json(serde_json::json!({
+                        "key_id": key_id,
+                        "encrypted_secret": encrypted_secret,
+                        "secret_nonce": secret_nonce,
+                    }))
+                }
+            })
+        };
+        let app = Router::new()
+            .route("/crypto/v1/keys/ec-prekeys/secret/:key_id", answer(0, ec_row))
+            .route("/crypto/v1/ratchet/pq-secret/:key_id", answer(1, pq_row));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+        (ApiClient::new_with_base_url(&format!("http://127.0.0.1:{}", port)), counts)
+    }
+
+    #[tokio::test]
+    async fn checking_the_account_key_of_one_message_requests_its_one_time_keys_once() {
+        use crate::crypto::one_time_prekeys::{forget_held_secrets_for_tests, load_one_time_secret};
+        use crate::crypto::recipient_trust::{read_recipient_pin, RecipientPin, OWNER_ORIGIN_CONTRADICTED};
+        use p256::elliptic_curve::sec1::ToSec1Point;
+        use std::sync::atomic::Ordering;
+
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Case {
+            NeverOpens,
+            NeverOpensWithPq,
+            Opens,
+            OpensWithHeldKey,
+            SavedKeysUnavailable,
+        }
+
+        let keys = account_bound_keys();
+        let public = |key: &p256::SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
+        let secret = <p256::SecretKey as p256::elliptic_curve::Generate>::generate;
+        let fingerprint =
+            |pair: &aster_crypto::KeyPair| crate::crypto::ratchet::decode_fingerprint_hex(&pair.fingerprint()).unwrap();
+        let previous_keys = vec![keys.own.to_armored().unwrap()];
+        for (case, requests) in [
+            (Case::NeverOpens, [1, 0]),
+            (Case::NeverOpensWithPq, [1, 1]),
+            (Case::Opens, [1, 0]),
+            (Case::OpensWithHeldKey, [0, 0]),
+            (Case::SavedKeysUnavailable, [0, 0]),
+        ] {
+            let account = format!("check-{case:?}@astermail.org").to_lowercase();
+            let (identity, prekey, sender, one_time) = (secret(), secret(), secret(), secret());
+            let ratchet_keys = vec![crate::crypto::ratchet::RatchetReceiverKeys {
+                identity_secret_d: identity.to_bytes().to_vec(),
+                signed_prekey_secret_d: prekey.to_bytes().to_vec(),
+                signed_prekey_public: public(&prekey),
+            }];
+            let now = chrono::Utc::now().timestamp();
+            let mut message = crate::crypto::ratchet::seal_account_bound_with_one_time_for_tests(
+                &ratchet_keys[0],
+                sender.to_bytes().as_slice(),
+                crate::crypto::ratchet::HandshakeBinding {
+                    initiator_fingerprint: fingerprint(&keys.bob),
+                    responder_fingerprint: fingerprint(&keys.own),
+                    responder_pq_identity: None,
+                },
+                &keys.bob.fingerprint(),
+                &text_sent_at(Some(now)),
+                Some((51, one_time.to_bytes().as_slice())),
+            );
+            if matches!(case, Case::NeverOpens | Case::NeverOpensWithPq) {
+                message.ciphertext[0] ^= 1;
+            }
+            if case == Case::NeverOpensWithPq {
+                message.pq_key_id = Some(61);
+                message.pq_ciphertext = Some(vec![5u8; 1088]);
+            }
+            let sender_identity = STANDARD.encode(public(&sender));
+            let envelope = crate::crypto::internal_send::build_envelope(
+                &sender_identity,
+                vec![(account.clone(), crate::crypto::internal_send::recipient_entry(&message))],
+            );
+            let ratchet_obj: serde_json::Value = serde_json::from_str(&envelope).unwrap();
+            let seal_key = (case != Case::SavedKeysUnavailable).then_some(PREKEY_SEAL_TEST_KEY);
+            let recovery = prekey_seal_recovery(seal_key, false);
+            let (client, counts) = counted_key_server(
+                seal_under_vault_key("ec", 51, one_time.to_bytes().as_slice()),
+                seal_under_vault_key("pq", 61, &[6u8; 64]),
+            )
+            .await;
+            if case == Case::OpensWithHeldKey {
+                let held = load_one_time_secret(&client, "tok", &account, &recovery.prekey_seal, &[], 51).await;
+                assert!(held.is_some());
+                counts[0].store(0, Ordering::SeqCst);
+            }
+
+            let dir = tempfile::tempdir().unwrap();
+            let mut noted = false;
+            for retry in 0..4 {
+                let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+                let read = read_recipient_pin(&db, "account-1", "bob@astermail.org").unwrap();
+                if read.pin.is_none() {
+                    let pin = RecipientPin {
+                        owner_fingerprint: keys.mallory.fingerprint(),
+                        owner_saved_at: now - 24 * 60 * 60,
+                        ..confirmed_pin(&sender_identity)
+                    };
+                    db.recipient_pin_put(&read.id, &pin).unwrap();
+                }
+                let ctx = InternalDecryptContext {
+                    aliases: &[],
+                    our_email: &account,
+                    passphrase: b"pass",
+                    identity_key: IK,
+                    previous_keys: &previous_keys,
+                    ratchet_keys: &ratchet_keys,
+                    inbound_keys: &[],
+                    recovery: &recovery,
+                    sync_keys: &[],
+                    escrow_keys: &[],
+                    client: &client,
+                    access_token: "tok",
+                    db: &db,
+                    account_id: "account-1",
+                };
+                let attempts = crate::crypto::ratchet_recovery::recipient_attempts(&ratchet_obj, &account, &[]);
+                note_other_sender_owner(&ctx, "item-1", &ratchet_obj, &attempts[0], "bob@astermail.org", &sender_identity).await;
+                let pin = read_recipient_pin(&db, "account-1", "bob@astermail.org").unwrap().pin.unwrap();
+                noted = pin.owner_origin == OWNER_ORIGIN_CONTRADICTED;
+                assert_eq!([0, 1].map(|slot| counts[slot].load(Ordering::SeqCst)), requests, "{case:?} retry {retry}");
+                forget_held_secrets_for_tests(&account);
+            }
+            assert_eq!(noted, matches!(case, Case::Opens | Case::OpensWithHeldKey), "{case:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn trusted_mail_that_names_the_saved_account_key_records_it() {
+        use crate::crypto::recipient_trust::{read_recipient_pin, OWNER_ORIGIN_SENDER_CONFIRMED, OWNER_ORIGIN_UNRECORDED};
+
+        let keys = account_bound_keys();
+        for (trust, expected) in [
+            (SenderTrust::Current, OWNER_ORIGIN_SENDER_CONFIRMED),
+            (SenderTrust::Untrusted, OWNER_ORIGIN_UNRECORDED),
+        ] {
+            let (_dir, db) = temp_db();
+            let case = AccountBoundCase { published_owner: None, pinned_owner: Some((keys.bob.fingerprint(), false)) };
+            let opened =
+                open_account_bound_mail_at(&keys, case, &db, false, false, Some("2026-12-01T00:00:00Z"), None, trust, &[]).await;
+            assert!(opened.is_some());
+            let pin = read_recipient_pin(&db, "account-1", "bob@astermail.org").unwrap().pin.unwrap();
+            assert_eq!(pin.owner_origin, expected);
+        }
+    }
+
     async fn open_account_bound_mail(keys: &AccountBoundKeys, case: AccountBoundCase) -> Option<String> {
         let (_pin_dir, pin_db) = temp_db();
         open_account_bound_mail_in(keys, case, &pin_db, false).await.map(|bundle| bundle.body)
@@ -9422,9 +9778,12 @@ mod tests {
                 responder_pq_identity,
             },
             &keys.bob.fingerprint(),
-            "hello account bound",
+            &BOUND_MAIL.with(|mail| mail.borrow().as_ref().map_or("hello account bound".to_string(), |mail| mail.text.clone())),
         );
         let mut entry = crate::crypto::internal_send::recipient_entry(&message);
+        if let Some(claimed) = BOUND_MAIL.with(|mail| mail.borrow().as_ref().and_then(|mail| mail.claimed.clone())) {
+            entry["ifp"] = serde_json::json!(claimed);
+        }
         if OMIT_KEY_COMMITMENT.with(|omit| omit.get()) {
             entry.as_object_mut().unwrap().remove("kc");
         }
@@ -9459,7 +9818,12 @@ mod tests {
             pin_db
                 .recipient_pin_put(
                     &read.id,
-                    &crate::crypto::recipient_trust::RecipientPin { owner_fingerprint, flagged, ..vouched },
+                    &crate::crypto::recipient_trust::RecipientPin {
+                        owner_fingerprint,
+                        flagged,
+                        owner_saved_at: BOUND_MAIL.with(|mail| mail.borrow().as_ref().map_or(0, |mail| mail.owner_saved_at)),
+                        ..vouched
+                    },
                 )
                 .unwrap();
         }

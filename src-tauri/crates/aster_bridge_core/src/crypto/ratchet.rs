@@ -1158,6 +1158,25 @@ pub(crate) fn seal_account_bound_for_tests(
     initiator_fingerprint_hex: &str,
     plaintext: &str,
 ) -> RatchetMessage {
+    seal_account_bound_with_one_time_for_tests(
+        keys,
+        sender_identity_secret_d,
+        binding,
+        initiator_fingerprint_hex,
+        plaintext,
+        None,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn seal_account_bound_with_one_time_for_tests(
+    keys: &RatchetReceiverKeys,
+    sender_identity_secret_d: &[u8],
+    binding: HandshakeBinding,
+    initiator_fingerprint_hex: &str,
+    plaintext: &str,
+    one_time: Option<(u32, &[u8])>,
+) -> RatchetMessage {
     let public = |key: &SecretKey| key.public_key().to_sec1_point(false).as_bytes().to_vec();
     let sender = SecretKey::from_slice(sender_identity_secret_d).unwrap();
     let ephemeral = <SecretKey as p256::elliptic_curve::Generate>::generate();
@@ -1175,9 +1194,9 @@ pub(crate) fn seal_account_bound_for_tests(
         pq_key_id: None,
         pq_secret: None,
         x3dh_version: Some(X3DH_VERSION_ACCOUNT_BOUND),
-        opk_id: None,
+        opk_id: one_time.map(|(key_id, _)| key_id),
         spk_id: None,
-        opk_secret: None,
+        opk_secret: one_time.map(|(_, secret)| secret.to_vec()),
         initiator_fingerprint_hex: Some(initiator_fingerprint_hex.to_string()),
         session_binding: None,
         binding: Some(binding),
@@ -1197,6 +1216,7 @@ pub(crate) fn seal_account_bound_for_tests(
     msg.key_commitment = Some(Value::String(STANDARD.encode(commitment.as_slice())));
     msg.session_binding = Some(session_binding.to_vec());
     msg.binding = None;
+    msg.opk_secret = None;
     msg
 }
 

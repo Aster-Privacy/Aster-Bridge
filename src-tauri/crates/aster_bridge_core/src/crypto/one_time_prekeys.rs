@@ -247,6 +247,19 @@ pub fn open_one_time_secret(
     })
 }
 
+pub fn held_one_time_secret(account: &str, key_id: u32) -> Option<Zeroizing<Vec<u8>>> {
+    with_store(|store| store.secret(account, key_id))
+}
+
+#[cfg(test)]
+pub(crate) fn forget_held_secrets_for_tests(account: &str) {
+    let (account, _) = store_key(account, 0);
+    with_store(|store| {
+        store.secrets.retain(|(owner, _), _| *owner != account);
+        store.missing.retain(|(owner, _), _| *owner != account);
+    });
+}
+
 pub async fn load_one_time_secret(
     client: &ApiClient,
     access_token: &str,

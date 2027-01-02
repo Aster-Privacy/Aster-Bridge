@@ -495,6 +495,9 @@ fn names_files_in_body(
     standing: AccountKeyStanding,
     owner_public_key: Option<&str>,
 ) -> Result<bool> {
+    if standing == AccountKeyStanding::Unrecorded {
+        return Ok(matches!(route, SendRoute::Ratchet(target) if target.x3dh_version() >= X3DH_VERSION_KEY_BOUND));
+    }
     if standing != AccountKeyStanding::Unconfirmed {
         return Ok(false);
     }
@@ -2900,6 +2903,88 @@ pub(crate) mod tests {
                 let pin = saved().unwrap();
                 assert!(pin.owner_fingerprint.is_empty() && pin.first_account_key.is_empty());
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn an_account_key_saved_without_its_origin_gets_an_empty_second_copy_until_it_is_accepted() {
+        use crate::crypto::recipient_trust::tests::owner;
+        use crate::crypto::recipient_trust::{
+            accept_recipient_key, KeyAcceptance, OWNER_ORIGIN_CONTRADICTED, OWNER_ORIGIN_FIRST_USE, OWNER_ORIGIN_UNRECORDED,
+            OWNER_ORIGIN_USER_CONFIRMED,
+        };
+
+        let (base, directory) = start_directory().await;
+        let client = ApiClient::new_with_base_url(&base);
+        let dir = tempfile::tempdir().unwrap();
+        let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+        let me = owner("sender");
+        let session = sending_session(&me);
+        let account_id = session.read().await.user_id.to_string();
+        let olga = owner("olga");
+        let address = "olga@astermail.org";
+        let shown = key_fingerprint(Some(&olga.public_key)).unwrap();
+        directory.set_key(address, Some(json!({"public_key": olga.public_key, "internal": true})));
+        let mut keys = recipient();
+        sign_v2(&mut keys.bundle, &olga);
+        let mut offer = |version: Option<i16>| {
+            keys.bundle.x3dh_max_version = version;
+            directory.set_bundle(address, version.map(|_| bundle_json(&keys.bundle)));
+        };
+        let saved = || read_recipient_pin(&db, &account_id, address).unwrap().pin.unwrap();
+        let seal = |with_file: bool| {
+            let (session, client, db) = (&session, &client, &db);
+            async move {
+                let mut payload = if with_file { payload_with_attachment(vec![address]) } else { payload_with(vec![address]) };
+                seal_internal_body_with(&mut payload, session, client, db, "token", false, &AddressEntryDirectory::new())
+                    .await
+                    .map(|_| payload)
+            }
+        };
+        let holds_file_key = |sent: &Value| {
+            let attachment = &sent["attachments"][0];
+            opened_meta(&attachment["recipient_encrypted_meta"], &olga, &me)
+                .or_else(|| opened_meta(&attachment["recipient_metas"][address], &olga, &me))
+                .is_some_and(|meta| meta.get("session_key").is_some())
+        };
+
+        offer(None);
+        assert!(holds_file_key(&seal(true).await.unwrap()));
+        assert_eq!(saved().owner_origin, OWNER_ORIGIN_FIRST_USE);
+        assert!(saved().owner_saved_at > 0);
+
+        let older = RecipientPin { owner_origin: OWNER_ORIGIN_UNRECORDED, ..saved() };
+        db.recipient_pin_put(&pin_id(&account_id, address), &older).unwrap();
+        for (version, expected) in [(None, true), (Some(2), true), (Some(3), false), (Some(3), false)] {
+            offer(version);
+            seal(false).await.unwrap();
+            assert_eq!(holds_file_key(&seal(true).await.unwrap()), expected, "{version:?}");
+            assert_eq!(saved().owner_origin, OWNER_ORIGIN_UNRECORDED);
+        }
+
+        let accept = || accept_recipient_key(&db, &account_id, address, Some(&olga.public_key), &shown);
+        assert!(matches!(accept(), Ok(KeyAcceptance::Accepted { .. })));
+        assert_eq!(saved().owner_origin, OWNER_ORIGIN_USER_CONFIRMED);
+        assert!(holds_file_key(&seal(true).await.unwrap()));
+
+        let settled = saved();
+        let contradicted = RecipientPin { owner_origin: OWNER_ORIGIN_CONTRADICTED, ..settled.clone() };
+        db.recipient_pin_put(&pin_id(&account_id, address), &contradicted).unwrap();
+        assert!(!holds_file_key(&seal(true).await.unwrap()));
+        assert!(seal(false).await.unwrap()["body"].as_str().unwrap().contains("double_ratchet"));
+        db.recipient_pin_put(
+            &pin_id(&account_id, address),
+            &RecipientPin { owner_fingerprint: shown.clone(), owner_origin: OWNER_ORIGIN_CONTRADICTED, ..RecipientPin::default() },
+        )
+        .unwrap();
+        offer(None);
+        for with_file in [false, true] {
+            assert!(matches!(seal(with_file).await, Err(BridgeError::RecipientKey(text)) if text.contains("Accept key")));
+        }
+        assert!(matches!(accept(), Ok(KeyAcceptance::Accepted { .. })));
+        for _ in 0..2 {
+            seal(false).await.unwrap();
+            assert!(holds_file_key(&seal(true).await.unwrap()));
         }
     }
 

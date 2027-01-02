@@ -81,12 +81,22 @@ pub struct RecipientPin {
     pub retired_fingerprints: Vec<String>,
     pub pending_identity: String,
     pub first_account_key: String,
+    pub owner_origin: i64,
+    pub owner_saved_at: i64,
 }
+
+pub const OWNER_ORIGIN_UNRECORDED: i64 = 0;
+pub const OWNER_ORIGIN_FIRST_USE: i64 = 1;
+pub const OWNER_ORIGIN_USER_CONFIRMED: i64 = 2;
+pub const OWNER_ORIGIN_SENDER_CONFIRMED: i64 = 3;
+pub const OWNER_ORIGIN_CONTRADICTED: i64 = 4;
+pub const OWNER_CLAIM_CLOCK_MARGIN_SECS: i64 = 15 * 60;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AccountKeyStanding {
     FirstUse,
     Known,
+    Unrecorded,
     Unconfirmed,
 }
 
@@ -97,8 +107,12 @@ pub fn account_key_standing(existing: Option<&RecipientPin>, owner_public_key: O
     let Some(offered) = key_fingerprint(owner_public_key) else {
         return AccountKeyStanding::Unconfirmed;
     };
-    if is_saved_account_key(pin, &offered) {
-        AccountKeyStanding::Known
+    if pin.owner_origin != OWNER_ORIGIN_CONTRADICTED && is_saved_account_key(pin, &offered) {
+        if pin.owner_origin == OWNER_ORIGIN_UNRECORDED && !pin.owner_fingerprint.is_empty() {
+            AccountKeyStanding::Unrecorded
+        } else {
+            AccountKeyStanding::Known
+        }
     } else {
         AccountKeyStanding::Unconfirmed
     }
@@ -118,12 +132,16 @@ fn holds_recipient_key(pin: &RecipientPin) -> bool {
         .any(|value| !value.is_empty())
 }
 
-fn is_saved_account_key(pin: &RecipientPin, offered: &str) -> bool {
-    let saved = if pin.owner_fingerprint.is_empty() {
+fn saved_account_key(pin: &RecipientPin) -> &str {
+    if pin.owner_fingerprint.is_empty() {
         &pin.first_account_key
     } else {
         &pin.owner_fingerprint
-    };
+    }
+}
+
+fn is_saved_account_key(pin: &RecipientPin, offered: &str) -> bool {
+    let saved = saved_account_key(pin);
     !saved.is_empty()
         && !is_retired_key(pin, offered)
         && normalize_fingerprint(saved) == normalize_fingerprint(offered)
@@ -587,7 +605,8 @@ fn key_to_confirm(existing: &RecipientPin, current: String) -> Result<String, St
 }
 
 fn owner_is_pinned(existing: &RecipientPin, current: &str) -> bool {
-    !existing.owner_fingerprint.is_empty()
+    existing.owner_origin != OWNER_ORIGIN_CONTRADICTED
+        && !existing.owner_fingerprint.is_empty()
         && normalize_fingerprint(&existing.owner_fingerprint) == normalize_fingerprint(current)
 }
 
@@ -751,6 +770,8 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
             x3dh_floor,
             root_evidence: ROOT_EVIDENCE_USER_CONFIRMED,
             first_account_key: String::new(),
+            owner_origin: OWNER_ORIGIN_USER_CONFIRMED,
+            owner_saved_at: unix_now(),
             ..existing
         };
     }
@@ -790,8 +811,83 @@ fn accepted_pin(existing: RecipientPin, fingerprint: &str) -> RecipientPin {
         root_evidence,
         retired_fingerprints,
         first_account_key: String::new(),
+        owner_origin: OWNER_ORIGIN_USER_CONFIRMED,
+        owner_saved_at: unix_now(),
         ..existing
     }
+}
+
+fn is_saved_identity(pin: &RecipientPin, identity_public_key: &str) -> bool {
+    !pin.flagged
+        && !pin.identity_fingerprint.is_empty()
+        && key_fingerprint_hex(identity_public_key)
+            .is_some_and(|fingerprint| pin.identity_fingerprint.eq_ignore_ascii_case(&fingerprint))
+}
+
+pub fn names_another_account_key(pin: &RecipientPin, identity_public_key: &str, claimed: &str) -> bool {
+    let saved = saved_account_key(pin);
+    pin.owner_origin != OWNER_ORIGIN_CONTRADICTED
+        && is_saved_identity(pin, identity_public_key)
+        && !saved.is_empty()
+        && !normalize_fingerprint(claimed).is_empty()
+        && normalize_fingerprint(saved) != normalize_fingerprint(claimed)
+}
+
+fn was_sent_after_key_was_saved(sent_at: i64, saved_at: i64, now: i64) -> bool {
+    saved_at > 0
+        && sent_at > saved_at.saturating_add(OWNER_CLAIM_CLOCK_MARGIN_SECS)
+        && sent_at <= now.saturating_add(OWNER_CLAIM_CLOCK_MARGIN_SECS)
+}
+
+fn set_owner_origin(
+    db: &Database,
+    account_id: &str,
+    address: &str,
+    origin: i64,
+    applies: impl Fn(&RecipientPin) -> bool,
+) -> Result<bool, String> {
+    for _ in 0..PIN_WRITE_ATTEMPTS {
+        let read = read_recipient_pin(db, account_id, address)?;
+        let stored = read.stored();
+        let Some(pin) = read.pin.filter(|pin| applies(pin)) else {
+            return Ok(false);
+        };
+        let noted = RecipientPin { owner_origin: origin, ..pin };
+        if db.recipient_pin_swap(&read.id, stored.as_ref(), &noted)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn note_other_account_key(
+    db: &Database,
+    account_id: &str,
+    address: &str,
+    identity_public_key: &str,
+    claimed: &str,
+    sent_at: i64,
+    now: i64,
+) -> Result<bool, String> {
+    set_owner_origin(db, account_id, address, OWNER_ORIGIN_CONTRADICTED, |pin| {
+        names_another_account_key(pin, identity_public_key, claimed)
+            && was_sent_after_key_was_saved(sent_at, pin.owner_saved_at, now)
+    })
+}
+
+pub fn note_same_account_key(
+    db: &Database,
+    account_id: &str,
+    address: &str,
+    identity_public_key: &str,
+    claimed: &str,
+) -> Result<bool, String> {
+    set_owner_origin(db, account_id, address, OWNER_ORIGIN_SENDER_CONFIRMED, |pin| {
+        pin.owner_origin == OWNER_ORIGIN_UNRECORDED
+            && is_saved_identity(pin, identity_public_key)
+            && !pin.owner_fingerprint.is_empty()
+            && normalize_fingerprint(&pin.owner_fingerprint) == normalize_fingerprint(claimed)
+    })
 }
 
 pub fn note_sender_identity(
@@ -1055,6 +1151,14 @@ fn changed_pin(existing: Option<&RecipientPin>, pin: RecipientPin) -> Option<Rec
     }
 }
 
+fn owner_record(base: &RecipientPin, is_unproven: bool, now: i64) -> (i64, i64) {
+    if is_unproven || !base.owner_fingerprint.is_empty() {
+        (base.owner_origin, base.owner_saved_at)
+    } else {
+        (OWNER_ORIGIN_FIRST_USE, now)
+    }
+}
+
 fn evidence_from_unchanged_identity(base: &RecipientPin) -> i64 {
     let has_account_key = !base.owner_fingerprint.is_empty() || !base.first_account_key.is_empty();
     if base.identity_fingerprint.is_empty() || has_account_key {
@@ -1228,7 +1332,7 @@ pub fn evaluate_recipient_with_floor(
         }
         let identity_moved = !base.identity_fingerprint.is_empty()
             && !base.identity_fingerprint.eq_ignore_ascii_case(&identity_fingerprint);
-        if identity_moved && is_unproven {
+        if identity_moved && (is_unproven || base.owner_origin == OWNER_ORIGIN_CONTRADICTED) {
             return Evaluation {
                 pin: changed_pin(
                     existing,
@@ -1320,6 +1424,7 @@ pub fn evaluate_recipient_with_floor(
             .unwrap_or_default();
         let settles_pending =
             newer_binding || base.pending_identity.eq_ignore_ascii_case(&identity_fingerprint);
+        let (owner_origin, owner_saved_at) = owner_record(&base, is_unproven, now);
         let owner_fingerprint = if is_unproven { String::new() } else { owner_fingerprint };
         let (root_evidence, signature_level, binding_epoch, binding_fingerprint) =
             if is_unconfirmed {
@@ -1365,6 +1470,8 @@ pub fn evaluate_recipient_with_floor(
                 base.pending_identity.clone()
             },
             first_account_key: base.first_account_key.clone(),
+            owner_origin,
+            owner_saved_at,
         };
         return Evaluation {
             one_time_withheld: one_time_verdict == OneTimePrekeyVerdict::Withheld,
@@ -1398,11 +1505,14 @@ pub fn evaluate_recipient_with_floor(
         return unconfirmed_account_key(address, &owner_fingerprint);
     }
 
+    let (owner_origin, owner_saved_at) = owner_record(&base, is_unproven, now);
     Evaluation {
         one_time_withheld: false,
         pin: changed_pin(
             existing,
             RecipientPin {
+                owner_origin,
+                owner_saved_at,
                 owner_fingerprint: if is_unproven { String::new() } else { owner_fingerprint },
                 unverified_notice,
                 ..base
@@ -1697,6 +1807,8 @@ pub fn evaluate_address_entry_with_floor(
         opk_seen,
         opk_grace_at,
         pending_identity: base.pending_identity.clone(),
+        owner_origin: base.owner_origin,
+        owner_saved_at: if existing.is_some_and(holds_recipient_key) { base.owner_saved_at } else { now },
         first_account_key: if existing.is_some_and(holds_recipient_key) {
             base.first_account_key.clone()
         } else {
@@ -4086,22 +4198,30 @@ X1OEWHpsCOAO
             root_evidence: ROOT_EVIDENCE_SIGNED_BUNDLE,
             unverified_notice: UNVERIFIED_NOTICE_SHOWN,
             first_account_key: "account".to_string(),
+            owner_origin: OWNER_ORIGIN_CONTRADICTED,
+            owner_saved_at: 5,
             opk_seen: true,
             opk_grace_at: 5,
             retired_fingerprints: Vec::new(),
             pending_identity: String::new(),
         };
+        let accept = |shown: &str| {
+            let accepted = accepted_pin(loose.clone(), shown);
+            assert!(accepted.owner_saved_at > 5);
+            RecipientPin { owner_saved_at: 5, ..accepted }
+        };
         assert_eq!(
-            accepted_pin(loose.clone(), "old"),
+            accept("old"),
             RecipientPin {
                 signature_level: 0,
                 flagged: false,
                 first_account_key: String::new(),
+                owner_origin: OWNER_ORIGIN_USER_CONFIRMED,
                 ..loose.clone()
             }
         );
         assert_eq!(
-            accepted_pin(loose.clone(), "new"),
+            accept("new"),
             RecipientPin {
                 owner_fingerprint: "new".to_string(),
                 binding_epoch: 0,
@@ -4111,7 +4231,8 @@ X1OEWHpsCOAO
                 x3dh_floor: 0,
                 retired_fingerprints: vec!["old".to_string()],
                 first_account_key: String::new(),
-                ..loose
+                owner_origin: OWNER_ORIGIN_USER_CONFIRMED,
+                ..loose.clone()
             }
         );
     }

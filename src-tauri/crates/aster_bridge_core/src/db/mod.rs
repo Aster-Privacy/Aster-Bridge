@@ -916,6 +916,8 @@ const PENDING_CLEAR_MARKER: &str = "user_data_clear_pending";
 const CLEAR_ATTEMPTS: u32 = 5;
 const CLEAR_RETRY_DELAY: std::time::Duration = std::time::Duration::from_millis(200);
 
+const SENDER_KEY_CHECKS_KEPT: i64 = 50_000;
+
 const USER_DATA_TABLES: &[&str] = &[
     "message_thread_key",
     "message_cache",
@@ -943,6 +945,7 @@ const USER_DATA_TABLES: &[&str] = &[
     "recipient_key_pin",
     "account_bound_floor",
     "account_unbound_opening",
+    "sender_key_check",
     "outbox",
     "pending_flag_push",
     "mcp_app",
@@ -972,7 +975,8 @@ fn read_pin_row(
                 pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint,
                 hosted, address_rooted, signature_level, x3dh_floor,
                 root_evidence, unverified_notice, opk_seen, opk_grace_at,
-                retired_fingerprints, pending_identity, first_account_key
+                retired_fingerprints, pending_identity, first_account_key,
+                owner_origin, owner_saved_at
          FROM recipient_key_pin WHERE pin_id = ?1",
         [pin_id],
         |r| {
@@ -1001,6 +1005,8 @@ fn read_pin_row(
                     .collect(),
                 pending_identity: r.get(17)?,
                 first_account_key: r.get(18)?,
+                owner_origin: r.get(19)?,
+                owner_saved_at: r.get(20)?,
             })
         },
     )
@@ -1018,8 +1024,9 @@ fn write_pin_row(
             (pin_id, identity_fingerprint, owner_fingerprint, pq_seen, flagged, updated_at,
              pq_fingerprint, transcript_bound, binding_epoch, binding_fingerprint, hosted,
              address_rooted, signature_level, x3dh_floor, root_evidence, unverified_notice,
-             opk_seen, opk_grace_at, retired_fingerprints, pending_identity, first_account_key)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)
+             opk_seen, opk_grace_at, retired_fingerprints, pending_identity, first_account_key,
+             owner_origin, owner_saved_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)
          ON CONFLICT(pin_id) DO UPDATE SET
             identity_fingerprint = excluded.identity_fingerprint,
             owner_fingerprint = excluded.owner_fingerprint,
@@ -1040,7 +1047,9 @@ fn write_pin_row(
             opk_grace_at = excluded.opk_grace_at,
             retired_fingerprints = excluded.retired_fingerprints,
             pending_identity = excluded.pending_identity,
-            first_account_key = excluded.first_account_key",
+            first_account_key = excluded.first_account_key,
+            owner_origin = excluded.owner_origin,
+            owner_saved_at = excluded.owner_saved_at",
         rusqlite::params![
             pin_id,
             pin.identity_fingerprint,
@@ -1062,7 +1071,9 @@ fn write_pin_row(
             pin.opk_grace_at,
             pin.retired_fingerprints.join(","),
             pin.pending_identity,
-            pin.first_account_key
+            pin.first_account_key,
+            pin.owner_origin,
+            pin.owner_saved_at
         ],
     )?;
     Ok(())
@@ -1580,6 +1591,20 @@ impl Database {
             "ALTER TABLE recipient_key_pin ADD COLUMN first_account_key TEXT NOT NULL DEFAULT ''",
             [],
         );
+        let _ = conn.execute(
+            "ALTER TABLE recipient_key_pin ADD COLUMN owner_origin INTEGER NOT NULL DEFAULT 0",
+            [],
+        );
+        if conn
+            .execute(
+                "ALTER TABLE recipient_key_pin ADD COLUMN owner_saved_at INTEGER NOT NULL DEFAULT 0",
+                [],
+            )
+            .is_ok()
+        {
+            conn.execute("UPDATE recipient_key_pin SET owner_saved_at = updated_at", [])
+                .map_err(|e| e.to_string())?;
+        }
 
         let opening_columns: i64 = conn
             .query_row(
@@ -1620,6 +1645,12 @@ impl Database {
                 address TEXT NOT NULL,
                 floor_at INTEGER NOT NULL,
                 PRIMARY KEY (pin_id, address)
+             );
+             CREATE TABLE IF NOT EXISTS sender_key_check (
+                check_order INTEGER PRIMARY KEY,
+                account_id TEXT NOT NULL,
+                aster_id TEXT NOT NULL,
+                UNIQUE (account_id, aster_id)
              );
              CREATE TABLE IF NOT EXISTS account_unbound_opening (
                 pin_id TEXT NOT NULL,
@@ -4322,6 +4353,22 @@ impl Database {
                 rusqlite::params![pin_id, address, floor_at],
             )?;
             Ok(())
+        })
+    }
+
+    pub fn claim_sender_key_check(&self, account_id: &str, aster_id: &str) -> Result<bool, String> {
+        self.with_conn(|conn| {
+            let added = conn.execute(
+                "INSERT OR IGNORE INTO sender_key_check (account_id, aster_id) VALUES (?1, ?2)",
+                [account_id, aster_id],
+            )?;
+            if added > 0 {
+                conn.execute(
+                    "DELETE FROM sender_key_check WHERE check_order <= ?1",
+                    [conn.last_insert_rowid() - SENDER_KEY_CHECKS_KEPT],
+                )?;
+            }
+            Ok(added > 0)
         })
     }
 
@@ -9433,6 +9480,8 @@ mod db_tests {
             root_evidence: 0,
             unverified_notice: 0,
             first_account_key: "account".to_string(),
+            owner_origin: 1,
+            owner_saved_at: 1_780_000_000,
             opk_seen: false,
             opk_grace_at: 0,
             retired_fingerprints: Vec::new(),
@@ -9465,6 +9514,46 @@ mod db_tests {
         db.repair_cache().unwrap();
         db.clear_user_data().unwrap();
         assert_eq!(db.recipient_pin_get("pin").unwrap(), Some(rotated));
+    }
+
+    #[test]
+    fn a_sender_key_check_is_claimed_once_and_the_oldest_claims_are_removed() {
+        let (_d, db) = open_db();
+        assert!(db.claim_sender_key_check("me", "a1").unwrap());
+        assert!(!db.claim_sender_key_check("me", "a1").unwrap());
+        assert!(db.claim_sender_key_check("other", "a1").unwrap());
+        db.with_conn(|conn| {
+            conn.execute(
+                "INSERT INTO sender_key_check (check_order, account_id, aster_id) VALUES (?1, 'me', 'late')",
+                [SENDER_KEY_CHECKS_KEPT],
+            )
+        })
+        .unwrap();
+        assert!(db.claim_sender_key_check("me", "a2").unwrap());
+        assert!(!db.claim_sender_key_check("other", "a1").unwrap());
+        assert!(!db.claim_sender_key_check("me", "late").unwrap());
+        let kept: i64 = db.with_conn(|conn| conn.query_row("SELECT COUNT(*) FROM sender_key_check", [], |r| r.get(0))).unwrap();
+        assert_eq!(kept, 3);
+    }
+
+    #[test]
+    fn an_older_pin_takes_its_last_change_as_the_time_its_account_key_was_saved() {
+        let (dir, db) = open_db();
+        db.with_conn(|conn| {
+            conn.execute_batch(
+                "ALTER TABLE recipient_key_pin DROP COLUMN owner_origin;
+                 ALTER TABLE recipient_key_pin DROP COLUMN owner_saved_at;
+                 INSERT INTO recipient_key_pin (pin_id, identity_fingerprint, owner_fingerprint, updated_at) VALUES ('old', 'if', 'of', 77);",
+            )
+        })
+        .unwrap();
+        drop(db);
+        for _ in 0..2 {
+            let db = Database::open_with_key(dir.path(), &[7u8; 32]).unwrap();
+            let pin = db.recipient_pin_get("old").unwrap().unwrap();
+            assert_eq!((pin.owner_origin, pin.owner_saved_at), (0, 77));
+            db.recipient_pin_put("old", &pin).unwrap();
+        }
     }
 
     #[test]
